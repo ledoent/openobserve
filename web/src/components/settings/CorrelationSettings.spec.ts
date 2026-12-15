@@ -15,31 +15,26 @@
 
 import { describe, expect, it, afterEach, vi } from "vitest";
 import { mount, VueWrapper, flushPromises } from "@vue/test-utils";
-import { installQuasar } from "@/test/unit/helpers/install-quasar-plugin";
 import { createStore } from "vuex";
 import { createI18n } from "vue-i18n";
 import CorrelationSettings from "./CorrelationSettings.vue";
-
-installQuasar();
+import { queryClient } from "@/composables/query/queryClient";
+import serviceStreamsService from "@/services/service_streams";
+import { serviceStreamKeys } from "@/services/service_streams.querykeys";
+import { onBeforeRouteLeave } from "vue-router";
+import { useConfirmDialog } from "@/composables/useConfirmDialog";
+import { beginDraftSignOut, cancelDraftSignOut } from "@/utils/drafts/draftSession";
 
 vi.mock("vue-router", () => ({
   useRoute: () => ({ params: {}, query: {} }),
   useRouter: () => ({ push: vi.fn(), replace: vi.fn() }),
+  onBeforeRouteLeave: vi.fn(),
 }));
 
 vi.mock("@/services/service_streams", () => ({
   default: {
     getSemanticGroups: vi.fn().mockResolvedValue({ data: [] }),
     updateSemanticGroups: vi.fn().mockResolvedValue({}),
-  },
-}));
-
-vi.mock("@/components/alerts/OrganizationDeduplicationSettings.vue", () => ({
-  default: {
-    name: "OrganizationDeduplicationSettings",
-    template: '<div data-test="org-deduplication-settings" />',
-    props: ["orgId", "config"],
-    emits: ["saved"],
   },
 }));
 
@@ -56,7 +51,7 @@ vi.mock("@/components/settings/ServiceIdentitySetup.vue", () => ({
     name: "ServiceIdentitySetup",
     template: '<div data-test="service-identity-setup" />',
     props: ["orgIdentifier", "semanticGroups"],
-    emits: ["navigate-to-aliases", "navigate-to-services", "update-service-fields"],
+    emits: ["navigate-to-aliases", "navigate-to-services"],
   },
 }));
 
@@ -72,7 +67,7 @@ vi.mock("@/components/alerts/SemanticFieldGroupsConfig.vue", () => ({
 vi.mock("@/components/common/AppTabs.vue", () => ({
   default: {
     name: "AppTabs",
-    template: '<div><slot /></div>',
+    template: "<div><slot /></div>",
   },
 }));
 
@@ -80,9 +75,6 @@ const mockStore = createStore({
   state: {
     selectedOrganization: { identifier: "test-org" },
     theme: "light",
-    organizationSettings: {
-      deduplication_config: { enabled: true },
-    },
   },
 });
 
@@ -96,7 +88,6 @@ const mockI18n = createI18n({
           subtitle: "Configure service correlation",
           discoveredServicesTab: "Discovered Services",
           serviceDiscoveryTab: "Service Discovery",
-          alertCorrelationTab: "Alert Correlation",
           fieldAliasesTab: "Field Aliases",
         },
       },
@@ -104,14 +95,27 @@ const mockI18n = createI18n({
   },
 });
 
-function mountComponent() {
+function mountComponent(store = mockStore) {
   return mount(CorrelationSettings, {
     global: {
       plugins: [mockI18n],
-      provide: { store: mockStore },
+      provide: { store },
       stubs: {
-        "q-tabs": { template: '<div class="q-tabs"><slot /></div>', props: ["modelValue"], emits: ["update:modelValue"] },
-        "q-tab": { template: '<div class="q-tab" :data-test="`tab-${name}`" :data-name="name"><slot /></div>', props: ["name", "label", "noCaps"] },
+        OTabs: {
+          template: '<div class="o-tabs"><slot /></div>',
+          props: ["modelValue", "dense"],
+          emits: ["update:modelValue"],
+        },
+        OTab: {
+          template:
+            '<div class="o-tab" :data-test="`tab-${name}`" :data-name="name" :data-suffix="suffixIcon"><slot /></div>',
+          props: ["name", "label", "noCaps", "icon", "suffixIcon"],
+        },
+        LicenseDeniedState: {
+          name: "LicenseDeniedState",
+          props: ["features"],
+          template: '<div class="license-denied" :data-features="features.join(\',\')" />',
+        },
       },
     },
   });
@@ -125,15 +129,54 @@ describe("CorrelationSettings", () => {
     vi.clearAllMocks();
   });
 
+  describe("license locks", () => {
+    const storeWith = (features: Record<string, string>) =>
+      createStore({ state: { ...mockStore.state, zoConfig: { features } } });
+    const deniedFeatures = () =>
+      wrapper.findAll(".license-denied").map((d) => d.attributes("data-features"));
+
+    it("locks only the services and discovery tabs when correlation is locked", async () => {
+      wrapper = mountComponent(storeWith({ correlation: "locked" }));
+      await flushPromises();
+
+      expect(deniedFeatures()).toEqual(["correlation", "correlation"]);
+      expect(wrapper.find('[data-test="discovered-services"]').exists()).toBe(false);
+      expect(wrapper.find('[data-test="service-identity-setup"]').exists()).toBe(false);
+      expect(wrapper.find('[data-name="services"]').attributes("data-suffix")).toBe("lock");
+      expect(wrapper.find('[data-name="discovery"]').attributes("data-suffix")).toBe("lock");
+      expect(wrapper.find('[data-name="field-aliases"]').attributes("data-suffix")).toBeUndefined();
+      expect(serviceStreamsService.getSemanticGroups).toHaveBeenCalled();
+    });
+
+    it("locks field aliases and skips semantic groups when alerts is locked", async () => {
+      wrapper = mountComponent(storeWith({ alerts: "locked" }));
+      await flushPromises();
+
+      expect(deniedFeatures()).toEqual(["alerts"]);
+      expect(wrapper.find('[data-test="semantic-field-groups-config"]').exists()).toBe(false);
+      expect(wrapper.find('[data-test="discovered-services"]').exists()).toBe(true);
+      expect(wrapper.find('[data-name="field-aliases"]').attributes("data-suffix")).toBe("lock");
+      expect(serviceStreamsService.getSemanticGroups).not.toHaveBeenCalled();
+    });
+
+    it("renders every tab unlocked when both features are enabled", async () => {
+      wrapper = mountComponent(storeWith({ correlation: "enabled", alerts: "enabled" }));
+      await flushPromises();
+
+      expect(deniedFeatures()).toEqual([]);
+      expect(wrapper.findAll("[data-suffix]")).toHaveLength(0);
+    });
+  });
+
   describe("initial render", () => {
     it("should render without errors", () => {
       wrapper = mountComponent();
       expect(wrapper.exists()).toBe(true);
     });
 
-    it("should display the title", () => {
+    it("should render the section (title is provided by the Settings shell)", () => {
       wrapper = mountComponent();
-      expect(wrapper.text()).toContain("Correlation Settings");
+      expect(wrapper.find('[data-test="correlation-settings-tabs"]').exists()).toBe(true);
     });
 
     it("should default to services tab", () => {
@@ -151,11 +194,6 @@ describe("CorrelationSettings", () => {
     it("should render Service Discovery tab", () => {
       wrapper = mountComponent();
       expect(wrapper.find('[data-name="discovery"]').exists()).toBe(true);
-    });
-
-    it("should render Alert Correlation tab", () => {
-      wrapper = mountComponent();
-      expect(wrapper.find('[data-name="alert-correlation"]').exists()).toBe(true);
     });
 
     it("should render Field Aliases tab", () => {
@@ -180,13 +218,6 @@ describe("CorrelationSettings", () => {
       expect(wrapper.find('[data-test="discovered-services"]').isVisible()).toBe(false);
     });
 
-    it("should show OrganizationDeduplicationSettings when activeTab=alert-correlation", async () => {
-      wrapper = mountComponent();
-      wrapper.vm.activeTab = "alert-correlation";
-      await wrapper.vm.$nextTick();
-      expect(wrapper.find('[data-test="org-deduplication-settings"]').exists()).toBe(true);
-    });
-
     it("should show SemanticFieldGroupsConfig when activeTab=field-aliases", async () => {
       wrapper = mountComponent();
       wrapper.vm.activeTab = "field-aliases";
@@ -202,12 +233,6 @@ describe("CorrelationSettings", () => {
       expect(wrapper.vm.activeTab).toBe("discovery");
     });
 
-    it("should switch to alert-correlation tab", () => {
-      wrapper = mountComponent();
-      wrapper.vm.onTabChange("alert-correlation");
-      expect(wrapper.vm.activeTab).toBe("alert-correlation");
-    });
-
     it("should switch back to services tab", () => {
       wrapper = mountComponent();
       wrapper.vm.onTabChange("discovery");
@@ -216,17 +241,10 @@ describe("CorrelationSettings", () => {
     });
   });
 
-  describe("onCorrelationSettingsSaved", () => {
-    it("should handle saved event without throwing", () => {
-      wrapper = mountComponent();
-      expect(() => wrapper.vm.onCorrelationSettingsSaved()).not.toThrow();
-    });
-  });
-
   describe("tabs computed", () => {
-    it("should have 4 tab entries", () => {
+    it("should have 3 tab entries", () => {
       wrapper = mountComponent();
-      expect(wrapper.vm.tabs).toHaveLength(4);
+      expect(wrapper.vm.tabs).toHaveLength(3);
     });
 
     it("should have correct tab values", () => {
@@ -234,7 +252,7 @@ describe("CorrelationSettings", () => {
       const values = wrapper.vm.tabs.map((t: any) => t.value);
       expect(values).toContain("services");
       expect(values).toContain("discovery");
-      expect(values).toContain("alert-correlation");
+      expect(values).not.toContain("alert-correlation");
       expect(values).toContain("field-aliases");
     });
   });
@@ -245,6 +263,58 @@ describe("CorrelationSettings", () => {
       wrapper.vm.activeTab = "discovery";
       await wrapper.vm.$nextTick();
       expect(wrapper.vm.store.state.selectedOrganization.identifier).toBe("test-org");
+    });
+  });
+
+  // The groups are cached, and dimension analytics is computed from them, so a save expires the whole scope.
+  describe("saving field aliases", () => {
+    const scope = { queryKey: serviceStreamKeys.all("test-org") };
+
+    it("expires the service-correlation cache after a successful save", async () => {
+      const spy = vi.spyOn(queryClient, "invalidateQueries");
+      wrapper = mountComponent();
+      await flushPromises();
+      (wrapper.vm as any).draftSemanticGroups = [{ display: "Host", group: "", fields: ["host"] }];
+      await (wrapper.vm as any).saveSemanticGroups();
+
+      expect(spy).toHaveBeenCalledWith(scope);
+      spy.mockRestore();
+    });
+
+    it("leaves the cache alone when the save fails", async () => {
+      vi.mocked(serviceStreamsService.updateSemanticGroups).mockRejectedValueOnce(
+        new Error("boom"),
+      );
+      const spy = vi.spyOn(queryClient, "invalidateQueries");
+      wrapper = mountComponent();
+      await flushPromises();
+      (wrapper.vm as any).draftSemanticGroups = [{ display: "Host", group: "", fields: ["host"] }];
+      await (wrapper.vm as any).saveSemanticGroups();
+
+      expect(spy).not.toHaveBeenCalledWith(scope);
+      spy.mockRestore();
+    });
+  });
+
+  describe("leaving with unsaved field aliases", () => {
+    it("a forced sign-out offers only Discard, which cannot be dismissed", async () => {
+      wrapper = mountComponent();
+      await flushPromises();
+      (wrapper.vm as unknown as { draftSemanticGroups: unknown[] }).draftSemanticGroups = [
+        { display: "Host", group: "", fields: ["host"] },
+      ];
+      const guard = vi.mocked(onBeforeRouteLeave).mock.calls[0][0] as () => Promise<boolean>;
+      const { currentDialog, handleConfirm } = useConfirmDialog();
+      beginDraftSignOut({ forced: true });
+      try {
+        const leave = guard();
+        await flushPromises();
+        expect(currentDialog.value).toMatchObject({ confirmOnly: true });
+        handleConfirm();
+        expect(await leave).toBe(true);
+      } finally {
+        cancelDraftSignOut();
+      }
     });
   });
 });

@@ -57,15 +57,28 @@ fn create_destinations_table_statement() -> TableCreateStatement {
                 .primary_key(),
         )
         .col(ColumnDef::new(Destinations::Org).string_len(100).not_null())
-        .col(ColumnDef::new(Destinations::Name).string_len(256).not_null())
-        .col(ColumnDef::new(Destinations::Module).string_len(10).not_null())
+        .col(
+            ColumnDef::new(Destinations::Name)
+                .string_len(256)
+                .not_null(),
+        )
+        .col(
+            ColumnDef::new(Destinations::Module)
+                .string_len(10)
+                .not_null(),
+        )
         .col(ColumnDef::new(Destinations::TemplateId).char_len(27).null())
         .col(ColumnDef::new(Destinations::Type).json().not_null())
-        .foreign_key(sea_query::ForeignKey::create().name(DESTINATIONS_TEMPLATES_FK).from(Destinations::Table, Destinations::TemplateId).to(Templates::Table, Templates::Id))
+        .foreign_key(
+            sea_query::ForeignKey::create()
+                .name(DESTINATIONS_TEMPLATES_FK)
+                .from(Destinations::Table, Destinations::TemplateId)
+                .to(Templates::Table, Templates::Id),
+        )
         .to_owned()
 }
 
-/// Statement to create index on on destinations_id.
+/// Statement to create index on destinations_id.
 fn create_destinations_template_id_destination_id_idx_stmnt() -> IndexCreateStatement {
     sea_query::Index::create()
         .if_not_exists()

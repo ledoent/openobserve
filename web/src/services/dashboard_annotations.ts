@@ -1,4 +1,5 @@
 import http from "./http";
+import analytics from "./product_analytics";
 
 export const annotationService = {
   create_timed_annotations: (
@@ -15,22 +16,23 @@ export const annotationService = {
     };
 
     // Make the API call
-    return http().post(
-      `/api/${org_id}/dashboards/${dashboard_id}/annotations`,
-      data,
-      {
+    return http()
+      .post(`/api/${org_id}/dashboards/${dashboard_id}/annotations`, data, {
         headers: {
           "Content-Type": "application/json; charset=UTF-8",
         },
-      },
-    );
+      })
+      .then((res) => {
+        analytics.track("dashboard_annotation_created");
+        return res;
+      });
   },
 
   update_timed_annotations: (
     org_id: string,
     dashboard_id: string,
     timed_annotation_id: string,
-    annotations: any[],
+    annotations: Record<string, unknown>,
   ) => {
     return http().put(
       `/api/${org_id}/dashboards/${dashboard_id}/annotations/${timed_annotation_id}`,
@@ -48,14 +50,11 @@ export const annotationService = {
     dashboardId: string,
     annotationIds: string[],
   ) => {
-    return http().delete(
-      `/api/${organization}/dashboards/${dashboardId}/annotations`,
-      {
-        data: {
-          annotation_ids: annotationIds,
-        },
+    return http().delete(`/api/${organization}/dashboards/${dashboardId}/annotations`, {
+      data: {
+        annotation_ids: annotationIds,
       },
-    );
+    });
   },
 
   get_timed_annotations: (
@@ -68,9 +67,7 @@ export const annotationService = {
     },
   ) => {
     // Format the panels parameter as comma-separated string if it's an array
-    const formattedPanels = Array.isArray(params.panels)
-      ? params.panels.join(",")
-      : params.panels;
+    const formattedPanels = Array.isArray(params.panels) ? params.panels.join(",") : params.panels;
 
     // Construct query parameters
     const queryParams = {

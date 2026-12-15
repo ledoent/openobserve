@@ -17,13 +17,13 @@ use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, Set, sea_query::OnConflict}
 
 use super::entity::sessions::{ActiveModel, Column, Entity, Model};
 use crate::{
-    db::{ORM_CLIENT, connect_to_orm},
+    db::{get_orm_client_ro, get_orm_client_rw},
     errors,
 };
 
 /// Gets a session by session_id
 pub async fn get(session_id: &str) -> Result<Option<Model>, errors::Error> {
-    let client = ORM_CLIENT.get_or_init(connect_to_orm).await;
+    let client = get_orm_client_ro().await;
     let session = Entity::find()
         .filter(Column::SessionId.eq(session_id))
         .one(client)
@@ -36,14 +36,14 @@ pub async fn get(session_id: &str) -> Result<Option<Model>, errors::Error> {
 /// # Arguments
 /// * `session_id` - Unique session identifier
 /// * `access_token` - Access token to store
-/// * `expires_at` - Expiration timestamp (seconds since epoch) All sessions must have an expiry -
-///   either from JWT or default 24 hours
+/// * `expires_at` - Expiration timestamp (microseconds since epoch) All sessions must have an
+///   expiry - either from JWT or default 24 hours
 pub async fn set_with_expiry(
     session_id: &str,
     access_token: &str,
     expires_at: i64,
 ) -> Result<(), errors::Error> {
-    let client = ORM_CLIENT.get_or_init(connect_to_orm).await;
+    let client = get_orm_client_rw().await;
     let now = chrono::Utc::now().timestamp_micros();
 
     // Use atomic upsert to avoid race conditions
@@ -75,7 +75,7 @@ pub async fn set_with_expiry(
 
 /// Deletes a session by session_id
 pub async fn delete(session_id: &str) -> Result<(), errors::Error> {
-    let client = ORM_CLIENT.get_or_init(connect_to_orm).await;
+    let client = get_orm_client_rw().await;
     Entity::delete_many()
         .filter(Column::SessionId.eq(session_id))
         .exec(client)
@@ -85,7 +85,7 @@ pub async fn delete(session_id: &str) -> Result<(), errors::Error> {
 
 /// Lists all sessions
 pub async fn list() -> Result<Vec<Model>, errors::Error> {
-    let client = ORM_CLIENT.get_or_init(connect_to_orm).await;
+    let client = get_orm_client_ro().await;
     let sessions = Entity::find().all(client).await?;
     Ok(sessions)
 }
@@ -93,8 +93,8 @@ pub async fn list() -> Result<Vec<Model>, errors::Error> {
 /// Deletes all expired sessions from the database
 /// This is more efficient than deleting one at a time
 pub async fn delete_expired() -> Result<u64, errors::Error> {
-    let client = ORM_CLIENT.get_or_init(connect_to_orm).await;
-    let now = chrono::Utc::now().timestamp();
+    let client = get_orm_client_rw().await;
+    let now = chrono::Utc::now().timestamp_micros();
 
     let result = Entity::delete_many()
         .filter(Column::ExpiresAt.lt(now))

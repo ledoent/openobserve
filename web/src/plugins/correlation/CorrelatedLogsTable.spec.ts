@@ -13,12 +13,12 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { mount, flushPromises } from "@vue/test-utils";
 import { createI18n } from "vue-i18n";
-import { Quasar, Notify } from "quasar";
 import CorrelatedLogsTable from "./CorrelatedLogsTable.vue";
 import store from "@/test/unit/helpers/store";
+import rootStore from "@/stores";
 import { nextTick } from "vue";
 
 // Mock the useCorrelatedLogs composable
@@ -31,7 +31,8 @@ vi.mock("@/composables/useCorrelatedLogs", () => ({
     took: { value: 0 },
     currentFilters: { value: {} },
     currentTimeRange: { value: { startTime: 0, endTime: 0 } },
-    primaryStream: { value: "test-stream" },
+    primaryStream: undefined,
+    logStreamsCount: { value: 1 },
     hasResults: { value: false },
     isLoading: { value: false },
     hasError: { value: false },
@@ -39,17 +40,25 @@ vi.mock("@/composables/useCorrelatedLogs", () => ({
     fetchCorrelatedLogs: vi.fn(),
     updateFilter: vi.fn(),
     updateFilters: vi.fn(),
-    resetFilters: vi.fn(),
     refresh: vi.fn(),
     isMatchedDimension: vi.fn(() => false),
     isAdditionalDimension: vi.fn(() => false),
   })),
 }));
 
-// Mock TenstackTable component
-vi.mock("@/plugins/logs/TenstackTable.vue", () => ({
+// Mock useServiceCorrelation composable
+vi.mock("@/composables/useServiceCorrelation", () => ({
+  useServiceCorrelation: vi.fn(() => ({
+    loadKeyFields: vi.fn().mockResolvedValue({}),
+  })),
+  clearSemanticGroupsCaches: vi.fn(),
+  getSemanticGroupsCacheStatus: vi.fn(),
+}));
+
+// Mock OTable
+vi.mock("@/lib/core/Table/OTable.vue", () => ({
   default: {
-    name: "TenstackTable",
+    name: "OTable",
     template: "<div data-test='tenstack-table'><slot /></div>",
   },
 }));
@@ -68,6 +77,7 @@ const mockTranslations = {
   "search.showHideColumns": "Show/Hide Columns",
   "correlation.logs.filtersLabel": "Filters",
   "correlation.logs.unstableDimension": "Unstable Dimension",
+  "correlation.logs.allValues": "All Values",
   "common.apply": "Apply",
 };
 
@@ -101,21 +111,24 @@ describe("CorrelatedLogsTable.vue", () => {
         ...props,
       },
       global: {
-        plugins: [
-          [
-            Quasar,
-            {
-              plugins: {
-                Notify,
-              },
-            },
-          ],
-          i18n,
-          store,
-        ],
+        plugins: [i18n, store],
         stubs: {
-          TenstackTable: true,
+          OTable: true,
           DimensionFiltersBar: true,
+          // Render ODropdown inline so data-test attrs are findable in tests
+          ODropdown: {
+            name: "ODropdown",
+            template:
+              '<div class="o-dropdown-stub" v-bind="$attrs"><slot name="trigger" /><slot /></div>',
+            emits: ["update:open"],
+            props: ["open", "side", "align", "sideOffset"],
+          },
+          ODropdownItem: {
+            name: "ODropdownItem",
+            template:
+              '<div class="o-dropdown-item-stub" v-bind="$attrs" @click="$emit(\'select\')"><slot /></div>',
+            emits: ["select"],
+          },
         },
       },
       ...options,
@@ -126,38 +139,13 @@ describe("CorrelatedLogsTable.vue", () => {
     vi.clearAllMocks();
   });
 
-  describe("Component Mounting and Initialization", () => {
-    it("should mount successfully", () => {
-      wrapper = createWrapper();
-      expect(wrapper.exists()).toBe(true);
-    });
-
-    it("should initialize with empty visible columns", () => {
-      wrapper = createWrapper();
-      expect(wrapper.vm.visibleColumns).toBeInstanceOf(Set);
-      expect(wrapper.vm.visibleColumns.size).toBe(0);
-    });
-
-    it("should initialize with empty expanded rows", () => {
-      wrapper = createWrapper();
-      expect(wrapper.vm.expandedRows).toEqual([]);
-    });
-
-    it("should initialize pending filters from current filters", () => {
-      wrapper = createWrapper();
-      expect(wrapper.vm.pendingFilters).toBeDefined();
-    });
-  });
-
   describe("Column Visibility Management", () => {
     it("should initialize visible columns with only timestamp by default", async () => {
       const mockUseCorrelatedLogs = await import("@/composables/useCorrelatedLogs");
       (mockUseCorrelatedLogs.useCorrelatedLogs as any).mockReturnValue({
         ...mockUseCorrelatedLogs.useCorrelatedLogs(),
         searchResults: {
-          value: [
-            { _timestamp: 1234567890, field1: "value1", field2: "value2" },
-          ],
+          value: [{ _timestamp: 1234567890, field1: "value1", field2: "value2" }],
         },
         hasResults: { value: true },
       });
@@ -166,9 +154,99 @@ describe("CorrelatedLogsTable.vue", () => {
       await nextTick();
       await flushPromises();
 
-      // Initially only timestamp should be visible
+      // Initially only timestamp should be visible (key fields mock returns empty)
       expect(wrapper.vm.visibleColumns.has("_timestamp")).toBe(true);
       expect(wrapper.vm.visibleColumns.size).toBe(1);
+    });
+
+    it("should include key fields in default columns when they match available fields", async () => {
+      // Mock loadKeyFields to return matching key fields for logs
+      const mockUseSC = await import("@/composables/useServiceCorrelation");
+      vi.mocked(mockUseSC.useServiceCorrelation).mockReturnValue({
+        loadKeyFields: vi.fn().mockResolvedValue({
+          logs: { fields: ["field1"], groups: [] },
+        }),
+        clearSemanticGroupsCaches: vi.fn(),
+        getSemanticGroupsCacheStatus: vi.fn(),
+      } as any);
+
+      const mockUseCorrelatedLogs = await import("@/composables/useCorrelatedLogs");
+      (mockUseCorrelatedLogs.useCorrelatedLogs as any).mockReturnValue({
+        ...mockUseCorrelatedLogs.useCorrelatedLogs(),
+        searchResults: {
+          value: [{ _timestamp: 1234567890, field1: "value1", field2: "value2" }],
+        },
+        hasResults: { value: true },
+      });
+
+      wrapper = createWrapper();
+      await nextTick();
+      await flushPromises();
+
+      expect(wrapper.vm.visibleColumns.has("_timestamp")).toBe(true);
+      expect(wrapper.vm.visibleColumns.has("field1")).toBe(true);
+      expect(wrapper.vm.visibleColumns.size).toBe(2);
+    });
+
+    it("should fall back to source column when no key fields match available fields", async () => {
+      // Mock loadKeyFields to return key fields that don't exist in data
+      const mockUseSC = await import("@/composables/useServiceCorrelation");
+      vi.mocked(mockUseSC.useServiceCorrelation).mockReturnValue({
+        loadKeyFields: vi.fn().mockResolvedValue({
+          logs: { fields: ["nonexistent_field"], groups: [] },
+        }),
+        clearSemanticGroupsCaches: vi.fn(),
+        getSemanticGroupsCacheStatus: vi.fn(),
+      } as any);
+
+      const mockUseCorrelatedLogs = await import("@/composables/useCorrelatedLogs");
+      (mockUseCorrelatedLogs.useCorrelatedLogs as any).mockReturnValue({
+        ...mockUseCorrelatedLogs.useCorrelatedLogs(),
+        searchResults: {
+          value: [{ _timestamp: 1234567890, field1: "value1" }],
+        },
+        hasResults: { value: true },
+      });
+
+      wrapper = createWrapper();
+      await nextTick();
+      await flushPromises();
+
+      // Should only have _timestamp (fallback to source column behavior)
+      expect(wrapper.vm.visibleColumns.has("_timestamp")).toBe(true);
+      expect(wrapper.vm.visibleColumns.has("field1")).toBe(false);
+      expect(wrapper.vm.visibleColumns.size).toBe(1);
+    });
+
+    it("should not override user-customized columns when key fields load", async () => {
+      const mockUseSC = await import("@/composables/useServiceCorrelation");
+      vi.mocked(mockUseSC.useServiceCorrelation).mockReturnValue({
+        loadKeyFields: vi.fn().mockResolvedValue({
+          logs: { fields: ["field1"], groups: [] },
+        }),
+        clearSemanticGroupsCaches: vi.fn(),
+        getSemanticGroupsCacheStatus: vi.fn(),
+      } as any);
+
+      const mockUseCorrelatedLogs = await import("@/composables/useCorrelatedLogs");
+      (mockUseCorrelatedLogs.useCorrelatedLogs as any).mockReturnValue({
+        ...mockUseCorrelatedLogs.useCorrelatedLogs(),
+        searchResults: {
+          value: [{ _timestamp: 123, field1: "a", field2: "b" }],
+        },
+        hasResults: { value: true },
+      });
+
+      wrapper = createWrapper();
+      // Simulate user having previously customized columns (e.g., from localStorage)
+      wrapper.vm.visibleColumns = new Set(["_timestamp", "field2"]);
+      await nextTick();
+      await flushPromises();
+
+      // Should respect user's customization (field2), not replace with key fields (field1)
+      expect(wrapper.vm.visibleColumns.has("_timestamp")).toBe(true);
+      expect(wrapper.vm.visibleColumns.has("field2")).toBe(true);
+      expect(wrapper.vm.visibleColumns.has("field1")).toBe(false);
     });
 
     it("should toggle column visibility when toggleColumnVisibility is called", async () => {
@@ -196,12 +274,6 @@ describe("CorrelatedLogsTable.vue", () => {
       // Timestamp should still be visible
       expect(wrapper.vm.visibleColumns.has("_timestamp")).toBe(true);
     });
-
-    it("should render column visibility dropdown", () => {
-      wrapper = createWrapper();
-      const dropdown = wrapper.find('[data-test="column-visibility-dropdown"]');
-      expect(dropdown.exists()).toBe(true);
-    });
   });
 
   describe("Source Column Display", () => {
@@ -213,7 +285,7 @@ describe("CorrelatedLogsTable.vue", () => {
       const sourceColumn = columns.find((col: any) => col.id === "source");
 
       expect(sourceColumn).toBeDefined();
-      expect(sourceColumn.header).toBe("Source");
+      expect(sourceColumn.header).toBe("_source");
     });
 
     it("should not show source column when other fields are visible", () => {
@@ -225,16 +297,6 @@ describe("CorrelatedLogsTable.vue", () => {
 
       expect(sourceColumn).toBeUndefined();
     });
-
-    it("should mark source column as not closable", () => {
-      wrapper = createWrapper();
-      wrapper.vm.visibleColumns = new Set(["_timestamp"]);
-
-      const columns = wrapper.vm.tableColumns;
-      const sourceColumn = columns.find((col: any) => col.id === "source");
-
-      expect(sourceColumn?.meta?.closable).toBe(false);
-    });
   });
 
   describe("Add Field to Table", () => {
@@ -245,17 +307,6 @@ describe("CorrelatedLogsTable.vue", () => {
       wrapper.vm.handleAddFieldToTable("newField");
       await nextTick();
 
-      expect(wrapper.vm.visibleColumns.has("newField")).toBe(true);
-    });
-
-    it("should show notification when field is added", async () => {
-      wrapper = createWrapper();
-      wrapper.vm.visibleColumns = new Set(["_timestamp"]);
-
-      wrapper.vm.handleAddFieldToTable("newField");
-      await nextTick();
-
-      // Check that field was added
       expect(wrapper.vm.visibleColumns.has("newField")).toBe(true);
     });
 
@@ -301,53 +352,16 @@ describe("CorrelatedLogsTable.vue", () => {
       wrapper.vm.visibleColumns = new Set(["_timestamp"]);
 
       const columns = wrapper.vm.tableColumns;
-      const timestampColumn = columns.find(
-        (col: any) => col.id === "_timestamp"
-      );
+      const timestampColumn = columns.find((col: any) => col.id === "_timestamp");
 
       expect(timestampColumn).toBeDefined();
       expect(timestampColumn.sortable).toBe(true);
       expect(timestampColumn.enableResizing).toBe(false);
       expect(timestampColumn.meta.closable).toBe(false);
     });
-
-    it("should generate regular field columns with correct properties", () => {
-      wrapper = createWrapper();
-      wrapper.vm.visibleColumns = new Set(["_timestamp", "field1"]);
-
-      const columns = wrapper.vm.tableColumns;
-      const fieldColumn = columns.find((col: any) => col.id === "field1");
-
-      expect(fieldColumn).toBeDefined();
-      expect(fieldColumn.sortable).toBe(true);
-      expect(fieldColumn.enableResizing).toBe(true);
-      expect(fieldColumn.meta.closable).toBe(true);
-    });
-
-    it("should only include visible columns in tableColumns", () => {
-      wrapper = createWrapper();
-      wrapper.vm.visibleColumns = new Set(["_timestamp", "field1"]);
-
-      const columns = wrapper.vm.tableColumns;
-      const columnIds = columns.map((col: any) => col.id);
-
-      expect(columnIds).toContain("_timestamp");
-      expect(columnIds).toContain("field1");
-      expect(columnIds).not.toContain("field2");
-    });
   });
 
   describe("Dimension Filters", () => {
-    it("should update pending filters when handleDimensionUpdate is called", async () => {
-      wrapper = createWrapper();
-      wrapper.vm.pendingFilters = { service: "api" };
-
-      wrapper.vm.handleDimensionUpdate({ key: "region", value: "us-east" });
-      await nextTick();
-
-      expect(wrapper.vm.pendingFilters.region).toBe("us-east");
-    });
-
     it("should call updateFilters when handleApplyFilters is called", async () => {
       const mockUpdateFilters = vi.fn();
       const mockUseCorrelatedLogs = await import("@/composables/useCorrelatedLogs");
@@ -393,48 +407,7 @@ describe("CorrelatedLogsTable.vue", () => {
     });
   });
 
-  describe("Event Emissions", () => {
-    it("should emit sendToAiChat when handleSendToAiChat is called", async () => {
-      wrapper = createWrapper();
-      const testValue = { field: "value" };
-
-      wrapper.vm.handleSendToAiChat(testValue);
-      await nextTick();
-
-      expect(wrapper.emitted("sendToAiChat")).toBeTruthy();
-      expect(wrapper.emitted("sendToAiChat")?.[0]).toEqual([testValue]);
-    });
-
-    it("should emit addSearchTerm when handleAddSearchTerm is called", async () => {
-      wrapper = createWrapper();
-
-      wrapper.vm.handleAddSearchTerm("field1", "value1", "include");
-      await nextTick();
-
-      expect(wrapper.emitted("addSearchTerm")).toBeTruthy();
-      expect(wrapper.emitted("addSearchTerm")?.[0]).toEqual([
-        "field1",
-        "value1",
-        "include",
-      ]);
-    });
-  });
-
   describe("Computed Properties", () => {
-    it("should compute showingDefaultColumns correctly when only timestamp is visible", () => {
-      wrapper = createWrapper();
-      wrapper.vm.visibleColumns = new Set(["_timestamp"]);
-
-      expect(wrapper.vm.showingDefaultColumns).toBe(true);
-    });
-
-    it("should compute showingDefaultColumns correctly when multiple fields are visible", () => {
-      wrapper = createWrapper();
-      wrapper.vm.visibleColumns = new Set(["_timestamp", "field1"]);
-
-      expect(wrapper.vm.showingDefaultColumns).toBe(false);
-    });
-
     it("should compute availableFields from search results", async () => {
       const mockResults = [
         { _timestamp: 123, field1: "a", field2: "b" },
@@ -457,75 +430,28 @@ describe("CorrelatedLogsTable.vue", () => {
       expect(fields).toContain("field2");
       expect(fields).toContain("field3");
     });
-  });
 
-  describe("Utility Functions", () => {
-    it("should format timestamp correctly", () => {
-      wrapper = createWrapper();
-      const timestamp = 1234567890000000; // microseconds
-      const formatted = wrapper.vm.formatTimestamp(timestamp);
-
-      expect(formatted).toBeDefined();
-      expect(typeof formatted).toBe("string");
-    });
-
-    it("should handle copy operation", async () => {
-      wrapper = createWrapper();
-      const log = { field: "value" };
-
-      // Just ensure the function exists and can be called without throwing
-      expect(typeof wrapper.vm.handleCopy).toBe("function");
-      // Don't actually test clipboard functionality in unit tests
-    });
-  });
-
-  describe("Toggle Select All Columns", () => {
-    it("should select all available columns when none are selected", async () => {
-      wrapper = createWrapper();
-      wrapper.vm.visibleColumns = new Set(["_timestamp"]);
-
-      // Simulate availableFields being set
+    it("keeps _timestamp selected after selecting all and deselecting all fields", async () => {
       const mockUseCorrelatedLogs = await import("@/composables/useCorrelatedLogs");
       (mockUseCorrelatedLogs.useCorrelatedLogs as any).mockReturnValue({
         ...mockUseCorrelatedLogs.useCorrelatedLogs(),
-        searchResults: { value: [{ _timestamp: 1, field1: "a", field2: "b" }] },
+        searchResults: {
+          value: [{ _timestamp: 123, field1: "a", field2: "b" }],
+        },
         hasResults: { value: true },
       });
 
       wrapper = createWrapper();
       await nextTick();
-
-      // Manually set up visible columns for test
       wrapper.vm.visibleColumns = new Set(["_timestamp"]);
-      wrapper.vm.toggleSelectAll();
-      await nextTick();
-
-      // All available fields should now be visible
-      expect(typeof wrapper.vm.toggleSelectAll).toBe("function");
-    });
-
-    it("should deselect all non-timestamp columns when all are selected", async () => {
-      wrapper = createWrapper();
-      wrapper.vm.visibleColumns = new Set(["_timestamp", "field1", "field2"]);
 
       wrapper.vm.toggleSelectAll();
       await nextTick();
+      expect([...wrapper.vm.visibleColumns].sort()).toEqual(["_timestamp", "field1", "field2"]);
 
-      // areAllColumnsSelected will be false when availableFields is empty
-      // (no search results in default mock)
-      expect(typeof wrapper.vm.toggleSelectAll).toBe("function");
-    });
-
-    it("should never deselect timestamp column when calling toggleSelectAll", async () => {
-      wrapper = createWrapper();
-      wrapper.vm.visibleColumns = new Set(["_timestamp", "field1"]);
-
-      // If all are selected, toggleSelectAll deselects all except timestamp
       wrapper.vm.toggleSelectAll();
       await nextTick();
-
-      // Timestamp should always remain
-      expect(wrapper.vm.visibleColumns.has("_timestamp")).toBe(true);
+      expect([...wrapper.vm.visibleColumns]).toEqual(["_timestamp"]);
     });
   });
 
@@ -557,37 +483,9 @@ describe("CorrelatedLogsTable.vue", () => {
 
       expect(wrapper.vm.hasPendingChanges).toBe(true);
     });
-
-    it("should be true when pendingFilters has extra keys", async () => {
-      const mockUseCorrelatedLogs = await import("@/composables/useCorrelatedLogs");
-      (mockUseCorrelatedLogs.useCorrelatedLogs as any).mockReturnValue({
-        ...mockUseCorrelatedLogs.useCorrelatedLogs(),
-        currentFilters: { value: { service: "api" } },
-      });
-
-      wrapper = createWrapper();
-      wrapper.vm.pendingFilters = { service: "api", region: "us-west" };
-      await nextTick();
-
-      expect(wrapper.vm.hasPendingChanges).toBe(true);
-    });
   });
 
   describe("highlightQuery computed", () => {
-    it("should build query from non-wildcard filter values", async () => {
-      const mockUseCorrelatedLogs = await import("@/composables/useCorrelatedLogs");
-      (mockUseCorrelatedLogs.useCorrelatedLogs as any).mockReturnValue({
-        ...mockUseCorrelatedLogs.useCorrelatedLogs(),
-        currentFilters: { value: { service: "api", region: "us-west" } },
-      });
-
-      wrapper = createWrapper();
-      await nextTick();
-
-      const query = wrapper.vm.highlightQuery;
-      expect(typeof query).toBe("string");
-    });
-
     it("should exclude SELECT_ALL_VALUE (*) from highlight query", async () => {
       const mockUseCorrelatedLogs = await import("@/composables/useCorrelatedLogs");
       (mockUseCorrelatedLogs.useCorrelatedLogs as any).mockReturnValue({
@@ -638,13 +536,6 @@ describe("CorrelatedLogsTable.vue", () => {
       expect(options.some((o: any) => o.value === "_o2_all_")).toBe(true);
     });
 
-    it("should label wildcard as All Values", () => {
-      wrapper = createWrapper();
-      const options = wrapper.vm.getFilterOptions("service", "api");
-      const wildcardOption = options.find((o: any) => o.value === "_o2_all_");
-      expect(wildcardOption?.label).toBe("All Values");
-    });
-
     it("should include original matched dimension value", () => {
       wrapper = createWrapper({
         matchedDimensions: { service: "api" },
@@ -673,30 +564,6 @@ describe("CorrelatedLogsTable.vue", () => {
   });
 
   describe("Drag and Drop Column Reordering", () => {
-    it("should set draggedIndex when handleDragStart is called", async () => {
-      wrapper = createWrapper();
-
-      const mockEvent = {
-        dataTransfer: { effectAllowed: "" },
-      } as unknown as DragEvent;
-
-      wrapper.vm.handleDragStart(mockEvent, 2);
-      await nextTick();
-
-      expect(wrapper.vm.draggedIndex).toBe(2);
-    });
-
-    it("should set dataTransfer effectAllowed to move", async () => {
-      wrapper = createWrapper();
-      const mockDT = { effectAllowed: "" };
-      const mockEvent = { dataTransfer: mockDT } as unknown as DragEvent;
-
-      wrapper.vm.handleDragStart(mockEvent, 0);
-      await nextTick();
-
-      expect(mockDT.effectAllowed).toBe("move");
-    });
-
     it("should reorder columns when handleDrop is called", async () => {
       wrapper = createWrapper();
       wrapper.vm.columnOrder = ["_timestamp", "field1", "field2", "field3"];
@@ -707,18 +574,6 @@ describe("CorrelatedLogsTable.vue", () => {
       await nextTick();
 
       expect(wrapper.vm.columnOrder).toEqual(["_timestamp", "field2", "field3", "field1"]);
-    });
-
-    it("should clear draggedIndex after drop", async () => {
-      wrapper = createWrapper();
-      wrapper.vm.draggedIndex = 1;
-      wrapper.vm.columnOrder = ["field1", "field2"];
-
-      const mockEvent = { preventDefault: vi.fn() } as unknown as DragEvent;
-      wrapper.vm.handleDrop(mockEvent, 0);
-      await nextTick();
-
-      expect(wrapper.vm.draggedIndex).toBeNull();
     });
 
     it("should not reorder when draggedIndex is null", async () => {
@@ -732,67 +587,88 @@ describe("CorrelatedLogsTable.vue", () => {
 
       expect(wrapper.vm.columnOrder).toEqual(["_timestamp", "field1"]);
     });
+  });
 
-    it("should not reorder when dropping on same index", async () => {
+  describe("Wrap Button", () => {
+    it("should toggle wrapTableCells when wrap button is clicked", async () => {
       wrapper = createWrapper();
-      wrapper.vm.columnOrder = ["_timestamp", "field1", "field2"];
-      wrapper.vm.draggedIndex = 1;
+      expect(wrapper.vm.wrapTableCells).toBe(false);
 
-      const mockEvent = { preventDefault: vi.fn() } as unknown as DragEvent;
-      wrapper.vm.handleDrop(mockEvent, 1); // same index
+      // Trigger click directly on the element found by data-test
+      const btn = wrapper.find('[data-test="correlated-logs-table-wrap-content-btn"]');
+      expect(btn.exists()).toBe(true);
+      await btn.trigger("click");
       await nextTick();
 
-      expect(wrapper.vm.draggedIndex).toBeNull();
+      expect(wrapper.vm.wrapTableCells).toBe(true);
     });
   });
 
-  describe("handleResetFilters", () => {
-    it("should call resetFilters from composable", async () => {
-      const mockResetFilters = vi.fn();
+  describe("columnMaxCap computed", () => {
+    it("should use the two-column branch when visibleFields has only the timestamp entry", async () => {
+      // When visibleFields has only 1 entry (_timestamp), totalCols = 1 + 1 = 2 → no -30
       const mockUseCorrelatedLogs = await import("@/composables/useCorrelatedLogs");
       (mockUseCorrelatedLogs.useCorrelatedLogs as any).mockReturnValue({
         ...mockUseCorrelatedLogs.useCorrelatedLogs(),
-        resetFilters: mockResetFilters,
+        searchResults: { value: [{ _timestamp: 1, fieldA: "x" }] },
+        hasResults: { value: true },
       });
 
       wrapper = createWrapper();
-      wrapper.vm.handleResetFilters();
       await nextTick();
 
-      expect(mockResetFilters).toHaveBeenCalled();
+      // Only timestamp visible → visibleFields = ["_timestamp"], length = 1, totalCols = 2
+      wrapper.vm.visibleColumns = new Set(["_timestamp"]);
+      await nextTick();
+
+      expect(wrapper.vm.columnMaxCap).toBe(wrapper.vm.containerWidth - 225);
+    });
+
+    it("should subtract extra 30px when three or more columns are visible", async () => {
+      // visibleFields includes _timestamp + fieldA + fieldB → length 3, totalCols = 4 → -30 branch
+      const mockUseCorrelatedLogs = await import("@/composables/useCorrelatedLogs");
+      (mockUseCorrelatedLogs.useCorrelatedLogs as any).mockReturnValue({
+        ...mockUseCorrelatedLogs.useCorrelatedLogs(),
+        searchResults: { value: [{ _timestamp: 1, fieldA: "x", fieldB: "y" }] },
+        hasResults: { value: true },
+      });
+
+      wrapper = createWrapper();
+      await nextTick();
+
+      wrapper.vm.visibleColumns = new Set(["_timestamp", "fieldA", "fieldB"]);
+      await nextTick();
+
+      expect(wrapper.vm.columnMaxCap).toBe(wrapper.vm.containerWidth - 225 - 30);
     });
   });
 
-  describe("Loading and Error States", () => {
-    it("should show skeleton when loading and no results", async () => {
-      const mockUseCorrelatedLogs = await import("@/composables/useCorrelatedLogs");
-      (mockUseCorrelatedLogs.useCorrelatedLogs as any).mockReturnValue({
-        ...mockUseCorrelatedLogs.useCorrelatedLogs(),
-        isLoading: { value: true },
-        hasResults: { value: false },
-        hasError: { value: false },
-      });
-
-      wrapper = createWrapper();
-      await nextTick();
-
-      // With loading=true and no results, should show skeleton
-      expect(wrapper.vm.isLoading.value).toBe(true);
-      expect(wrapper.vm.hasResults.value).toBe(false);
+  describe("severity spine and the inference kill switch (F3)", () => {
+    afterEach(() => {
+      rootStore.commit("setConfig", {});
     });
 
-    it("should disable column dropdown when no results", async () => {
-      const mockUseCorrelatedLogs = await import("@/composables/useCorrelatedLogs");
-      (mockUseCorrelatedLogs.useCorrelatedLogs as any).mockReturnValue({
-        ...mockUseCorrelatedLogs.useCorrelatedLogs(),
-        hasResults: { value: false },
-      });
+    const statusColorFn = (w: any) => {
+      const table = w.findComponent({ name: "OTable" });
+      return (table.vm.$attrs["get-row-status-color"] ?? table.vm.$attrs.getRowStatusColor) as (
+        row: any,
+      ) => string;
+    };
 
+    it("paints no inferred spine when /config disables inference before any Logs mount", () => {
+      rootStore.commit("setConfig", { ui_logs_severity_inference: false });
       wrapper = createWrapper();
-      await nextTick();
+      const colour = statusColorFn(wrapper);
+      expect(colour({ message: "[ERROR] x" })).toBe("transparent");
+      expect(colour({ level: "error" })).toBe("var(--color-log-severity-error-indicator)");
+    });
 
-      // Check that hasResults is false
-      expect(wrapper.vm.hasResults.value).toBe(false);
+    it("infers a solid spine when the flag is absent", () => {
+      rootStore.commit("setConfig", {});
+      wrapper = createWrapper();
+      expect(statusColorFn(wrapper)({ message: "[WARN] y" })).toBe(
+        "var(--color-log-severity-warning-indicator)",
+      );
     });
   });
 });

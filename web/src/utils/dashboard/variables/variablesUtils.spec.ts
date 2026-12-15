@@ -15,12 +15,21 @@
 
 import { describe, expect, it } from "vitest";
 import {
+  DATE_VARIABLE_FORMATS,
+  formatDateVariable,
+  formatDateVariableValue,
   formatInterval,
   getTimeInSecondsBasedOnUnit,
   formatRateInterval,
   processVariableContent,
+  escapeHtmlValue,
   normalizeVariableSyntax,
+  replaceVariablePlaceholders,
+  getReferencedVariableNames,
+  getVariablesReferencedInQueries,
+  withTimeRangeVariables,
 } from "./variablesUtils";
+import { SELECT_ALL_VALUE } from "@/utils/dashboard/constants";
 
 describe("Variables Utils", () => {
   describe("formatInterval", () => {
@@ -195,62 +204,72 @@ describe("Variables Utils", () => {
         { name: "env", value: "production" },
         { name: "empty", value: "" },
         { name: "null", value: null },
-      ]
+      ],
     };
 
     it("should replace simple variable placeholders", () => {
       const content = "SELECT * FROM logs WHERE region = '${region}' AND env = '${env}'";
       const expected = "SELECT * FROM logs WHERE region = 'us-east-1' AND env = 'production'";
-      
+
       expect(processVariableContent(content, mockVariablesData)).toBe(expected);
     });
 
     it("should replace alternative syntax variable placeholders", () => {
       const content = "SELECT * FROM logs WHERE region = '$region' AND env = '$env'";
       const expected = "SELECT * FROM logs WHERE region = 'us-east-1' AND env = 'production'";
-      
+
       expect(processVariableContent(content, mockVariablesData)).toBe(expected);
     });
 
+    // Deliberate: this function only renders HTML/Markdown panel text (its sole callers are
+    // HTMLRenderer.vue and MarkdownRenderer.vue), where a comma list is the readable form.
+    // PromQL/SQL panel queries go through usePanelVariableSubstitution.replaceQueryValue,
+    // which already pipe-joins for promql — do not "fix" this default to `|`.
     it("should handle array values with default comma separation", () => {
       const content = "SELECT * FROM logs WHERE service IN (${service})";
       const expected = "SELECT * FROM logs WHERE service IN (api,web,db)";
-      
+
       expect(processVariableContent(content, mockVariablesData)).toBe(expected);
+    });
+
+    it("keeps the comma default for a regex-shaped placeholder in display text", () => {
+      const content = 'up{service=~"$service"}';
+
+      expect(processVariableContent(content, mockVariablesData)).toBe('up{service=~"api,web,db"}');
     });
 
     it("should handle array values with CSV formatting", () => {
       const content = "SELECT * FROM logs WHERE service IN (${service:csv})";
       const expected = "SELECT * FROM logs WHERE service IN (api,web,db)";
-      
+
       expect(processVariableContent(content, mockVariablesData)).toBe(expected);
     });
 
     it("should handle array values with pipe formatting", () => {
       const content = "SELECT * FROM logs WHERE service REGEXP '${service:pipe}'";
       const expected = "SELECT * FROM logs WHERE service REGEXP 'api|web|db'";
-      
+
       expect(processVariableContent(content, mockVariablesData)).toBe(expected);
     });
 
     it("should handle array values with double quote formatting", () => {
       const content = "SELECT * FROM logs WHERE service IN (${service:doublequote})";
       const expected = 'SELECT * FROM logs WHERE service IN ("api","web","db")';
-      
+
       expect(processVariableContent(content, mockVariablesData)).toBe(expected);
     });
 
     it("should handle array values with single quote formatting", () => {
       const content = "SELECT * FROM logs WHERE service IN (${service:singlequote})";
       const expected = "SELECT * FROM logs WHERE service IN ('api','web','db')";
-      
+
       expect(processVariableContent(content, mockVariablesData)).toBe(expected);
     });
 
     it("should handle empty values", () => {
       const content = "SELECT * FROM logs WHERE field = '${empty}'";
       const expected = "SELECT * FROM logs WHERE field = ''";
-      
+
       expect(processVariableContent(content, mockVariablesData)).toBe(expected);
     });
 
@@ -265,19 +284,19 @@ describe("Variables Utils", () => {
     it("should handle multiple occurrences of the same variable", () => {
       const content = "${region}-${region}-${region}";
       const expected = "us-east-1-us-east-1-us-east-1";
-      
+
       expect(processVariableContent(content, mockVariablesData)).toBe(expected);
     });
 
     it("should handle content with no variables", () => {
       const content = "SELECT * FROM logs WHERE timestamp > '2023-01-01'";
-      
+
       expect(processVariableContent(content, mockVariablesData)).toBe(content);
     });
 
     it("should handle undefined variables data", () => {
       const content = "SELECT * FROM logs WHERE region = '${region}'";
-      
+
       expect(processVariableContent(content, null)).toBe(content);
       expect(processVariableContent(content, undefined)).toBe(content);
     });
@@ -285,19 +304,19 @@ describe("Variables Utils", () => {
     it("should handle empty variables data", () => {
       const content = "SELECT * FROM logs WHERE region = '${region}'";
       const emptyData = { values: [] };
-      
+
       expect(processVariableContent(content, emptyData)).toBe(content);
     });
 
     it("should handle variables without names", () => {
       const content = "SELECT * FROM logs WHERE region = '${region}'";
-      const invalidData = { 
+      const invalidData = {
         values: [
           { value: "us-east-1" }, // missing name
           { name: "", value: "test" }, // empty name
-        ]
+        ],
       };
-      
+
       expect(processVariableContent(content, invalidData)).toBe(content);
     });
 
@@ -306,10 +325,10 @@ describe("Variables Utils", () => {
         SELECT * FROM logs 
         WHERE region = '\${region}' 
         AND service IN (\${service:singlequote})
-        AND env = '\$env'
+        AND env = '$env'
         AND query REGEXP '\${service:pipe}'
       `;
-      
+
       const expected = `
         SELECT * FROM logs 
         WHERE region = 'us-east-1' 
@@ -317,7 +336,7 @@ describe("Variables Utils", () => {
         AND env = 'production'
         AND query REGEXP 'api|web|db'
       `;
-      
+
       expect(processVariableContent(content, mockVariablesData)).toBe(expected);
     });
 
@@ -325,6 +344,24 @@ describe("Variables Utils", () => {
       const specialCharContent = "test ${region} test";
       const result = processVariableContent(specialCharContent, mockVariablesData);
       expect(result).toBe("test us-east-1 test");
+    });
+
+    it("passes each formatted value through escapeValue", () => {
+      const data = {
+        values: [
+          { name: "x", value: '<b a="1">\'&' },
+          { name: "list", value: ["<a>", "b"] },
+          { name: "none", value: null },
+        ],
+      };
+
+      expect(
+        processVariableContent("$x ${list:doublequote} $none", data, undefined, {
+          escapeValue: escapeHtmlValue,
+        }),
+      ).toBe(
+        "&lt;b&#32;a&#61;&quot;1&quot;&gt;&#39;&amp; &quot;&lt;a&gt;&quot;,&quot;b&quot; _o2_all_",
+      );
     });
   });
 
@@ -380,7 +417,7 @@ describe("Variables Utils", () => {
       });
 
       it("should handle null and undefined inputs", () => {
-        expect(getTimeInSecondsBasedOnUnit(null, "s")).toBe(null); // null * 1 = null  
+        expect(getTimeInSecondsBasedOnUnit(null, "s")).toBe(null); // null * 1 = null
         expect(getTimeInSecondsBasedOnUnit(undefined, "s")).toBe(undefined); // undefined * 1 = undefined
         expect(getTimeInSecondsBasedOnUnit(5, null)).toBe(5);
         expect(getTimeInSecondsBasedOnUnit(5, undefined)).toBe(5);
@@ -422,7 +459,7 @@ describe("Variables Utils", () => {
           { name: "mixed", value: ["string", 123, true] },
           { name: "special_chars", value: "test@#$%^&*()_+" },
           { name: "unicode", value: "测试数据" },
-        ]
+        ],
       };
 
       it("should handle numeric array values", () => {
@@ -462,14 +499,18 @@ describe("Variables Utils", () => {
       });
 
       it("should handle nested variable-like patterns that aren't variables", () => {
-        const content = "SELECT * FROM logs WHERE field LIKE '${region}' AND other = '$not_a_variable'";
-        const expected = "SELECT * FROM logs WHERE field LIKE 'us-east-1' AND other = '$not_a_variable'";
+        const content =
+          "SELECT * FROM logs WHERE field LIKE '${region}' AND other = '$not_a_variable'";
+        const expected =
+          "SELECT * FROM logs WHERE field LIKE 'us-east-1' AND other = '$not_a_variable'";
         expect(processVariableContent(content, extendedMockData)).toBe(expected);
       });
 
       it("should handle malformed variable patterns", () => {
-        const content = "SELECT * FROM logs WHERE field = '${' AND other = '}' AND valid = '${region}'";
-        const expected = "SELECT * FROM logs WHERE field = '${' AND other = '}' AND valid = 'us-east-1'";
+        const content =
+          "SELECT * FROM logs WHERE field = '${' AND other = '}' AND valid = '${region}'";
+        const expected =
+          "SELECT * FROM logs WHERE field = '${' AND other = '}' AND valid = 'us-east-1'";
         expect(processVariableContent(content, extendedMockData)).toBe(expected);
       });
 
@@ -547,7 +588,9 @@ describe("Variables Utils", () => {
     });
 
     it("should handle multiple variables in one string", () => {
-      expect(normalizeVariableSyntax("{{ a }} and ${ b } and {{c:csv}}")).toBe("{{a}} and ${b} and {{c:csv}}");
+      expect(normalizeVariableSyntax("{{ a }} and ${ b } and {{c:csv}}")).toBe(
+        "{{a}} and ${b} and {{c:csv}}",
+      );
     });
 
     it("should handle variables with hyphens and underscores", () => {
@@ -566,7 +609,7 @@ describe("Variables Utils", () => {
       values: [
         { name: "region", value: "us-east-1" },
         { name: "service", value: ["api", "web", "db"] },
-      ]
+      ],
     };
 
     it("should replace mustache variables with spaces", () => {
@@ -606,7 +649,7 @@ describe("Variables Utils", () => {
       const formatted = formatInterval(interval);
       const seconds = getTimeInSecondsBasedOnUnit(formatted.value, formatted.unit);
       const rateFormatted = formatRateInterval(seconds);
-      
+
       expect(formatted).toEqual({ value: 1, unit: "h" });
       expect(seconds).toBe(3600);
       expect(rateFormatted).toBe("1h");
@@ -616,14 +659,488 @@ describe("Variables Utils", () => {
       const variablesData = {
         values: [
           { name: "interval", value: "1h" },
-          { name: "services", value: ["api", "web"] }
-        ]
+          { name: "services", value: ["api", "web"] },
+        ],
       };
-      
-      const query = "rate(requests[${interval}]) by (service) where service in (${services:singlequote})";
+
+      const query =
+        "rate(requests[${interval}]) by (service) where service in (${services:singlequote})";
       const processed = processVariableContent(query, variablesData);
-      
+
       expect(processed).toBe("rate(requests[1h]) by (service) where service in ('api','web')");
+    });
+  });
+
+  describe("replaceVariablePlaceholders", () => {
+    const values: Record<string, string> = { traceid: "abc123", traceid_sql: "xyz789" };
+    const resolveFrom =
+      (map: Record<string, string>) =>
+      ({ name }: { name: string }) =>
+        map[name];
+
+    it.each([
+      ["$traceid_sql", "xyz789"],
+      ["${traceid_sql}", "xyz789"],
+      ["{{traceid_sql}}", "xyz789"],
+      ["$traceid", "abc123"],
+    ])("resolves %s to the longest matching variable", (placeholder, expected) => {
+      expect(
+        replaceVariablePlaceholders(placeholder, ["traceid", "traceid_sql"], resolveFrom(values)),
+      ).toBe(expected);
+      expect(
+        replaceVariablePlaceholders(placeholder, ["traceid_sql", "traceid"], resolveFrom(values)),
+      ).toBe(expected);
+    });
+
+    it("keeps concatenating a literal suffix onto the longest defined prefix", () => {
+      expect(
+        replaceVariablePlaceholders("'$env-api' $env_west", ["env"], resolveFrom({ env: "prod" })),
+      ).toBe("'prod-api' prod_west");
+    });
+
+    it("leaves unknown placeholders untouched", () => {
+      expect(
+        replaceVariablePlaceholders("$other ${other} {{other}}", ["traceid"], resolveFrom(values)),
+      ).toBe("$other ${other} {{other}}");
+    });
+
+    it("keeps the placeholder when resolve returns undefined instead of using a shorter name", () => {
+      expect(
+        replaceVariablePlaceholders(
+          "$traceid_sql",
+          ["traceid", "traceid_sql"],
+          resolveFrom({ traceid: "abc123" }),
+        ),
+      ).toBe("$traceid_sql");
+    });
+
+    it("does not rescan substituted values", () => {
+      expect(
+        replaceVariablePlaceholders(
+          "$traceid",
+          ["traceid", "traceid_sql"],
+          resolveFrom({ traceid: "$traceid_sql", traceid_sql: "xyz789" }),
+        ),
+      ).toBe("$traceid_sql");
+    });
+
+    it("inserts replacement-pattern characters literally", () => {
+      expect(replaceVariablePlaceholders("$v", ["v"], () => "$& $1 $$")).toBe("$& $1 $$");
+    });
+
+    it("matches names containing regex metacharacters literally", () => {
+      expect(replaceVariablePlaceholders("$a.b $aXb", ["a.b"], () => "hit")).toBe("hit $aXb");
+    });
+
+    it("passes the format of braced and mustache placeholders", () => {
+      const seen: (string | undefined)[] = [];
+      replaceVariablePlaceholders("${v:csv} {{ v : pipe }} $v", ["v"], ({ format }) => {
+        seen.push(format);
+        return "";
+      });
+      expect(seen).toEqual(["csv", "pipe", undefined]);
+    });
+
+    it("leaves unsupported formats untouched", () => {
+      expect(replaceVariablePlaceholders("${v:json} {{v:json}}", ["v"], () => "hit")).toBe(
+        "${v:json} {{v:json}}",
+      );
+    });
+
+    it("flags placeholders wrapped in single quotes", () => {
+      const quoted: boolean[] = [];
+      replaceVariablePlaceholders("'$v' $v '${v}' '$v-x'", ["v"], (p) => {
+        quoted.push(p.quoted);
+        return "";
+      });
+      expect(quoted).toEqual([true, false, true, false]);
+    });
+
+    it("returns the text unchanged when there are no names", () => {
+      expect(replaceVariablePlaceholders("$v", [], () => "hit")).toBe("$v");
+    });
+  });
+
+  describe("getReferencedVariableNames", () => {
+    it("reports only the longest matching name for each placeholder", () => {
+      expect([
+        ...getReferencedVariableNames(
+          ["WHERE a = '$traceid_sql'", undefined, "{{env}}"],
+          ["traceid", "traceid_sql", "env"],
+        ),
+      ]).toEqual(["traceid_sql", "env"]);
+    });
+  });
+
+  describe("getVariablesReferencedInQueries", () => {
+    it("returns referenced non ad hoc variables in definition order", () => {
+      const variables = [
+        { name: "traceid", type: "textbox" },
+        { name: "traceid_sql", type: "textbox" },
+        { name: "env", type: "dynamic_filters" },
+      ];
+      expect(
+        getVariablesReferencedInQueries(variables, [
+          { query: "WHERE a = '$traceid_sql' AND $env" },
+        ])?.map((v) => v.name),
+      ).toEqual(["traceid_sql"]);
+    });
+
+    it("returns undefined without variables", () => {
+      expect(getVariablesReferencedInQueries(undefined, [{ query: "$a" }])).toBeUndefined();
+    });
+
+    it("includes variables used only in a formula", () => {
+      expect(
+        getVariablesReferencedInQueries(
+          [{ name: "factor", type: "textbox" }],
+          [{ query: "", config: { formula: "A * $factor" } }],
+        )?.map((v) => v.name),
+      ).toEqual(["factor"]);
+    });
+  });
+
+  describe("processVariableContent with shared name prefixes", () => {
+    it("resolves each placeholder to its own variable regardless of definition order", () => {
+      const variablesData = {
+        values: [
+          { name: "traceid", value: "abc123" },
+          { name: "traceid_sql", value: "xyz789" },
+        ],
+      };
+      expect(processVariableContent("$traceid | $traceid_sql", variablesData)).toBe(
+        "abc123 | xyz789",
+      );
+    });
+  });
+
+  describe("processVariableContent URL formats", () => {
+    const data = {
+      values: [
+        { name: "q", value: "a b&c#d" },
+        { name: "hosts", value: ["web 1", "db/2"] },
+        { name: "all", value: [SELECT_ALL_VALUE] },
+        { name: "single_all", value: SELECT_ALL_VALUE },
+        { name: "cleared", value: [] },
+      ],
+    };
+
+    it("percent-encodes scalar and multi values", () => {
+      expect(processVariableContent("?q=${q:percentencode}", data)).toBe("?q=a%20b%26c%23d");
+      expect(processVariableContent("?h={{hosts:percentencode}}", data)).toBe(
+        "?h=web%201%2Cdb%2F2",
+      );
+    });
+
+    it("renders queryparam as one var- pair per value", () => {
+      expect(processVariableContent("?${q:queryparam}", data)).toBe("?var-q=a%20b%26c%23d");
+      expect(processVariableContent("?${hosts:queryparam}", data)).toBe(
+        "?var-hosts=web%201&var-hosts=db%2F2",
+      );
+    });
+
+    it("keeps the All sentinel in URL formats so dashboard links round-trip", () => {
+      const options = { allLabel: "All" };
+      expect(processVariableContent("${all:queryparam}", data, undefined, options)).toBe(
+        `var-all=${SELECT_ALL_VALUE}`,
+      );
+      expect(processVariableContent("${single_all:percentencode}", data, undefined, options)).toBe(
+        SELECT_ALL_VALUE,
+      );
+      expect(processVariableContent("${cleared:queryparam}", data, undefined, options)).toBe(
+        `var-cleared=${SELECT_ALL_VALUE}`,
+      );
+    });
+
+    it("does not parse the content-only formats in query substitution", () => {
+      const resolve = () => "X";
+      expect(replaceVariablePlaceholders("${q:percentencode}", ["q"], resolve)).toBe(
+        "${q:percentencode}",
+      );
+    });
+  });
+
+  describe("processVariableContent listSeparator", () => {
+    const data = { values: [{ name: "h", value: ["a", "b"] }] };
+
+    it("joins an unformatted multi-value with the given separator", () => {
+      expect(processVariableContent("$h", data, undefined, { listSeparator: ", " })).toBe("a, b");
+    });
+
+    it("leaves explicit formats and the default join alone", () => {
+      const options = { listSeparator: ", " };
+      expect(processVariableContent("${h:csv}", data, undefined, options)).toBe("a,b");
+      expect(processVariableContent("${h:pipe}", data, undefined, options)).toBe("a|b");
+      expect(processVariableContent("$h", data)).toBe("a,b");
+    });
+  });
+
+  describe("processVariableContent All and cleared values", () => {
+    const data = {
+      values: [
+        { name: "multi_all", value: [SELECT_ALL_VALUE] },
+        { name: "single_all", value: SELECT_ALL_VALUE },
+        { name: "cleared", value: [] },
+        { name: "unset", value: null },
+      ],
+    };
+
+    it("prints the All label and an empty string with allLabel", () => {
+      const options = { allLabel: "All" };
+      expect(
+        processVariableContent(
+          "$multi_all|${single_all}|${multi_all:doublequote}|$cleared|$unset",
+          data,
+          undefined,
+          options,
+        ),
+      ).toBe('All|All|"All"||');
+    });
+
+    it("keeps the sentinel in a link query value so saved links round-trip", () => {
+      expect(
+        processVariableContent(
+          "[d](/web/dashboards?var-a=$multi_all&var-b={{single_all}}&var-c=${cleared}) $multi_all",
+          data,
+          undefined,
+          { allLabel: "All" },
+        ),
+      ).toBe(
+        `[d](/web/dashboards?var-a=${SELECT_ALL_VALUE}&var-b=${SELECT_ALL_VALUE}&var-c=${SELECT_ALL_VALUE}) All`,
+      );
+    });
+
+    it("keeps the sentinel after an HTML-escaped query separator", () => {
+      expect(
+        processVariableContent("[d](/d?var-a=x&amp;var-b=$multi_all)", data, undefined, {
+          allLabel: "All",
+        }),
+      ).toBe(`[d](/d?var-a=x&amp;var-b=${SELECT_ALL_VALUE})`);
+    });
+
+    it("prints a scalar All unformatted and a multi-select All formatted", () => {
+      expect(
+        processVariableContent(
+          "${single_all:doublequote} ${multi_all:doublequote}",
+          data,
+          undefined,
+          {
+            allLabel: "All",
+          },
+        ),
+      ).toBe('All "All"');
+    });
+
+    it("prints the All label after an = that is not a URL query value", () => {
+      expect(processVariableContent("env=$multi_all", data, undefined, { allLabel: "All" })).toBe(
+        "env=All",
+      );
+    });
+
+    it("prints the All label for the sentinel inside a mixed selection", () => {
+      const mixed = { values: [{ name: "m", value: ["web", SELECT_ALL_VALUE] }] };
+      expect(processVariableContent("$m", mixed, undefined, { allLabel: "All" })).toBe("web,All");
+    });
+
+    it("keeps the sentinel without allLabel", () => {
+      expect(processVariableContent("$multi_all|$single_all|$cleared|$unset", data)).toBe(
+        [SELECT_ALL_VALUE, SELECT_ALL_VALUE, SELECT_ALL_VALUE, SELECT_ALL_VALUE].join("|"),
+      );
+    });
+  });
+
+  describe("withTimeRangeVariables", () => {
+    const time = {
+      start_time: new Date(1_700_000_000_000_000),
+      end_time: new Date(1_700_000_360_000_000),
+    };
+
+    it("appends start_time and end_time in the selected time's unit", () => {
+      const result = withTimeRangeVariables({ values: [{ name: "env", value: "prod" }] }, time);
+      expect(processVariableContent("${start_time}-{{end_time}}", result)).toBe(
+        "1700000000000000-1700000360000000",
+      );
+      expect(result.values[0]).toEqual({ name: "env", value: "prod" });
+    });
+
+    it("keeps an unset scoped variable of the same name unset", () => {
+      const result = withTimeRangeVariables(
+        { values: [{ name: "start_time", scope: "panels", panelId: "p1", value: null }] },
+        time,
+      );
+      expect(result.values).toHaveLength(2);
+      expect(processVariableContent("${start_time}", result, { panelId: "p1" })).toBe(
+        SELECT_ALL_VALUE,
+      );
+    });
+
+    it("lets a dashboard variable of the same name win", () => {
+      const result = withTimeRangeVariables(
+        { values: [{ name: "start_time", value: "mine" }] },
+        time,
+      );
+      expect(processVariableContent("${start_time}", result, { panelId: "p1" })).toBe("mine");
+    });
+
+    it("leaves the placeholder untouched while the range is unset", () => {
+      const data = { values: [] };
+      expect(withTimeRangeVariables(data, undefined)).toBe(data);
+      expect(
+        withTimeRangeVariables(data, { start_time: new Date(NaN), end_time: new Date() }),
+      ).toBe(data);
+      expect(processVariableContent("${start_time}", withTimeRangeVariables(data, undefined))).toBe(
+        "${start_time}",
+      );
+    });
+  });
+
+  describe("formatDateVariableValue", () => {
+    it("formats the six named formats", () => {
+      expect(formatDateVariableValue("2026-03-08", "iso")).toBe("2026-03-08");
+      expect(formatDateVariableValue("2026-03-08", "dmy")).toBe("08/03/2026");
+      expect(formatDateVariableValue("2026-03-08", "mdy")).toBe("03/08/2026");
+      expect(formatDateVariableValue("2026-03-08", "epoch")).toBe("1772928000");
+      expect(formatDateVariableValue("2026-03-08", "epochms")).toBe("1772928000000");
+      expect(formatDateVariableValue("2026-03-08", "epochus")).toBe("1772928000000000");
+    });
+
+    it("lists every format and tries the longer epoch names first", () => {
+      expect([...DATE_VARIABLE_FORMATS]).toEqual([
+        "iso",
+        "dmy",
+        "mdy",
+        "epochms",
+        "epochus",
+        "epoch",
+      ]);
+    });
+
+    it("gives 00:00 UTC of the date for every epoch format", () => {
+      expect(formatDateVariableValue("2026-07-01", "epoch")).toBe("1782864000");
+      expect(formatDateVariableValue("2026-07-01", "epochms")).toBe("1782864000000");
+      expect(formatDateVariableValue("2026-07-01", "epochus")).toBe("1782864000000000");
+      expect(formatDateVariableValue("1969-12-31", "epoch")).toBe("-86400");
+    });
+
+    it("returns undefined for empty, malformed or impossible dates", () => {
+      for (const bad of [
+        "",
+        null,
+        undefined,
+        5,
+        "2026-3-8",
+        "2026-02-30",
+        "2026-13-01",
+        " 2026-03-08",
+        "2026-03-08T00:00",
+      ]) {
+        expect(formatDateVariableValue(bad, "iso")).toBeUndefined();
+      }
+      expect(formatDateVariableValue("2028-02-29", "iso")).toBe("2028-02-29");
+      expect(formatDateVariableValue("2026-02-29", "iso")).toBeUndefined();
+    });
+  });
+
+  describe("formatDateVariable", () => {
+    const date = { type: "date", value: "2026-03-08", dateFormat: "dmy" };
+
+    it("uses the variable's dateFormat, defaulting to iso", () => {
+      expect(formatDateVariable(date)).toBe("08/03/2026");
+      expect(formatDateVariable({ ...date, dateFormat: undefined })).toBe("2026-03-08");
+      expect(formatDateVariable({ ...date, dateFormat: "bogus" })).toBe("2026-03-08");
+    });
+
+    it("lets a date format on the placeholder override the default", () => {
+      expect(formatDateVariable(date, "epochus")).toBe("1772928000000000");
+      expect(formatDateVariable(date, "mdy")).toBe("03/08/2026");
+    });
+
+    it("formats with the default for any other placeholder format", () => {
+      expect(formatDateVariable(date, "csv")).toBe("08/03/2026");
+      expect(formatDateVariable(date, "percentencode")).toBe("08/03/2026");
+    });
+
+    it("returns undefined for a non-date variable or an unusable value", () => {
+      expect(formatDateVariable({ type: "textbox", value: "2026-03-08" }, "dmy")).toBeUndefined();
+      expect(formatDateVariable({ ...date, value: "" })).toBeUndefined();
+      expect(formatDateVariable({ ...date, value: "nope" })).toBeUndefined();
+      expect(formatDateVariable(null)).toBeUndefined();
+    });
+  });
+
+  describe("date formats in placeholders", () => {
+    it("parses date formats in all three placeholder styles", () => {
+      const resolve = (p: { name: string; format?: string }) => `${p.name}/${p.format ?? "-"}`;
+      expect(
+        replaceVariablePlaceholders("$d ${d:epochus} {{d:dmy}} ${ d : epoch }", ["d"], resolve),
+      ).toBe("d/- d/epochus d/dmy d/epoch");
+      expect(
+        replaceVariablePlaceholders(normalizeVariableSyntax("${ d : epochms }"), ["d"], resolve),
+      ).toBe("d/epochms");
+    });
+
+    it("matches format names case-sensitively", () => {
+      expect(replaceVariablePlaceholders("${d:EPOCH}", ["d"], () => "x")).toBe("${d:EPOCH}");
+    });
+
+    it("counts a placeholder with a date format as a reference", () => {
+      expect([...getReferencedVariableNames(["x ${d:epochus}"], ["d", "e"])]).toEqual(["d"]);
+    });
+  });
+
+  describe("processVariableContent with date variables", () => {
+    const data = (extra: Record<string, unknown> = {}) => ({
+      values: [
+        { name: "d", type: "date", value: "2026-03-08", scope: "global", ...extra },
+        { name: "t", type: "textbox", value: "2026-03-08", scope: "global" },
+      ],
+    });
+
+    it("prints the variable's default format", () => {
+      expect(processVariableContent("$d", data({ dateFormat: "dmy" }))).toBe("08/03/2026");
+      expect(processVariableContent("$d", data())).toBe("2026-03-08");
+    });
+
+    it("lets the placeholder override the default", () => {
+      expect(processVariableContent("${d:epoch}", data({ dateFormat: "dmy" }))).toBe("1772928000");
+      expect(processVariableContent("{{d:epochms}}", data())).toBe("1772928000000");
+    });
+
+    it("applies the formatted text to the other placeholder formats", () => {
+      expect(processVariableContent("?q=${d:percentencode}", data({ dateFormat: "dmy" }))).toBe(
+        "?q=08%2F03%2F2026",
+      );
+      expect(processVariableContent("${d:csv}", data({ dateFormat: "mdy" }))).toBe("03/08/2026");
+    });
+
+    it("ignores a date format on a non-date variable", () => {
+      expect(processVariableContent("${t:epochus} $t", data())).toBe("2026-03-08 2026-03-08");
+    });
+
+    it("renders an empty or malformed date as before", () => {
+      expect(
+        processVariableContent("$d", { values: [{ name: "d", type: "date", value: "" }] }),
+      ).toBe("");
+      expect(
+        processVariableContent("${d:dmy}", { values: [{ name: "d", type: "date", value: "x" }] }),
+      ).toBe("x");
+    });
+
+    it("uses the scope-resolved value", () => {
+      const scoped = {
+        values: [
+          { name: "d", type: "date", scope: "global", value: "2026-03-08", dateFormat: "dmy" },
+          {
+            name: "d",
+            type: "date",
+            scope: "tabs",
+            tabId: "t1",
+            value: "2026-04-01",
+            dateFormat: "dmy",
+          },
+        ],
+      };
+      expect(processVariableContent("$d", scoped, { tabId: "t1" })).toBe("01/04/2026");
     });
   });
 });

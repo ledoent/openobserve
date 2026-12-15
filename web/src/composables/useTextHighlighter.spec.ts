@@ -14,7 +14,7 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 import { describe, expect, it, beforeEach, vi } from "vitest";
-import { useTextHighlighter } from "@/composables/useTextHighlighter";
+import { useTextHighlighter, scopeHighlightQuery } from "@/composables/useTextHighlighter";
 import { escapeHtml } from "@/utils/html";
 
 // Mock Vuex store
@@ -49,34 +49,41 @@ describe("useTextHighlighter", () => {
       expect(result).toEqual(["error"]);
     });
 
-    it("should extract keywords from fuzzy_match queries", () => {
-      const result = textHighlighter.extractKeywords("fuzzy_match('test', 2)");
-      expect(result).toEqual(["test"]);
+    it("should extract fuzzy_match(field, term, distance) as a field-scoped pattern", () => {
+      const query = "fuzzy_match(body, 'Test', 2)";
+      expect(textHighlighter.extractKeywords(query)).toEqual([]);
+      expect(textHighlighter.extractHighlightPatterns(query).map((regex) => regex.flags)).toEqual([
+        "giu",
+      ]);
+      const parts = textHighlighter.splitTextByKeywords(
+        "a test here",
+        [],
+        textHighlighter.extractHighlightPatterns(query),
+      );
+      expect(parts.filter((part) => part.isHighlighted).map((part) => part.text)).toEqual(["test"]);
+      expect(scopeHighlightQuery(query, "other")).toBe("");
+      expect(scopeHighlightQuery(`${query} AND fuzzy_match_all('x', 1)`, "other")).toBe(
+        " AND fuzzy_match_all('x', 1)",
+      );
     });
 
     it("should extract keywords from fuzzy_match_all queries", () => {
-      const result = textHighlighter.extractKeywords(
-        "fuzzy_match_all('warning', 1)",
-      );
+      const result = textHighlighter.extractKeywords("fuzzy_match_all('warning', 1)");
       expect(result).toEqual(["warning"]);
     });
 
     it("should handle double quotes", () => {
-      const result = textHighlighter.extractKeywords(
-        'match_all("error message")',
-      );
+      const result = textHighlighter.extractKeywords('match_all("error message")');
       expect(result).toEqual(["error message"]);
     });
 
     it("should handle single quotes", () => {
-      const result = textHighlighter.extractKeywords(
-        "match_all('error message')",
-      );
+      const result = textHighlighter.extractKeywords("match_all('error message')");
       expect(result).toEqual(["error message"]);
     });
 
     it("should extract multiple keywords from different functions", () => {
-      const query = "match_all('error') AND fuzzy_match('warning', 1)";
+      const query = "match_all('error') AND fuzzy_match_all('warning', 1)";
       const result = textHighlighter.extractKeywords(query);
       expect(result).toEqual(["error", "warning"]);
     });
@@ -92,9 +99,7 @@ describe("useTextHighlighter", () => {
     });
 
     it("should trim extracted keywords", () => {
-      const result = textHighlighter.extractKeywords(
-        "match_all('  error message  ')",
-      );
+      const result = textHighlighter.extractKeywords("match_all('  error message  ')");
       expect(result).toEqual(["error message"]);
     });
 
@@ -112,9 +117,7 @@ describe("useTextHighlighter", () => {
 
   describe("splitTextByKeywords", () => {
     it("should split text by single keyword", () => {
-      const result = textHighlighter.splitTextByKeywords("error in system", [
-        "error",
-      ]);
+      const result = textHighlighter.splitTextByKeywords("error in system", ["error"]);
       expect(result).toEqual([
         { text: "error", isHighlighted: true },
         { text: " in system", isHighlighted: false },
@@ -122,10 +125,10 @@ describe("useTextHighlighter", () => {
     });
 
     it("should split text by multiple keywords", () => {
-      const result = textHighlighter.splitTextByKeywords(
-        "error and warning messages",
-        ["error", "warning"],
-      );
+      const result = textHighlighter.splitTextByKeywords("error and warning messages", [
+        "error",
+        "warning",
+      ]);
       expect(result).toEqual([
         { text: "error", isHighlighted: true },
         { text: " and ", isHighlighted: false },
@@ -135,9 +138,7 @@ describe("useTextHighlighter", () => {
     });
 
     it("should handle case-insensitive matching", () => {
-      const result = textHighlighter.splitTextByKeywords("ERROR in system", [
-        "error",
-      ]);
+      const result = textHighlighter.splitTextByKeywords("ERROR in system", ["error"]);
       expect(result).toEqual([
         { text: "ERROR", isHighlighted: true },
         { text: " in system", isHighlighted: false },
@@ -155,10 +156,7 @@ describe("useTextHighlighter", () => {
     });
 
     it("should escape special regex characters in keywords", () => {
-      const result = textHighlighter.splitTextByKeywords(
-        "test.[regex]+ chars",
-        ["[regex]+"],
-      );
+      const result = textHighlighter.splitTextByKeywords("test.[regex]+ chars", ["[regex]+"]);
       expect(result).toEqual([
         { text: "test.", isHighlighted: false },
         { text: "[regex]+", isHighlighted: true },
@@ -167,21 +165,384 @@ describe("useTextHighlighter", () => {
     });
 
     it("should handle overlapping keywords", () => {
-      const result = textHighlighter.splitTextByKeywords("test testing", [
-        "test",
-        "testing",
-      ]);
+      const result = textHighlighter.splitTextByKeywords("test testing", ["test", "testing"]);
       expect(result[0].text).toBe("test");
       expect(result[0].isHighlighted).toBe(true);
+    });
+  });
+
+  describe("field filter functions", () => {
+    const highlighted = (parts: Array<{ text: string; isHighlighted: boolean }>) =>
+      parts.filter((part) => part.isHighlighted).map((part) => part.text);
+
+    const highlight = (text: string, query: string) =>
+      highlighted(
+        textHighlighter.splitTextByKeywords(
+          text,
+          textHighlighter.extractKeywords(query),
+          textHighlighter.extractHighlightPatterns(query),
+        ),
+      );
+
+    it("should extract str_match_ignore_case and match_field_ignore_case as patterns", () => {
+      const query =
+        "str_match_ignore_case(log, 'Error') AND match_field_ignore_case(\"msg\", 'Timeout')";
+      expect(textHighlighter.extractKeywords(query)).toEqual([]);
+      expect(textHighlighter.extractHighlightPatterns(query).map((regex) => regex.flags)).toEqual([
+        "giu",
+        "giu",
+      ]);
+      expect(highlight("an ERROR then timeout", query)).toEqual(["ERROR", "timeout"]);
+    });
+
+    it("should match str_match literals verbatim, without trimming", () => {
+      expect(highlight("error and  error ", "str_match(log, ' error ')")).toEqual([" error "]);
+      expect(highlight("a\tb  c", "str_match(log, '  ')")).toEqual(["  "]);
+      expect(highlight("an Error here", "str_match_ignore_case(log, ' error ')")).toEqual([
+        " Error ",
+      ]);
+      expect(textHighlighter.extractHighlightPatterns("str_match(log, '')")).toEqual([]);
+    });
+
+    it("should fold case with Unicode rules like the server", () => {
+      // U+212A KELVIN SIGN lowercases to k
+      expect(highlight("\u212Aelvin", "str_match_ignore_case(log, 'kelvin')")).toEqual([
+        "\u212Aelvin",
+      ]);
+      expect(highlight("\u212Aelvin", "match_all('kelvin') AND re_match(log, 'zzz')")).toEqual([
+        "\u212Aelvin",
+      ]);
+      expect(textHighlighter.splitTextByKeywords("\u212Aelvin scale", ["kelvin"])).toEqual([
+        { text: "\u212Aelvin", isHighlighted: true },
+        { text: " scale", isHighlighted: false },
+      ]);
+      expect(textHighlighter.extractKeywords("match_all('a-b/c')")).toEqual(["a-b/c"]);
+      expect(textHighlighter.splitTextByKeywords("x a-b/c y", ["a-b/c"])[1]).toEqual({
+        text: "a-b/c",
+        isHighlighted: true,
+      });
+    });
+
+    it("should highlight str_match_ignore_case terms case-insensitively", () => {
+      expect(highlight("ERROR: disk", "str_match_ignore_case(log, 'error')")).toEqual(["ERROR"]);
+    });
+
+    it("should highlight str_match and match_field terms case-sensitively", () => {
+      expect(highlight("Error error", "str_match(log, 'error')")).toEqual(["error"]);
+      expect(highlight("Error error", "match_field(log, 'Error')")).toEqual(["Error"]);
+      expect(textHighlighter.extractKeywords("str_match(log, 'error')")).toEqual([]);
+    });
+
+    it("should unescape doubled quotes in string literals", () => {
+      expect(highlight("it's here", "str_match(log, 'it''s')")).toEqual(["it's"]);
+    });
+
+    it("should highlight re_match regex matches", () => {
+      expect(highlight("code=500 code=404", "re_match(log, 'code=5\\d\\d')")).toEqual(["code=500"]);
+    });
+
+    it("should map a leading (?i) flag to a case-insensitive regex", () => {
+      expect(highlight("WARN warn", "re_match(log, '(?i)warn')")).toEqual(["WARN", "warn"]);
+    });
+
+    it("should not highlight re_not_match patterns", () => {
+      expect(textHighlighter.extractHighlightPatterns("re_not_match(log, 'error')")).toEqual([]);
+      expect(highlight("error", "re_not_match(log, 'error')")).toEqual([]);
+    });
+
+    it("should skip invalid regexes silently", () => {
+      expect(textHighlighter.extractHighlightPatterns("re_match(log, 'foo(')")).toEqual([]);
+      expect(textHighlighter.extractHighlightPatterns("re_match(log, '(?x)foo')")).toEqual([]);
+      expect(highlight("foo(", "re_match(log, 'foo(')")).toEqual([]);
+    });
+
+    it("should skip patterns prone to catastrophic backtracking", () => {
+      expect(textHighlighter.extractHighlightPatterns("re_match(log, '(a+)+$')")).toEqual([]);
+      expect(textHighlighter.extractHighlightPatterns("re_match(log, '.*a.*b.*c')")).toEqual([]);
+      expect(
+        textHighlighter.extractHighlightPatterns(`re_match(log, '${"a".repeat(300)}')`),
+      ).toEqual([]);
+      expect(
+        textHighlighter.extractHighlightPatterns("re_match(log, '\\w*\\w*\\w*\\w*!')"),
+      ).toEqual([]);
+      expect(textHighlighter.extractHighlightPatterns("re_match(log, '\\d+\\s*\\d+x')")).toEqual(
+        [],
+      );
+      expect(
+        textHighlighter.extractHighlightPatterns("re_match(log, '\\w{1,}\\w{0,500}!')"),
+      ).toEqual([]);
+      expect(textHighlighter.extractHighlightPatterns("re_match(log, '(\\w{0,9}){0,9}')")).toEqual(
+        [],
+      );
+      expect(
+        textHighlighter.extractHighlightPatterns("re_match(log, 'a{0,8}a{0,8}a{0,8}a{0,8}!')"),
+      ).toEqual([]);
+    });
+
+    const accepts = (pattern: string) =>
+      textHighlighter.extractHighlightPatterns(`re_match(log, '${pattern}')`).length === 1;
+
+    it("should reject stacked, optional-chain and overlapping quantifiers", () => {
+      for (const pattern of [
+        "a+a?a?a?a?a?a?a?!",
+        "a+a?a?!",
+        "\\w+\\d+!",
+        "\\w*\\w*\\w*\\w*!",
+        "\\d+\\s*\\d+x",
+        ".*.*!",
+        ".*a.*b",
+        "a{0,8}a{0,8}!",
+        "[a-z]+\\d*[a-z]+!",
+        // Overlap decided from definitions, not sampled characters
+        "[\u0100]+[\u0100]+[\u0100]+!",
+        "[^x]+[^y]+!",
+        ".*(a|aa|aaa)(a|aa|aaa)!",
+        "\u0100+\u0100*!",
+        "[\u0100-\u0200]+\u0150*!",
+        "(?i)[a-z]+K*!",
+        "(?:x\\w+)\\w+!",
+        "a*?a*?!",
+        "a?a?a?a?a?a?a?a?aaaaaaaa!",
+        "(a|aa)?(a|aa)?(a|aa)?(a|aa)?!",
+        "(a|ab)+!",
+        "\\d{1,3}(\\.\\d{1,3}){3}",
+        "a{0,16}a{0,4}!",
+        "(?=a)a+",
+        "(a)\\1+",
+        "\\p{L}+",
+      ]) {
+        expect(accepts(pattern), pattern).toBe(false);
+      }
+    });
+
+    it("should accept common single-quantifier and bounded patterns", () => {
+      for (const pattern of [
+        "^ERROR",
+        "ERROR.*timeout",
+        "https?://\\S+",
+        "colou?r",
+        "[a*]+",
+        "\\w+!",
+        "\\s+$",
+        "(foo|bar)baz",
+        "(?i)warn",
+        "\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}",
+        // Unquantified groups: flattened, or one item per alternation group
+        "(a|aa)(a|aa)(a|aa)(a|aa)(a|aa)(a|aa)!",
+        "\\w+(a|aa)!",
+        "(?:foo)bar+",
+        "(foo|bar)baz+",
+        "(a|b).*",
+        "ERROR (connection|timeout).*",
+        "[^-]+-[^-]+!",
+        "\u0100+-\\d+",
+        // Quantified atoms that cannot overlap, or that a required separator splits
+        "id=[a-z]+-\\d+",
+        "[a-z]+-\\d+",
+        "id=[a-z]+-[0-9]+",
+        "\\w+\\s\\w+!",
+        "\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}\\.\\d+x",
+        "\\S+\\s+\\S+",
+      ]) {
+        expect(accepts(pattern), pattern).toBe(true);
+      }
+      expect(highlight("xa*a*y", "re_match(log, '[a*]+')")).toEqual(["a*a*"]);
+      expect(
+        highlight("request id=abc-123 status=500", "re_match(body, 'id=[a-z]+-\\d+')"),
+      ).toEqual(["id=abc-123"]);
+    });
+
+    it("should keep case-sensitive terms with uppercase letters", () => {
+      expect(highlight("Error while parsing config", "str_match(body, 'Error')")).toEqual([
+        "Error",
+      ]);
+      expect(highlight("ERROR connection refused to db", "re_match(body, '^ERROR')")).toEqual([
+        "ERROR",
+      ]);
+      expect(highlight("ERROR connection refused", "STR_MATCH(body, 'ERROR connection')")).toEqual([
+        "ERROR connection",
+      ]);
+      expect(textHighlighter.extractKeywords("MATCH_ALL('Error')")).toEqual(["Error"]);
+    });
+
+    it("should scope field filters to their own field", () => {
+      const query =
+        "match_all('db') AND str_match_ignore_case(body, 'kelvin') AND re_match(\"level\", '^E')";
+      expect(scopeHighlightQuery(query, "body")).toBe(
+        "match_all('db') AND str_match_ignore_case(body, 'kelvin') AND ",
+      );
+      expect(scopeHighlightQuery(query, "level")).toBe(
+        "match_all('db') AND  AND re_match(\"level\", '^E')",
+      );
+      expect(scopeHighlightQuery(query, "edge_case")).toBe("match_all('db') AND  AND ");
+      expect(highlight("kelvin_sign", scopeHighlightQuery(query, "edge_case"))).toEqual([]);
+      expect(highlight("kelvin db", scopeHighlightQuery(query, "body"))).toEqual(["kelvin", "db"]);
+      expect(highlight("db", scopeHighlightQuery(query, "edge_case"))).toEqual(["db"]);
+    });
+
+    it("should match quoted field names case-sensitively and unquoted ones lowercased", () => {
+      const quoted = "str_match(\"ERROR\", 'boom')";
+      expect(scopeHighlightQuery(quoted, "ERROR")).toBe(quoted);
+      expect(scopeHighlightQuery(quoted, "error")).toBe("");
+      const unquoted = "str_match(Body, 'boom')";
+      expect(scopeHighlightQuery(unquoted, "body")).toBe(unquoted);
+      expect(scopeHighlightQuery(unquoted, "Body")).toBe("");
+      expect(scopeHighlightQuery("str_match(`Msg`, 'boom')", "Msg")).toBe(
+        "str_match(`Msg`, 'boom')",
+      );
+    });
+
+    it("should unescape quoted field names, including commas and parentheses", () => {
+      for (const [query, field] of [
+        ['str_match("a""b", \'boom\')', 'a"b'],
+        ["str_match(`a``b`, 'boom')", "a`b"],
+        ["str_match(\"a,b\", 'boom')", "a,b"],
+        ["str_match_ignore_case(\"f(x)\", 'boom')", "f(x)"],
+        ["re_match(\"a, (b)\", 'bo+m')", "a, (b)"],
+      ]) {
+        expect(scopeHighlightQuery(query, field), query).toBe(query);
+        expect(scopeHighlightQuery(query, "other"), query).toBe("");
+        const patterns = textHighlighter.extractHighlightPatterns(
+          scopeHighlightQuery(query, field),
+        );
+        expect(patterns, query).toHaveLength(1);
+        expect(
+          textHighlighter
+            .splitTextByKeywords("a boom here", [], patterns)
+            .filter((part) => part.isHighlighted)
+            .map((part) => part.text),
+          query,
+        ).toEqual(["boom"]);
+      }
+      expect(scopeHighlightQuery('str_match("a""b", \'boom\')', "a")).toBe("");
+    });
+
+    it("should highlight the whole match of grouped alternation regexes when rendered", () => {
+      const highlightedText = (text: string, query: string) =>
+        [
+          ...textHighlighter
+            .processTextWithHighlights(text, query, {})
+            .matchAll(/class="log-highlighted">([^<]*)</g),
+        ]
+          .map((match) => match[1])
+          .join("");
+
+      const errorQuery = "re_match(body,'ERROR (connection|timeout).*')";
+      expect(textHighlighter.extractHighlightPatterns(errorQuery).map(String)).toEqual([
+        "/ERROR (connection|timeout).*/g",
+      ]);
+      expect(highlightedText("ERROR connection refused to db", errorQuery)).toBe(
+        "ERROR connection refused to db",
+      );
+
+      const requestQuery = "re_match(body,'(request|response) id=\\w+')";
+      expect(textHighlighter.extractHighlightPatterns(requestQuery).map(String)).toEqual([
+        "/(request|response) id=\\w+/g",
+      ]);
+      expect(highlightedText("request id=abc-123 status=500", requestQuery)).toBe("request id=abc");
+    });
+
+    it("should highlight through unquantified groups", () => {
+      expect(highlight("foobarrr x", "re_match(log, '(?:foo)bar+')")).toEqual(["foobarrr"]);
+      expect(highlight("barbazz x", "re_match(log, '(foo|bar)baz+')")).toEqual(["barbazz"]);
+    });
+
+    it("should apply re_match anchors to the whole value, not each token", () => {
+      expect(highlight("ERROR one ERROR two", "re_match(log, '^ERROR')")).toEqual(["ERROR"]);
+      const html = textHighlighter.processTextWithHighlights(
+        "ERROR one ERROR two",
+        "re_match(log, '^ERROR')",
+        {},
+      );
+      expect(html.match(/log-highlighted/g)).toHaveLength(1);
+      expect(html).toMatch(/^<span class="log-highlighted">ERROR<\/span>/);
+    });
+
+    it("should highlight str_match terms that contain a space", () => {
+      expect(
+        highlight("dial tcp: connection refused", "str_match(f, 'connection refused')"),
+      ).toEqual(["connection refused"]);
+      const html = textHighlighter.processTextWithHighlights(
+        "dial tcp: connection refused",
+        "str_match(f, 'connection refused')",
+        {},
+      );
+      expect(html).toContain(
+        '<span class="log-highlighted">connection</span><span class="log-highlighted"> </span><span class="log-highlighted">refused</span>',
+      );
+    });
+
+    it("should keep escaping and semantic colours around pattern matches", () => {
+      const html = textHighlighter.processTextWithHighlights(
+        "<b> 10.0.0.1 failed",
+        "str_match(f, 'failed')",
+        {},
+      );
+      expect(html).toContain("&lt;b&gt;");
+      expect(html).toContain('<span class="log-ip">10.0.0.1</span>');
+      expect(html).toContain('<span class="log-highlighted">failed</span>');
+    });
+
+    it("should apply str_match literals to values longer than the regex text limit", () => {
+      const text = `${"x ".repeat(400)}needle`;
+      expect(highlight(text, "str_match(f, 'needle')")).toEqual(["needle"]);
+      expect(highlight(text, "re_match(f, 'need.e')")).toEqual([]);
+    });
+
+    it("should ignore zero-length regex matches without hanging", () => {
+      const parts = textHighlighter.splitTextByKeywords(
+        "bbb",
+        [],
+        textHighlighter.extractHighlightPatterns("re_match(log, 'a*')"),
+      );
+      expect(parts).toEqual([{ text: "bbb", isHighlighted: false }]);
+      expect(highlight("bbaab", "re_match(log, 'a*')")).toEqual(["aa"]);
+    });
+
+    it("should cap the number of regex matches per text", () => {
+      const parts = textHighlighter.splitTextByKeywords(
+        "x".repeat(150),
+        [],
+        textHighlighter.extractHighlightPatterns("re_match(log, 'x')"),
+      );
+      expect(parts).toEqual([
+        { text: "x".repeat(100), isHighlighted: true },
+        { text: "x".repeat(50), isHighlighted: false },
+      ]);
+    });
+
+    it("should merge keyword and pattern matches", () => {
+      expect(highlight("alpha-beta-gamma", "match_all('alpha') AND re_match(log, 'be.a')")).toEqual(
+        ["alpha", "beta"],
+      );
+      expect(highlight("abcdef", "match_all('abcd') AND re_match(log, 'cdef')")).toEqual([
+        "abcdef",
+      ]);
+    });
+
+    it("should highlight str_match terms in processTextWithHighlights", () => {
+      const result = textHighlighter.processTextWithHighlights(
+        "request failed",
+        "SELECT * FROM t WHERE str_match(log, 'failed')",
+        { stringValue: "#047857" },
+      );
+      expect(result).toContain('<span class="log-highlighted">failed</span>');
+    });
+
+    it("should leave match_all splitting unchanged", () => {
+      expect(textHighlighter.extractHighlightPatterns("match_all('error')")).toEqual([]);
+      expect(textHighlighter.splitTextByKeywords("an Error occurred", ["error"], [])).toEqual([
+        { text: "an ", isHighlighted: false },
+        { text: "Error", isHighlighted: true },
+        { text: " occurred", isHighlighted: false },
+      ]);
     });
   });
 
   describe("escapeHtml", () => {
     it("should escape HTML entities", () => {
       const result = escapeHtml('<script>alert("xss")</script>');
-      expect(result).toBe(
-        "&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;",
-      );
+      expect(result).toBe("&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;");
     });
 
     it("should escape ampersands", () => {
@@ -246,28 +607,19 @@ describe("useTextHighlighter", () => {
   describe("semantic type detection", () => {
     it("should detect IP addresses", () => {
       const colors = { ip: "#D97706", stringValue: "#047857" };
-      const result = textHighlighter.getSingleSemanticColor(
-        "192.168.1.1",
-        colors,
-      );
+      const result = textHighlighter.getSingleSemanticColor("192.168.1.1", colors);
       expect(result).toBe("#D97706");
     });
 
     it("should detect URLs", () => {
       const colors = { url: "#1D4ED8", stringValue: "#047857" };
-      const result = textHighlighter.getSingleSemanticColor(
-        "https://example.com",
-        colors,
-      );
+      const result = textHighlighter.getSingleSemanticColor("https://example.com", colors);
       expect(result).toBe("#1D4ED8");
     });
 
     it("should detect email addresses", () => {
       const colors = { email: "#9333EA", stringValue: "#047857" };
-      const result = textHighlighter.getSingleSemanticColor(
-        "user@example.com",
-        colors,
-      );
+      const result = textHighlighter.getSingleSemanticColor("user@example.com", colors);
       expect(result).toBe("#9333EA");
     });
 
@@ -280,37 +632,25 @@ describe("useTextHighlighter", () => {
 
     it("should detect file paths", () => {
       const colors = { path: "#4338CA", stringValue: "#047857" };
-      const result = textHighlighter.getSingleSemanticColor(
-        "/var/log/system.log",
-        colors,
-      );
+      const result = textHighlighter.getSingleSemanticColor("/var/log/system.log", colors);
       expect(result).toBe("#4338CA");
     });
 
     it("should detect Windows file paths", () => {
       const colors = { path: "#4338CA", stringValue: "#047857" };
-      const result = textHighlighter.getSingleSemanticColor(
-        "C:\\Windows\\System32",
-        colors,
-      );
+      const result = textHighlighter.getSingleSemanticColor("C:\\Windows\\System32", colors);
       expect(result).toBe("#4338CA");
     });
 
     it("should fall back to string value for unrecognized patterns", () => {
       const colors = { stringValue: "#047857" };
-      const result = textHighlighter.getSingleSemanticColor(
-        "regular text",
-        colors,
-      );
+      const result = textHighlighter.getSingleSemanticColor("regular text", colors);
       expect(result).toBe("#047857");
     });
 
     it("should handle quoted values", () => {
       const colors = { ip: "#D97706", stringValue: "#047857" };
-      const result = textHighlighter.getSingleSemanticColor(
-        '"192.168.1.1"',
-        colors,
-      );
+      const result = textHighlighter.getSingleSemanticColor('"192.168.1.1"', colors);
       expect(result).toBe("#D97706");
     });
 
@@ -319,164 +659,81 @@ describe("useTextHighlighter", () => {
       const colors = { numberValue: "#f57c00", stringValue: "#047857" };
 
       // Valid 1xx codes
-      expect(textHighlighter.getSingleSemanticColor("100", colors)).toBe(
-        "#f57c00",
-      );
-      expect(textHighlighter.getSingleSemanticColor("101", colors)).toBe(
-        "#f57c00",
-      );
-      expect(textHighlighter.getSingleSemanticColor("103", colors)).toBe(
-        "#f57c00",
-      );
+      expect(textHighlighter.getSingleSemanticColor("100", colors)).toBe("#f57c00");
+      expect(textHighlighter.getSingleSemanticColor("101", colors)).toBe("#f57c00");
+      expect(textHighlighter.getSingleSemanticColor("103", colors)).toBe("#f57c00");
 
       // Valid 2xx codes
-      expect(textHighlighter.getSingleSemanticColor("200", colors)).toBe(
-        "#f57c00",
-      );
-      expect(textHighlighter.getSingleSemanticColor("201", colors)).toBe(
-        "#f57c00",
-      );
-      expect(textHighlighter.getSingleSemanticColor("204", colors)).toBe(
-        "#f57c00",
-      );
-      expect(textHighlighter.getSingleSemanticColor("226", colors)).toBe(
-        "#f57c00",
-      );
+      expect(textHighlighter.getSingleSemanticColor("200", colors)).toBe("#f57c00");
+      expect(textHighlighter.getSingleSemanticColor("201", colors)).toBe("#f57c00");
+      expect(textHighlighter.getSingleSemanticColor("204", colors)).toBe("#f57c00");
+      expect(textHighlighter.getSingleSemanticColor("226", colors)).toBe("#f57c00");
 
       // Valid 3xx codes
-      expect(textHighlighter.getSingleSemanticColor("301", colors)).toBe(
-        "#f57c00",
-      );
-      expect(textHighlighter.getSingleSemanticColor("302", colors)).toBe(
-        "#f57c00",
-      );
-      expect(textHighlighter.getSingleSemanticColor("304", colors)).toBe(
-        "#f57c00",
-      );
+      expect(textHighlighter.getSingleSemanticColor("301", colors)).toBe("#f57c00");
+      expect(textHighlighter.getSingleSemanticColor("302", colors)).toBe("#f57c00");
+      expect(textHighlighter.getSingleSemanticColor("304", colors)).toBe("#f57c00");
 
       // Valid 4xx codes
-      expect(textHighlighter.getSingleSemanticColor("400", colors)).toBe(
-        "#f57c00",
-      );
-      expect(textHighlighter.getSingleSemanticColor("401", colors)).toBe(
-        "#f57c00",
-      );
-      expect(textHighlighter.getSingleSemanticColor("404", colors)).toBe(
-        "#f57c00",
-      );
-      expect(textHighlighter.getSingleSemanticColor("429", colors)).toBe(
-        "#f57c00",
-      );
-      expect(textHighlighter.getSingleSemanticColor("451", colors)).toBe(
-        "#f57c00",
-      );
+      expect(textHighlighter.getSingleSemanticColor("400", colors)).toBe("#f57c00");
+      expect(textHighlighter.getSingleSemanticColor("401", colors)).toBe("#f57c00");
+      expect(textHighlighter.getSingleSemanticColor("404", colors)).toBe("#f57c00");
+      expect(textHighlighter.getSingleSemanticColor("429", colors)).toBe("#f57c00");
+      expect(textHighlighter.getSingleSemanticColor("451", colors)).toBe("#f57c00");
 
       // Valid 5xx codes
-      expect(textHighlighter.getSingleSemanticColor("500", colors)).toBe(
-        "#f57c00",
-      );
-      expect(textHighlighter.getSingleSemanticColor("502", colors)).toBe(
-        "#f57c00",
-      );
-      expect(textHighlighter.getSingleSemanticColor("503", colors)).toBe(
-        "#f57c00",
-      );
-      expect(textHighlighter.getSingleSemanticColor("511", colors)).toBe(
-        "#f57c00",
-      );
+      expect(textHighlighter.getSingleSemanticColor("500", colors)).toBe("#f57c00");
+      expect(textHighlighter.getSingleSemanticColor("502", colors)).toBe("#f57c00");
+      expect(textHighlighter.getSingleSemanticColor("503", colors)).toBe("#f57c00");
+      expect(textHighlighter.getSingleSemanticColor("511", colors)).toBe("#f57c00");
     });
 
     it("should NOT detect invalid 3-digit numbers as status codes", () => {
       // Note: status_code maps to colors.numberValue in getColorForType
       const colors = { numberValue: "#f57c00", stringValue: "#047857" };
 
-      expect(textHighlighter.getSingleSemanticColor("147", colors)).not.toBe(
-        "#f57c00",
-      );
-      expect(textHighlighter.getSingleSemanticColor("189", colors)).not.toBe(
-        "#f57c00",
-      );
-      expect(textHighlighter.getSingleSemanticColor("256", colors)).not.toBe(
-        "#f57c00",
-      );
+      expect(textHighlighter.getSingleSemanticColor("147", colors)).not.toBe("#f57c00");
+      expect(textHighlighter.getSingleSemanticColor("189", colors)).not.toBe("#f57c00");
+      expect(textHighlighter.getSingleSemanticColor("256", colors)).not.toBe("#f57c00");
 
       // Invalid 1xx codes (only 100-103 are valid)
-      expect(textHighlighter.getSingleSemanticColor("104", colors)).not.toBe(
-        "#f57c00",
-      );
-      expect(textHighlighter.getSingleSemanticColor("199", colors)).not.toBe(
-        "#f57c00",
-      );
+      expect(textHighlighter.getSingleSemanticColor("104", colors)).not.toBe("#f57c00");
+      expect(textHighlighter.getSingleSemanticColor("199", colors)).not.toBe("#f57c00");
 
       // Invalid 2xx codes
-      expect(textHighlighter.getSingleSemanticColor("209", colors)).not.toBe(
-        "#f57c00",
-      );
-      expect(textHighlighter.getSingleSemanticColor("227", colors)).not.toBe(
-        "#f57c00",
-      );
-      expect(textHighlighter.getSingleSemanticColor("299", colors)).not.toBe(
-        "#f57c00",
-      );
+      expect(textHighlighter.getSingleSemanticColor("209", colors)).not.toBe("#f57c00");
+      expect(textHighlighter.getSingleSemanticColor("227", colors)).not.toBe("#f57c00");
+      expect(textHighlighter.getSingleSemanticColor("299", colors)).not.toBe("#f57c00");
 
       // Invalid 3xx codes
-      expect(textHighlighter.getSingleSemanticColor("309", colors)).not.toBe(
-        "#f57c00",
-      );
-      expect(textHighlighter.getSingleSemanticColor("399", colors)).not.toBe(
-        "#f57c00",
-      );
+      expect(textHighlighter.getSingleSemanticColor("309", colors)).not.toBe("#f57c00");
+      expect(textHighlighter.getSingleSemanticColor("399", colors)).not.toBe("#f57c00");
 
       // Invalid 4xx codes
-      expect(textHighlighter.getSingleSemanticColor("432", colors)).not.toBe(
-        "#f57c00",
-      );
-      expect(textHighlighter.getSingleSemanticColor("450", colors)).not.toBe(
-        "#f57c00",
-      );
-      expect(textHighlighter.getSingleSemanticColor("452", colors)).not.toBe(
-        "#f57c00",
-      );
-      expect(textHighlighter.getSingleSemanticColor("499", colors)).not.toBe(
-        "#f57c00",
-      );
+      expect(textHighlighter.getSingleSemanticColor("432", colors)).not.toBe("#f57c00");
+      expect(textHighlighter.getSingleSemanticColor("450", colors)).not.toBe("#f57c00");
+      expect(textHighlighter.getSingleSemanticColor("452", colors)).not.toBe("#f57c00");
+      expect(textHighlighter.getSingleSemanticColor("499", colors)).not.toBe("#f57c00");
 
       // Invalid 5xx codes
-      expect(textHighlighter.getSingleSemanticColor("512", colors)).not.toBe(
-        "#f57c00",
-      );
-      expect(textHighlighter.getSingleSemanticColor("599", colors)).not.toBe(
-        "#f57c00",
-      );
+      expect(textHighlighter.getSingleSemanticColor("512", colors)).not.toBe("#f57c00");
+      expect(textHighlighter.getSingleSemanticColor("599", colors)).not.toBe("#f57c00");
 
       // Completely out of range
-      expect(textHighlighter.getSingleSemanticColor("600", colors)).not.toBe(
-        "#f57c00",
-      );
-      expect(textHighlighter.getSingleSemanticColor("999", colors)).not.toBe(
-        "#f57c00",
-      );
-      expect(textHighlighter.getSingleSemanticColor("000", colors)).not.toBe(
-        "#f57c00",
-      );
-      expect(textHighlighter.getSingleSemanticColor("099", colors)).not.toBe(
-        "#f57c00",
-      );
+      expect(textHighlighter.getSingleSemanticColor("600", colors)).not.toBe("#f57c00");
+      expect(textHighlighter.getSingleSemanticColor("999", colors)).not.toBe("#f57c00");
+      expect(textHighlighter.getSingleSemanticColor("000", colors)).not.toBe("#f57c00");
+      expect(textHighlighter.getSingleSemanticColor("099", colors)).not.toBe("#f57c00");
     });
 
     it("should correctly detect status codes in context (address example)", () => {
-      const colors = { status_code: "#f57c00", stringValue: "#047857" };
       const mockColors = {
         stringValue: "#047857",
         status_code: "#f57c00",
       };
 
       // Test the actual bug case: "147 test address" should not highlight 147 as status code
-      const result = textHighlighter.processTextWithHighlights(
-        "147 test address",
-        "",
-        mockColors,
-      );
+      const result = textHighlighter.processTextWithHighlights("147 test address", "", mockColors);
 
       // Should NOT contain status_code styling for 147
       // 147 is not a valid HTTP status code
@@ -497,21 +754,13 @@ describe("useTextHighlighter", () => {
 
     it("should not detect non-FTS columns", () => {
       const selectedStreamFtsKeys = ["message", "content"];
-      const result = textHighlighter.isFTSColumn(
-        "timestamp",
-        "2023-01-01",
-        selectedStreamFtsKeys,
-      );
+      const result = textHighlighter.isFTSColumn("timestamp", "2023-01-01", selectedStreamFtsKeys);
       expect(result).toBe(false);
     });
 
     it("should exclude source column", () => {
       const selectedStreamFtsKeys = ["source"];
-      const result = textHighlighter.isFTSColumn(
-        "source",
-        "some source",
-        selectedStreamFtsKeys,
-      );
+      const result = textHighlighter.isFTSColumn("source", "some source", selectedStreamFtsKeys);
       expect(result).toBe(false);
     });
 
@@ -527,36 +776,20 @@ describe("useTextHighlighter", () => {
 
     it("should handle non-string values", () => {
       const selectedStreamFtsKeys = ["count"];
-      const result = textHighlighter.isFTSColumn(
-        "count",
-        42,
-        selectedStreamFtsKeys,
-      );
+      const result = textHighlighter.isFTSColumn("count", 42, selectedStreamFtsKeys);
       expect(result).toBe(false);
     });
 
     it("should handle empty string values", () => {
       const selectedStreamFtsKeys = ["message"];
-      const result = textHighlighter.isFTSColumn(
-        "message",
-        "",
-        selectedStreamFtsKeys,
-      );
+      const result = textHighlighter.isFTSColumn("message", "", selectedStreamFtsKeys);
       expect(result).toBe(false);
     });
 
     it("should handle null/undefined values", () => {
       const selectedStreamFtsKeys = ["message"];
-      expect(
-        textHighlighter.isFTSColumn("message", null, selectedStreamFtsKeys),
-      ).toBe(false);
-      expect(
-        textHighlighter.isFTSColumn(
-          "message",
-          undefined,
-          selectedStreamFtsKeys,
-        ),
-      ).toBe(false);
+      expect(textHighlighter.isFTSColumn("message", null, selectedStreamFtsKeys)).toBe(false);
+      expect(textHighlighter.isFTSColumn("message", undefined, selectedStreamFtsKeys)).toBe(false);
     });
   });
 
@@ -579,11 +812,7 @@ describe("useTextHighlighter", () => {
     });
 
     it("should process text without highlighting", () => {
-      const result = textHighlighter.processTextWithHighlights(
-        "normal text",
-        "",
-        mockColors,
-      );
+      const result = textHighlighter.processTextWithHighlights("normal text", "", mockColors);
       expect(result).toContain("log-string");
       // New behavior: text is tokenized into separate spans
       expect(result).toContain("normal");
@@ -591,11 +820,7 @@ describe("useTextHighlighter", () => {
     });
 
     it("should apply semantic coloring", () => {
-      const result = textHighlighter.processTextWithHighlights(
-        "192.168.1.1",
-        "",
-        mockColors,
-      );
+      const result = textHighlighter.processTextWithHighlights("192.168.1.1", "", mockColors);
       expect(result).toContain("log-ip");
       expect(result).toContain("192.168.1.1");
     });
@@ -611,41 +836,24 @@ describe("useTextHighlighter", () => {
     });
 
     it("should handle null/undefined input", () => {
-      expect(
-        textHighlighter.processTextWithHighlights(null, "", mockColors),
-      ).toBe("");
-      expect(
-        textHighlighter.processTextWithHighlights(undefined, "", mockColors),
-      ).toBe("");
+      expect(textHighlighter.processTextWithHighlights(null, "", mockColors)).toBe("");
+      expect(textHighlighter.processTextWithHighlights(undefined, "", mockColors)).toBe("");
     });
 
     it("should handle non-string input", () => {
-      const result = textHighlighter.processTextWithHighlights(
-        42,
-        "",
-        mockColors,
-      );
+      const result = textHighlighter.processTextWithHighlights(42, "", mockColors);
       expect(result).toContain("42");
     });
 
     it("should handle empty text", () => {
-      const result = textHighlighter.processTextWithHighlights(
-        "",
-        "",
-        mockColors,
-      );
+      const result = textHighlighter.processTextWithHighlights("", "", mockColors);
       // Empty text returns empty string (no tokens to process)
       expect(result).toBe("");
     });
 
     it("should handle complex text with multiple semantic types", () => {
-      const text =
-        "User user@example.com from 192.168.1.1 visited https://example.com";
-      const result = textHighlighter.processTextWithHighlights(
-        text,
-        "",
-        mockColors,
-      );
+      const text = "User user@example.com from 192.168.1.1 visited https://example.com";
+      const result = textHighlighter.processTextWithHighlights(text, "", mockColors);
       expect(result).toContain("user@example.com");
       expect(result).toContain("192.168.1.1");
       expect(result).toContain("https://example.com");
@@ -655,21 +863,17 @@ describe("useTextHighlighter", () => {
   describe("edge cases and error handling", () => {
     it("should handle very long text", () => {
       const longText = "a".repeat(10000);
-      const result = textHighlighter.processTextWithHighlights(
-        longText,
-        "match_all('a')",
-        { stringValue: "#000" },
-      );
+      const result = textHighlighter.processTextWithHighlights(longText, "match_all('a')", {
+        stringValue: "#000",
+      });
       expect(result).toContain("a");
     });
 
     it("should handle special characters in text", () => {
       const specialText = "!@#$%^&*()_+-={}[]|\\:;\"'<>?,./";
-      const result = textHighlighter.processTextWithHighlights(
-        specialText,
-        "",
-        { stringValue: "#000" },
-      );
+      const result = textHighlighter.processTextWithHighlights(specialText, "", {
+        stringValue: "#000",
+      });
       expect(result).toContain("&amp;"); // HTML escaped
       expect(result).toContain("&lt;"); // HTML escaped
       expect(result).toContain("&gt;"); // HTML escaped
@@ -712,11 +916,7 @@ describe("useTextHighlighter", () => {
     it("should preserve last character with unclosed bracket - ANSI escape sequence", () => {
       // Real-world example: ANSI escape codes with unclosed brackets
       const text = "src/plugins/logs/QueryEditor.spec.ts[2m";
-      const result = textHighlighter.processTextWithHighlights(
-        text,
-        "",
-        mockColors,
-      );
+      const result = textHighlighter.processTextWithHighlights(text, "", mockColors);
       // CRITICAL: The 's' from '.ts' must not be lost
       expect(result).toContain("QueryEditor.spec.ts");
       expect(result).toContain(".ts");
@@ -724,11 +924,7 @@ describe("useTextHighlighter", () => {
 
     it("should preserve last character with unclosed bracket - file path", () => {
       const text = "src/views/About.spec.ts[2m | test";
-      const result = textHighlighter.processTextWithHighlights(
-        text,
-        "",
-        mockColors,
-      );
+      const result = textHighlighter.processTextWithHighlights(text, "", mockColors);
       // The 's' from '.ts' must be preserved
       expect(result).toContain("About.spec.ts");
       expect(result).toContain(".ts");
@@ -736,11 +932,7 @@ describe("useTextHighlighter", () => {
 
     it("should handle unclosed single quote at end", () => {
       const text = "hello world 'unclosed";
-      const result = textHighlighter.processTextWithHighlights(
-        text,
-        "",
-        mockColors,
-      );
+      const result = textHighlighter.processTextWithHighlights(text, "", mockColors);
       // All characters should be preserved
       expect(result).toContain("hello");
       expect(result).toContain("world");
@@ -750,11 +942,7 @@ describe("useTextHighlighter", () => {
 
     it("should handle unclosed double quote at end", () => {
       const text = 'hello world "unclosed';
-      const result = textHighlighter.processTextWithHighlights(
-        text,
-        "",
-        mockColors,
-      );
+      const result = textHighlighter.processTextWithHighlights(text, "", mockColors);
       // All characters should be preserved
       expect(result).toContain("hello");
       expect(result).toContain("world");
@@ -764,11 +952,7 @@ describe("useTextHighlighter", () => {
 
     it("should handle text ending with bracket but no closing", () => {
       const text = "test[incomplete";
-      const result = textHighlighter.processTextWithHighlights(
-        text,
-        "",
-        mockColors,
-      );
+      const result = textHighlighter.processTextWithHighlights(text, "", mockColors);
       expect(result).toContain("test");
       expect(result).toContain("incomplete");
       // The 'e' at the end must be preserved
@@ -777,22 +961,14 @@ describe("useTextHighlighter", () => {
 
     it("should preserve trailing whitespace before unclosed bracket", () => {
       const text = "test  [unclosed";
-      const result = textHighlighter.processTextWithHighlights(
-        text,
-        "",
-        mockColors,
-      );
+      const result = textHighlighter.processTextWithHighlights(text, "", mockColors);
       expect(result).toContain("test");
       expect(result).toContain("unclosed");
     });
 
     it("should handle multiple unclosed brackets", () => {
       const text = "test[first[second";
-      const result = textHighlighter.processTextWithHighlights(
-        text,
-        "",
-        mockColors,
-      );
+      const result = textHighlighter.processTextWithHighlights(text, "", mockColors);
       expect(result).toContain("test");
       expect(result).toContain("first");
       expect(result).toContain("second");
@@ -807,11 +983,7 @@ describe("useTextHighlighter", () => {
     it("should handle ANSI color codes without losing characters", () => {
       // Simulated ANSI: \u001b[90mstderr\u001b[2m | file.ts
       const text = "[90mstderr[2m | src/views/About.spec.ts[2m";
-      const result = textHighlighter.processTextWithHighlights(
-        text,
-        "",
-        mockColors,
-      );
+      const result = textHighlighter.processTextWithHighlights(text, "", mockColors);
       // Must preserve 'stderr' and '.ts'
       expect(result).toContain("stderr");
       expect(result).toContain("About.spec.ts");
@@ -820,24 +992,15 @@ describe("useTextHighlighter", () => {
 
     it("should handle nested brackets with mixed content", () => {
       const text = "test [22m[2m content end";
-      const result = textHighlighter.processTextWithHighlights(
-        text,
-        "",
-        mockColors,
-      );
+      const result = textHighlighter.processTextWithHighlights(text, "", mockColors);
       expect(result).toContain("test");
       expect(result).toContain("content");
       expect(result).toContain("end");
     });
 
     it("should preserve all characters in complex log line", () => {
-      const text =
-        "[90mstderr[2m | src/plugins/logs/QueryEditor.spec.ts[2m > [22m[2mshould mount";
-      const result = textHighlighter.processTextWithHighlights(
-        text,
-        "",
-        mockColors,
-      );
+      const text = "[90mstderr[2m | src/plugins/logs/QueryEditor.spec.ts[2m > [22m[2mshould mount";
+      const result = textHighlighter.processTextWithHighlights(text, "", mockColors);
       // Critical characters to preserve
       expect(result).toContain("QueryEditor.spec.ts");
       expect(result).toContain("should");
@@ -850,11 +1013,7 @@ describe("useTextHighlighter", () => {
 
     it("should preserve leading whitespace before bracket", () => {
       const text = "test  [content]";
-      const result = textHighlighter.processTextWithHighlights(
-        text,
-        "",
-        mockColors,
-      );
+      const result = textHighlighter.processTextWithHighlights(text, "", mockColors);
       // Should have 2 spaces between test and bracket
       expect(result).toContain("test");
       expect(result).toContain("content");
@@ -862,55 +1021,35 @@ describe("useTextHighlighter", () => {
 
     it("should preserve trailing whitespace after content before bracket", () => {
       const text = "test  [content";
-      const result = textHighlighter.processTextWithHighlights(
-        text,
-        "",
-        mockColors,
-      );
+      const result = textHighlighter.processTextWithHighlights(text, "", mockColors);
       expect(result).toContain("test");
       expect(result).toContain("content");
     });
 
     it("should preserve leading whitespace before quote", () => {
       const text = 'test  "quoted"';
-      const result = textHighlighter.processTextWithHighlights(
-        text,
-        "",
-        mockColors,
-      );
+      const result = textHighlighter.processTextWithHighlights(text, "", mockColors);
       expect(result).toContain("test");
       expect(result).toContain("quoted");
     });
 
     it("should preserve multiple spaces between tokens", () => {
       const text = "word1    word2";
-      const result = textHighlighter.processTextWithHighlights(
-        text,
-        "",
-        mockColors,
-      );
+      const result = textHighlighter.processTextWithHighlights(text, "", mockColors);
       expect(result).toContain("word1");
       expect(result).toContain("word2");
     });
 
     it("should handle text with only whitespace", () => {
       const text = "   ";
-      const result = textHighlighter.processTextWithHighlights(
-        text,
-        "",
-        mockColors,
-      );
+      const result = textHighlighter.processTextWithHighlights(text, "", mockColors);
       // Should return something (whitespace tokens)
       expect(result).toBeDefined();
     });
 
     it("should preserve whitespace at start and end", () => {
       const text = "  test content  ";
-      const result = textHighlighter.processTextWithHighlights(
-        text,
-        "",
-        mockColors,
-      );
+      const result = textHighlighter.processTextWithHighlights(text, "", mockColors);
       expect(result).toContain("test");
       expect(result).toContain("content");
     });
@@ -921,66 +1060,42 @@ describe("useTextHighlighter", () => {
 
     it("should handle closed bracket followed by text", () => {
       const text = "[content] after";
-      const result = textHighlighter.processTextWithHighlights(
-        text,
-        "",
-        mockColors,
-      );
+      const result = textHighlighter.processTextWithHighlights(text, "", mockColors);
       expect(result).toContain("content");
       expect(result).toContain("after");
     });
 
     it("should handle empty brackets", () => {
       const text = "test [] end";
-      const result = textHighlighter.processTextWithHighlights(
-        text,
-        "",
-        mockColors,
-      );
+      const result = textHighlighter.processTextWithHighlights(text, "", mockColors);
       expect(result).toContain("test");
       expect(result).toContain("end");
     });
 
     it("should handle bracket at start of string", () => {
       const text = "[start content";
-      const result = textHighlighter.processTextWithHighlights(
-        text,
-        "",
-        mockColors,
-      );
+      const result = textHighlighter.processTextWithHighlights(text, "", mockColors);
       expect(result).toContain("start");
       expect(result).toContain("content");
     });
 
     it("should handle bracket at end of string", () => {
       const text = "content ends[";
-      const result = textHighlighter.processTextWithHighlights(
-        text,
-        "",
-        mockColors,
-      );
+      const result = textHighlighter.processTextWithHighlights(text, "", mockColors);
       expect(result).toContain("content");
       expect(result).toContain("ends");
     });
 
     it("should handle quote at start of string", () => {
       const text = '"start content';
-      const result = textHighlighter.processTextWithHighlights(
-        text,
-        "",
-        mockColors,
-      );
+      const result = textHighlighter.processTextWithHighlights(text, "", mockColors);
       expect(result).toContain("start");
       expect(result).toContain("content");
     });
 
     it("should handle apostrophe in contractions", () => {
       const text = "it's don't can't";
-      const result = textHighlighter.processTextWithHighlights(
-        text,
-        "",
-        mockColors,
-      );
+      const result = textHighlighter.processTextWithHighlights(text, "", mockColors);
       expect(result).toContain("it's");
       expect(result).toContain("don't");
       expect(result).toContain("can't");
@@ -988,22 +1103,14 @@ describe("useTextHighlighter", () => {
 
     it("should handle single character before bracket", () => {
       const text = "a[content";
-      const result = textHighlighter.processTextWithHighlights(
-        text,
-        "",
-        mockColors,
-      );
+      const result = textHighlighter.processTextWithHighlights(text, "", mockColors);
       expect(result).toContain("a");
       expect(result).toContain("content");
     });
 
     it("should handle alternating brackets and quotes", () => {
       const text = '[test] "quote" [more] end';
-      const result = textHighlighter.processTextWithHighlights(
-        text,
-        "",
-        mockColors,
-      );
+      const result = textHighlighter.processTextWithHighlights(text, "", mockColors);
       expect(result).toContain("test");
       expect(result).toContain("quote");
       expect(result).toContain("more");
@@ -1053,11 +1160,7 @@ describe("useTextHighlighter", () => {
     it("should handle Kubernetes pod logs with timestamps", () => {
       const k8sLog =
         "2024-01-15T10:30:45.123Z [INFO] kubernetes.io/pod/my-app-58d7b8c9f4-xz9jk: Started container";
-      const result = textHighlighter.processTextWithHighlights(
-        k8sLog,
-        "",
-        mockColors,
-      );
+      const result = textHighlighter.processTextWithHighlights(k8sLog, "", mockColors);
       expect(result).toContain("2024-01-15T10:30:45.123Z");
       expect(result).toContain("INFO");
       expect(result).toContain("kubernetes.io/pod/my-app-58d7b8c9f4-xz9jk");
@@ -1068,11 +1171,7 @@ describe("useTextHighlighter", () => {
     it("should handle HTTP access logs with multiple IPs", () => {
       const accessLog =
         '192.168.1.1 - - [15/Jan/2024:10:30:45 +0000] "GET /api/v1/users HTTP/1.1" 200 1234 "https://example.com" "Mozilla/5.0"';
-      const result = textHighlighter.processTextWithHighlights(
-        accessLog,
-        "",
-        mockColors,
-      );
+      const result = textHighlighter.processTextWithHighlights(accessLog, "", mockColors);
       expect(result).toContain("192.168.1.1");
       expect(result).toContain("GET");
       expect(result).toContain("/api/v1/users");
@@ -1131,11 +1230,7 @@ describe("useTextHighlighter", () => {
     it("should handle logs with mixed URLs and IPs", () => {
       const mixedLog =
         "Request from 10.0.0.15 to https://api.example.com/v1/data forwarded to 172.16.0.10";
-      const result = textHighlighter.processTextWithHighlights(
-        mixedLog,
-        "",
-        mockColors,
-      );
+      const result = textHighlighter.processTextWithHighlights(mixedLog, "", mockColors);
       expect(result).toContain("10.0.0.15");
       expect(result).toContain("https://api.example.com/v1/data");
       expect(result).toContain("172.16.0.10");
@@ -1144,8 +1239,7 @@ describe("useTextHighlighter", () => {
     });
 
     it("should handle AWS Lambda logs with request IDs", () => {
-      const lambdaLog =
-        "START RequestId: 8f9e4573-e55e-4d53-8f9e-4573e55e4d53 Version: $LATEST";
+      const lambdaLog = "START RequestId: 8f9e4573-e55e-4d53-8f9e-4573e55e4d53 Version: $LATEST";
       const result = textHighlighter.processTextWithHighlights(
         lambdaLog,
         "match_all('START')",
@@ -1177,15 +1271,10 @@ describe("useTextHighlighter", () => {
     it("should handle logs with timestamps in different formats", () => {
       const timestampLog1 = "2024-01-15 10:30:45.123 INFO Application started";
       const timestampLog2 = "[15/Jan/2024:10:30:45 +0000] Request completed";
-      const timestampLog3 =
-        "Jan 15 10:30:45 server1 sshd[12345]: Connection established";
+      const timestampLog3 = "Jan 15 10:30:45 server1 sshd[12345]: Connection established";
 
       [timestampLog1, timestampLog2, timestampLog3].forEach((log) => {
-        const result = textHighlighter.processTextWithHighlights(
-          log,
-          "",
-          mockColors,
-        );
+        const result = textHighlighter.processTextWithHighlights(log, "", mockColors);
         expect(result).toBeDefined();
         expect(result.length).toBeGreaterThan(0);
       });
@@ -1194,11 +1283,7 @@ describe("useTextHighlighter", () => {
     it("should handle logs with special characters and symbols", () => {
       const symbolLog =
         "User@123 accessed /api/v1/users?filter=active&sort=desc with token: abc-123_XYZ.456";
-      const result = textHighlighter.processTextWithHighlights(
-        symbolLog,
-        "",
-        mockColors,
-      );
+      const result = textHighlighter.processTextWithHighlights(symbolLog, "", mockColors);
       expect(result).toContain("User@123");
       expect(result).toContain("/api/v1/users");
       expect(result).toContain("filter=active");
@@ -1206,13 +1291,8 @@ describe("useTextHighlighter", () => {
     });
 
     it("should handle logs with percentage and measurement values", () => {
-      const metricsLog =
-        "CPU: 85.3%, Memory: 4.2GB/8GB, Disk: 123.45MB free, Network: 1.5Mbps";
-      const result = textHighlighter.processTextWithHighlights(
-        metricsLog,
-        "",
-        mockColors,
-      );
+      const metricsLog = "CPU: 85.3%, Memory: 4.2GB/8GB, Disk: 123.45MB free, Network: 1.5Mbps";
+      const result = textHighlighter.processTextWithHighlights(metricsLog, "", mockColors);
       expect(result).toContain("CPU");
       expect(result).toContain("85.3%");
       expect(result).toContain("4.2GB/8GB");
@@ -1222,11 +1302,7 @@ describe("useTextHighlighter", () => {
 
     it("should handle logs with MAC addresses", () => {
       const macLog = "Device 00:1B:44:11:3A:B7 connected from 192.168.1.50";
-      const result = textHighlighter.processTextWithHighlights(
-        macLog,
-        "",
-        mockColors,
-      );
+      const result = textHighlighter.processTextWithHighlights(macLog, "", mockColors);
       expect(result).toContain("Device");
       expect(result).toContain("00:1B:44:11:3A:B7");
       expect(result).toContain("192.168.1.50");
@@ -1234,13 +1310,8 @@ describe("useTextHighlighter", () => {
     });
 
     it("should handle logs with IPv6 addresses", () => {
-      const ipv6Log =
-        "Connection from 2001:0db8:85a3:0000:0000:8a2e:0370:7334 to server";
-      const result = textHighlighter.processTextWithHighlights(
-        ipv6Log,
-        "",
-        mockColors,
-      );
+      const ipv6Log = "Connection from 2001:0db8:85a3:0000:0000:8a2e:0370:7334 to server";
+      const result = textHighlighter.processTextWithHighlights(ipv6Log, "", mockColors);
       expect(result).toContain("Connection");
       expect(result).toContain("2001:0db8:85a3:0000:0000:8a2e:0370:7334");
       expect(result).toContain("server");
@@ -1262,8 +1333,7 @@ describe("useTextHighlighter", () => {
     });
 
     it("should handle logs with Git commit hashes", () => {
-      const gitLog =
-        "Deployed commit 3a5f7b9c2e1d4f6a8b0c9e7d5f3a1b2c4e6f8a0b from branch main";
+      const gitLog = "Deployed commit 3a5f7b9c2e1d4f6a8b0c9e7d5f3a1b2c4e6f8a0b from branch main";
       const result = textHighlighter.processTextWithHighlights(
         gitLog,
         "match_all('Deployed')",
@@ -1279,26 +1349,15 @@ describe("useTextHighlighter", () => {
     it("should handle logs with base64 encoded data", () => {
       const base64Log =
         "Token: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0 expired";
-      const result = textHighlighter.processTextWithHighlights(
-        base64Log,
-        "",
-        mockColors,
-      );
+      const result = textHighlighter.processTextWithHighlights(base64Log, "", mockColors);
       expect(result).toContain("Token");
-      expect(result).toContain(
-        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0",
-      );
+      expect(result).toContain("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0");
       expect(result).toContain("expired");
     });
 
     it("should handle logs with curly brace objects", () => {
-      const braceLog =
-        "Config loaded: {host: 'localhost', port: 3000, debug: true}";
-      const result = textHighlighter.processTextWithHighlights(
-        braceLog,
-        "",
-        mockColors,
-      );
+      const braceLog = "Config loaded: {host: 'localhost', port: 3000, debug: true}";
+      const result = textHighlighter.processTextWithHighlights(braceLog, "", mockColors);
       expect(result).toContain("Config");
       expect(result).toContain("host");
       expect(result).toContain("localhost");
@@ -1307,8 +1366,7 @@ describe("useTextHighlighter", () => {
     });
 
     it("should handle logs with parentheses in function calls", () => {
-      const funcLog =
-        "Calling processData(userId=123, options={retry: true}) at 10:30:45";
+      const funcLog = "Calling processData(userId=123, options={retry: true}) at 10:30:45";
       const result = textHighlighter.processTextWithHighlights(
         funcLog,
         "match_all('processData')",
@@ -1322,8 +1380,7 @@ describe("useTextHighlighter", () => {
     });
 
     it("should handle logs with tabs and multiple spaces", () => {
-      const tabLog =
-        "Level:\tERROR    Timestamp:\t2024-01-15    Message:\tConnection failed";
+      const tabLog = "Level:\tERROR    Timestamp:\t2024-01-15    Message:\tConnection failed";
       const result = textHighlighter.processTextWithHighlights(
         tabLog,
         "match_all('ERROR')",
@@ -1351,13 +1408,8 @@ describe("useTextHighlighter", () => {
     });
 
     it("should handle logs with escaped characters", () => {
-      const escapedLog =
-        'Message: "User said: \\"Hello World\\"\\n\\tNext line"';
-      const result = textHighlighter.processTextWithHighlights(
-        escapedLog,
-        "",
-        mockColors,
-      );
+      const escapedLog = 'Message: "User said: \\"Hello World\\"\\n\\tNext line"';
+      const result = textHighlighter.processTextWithHighlights(escapedLog, "", mockColors);
       expect(result).toContain("Message");
       expect(result).toContain("User");
       expect(result).toContain("said");
@@ -1366,8 +1418,7 @@ describe("useTextHighlighter", () => {
     });
 
     it("should handle logs with GraphQL queries", () => {
-      const graphqlLog =
-        'Query: { user(id: "123") { name email posts { title } } }';
+      const graphqlLog = 'Query: { user(id: "123") { name email posts { title } } }';
       const result = textHighlighter.processTextWithHighlights(
         graphqlLog,
         "match_all('user')",
@@ -1382,13 +1433,8 @@ describe("useTextHighlighter", () => {
     });
 
     it("should handle logs with version numbers", () => {
-      const versionLog =
-        "Application v2.13.5-beta.3 started on Node.js v18.12.0";
-      const result = textHighlighter.processTextWithHighlights(
-        versionLog,
-        "",
-        mockColors,
-      );
+      const versionLog = "Application v2.13.5-beta.3 started on Node.js v18.12.0";
+      const result = textHighlighter.processTextWithHighlights(versionLog, "", mockColors);
       expect(result).toContain("Application");
       expect(result).toContain("v2.13.5-beta.3");
       expect(result).toContain("Node.js");
@@ -1397,11 +1443,7 @@ describe("useTextHighlighter", () => {
 
     it("should handle logs with currency and monetary values", () => {
       const moneyLog = "Transaction: $1,234.56 USD, €987.65 EUR, £543.21 GBP";
-      const result = textHighlighter.processTextWithHighlights(
-        moneyLog,
-        "",
-        mockColors,
-      );
+      const result = textHighlighter.processTextWithHighlights(moneyLog, "", mockColors);
       expect(result).toContain("Transaction");
       expect(result).toContain("$1,234.56");
       expect(result).toContain("€987.65");
@@ -1443,11 +1485,7 @@ describe("useTextHighlighter", () => {
 
     it("should handle empty log lines between content", () => {
       const emptyLineLog = "Line 1\n\nLine 3\n\n\nLine 6";
-      const result = textHighlighter.processTextWithHighlights(
-        emptyLineLog,
-        "",
-        mockColors,
-      );
+      const result = textHighlighter.processTextWithHighlights(emptyLineLog, "", mockColors);
       expect(result).toContain("Line");
       expect(result).toContain("1");
       expect(result).toContain("3");
@@ -1470,11 +1508,7 @@ describe("useTextHighlighter", () => {
 
     it("should handle logs with scientific notation", () => {
       const sciLog = "Value: 1.23e-10, Large: 5.67e+15, Normal: 3.14159";
-      const result = textHighlighter.processTextWithHighlights(
-        sciLog,
-        "",
-        mockColors,
-      );
+      const result = textHighlighter.processTextWithHighlights(sciLog, "", mockColors);
       expect(result).toContain("Value");
       expect(result).toContain("1.23e-10");
       expect(result).toContain("5.67e+15");
@@ -1482,8 +1516,7 @@ describe("useTextHighlighter", () => {
     });
 
     it("should handle logs with boolean values", () => {
-      const boolLog =
-        "Config: enabled=true, debug=false, verbose=TRUE, quiet=FALSE";
+      const boolLog = "Config: enabled=true, debug=false, verbose=TRUE, quiet=FALSE";
       const result = textHighlighter.processTextWithHighlights(
         boolLog,
         "match_all('true')",
@@ -1497,8 +1530,7 @@ describe("useTextHighlighter", () => {
     });
 
     it("should handle extremely long single-line logs", () => {
-      const longLog =
-        "Event: " + "data".repeat(500) + " processed successfully";
+      const longLog = "Event: " + "data".repeat(500) + " processed successfully";
       const result = textHighlighter.processTextWithHighlights(
         longLog,
         "match_all('Event')",

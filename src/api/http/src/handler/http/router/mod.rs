@@ -1,0 +1,5861 @@
+// Copyright 2026 OpenObserve Inc.
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+use std::time::Duration;
+
+use axum::{
+    Router,
+    extract::{DefaultBodyLimit, FromRequestParts, Path, RawPathParams, Request},
+    http::{Method, StatusCode, Uri, header, request::Parts},
+    middleware::{self, Next},
+    response::{IntoResponse, Redirect, Response},
+    routing::{delete, get, patch, post, put},
+};
+use config::{get_config, meta::feature::Feature};
+use openobserve_api_common::{X_O2_ASSISTANT_SESSION_ID, X_O2_ASSISTANT_TURN_ID};
+use openobserve_api_ingest::request::{clusters, logs, metrics, profiles, rum};
+#[cfg(feature = "cloud")]
+use openobserve_api_management::request::org_domains;
+#[cfg(feature = "cpu-profiling")]
+use openobserve_api_management::request::profiling;
+use openobserve_api_management::request::{
+    alerts, announcements, authz, dashboards, db_monitoring, downtimes, folders, gen_ai_health,
+    ingest_rejections, kv, metrics_usage, model_pricing, organization, public_dashboards,
+    query_history, rum_analytics, service_accounts, short_url, slack, slos, sourcemaps, status,
+    status_pages, stream, synthetics, users,
+};
+#[cfg(feature = "cloud")]
+use openobserve_api_management::request::{cloud, organization::billing_group};
+use openobserve_api_pipelines::request::{enrichment_table, functions, pipeline, pipelines};
+use openobserve_api_search::{
+    profiles as profiles_query, promql, rum as rum_query, search, traces,
+};
+use openobserve_core::auth::{AuthExtractor, org_from_path, routed_path};
+use tower_http::{
+    cors::{AllowOrigin, CorsLayer},
+    decompression::RequestDecompressionLayer,
+};
+use utoipa::OpenApi;
+use utoipa_swagger_ui::SwaggerUi;
+#[cfg(feature = "enterprise")]
+use {
+    audit::audit,
+    axum::body::{Body, to_bytes},
+    common::meta::http::HttpResponse as MetaHttpResponse,
+    config::utils::time::now_micros,
+    o2_enterprise::enterprise::{
+        common::{
+            auditor::{AuditMessage, AuditTarget, DelegatedAudit, Protocol, ResponseMeta},
+            config::get_config as get_o2_config,
+        },
+        fleet::opamp,
+        license::check_features,
+    },
+    openobserve_api_common::auth::delegation::DelegatedCaller,
+    openobserve_api_management::request::{
+        ai, alert_calibration, annotation_queues, annotations, anomaly_detection, datasets,
+        discovery, domain_management, eval_jobs, experiments, fleet, gen_ai, keys, license, oncall,
+        playground, prompts, providers, quality, remote_tasks, score_configs, scorers,
+        service_streams, workflows,
+    },
+    openobserve_api_pipelines::request::re_pattern,
+    openobserve_api_search::search::patterns,
+};
+
+use super::request::mcp;
+#[cfg(feature = "enterprise")]
+use super::request::ratelimit;
+use crate::{
+    common::meta::{middleware_data::RumExtraData, proxy::PathParamProxyURL},
+    handler::http::{
+        auth::validator::{
+            AuthError, RequestData, oo_validator, validator_aws, validator_gcp,
+            validator_proxy_url, validator_rum,
+        },
+        router::middlewares::{
+            blocked_org_param, blocked_orgs_middleware, ingest_rejections_middleware,
+            password_policy_middleware, root_only_middleware,
+        },
+    },
+};
+
+pub mod decompression;
+pub mod middlewares;
+#[cfg(all(test, feature = "enterprise"))]
+mod one_ack_oncall_off_tests;
+#[cfg(all(test, feature = "enterprise"))]
+mod one_ack_tests;
+pub mod openapi;
+#[cfg(test)]
+mod openapi_coverage;
+
+use common::meta::http::ERROR_HEADER;
+
+/// How long a refused agent waits before reconnecting while fleet management is off.
+#[cfg(feature = "enterprise")]
+const FLEET_RETRY_AFTER_SECS: &str = "60";
+
+/// Create CORS layer for axum
+pub fn cors_layer() -> CorsLayer {
+    CorsLayer::new()
+        .allow_methods([
+            Method::HEAD,
+            Method::GET,
+            Method::POST,
+            Method::PUT,
+            Method::OPTIONS,
+            Method::DELETE,
+            Method::PATCH,
+        ])
+        .allow_headers([
+            header::AUTHORIZATION,
+            header::ACCEPT,
+            header::CONTENT_TYPE,
+            header::HeaderName::from_static("idempotency-key"),
+            header::HeaderName::from_static("stream-name"),
+            header::HeaderName::from_static("organization"),
+            header::HeaderName::from_static("traceparent"),
+            header::HeaderName::from_static("tracestate"),
+            header::HeaderName::from_static("x-openobserve-span-id"),
+            header::HeaderName::from_static("x-openobserve-trace-id"),
+            header::HeaderName::from_static("x-openobserve-sampled"),
+            // The full set @openobserve/browser-rum's "openobserve" propagator
+            // injects — one missing name fails the preflight and kills every
+            // instrumented cross-origin API call as an opaque CORS error.
+            header::HeaderName::from_static("x-openobserve-origin"),
+            header::HeaderName::from_static("x-openobserve-parent-id"),
+            header::HeaderName::from_static("x-openobserve-sampling-priority"),
+            X_O2_ASSISTANT_SESSION_ID,
+            X_O2_ASSISTANT_TURN_ID,
+            // The public dashboard viewer polls conditionally.
+            header::IF_NONE_MATCH,
+        ])
+        // Its validator, poll hint and clock source, unreadable cross-origin unless exposed.
+        .expose_headers([header::ETAG, header::RETRY_AFTER, header::DATE])
+        // Restrict CORS to the configured web_url origin, plus any extra origins in
+        // ZO_CORS_ALLOWED_ORIGINS (comma-separated).  mirror_request() + allow_credentials(true)
+        // allows any origin to make credentialed requests — effectively disabling same-origin
+        // protection.  Only reflect the Origin header back if it matches an allowed origin.
+        // We extract only the scheme+host+port from each URL (ignoring any path) because the Origin
+        // header per RFC 6454 never carries a path component.  This prevents prefix-match bypasses
+        // like https://app.example.com.evil.com when the allowed URL is https://app.example.com.
+        .allow_origin(AllowOrigin::predicate(|origin, _parts| {
+            let cfg = config::get_config();
+            let web_url = cfg.common.web_url.trim_end_matches('/');
+            if is_origin_allowed(origin.as_bytes(), web_url) {
+                return true;
+            }
+            // Also check any extra origins in ZO_CORS_ALLOWED_ORIGINS.
+            let extra = cfg.common.cors_allowed_origins.trim();
+            if !extra.is_empty() {
+                for url in extra.split(',') {
+                    let url = url.trim().trim_end_matches('/');
+                    if is_origin_allowed(origin.as_bytes(), url) {
+                        return true;
+                    }
+                }
+            }
+            false
+        }))
+        .allow_credentials(true)
+        .max_age(Duration::from_secs(3600))
+}
+
+/// Returns `true` if `request_origin` should be permitted for CORS.
+///
+/// Rules:
+/// - If `web_url` is empty (dev / unconfigured), allow all origins and log a warning.
+/// - Extract the `scheme://host[:port]` portion of `web_url`, ignoring any path component, because
+///   the `Origin` header per RFC 6454 never carries a path.
+/// - Perform a byte-exact comparison — no prefix-match that could be bypassed by `https://app.example.com.evil.com`
+///   when `web_url=https://app.example.com`.
+/// - If `web_url` is malformed (no `://`), deny the request.
+pub(crate) fn is_origin_allowed(request_origin: &[u8], web_url: &str) -> bool {
+    if web_url.is_empty() {
+        // In dev/test when web_url is empty, fall back to permissive behaviour.
+        // Log a warning so misconfigured production deployments are visible.
+        log::warn!(
+            "ZO_WEB_URL is not configured — CORS is unrestricted. \
+             Set ZO_WEB_URL to your frontend origin in production."
+        );
+        return true;
+    }
+    // Extract the origin (scheme://host[:port]) from web_url so that a
+    // web_url with a path (e.g. https://app.example.com/o2) still matches
+    // the bare Origin header (https://app.example.com).
+    let allowed_origin = match web_url.find("://") {
+        Some(scheme_end) => {
+            let after_scheme = &web_url[scheme_end + 3..];
+            let host_end = after_scheme.find('/').unwrap_or(after_scheme.len());
+            &web_url[..scheme_end + 3 + host_end]
+        }
+        // Malformed web_url — deny rather than fall back to prefix match.
+        None => return false,
+    };
+    request_origin == allowed_origin.as_bytes()
+}
+
+/// If `resp` is a 401 for an MCP endpoint, attach the RFC 9728 `WWW-Authenticate`
+/// header so MCP clients start the OAuth flow. No-op for every other route/status.
+fn maybe_add_mcp_www_authenticate(uri: &Uri, resp: Response) -> Response {
+    if resp.status() != StatusCode::UNAUTHORIZED {
+        return resp;
+    }
+    // MCP endpoint == `/{org}/mcp`. `auth_middleware` runs inside the
+    // `.nest("/api", …)` router, so the `/api` prefix is already stripped by the
+    // time we see the URI. Match the SECOND segment specifically (mirroring
+    // `token.rs`'s `path_columns.get(1)`) so routes that merely END in a
+    // user-named `mcp` segment (e.g. a stream called "mcp") do not false-positive.
+    let path = uri.path();
+    let mut segments = path.trim_start_matches('/').split('/');
+    let Some(org_id) = segments.next() else {
+        return resp;
+    };
+    if segments.next() != Some("mcp") {
+        return resp;
+    }
+
+    // The org id is reflected into a quoted `WWW-Authenticate` parameter below.
+    // A `"` or `\` there would close the quoted-string and let a caller append
+    // an arbitrary extra challenge (e.g. `Basic realm="…"`, which browsers turn
+    // into a credential prompt on our own origin). Org identifiers are opaque
+    // alphanumeric tokens, so refuse to emit a challenge for anything else
+    // rather than trying to escape it.
+    if org_id.is_empty()
+        || !org_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    {
+        return resp;
+    }
+
+    // On the OSS build MCP OAuth discovery is a 404 anyway, so there is nothing
+    // to advertise — `attach_mcp_www_authenticate` is a no-op there.
+    attach_mcp_www_authenticate(org_id, resp)
+}
+
+/// Enterprise: attach the RFC 9728 `WWW-Authenticate` header pointing at this
+/// org's protected-resource metadata, unless Dex is disabled.
+#[cfg(feature = "enterprise")]
+fn attach_mcp_www_authenticate(org_id: &str, mut resp: Response) -> Response {
+    let dex = o2_dex::config::get_config();
+    if !dex.dex_enabled {
+        return resp; // no auth server to advertise
+    }
+    let cfg = config::get_config();
+    // Rebuild the externally-visible resource path from the validated `org_id`
+    // rather than reflecting the request URI, so nothing caller-controlled can
+    // reach the quoted header parameter. The RFC 9728 discovery doc lives at
+    // `<web_url>{base_uri}/.well-known/oauth-protected-resource` with that
+    // resource path appended (RFC 9728 §3.1).
+    let external_resource_path = format!("/api/{org_id}/mcp");
+    let resource_meta = format!(
+        "{}{}/.well-known/oauth-protected-resource{}",
+        cfg.common.web_url.trim_end_matches('/'),
+        cfg.common.base_uri,
+        external_resource_path
+    );
+    let value = format!(r#"Bearer resource_metadata="{resource_meta}""#);
+    if let Ok(hv) = header::HeaderValue::from_str(&value) {
+        resp.headers_mut().insert(header::WWW_AUTHENTICATE, hv);
+    }
+    resp
+}
+
+/// OSS: no MCP OAuth discovery, so the 401 is returned unchanged.
+#[cfg(not(feature = "enterprise"))]
+fn attach_mcp_www_authenticate(_org_id: &str, resp: Response) -> Response {
+    resp
+}
+
+/// Rejects missing organizations and disagreements between routing and auth.
+async fn validate_routed_org(parts: &mut Parts) -> Result<(), AuthError> {
+    let Ok(params) = RawPathParams::from_request_parts(parts, &()).await else {
+        return Ok(());
+    };
+    let Some((_, routed_org)) = params.iter().find(|(name, _)| *name == "org_id") else {
+        return Ok(());
+    };
+    // The nest strip drops an empty `{org_id}` segment from the URI, so auth checks the next one.
+    if routed_org.is_empty() {
+        return Err(AuthError::NotFound("Organization not found".to_string()));
+    }
+    let path_columns: Vec<&str> = routed_path(parts.uri.path()).split('/').collect();
+    // The router hands over the decoded param, so compare it with the decoded segment.
+    if !urlencoding::decode(org_from_path(&path_columns)).is_ok_and(|org| org == routed_org) {
+        return Err(AuthError::Forbidden("Unauthorized Access".to_string()));
+    }
+    Ok(())
+}
+
+/// 403 naming the required features the license does not entitle.
+#[cfg(feature = "enterprise")]
+fn license_denial(required: &[Feature]) -> Option<Response> {
+    if check_features(required) {
+        return None;
+    }
+    let missing: Vec<&str> = required
+        .iter()
+        .filter(|f| !check_features(std::slice::from_ref(f)))
+        .map(|f| (*f).into())
+        .collect();
+    let err = infra::errors::ErrorCodes::LicenseFeatureNotEntitled(missing.join(", "));
+    Some(
+        (
+            StatusCode::FORBIDDEN,
+            axum::Json(MetaHttpResponse::error_code(err)),
+        )
+            .into_response(),
+    )
+}
+
+#[cfg(not(feature = "enterprise"))]
+fn license_denial(_required: &[Feature]) -> Option<Response> {
+    None
+}
+
+/// Only a refused role learns what is locked; a failed credential must not read the license state.
+fn refusal_response(error: AuthError, denial: Option<Response>) -> Response {
+    match (error, denial) {
+        (AuthError::RoleRefused(_), Some(denied)) => denied,
+        (error, _) => error.into_response(),
+    }
+}
+
+/// Authentication middleware for API routes.
+///
+/// Pair it with `password_policy_middleware` layered inside it on every router that uses it: this
+/// one answers who the caller is, that one whether their password still entitles them to be here.
+pub async fn auth_middleware(request: Request, next: Next) -> Response {
+    // Extract request data FIRST, before any async calls
+    // This ensures the future is Send because RequestData is Send + Sync
+    let req_data = RequestData {
+        uri: request.uri().clone(),
+        method: request.method().clone(),
+        headers: request.headers().clone(),
+    };
+
+    // Extract auth info from request (synchronous now, no await)
+    let (mut parts, body) = request.into_parts();
+    let uri = req_data.uri.clone();
+    // The auth layers check one org, so the handler must serve that same org.
+    if let Err(error) = validate_routed_org(&mut parts).await {
+        return error.into_response();
+    }
+    let auth_info = match AuthExtractor::from_request_parts(&mut parts, &()).await {
+        Ok(info) => info,
+        Err(e) => return maybe_add_mcp_www_authenticate(&uri, e.into_response()),
+    };
+
+    // Validate authentication using extracted data
+    let result = match oo_validator(&req_data, &auth_info).await {
+        Ok(result) => result,
+        Err(e) => {
+            let denial = auth_info.feature.and_then(license_denial);
+            return maybe_add_mcp_www_authenticate(&uri, refusal_response(e, denial));
+        }
+    };
+
+    // Outside oo_validator so the license gate holds with OpenFGA off and on bypass routes.
+    if let Some(denied) = auth_info.feature.and_then(license_denial) {
+        return denied;
+    }
+
+    // Insert user_id into request headers for downstream handlers
+    parts.headers.insert(
+        header::HeaderName::from_static("user_id"),
+        header::HeaderValue::from_str(&result.user_email)
+            .unwrap_or_else(|_| header::HeaderValue::from_static("")),
+    );
+
+    // Handle Prometheus POST hack - add content-type if missing
+    if parts.method.eq(&Method::POST) && !parts.headers.contains_key(header::CONTENT_TYPE) {
+        parts.headers.insert(
+            header::CONTENT_TYPE,
+            header::HeaderValue::from_static("application/x-www-form-urlencoded"),
+        );
+    }
+
+    if let Some(caller) = result.delegation {
+        parts.extensions.insert(caller);
+    }
+
+    let mut response = next.run(Request::from_parts(parts, body)).await;
+    if let Some(token_name) = result.token_name {
+        response.extensions_mut().insert(
+            openobserve_core::ingestion::rejections::RejectionTokenName(token_name),
+        );
+    }
+    response
+}
+
+/// License gate for routes that authenticate outside `auth_middleware`; layer it inside the auth.
+pub async fn require_features(
+    required: &'static [Feature],
+    request: Request,
+    next: Next,
+) -> Response {
+    match license_denial(required) {
+        Some(denied) => denied,
+        None => next.run(request).await,
+    }
+}
+
+/// Authentication middleware for AWS routes
+pub async fn aws_auth_middleware(mut request: Request, next: Next) -> Response {
+    // Extract request data BEFORE any async validator calls
+    let req_data = RequestData {
+        uri: request.uri().clone(),
+        method: request.method().clone(),
+        headers: request.headers().clone(),
+    };
+
+    match validator_aws(&req_data).await {
+        Ok(result) => {
+            request.headers_mut().insert(
+                header::HeaderName::from_static("user_id"),
+                header::HeaderValue::from_str(&result.user_email)
+                    .unwrap_or_else(|_| header::HeaderValue::from_static("")),
+            );
+            next.run(request).await
+        }
+        Err(e) => e.into_response(),
+    }
+}
+
+/// Authentication middleware for GCP routes
+pub async fn gcp_auth_middleware(mut request: Request, next: Next) -> Response {
+    // Extract request data BEFORE any async validator calls
+    let req_data = RequestData {
+        uri: request.uri().clone(),
+        method: request.method().clone(),
+        headers: request.headers().clone(),
+    };
+
+    match validator_gcp(&req_data).await {
+        Ok(result) => {
+            request.headers_mut().insert(
+                header::HeaderName::from_static("user_id"),
+                header::HeaderValue::from_str(&result.user_email)
+                    .unwrap_or_else(|_| header::HeaderValue::from_static("")),
+            );
+            next.run(request).await
+        }
+        Err(e) => e.into_response(),
+    }
+}
+
+/// Authentication middleware for RUM routes
+pub async fn rum_auth_middleware(mut request: Request, next: Next) -> Response {
+    // Extract request data BEFORE any async validator calls
+    let req_data = RequestData {
+        uri: request.uri().clone(),
+        method: request.method().clone(),
+        headers: request.headers().clone(),
+    };
+
+    match validator_rum(&req_data).await {
+        Ok(result) => {
+            request.headers_mut().insert(
+                header::HeaderName::from_static("user_id"),
+                header::HeaderValue::from_str(&result.user_email)
+                    .unwrap_or_else(|_| header::HeaderValue::from_static("")),
+            );
+            next.run(request).await
+        }
+        Err(e) => e.into_response(),
+    }
+}
+
+/// Authentication middleware for proxy routes
+pub async fn proxy_auth_middleware(request: Request, next: Next) -> Response {
+    // Extract request data FIRST, before any async calls
+    let req_data = RequestData {
+        uri: request.uri().clone(),
+        method: request.method().clone(),
+        headers: request.headers().clone(),
+    };
+
+    let (mut parts, body) = request.into_parts();
+    let auth_info = match AuthExtractor::from_request_parts(&mut parts, &()).await {
+        Ok(info) => info,
+        Err(e) => return e.into_response(),
+    };
+
+    match validator_proxy_url(&req_data, &auth_info).await {
+        Ok(result) => {
+            parts.headers.insert(
+                header::HeaderName::from_static("user_id"),
+                header::HeaderValue::from_str(&result.user_email)
+                    .unwrap_or_else(|_| header::HeaderValue::from_static("")),
+            );
+            next.run(Request::from_parts(parts, body)).await
+        }
+        Err(e) => e.into_response(),
+    }
+}
+
+/// Whether this request's body carries a plaintext secret.
+///
+/// `audit_middleware` records request bodies verbatim. Remote Task secret
+/// writes and the Prompt webhook secret write must never reach that trail.
+#[cfg(any(feature = "enterprise", test))]
+fn is_secret_write(method: &Method, path: &str) -> bool {
+    if matches!(method, &Method::GET | &Method::HEAD | &Method::OPTIONS) {
+        return false;
+    }
+    let segments = path.split('/').collect::<Vec<_>>();
+    if method == Method::PUT && segments.ends_with(&["prompts", "settings", "secret"]) {
+        return true;
+    }
+    // Sample data for an endpoint test is often a pasted real call, credentials included.
+    if method == Method::POST && segments.ends_with(&["http_trigger", "test"]) {
+        return true;
+    }
+    if let Some(slack) = slack_path(&segments) {
+        return is_slack_secret_write(method, slack);
+    }
+    let Some(tasks) = segments.iter().position(|segment| *segment == "tasks") else {
+        return false;
+    };
+    let task_path = &segments[tasks + 1..];
+    (method == Method::POST && (task_path.is_empty() || task_path == ["test"]))
+        || task_path
+            .iter()
+            .any(|segment| matches!(*segment, "auth" | "headers" | "signing"))
+}
+
+/// The segments after `{org}/slack/`: the audit layer runs below `/api` and the base URI.
+#[cfg(any(feature = "enterprise", test))]
+fn slack_path<'a>(segments: &'a [&'a str]) -> Option<&'a [&'a str]> {
+    let segments = match segments {
+        ["api", rest @ ..] if rest.get(1) == Some(&"slack") => rest,
+        _ => segments,
+    };
+    (segments.get(1) == Some(&"slack")).then(|| &segments[2..])
+}
+
+/// Slack bodies that carry an OAuth code, a connect ticket or app credentials.
+#[cfg(any(feature = "enterprise", test))]
+fn is_slack_secret_write(method: &Method, slack: &[&str]) -> bool {
+    matches!(
+        (method, slack),
+        (
+            &Method::POST,
+            ["install", "exchange"]
+                | ["installations"]
+                | ["connection", "confirm"]
+                | ["link-requests", "confirm"]
+                | ["installations", _, "connection"]
+        ) | (&Method::PUT, ["installations", _, "credentials"])
+    )
+}
+
+/// The path as `audit_middleware` sees it, already below `/api` and the base URI.
+#[cfg(any(feature = "enterprise", test))]
+fn audited_path(uri: &Uri) -> String {
+    let path = uri.path();
+    path.strip_prefix('/').unwrap_or(path).to_string()
+}
+
+#[cfg(any(feature = "enterprise", test))]
+fn audit_org_and_next<'a>(path_columns: &[&'a str]) -> (&'a str, &'a str) {
+    let org = org_from_path(path_columns);
+    // Pointer equality finds the org's own slot even when an earlier segment has the same text.
+    let next = path_columns
+        .iter()
+        .position(|column| std::ptr::eq(*column, org))
+        .and_then(|at| path_columns.get(at + 1))
+        .copied()
+        .unwrap_or("");
+    (org, next)
+}
+
+/// A delegated `/ai/chat` is audited like a Slack `chat_stream` turn: no question text.
+#[cfg(feature = "enterprise")]
+fn delegated_chat_audit_body(
+    method: &Method,
+    path: &str,
+    delegated: bool,
+    slack_event: Option<&str>,
+    body: &[u8],
+) -> Option<String> {
+    let is_chat = method == Method::POST && path.split('/').skip(1).eq(["ai", "chat"]);
+    (delegated && is_chat).then(|| {
+        openobserve_api_management::request::ai::chat::slack_audit_body(
+            serde_json::from_slice(body).unwrap_or_default(),
+            slack_event,
+        )
+    })
+}
+
+/// The request body as the audit trail may store it.
+#[cfg(any(feature = "enterprise", test))]
+fn audit_body(method: &Method, path: &str, content_type: Option<&str>, body: Vec<u8>) -> String {
+    use base64::Engine as _;
+    if is_secret_write(method, path) {
+        return "[REDACTED: secret write]".to_string();
+    }
+    #[cfg(feature = "enterprise")]
+    if let Some(body) =
+        o2_enterprise::enterprise::fleet::audit::redact_config_write(method, path, &body)
+    {
+        return body;
+    }
+    if path.ends_with("/settings/logo") {
+        return base64::engine::general_purpose::STANDARD.encode(&body);
+    }
+    if body.is_empty() {
+        return String::new();
+    }
+    if content_type.is_some_and(|ct| ct.starts_with("application/x-www-form-urlencoded")) {
+        return redact_form_fields(&body);
+    }
+    // Field names are the only signal a route-independent filter has, so unparsable bodies go.
+    match serde_json::from_slice::<serde_json::Value>(&body) {
+        Ok(mut value) => {
+            redact_secret_fields(&mut value);
+            value.to_string()
+        }
+        Err(_) => format!("[REDACTED: non-JSON body, {} bytes]", body.len()),
+    }
+}
+
+#[cfg(any(feature = "enterprise", test))]
+fn redact_secret_fields(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (name, field) in map.iter_mut() {
+                if field.is_boolean() || field.is_null() {
+                    continue;
+                }
+                if is_secret_field(name) {
+                    *field = serde_json::Value::String("[REDACTED]".to_string());
+                } else {
+                    redact_secret_fields(field);
+                }
+            }
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(redact_secret_fields),
+        _ => {}
+    }
+}
+
+#[cfg(any(feature = "enterprise", test))]
+fn redact_form_fields(body: &[u8]) -> String {
+    let mut out = url::form_urlencoded::Serializer::new(String::new());
+    for (name, value) in url::form_urlencoded::parse(body) {
+        out.append_pair(
+            &name,
+            if is_secret_field(&name) {
+                "[REDACTED]"
+            } else {
+                &value
+            },
+        );
+    }
+    out.finish()
+}
+
+/// Whether a field holds a credential; `url`, `endpoint` and headers carry webhook secrets.
+#[cfg(any(feature = "enterprise", test))]
+fn is_secret_field(name: &str) -> bool {
+    const SECRET_KEYS: [&str; 8] = [
+        "apikey",
+        "accesskey",
+        "privatekey",
+        "routingkey",
+        "integrationkey",
+        "signingkey",
+        "accountkey",
+        "encryptionkey",
+    ];
+    let name = name.to_ascii_lowercase().replace(['-', '_'], "");
+    matches!(
+        name.as_str(),
+        "url" | "endpoint" | "auth" | "authorization" | "cookie" | "passcode"
+    ) || name.ends_with("headers")
+        || name.ends_with("token")
+        || SECRET_KEYS.iter().any(|key| name.ends_with(key))
+        || ["password", "secret", "credential"]
+            .iter()
+            .any(|word| name.contains(word))
+}
+
+/// A fleet change is published at once, so the Audit tab shows it before the periodic publish.
+#[cfg(feature = "enterprise")]
+fn fleet_mutation(method: &Method, path: &str) -> bool {
+    if matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) {
+        return false;
+    }
+    let segments: Vec<&str> = path.split('/').collect();
+    let org_at = usize::from(segments.first() == Some(&"api"));
+    let module = segments.get(org_at + 1).copied();
+    module == Some("fleet") || (segments.get(org_at) == Some(&"v2") && module == Some("fleets"))
+}
+
+#[cfg(feature = "enterprise")]
+pub async fn audit_middleware(request: Request, next: Next) -> Response {
+    let http_method = request.method().clone();
+    let method = http_method.to_string();
+    let path = audited_path(request.uri());
+    let path_columns = path.split('/').collect::<Vec<&str>>();
+
+    let ingestion_path = if path.starts_with("api/") {
+        path.split_once("api/")
+            .map(|(_, rest)| rest)
+            .unwrap_or(&path)
+    } else {
+        &path
+    };
+
+    let (audit_org, after_org) = audit_org_and_next(&path_columns);
+
+    if get_o2_config().common.audit_enabled
+        && !(after_org.ends_with("_stream")
+            || path.ends_with("ai/chat_stream")
+            || common::meta::ingestion_routes::is_ingestion_write(&http_method, ingestion_path))
+    {
+        let query_params = request.uri().query().unwrap_or("").to_string();
+        let org_id = if audit_org == "organizations" {
+            String::new()
+        } else {
+            audit_org.to_string()
+        };
+
+        let user_email = request
+            .headers()
+            .get("user_id")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+
+        let content_type = request
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let slack_event = request
+            .headers()
+            .get(openobserve_api_management::request::ai::chat::SLACK_EVENT_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+
+        let delegated =
+            request
+                .extensions()
+                .get::<DelegatedCaller>()
+                .map(|caller| DelegatedAudit {
+                    link_id: caller.link_id.clone(),
+                    jti: caller.jti.clone(),
+                });
+
+        // Extract body
+        let (parts, body) = request.into_parts();
+        let bytes = match to_bytes(body, usize::MAX).await {
+            Ok(b) => b,
+            Err(_) => {
+                return (StatusCode::INTERNAL_SERVER_ERROR, "Failed to read body").into_response();
+            }
+        };
+        let request_body = bytes.to_vec();
+
+        // Reconstruct request
+        let request = axum::http::Request::from_parts(parts, Body::from(bytes));
+
+        // Call next
+        let mut response = next.run(request).await;
+
+        let error_msg = response
+            .headers()
+            .get(ERROR_HEADER)
+            .and_then(|h| h.to_str().ok())
+            .map(|s| s.to_string());
+
+        // ERROR_HEADER is an internal detail channel for the auditor and must never reach a client.
+        response.headers_mut().remove(ERROR_HEADER);
+        let named = response.extensions_mut().remove::<AuditTarget>();
+
+        if response.status().is_success() || response.status().is_redirection() {
+            let slack_chat = delegated_chat_audit_body(
+                &http_method,
+                &path,
+                delegated.is_some(),
+                slack_event.as_deref(),
+                &request_body,
+            );
+            let protocol = if slack_chat.is_some() {
+                Protocol::Slack
+            } else {
+                Protocol::Http
+            };
+            let body = slack_chat.unwrap_or_else(|| {
+                audit_body(&http_method, &path, content_type.as_deref(), request_body)
+            });
+
+            audit(AuditMessage {
+                user_email,
+                org_id,
+                _timestamp: now_micros(),
+                protocol,
+                response_meta: ResponseMeta {
+                    http_method: method,
+                    http_path: config::axum::middlewares::mask_share_tokens(&path),
+                    http_body: body,
+                    http_query_params: query_params,
+                    http_response_code: response.status().as_u16(),
+                    error_msg,
+                    trace_id: None,
+                },
+                delegated,
+                fleet_id: named.as_ref().and_then(|n| n.fleet_id.clone()),
+                target: named.map(|n| n.target),
+            })
+            .await;
+            if fleet_mutation(&http_method, &path) {
+                tokio::spawn(audit::flush());
+            }
+        }
+        response
+    } else {
+        let mut response = next.run(request).await;
+        response.headers_mut().remove(ERROR_HEADER);
+        response
+    }
+}
+
+#[cfg(not(feature = "enterprise"))]
+pub async fn audit_middleware(request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    response.headers_mut().remove(ERROR_HEADER);
+    response
+}
+
+/// Handler for /metrics endpoint
+pub async fn get_metrics() -> impl IntoResponse {
+    let body = if config::get_config().common.prometheus_enabled {
+        config::metrics::gather()
+    } else {
+        "".to_string()
+    };
+    (
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        body,
+    )
+}
+
+/// Proxy handler
+pub async fn proxy(Path(params): Path<PathParamProxyURL>) -> impl IntoResponse {
+    // SSRF protection: validate the target URL (incl. DNS resolution) before issuing
+    // the proxied request. The reqwest client is built via `build_safe_client` so
+    // redirect chains and connect-time DNS are re-validated too.
+    if let Err(e) =
+        common::utils::ssrf_guard::SsrfGuard::validate_url_with_config_async(&params.target_url)
+            .await
+    {
+        return (StatusCode::BAD_REQUEST, format!("URL blocked: {e}")).into_response();
+    }
+    // Session replay loads the recorded page's fonts and images through here. Without a
+    // User-Agent, CDN firewalls such as the AWS managed `NoUserAgent_HEADER` rule answer 403.
+    let builder = reqwest::Client::builder().user_agent("OpenObserve");
+    let client = match common::utils::ssrf_guard::build_safe_client(builder) {
+        Ok(c) => c,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to build HTTP client: {e}"),
+            )
+                .into_response();
+        }
+    };
+    match client.get(&params.target_url).send().await {
+        Ok(resp) => {
+            let status = StatusCode::from_u16(resp.status().as_u16())
+                .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            match resp.bytes().await {
+                Ok(body) => (status, body.to_vec()).into_response(),
+                Err(e) => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Failed to read response: {e}"),
+                )
+                    .into_response(),
+            }
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Request failed: {e}"),
+        )
+            .into_response(),
+    }
+}
+
+/// Create proxy routes
+/// Public dashboard links admin CRUD; handlers 404 when the feature is off.
+fn public_dashboard_admin_routes(router: Router) -> Router {
+    router
+        .route(
+            "/{org_id}/public_dashboards",
+            get(public_dashboards::admin::list_org),
+        )
+        .route(
+            "/{org_id}/dashboards/{dashboard_id}/public_links",
+            get(public_dashboards::admin::list).post(public_dashboards::admin::create),
+        )
+        .route(
+            "/{org_id}/dashboards/{dashboard_id}/public_links/{link_id}",
+            get(public_dashboards::admin::get)
+                .put(public_dashboards::admin::update)
+                .delete(public_dashboards::admin::delete),
+        )
+        .route(
+            "/{org_id}/dashboards/{dashboard_id}/public_links/{link_id}/pause",
+            post(public_dashboards::admin::pause),
+        )
+        .route(
+            "/{org_id}/dashboards/{dashboard_id}/public_links/{link_id}/resume",
+            post(public_dashboards::admin::resume),
+        )
+        .route(
+            "/{org_id}/dashboards/{dashboard_id}/public_links/{link_id}/take_over",
+            post(public_dashboards::admin::take_over),
+        )
+        .route(
+            "/{org_id}/dashboards/{dashboard_id}/public_links/{link_id}/refresh",
+            post(public_dashboards::admin::refresh),
+        )
+        .route(
+            "/{org_id}/dashboards/{dashboard_id}/public_links/{link_id}/status",
+            get(public_dashboards::status::link),
+        )
+        .route(
+            "/{org_id}/public_dashboards/status",
+            get(public_dashboards::status::batch),
+        )
+        .route(
+            "/{org_id}/settings/public_dashboards",
+            get(public_dashboards::settings::get).put(public_dashboards::settings::put),
+        )
+}
+
+pub fn proxy_routes(enable_auth: bool) -> Router {
+    let mut router = Router::new().route("/proxy/{org_id}/{*target_url}", get(proxy));
+
+    if enable_auth {
+        router = router.layer(middleware::from_fn(proxy_auth_middleware));
+    }
+
+    router
+}
+
+/// Create basic routes (health, auth, etc.)
+pub fn basic_routes() -> Router {
+    let mut router = Router::new()
+        .route("/healthz", get(status::healthz).head(status::healthz_head))
+        .route("/schedulez", get(status::schedulez))
+        .route("/metrics", get(get_metrics));
+
+    #[cfg(feature = "cloud")]
+    {
+        router = router.nest(
+            "/webhook",
+            Router::new()
+                .route("/stripe", post(cloud::billings::handle_stripe_event))
+                .route("/azure", post(cloud::billings::handle_azure_event)),
+        );
+
+        // AWS Marketplace registration endpoint - receives POST from AWS Marketplace
+        // Must be publicly accessible (no auth) as users haven't logged in yet
+        // Using /marketplace path to avoid conflict with authenticated /api scope
+        router = router.route(
+            "/marketplace/aws/register",
+            post(cloud::aws_marketplace::aws_marketplace_register),
+        );
+    }
+
+    // OAuth 2.0 metadata endpoint
+    router = router.route(
+        "/.well-known/oauth-authorization-server",
+        get(mcp::oauth_authorization_server_metadata),
+    );
+
+    // OAuth 2.0 Protected Resource Metadata (RFC 9728) — public, points MCP
+    // clients at the auth server. Path-suffixed form per RFC 9728 §3.1, plus a
+    // bare root probe. Registered here (before auth_middleware nesting) so both
+    // stay unauthenticated.
+    router = router
+        .route(
+            "/.well-known/oauth-protected-resource/{*resource_path}",
+            get(mcp::oauth_protected_resource_metadata),
+        )
+        .route(
+            "/.well-known/oauth-protected-resource",
+            get(mcp::oauth_protected_resource_metadata_root),
+        );
+
+    // Auth routes (no authentication required)
+    let auth_routes = Router::new()
+        .route("/login", post(users::authentication).get(users::get_auth))
+        .route("/presigned-url", get(users::get_presigned_url));
+    router = router.nest("/auth", auth_routes);
+
+    let node_routes = node_routes()
+        // Listed first, so it wraps closer to the route and runs after authentication.
+        .layer(middleware::from_fn(password_policy_middleware))
+        .layer(middleware::from_fn(auth_middleware));
+
+    router = router.nest("/node", node_routes);
+
+    // Debug/profiling routes with auth
+    #[cfg(feature = "cpu-profiling")]
+    {
+        let debug_routes = Router::new().route("/profile/cpu", get(profiling::cpu_profile));
+        #[cfg(feature = "profiling")]
+        let debug_routes = debug_routes
+            .route("/profile/memory", get(profiling::memory_profile))
+            .route("/profile/stats", get(profiling::jemalloc_stats));
+        let debug_routes = debug_routes
+            .layer(middleware::from_fn(password_policy_middleware))
+            .layer(middleware::from_fn(auth_middleware));
+
+        router = router.nest("/debug", debug_routes);
+    }
+
+    // Swagger UI
+    if get_config().common.swagger_enabled {
+        router = router.merge(
+            SwaggerUi::new("/swagger").url("/api-doc/openapi.json", openapi::ApiDoc::openapi()),
+        );
+        router = router.route("/docs", get(|| async { Redirect::permanent("/swagger/") }));
+    }
+
+    // Stateless alert-chart render endpoint — the URL carries an HMAC-signed
+    // chart payload, verified inside the handler itself (never via
+    // auth_middleware), so it must stay in basic_routes like the incident
+    // webhooks below. Renders run in-process on this node; no search/storage.
+    router = router.route(
+        "/api/v2/{org_id}/alerts/charts/render",
+        get(alerts::chart_render::render_chart),
+    );
+
+    // Static `/api/v2`: a param beside the router's `/api/{*path}` panics axum at startup.
+    // Registered on the operator's flag, not the license's, so a new license needs no restart.
+    #[cfg(feature = "enterprise")]
+    if get_o2_config().oncall.enabled {
+        // Unauthenticated HMAC link; GET only renders, so a gateway prefetch cannot ack a page.
+        router = router.route(
+            "/api/v2/{org_id}/oncall/ack",
+            get(oncall::ack_page).post(oncall::acknowledge),
+        );
+        // Unauthenticated like the email link: the signed token in the path is the credential.
+        router = router.route(
+            "/api/v2/{org_id}/oncall/ack/voice/{token}",
+            post(oncall::voice_ack),
+        );
+    }
+
+    // External alert source webhooks — token-authenticated inside the handler itself
+    // (never via auth_middleware), so these must stay in basic_routes rather than
+    // service_routes. See GHSA-wffq-g8qf-ccmv: do not widen the shared token
+    // classifier in validator.rs to cover this token type.
+    router = router
+        .route(
+            "/api/v2/{org_id}/incidents/events",
+            post(alerts::external_events::ingest_events).route_layer(middleware::from_fn(
+                |req, next| require_features(&[Feature::Incidents], req, next),
+            )),
+        )
+        .route(
+            "/api/v2/{org_id}/incidents/events/{token}",
+            post(alerts::external_events::ingest_events_url_token).route_layer(
+                middleware::from_fn(|req, next| require_features(&[Feature::Incidents], req, next)),
+            ),
+        )
+        .route_layer(DefaultBodyLimit::max(
+            alerts::external_events::MAX_BODY_BYTES,
+        ));
+
+    // Merged after the route_layer above, so the incident body limit does not wrap these routes.
+    #[cfg(feature = "enterprise")]
+    if get_o2_config().common.workflows_enabled
+        && openobserve_core::workflows::http_trigger::hooks_enabled()
+    {
+        router = router.merge(workflow_hook_routes());
+    }
+
+    // Slack signs these requests; ENT verifies the signature, so they stay out of auth_middleware.
+    router = router
+        .route(
+            "/api/slack/events",
+            post(slack::inbound::events)
+                .layer(DefaultBodyLimit::max(slack::inbound::MAX_BODY_BYTES)),
+        )
+        .route(
+            "/api/slack/commands",
+            post(slack::inbound::commands)
+                .layer(DefaultBodyLimit::max(slack::inbound::MAX_BODY_BYTES)),
+        )
+        .route(
+            "/api/slack/interactions",
+            post(slack::inbound::interactions)
+                .layer(DefaultBodyLimit::max(slack::inbound::MAX_BODY_BYTES)),
+        );
+
+    // Public status pages — unauthenticated by design, like chart_render
+    // above: existence and visibility are checked inside the handler, and the
+    // handlers are pure meta-store point-reads (no search, storage, or
+    // cross-node calls on this plane).
+    if get_config().synthetics.enabled {
+        let public = Router::new()
+            .route(
+                "/api/status_pages_public/{slug}",
+                get(status_pages::public::snapshot),
+            )
+            // Password unlock — unauthenticated by design (in-handler crypto +
+            // rate-limit), same plane as the read routes.
+            .route(
+                "/api/status_pages_public/{slug}/auth",
+                post(status_pages::public::auth),
+            )
+            .route(
+                "/api/status_pages_public/{slug}/badge.svg",
+                get(status_pages::public::badge),
+            )
+            .route(
+                "/api/status_pages_public/{slug}/feed.xml",
+                get(status_pages::public::feed),
+            )
+            .route("/status/{slug}", get(status_pages::public::page))
+            .route_layer(middleware::from_fn(|req, next| {
+                require_features(&[Feature::Synthetics], req, next)
+            }));
+        router = router.merge(public);
+    }
+
+    // Not on routers: they have no result files, so these paths fall to the slug-keyed proxy.
+    if !config::cluster::LOCAL_NODE.is_router() {
+        let public = Router::new()
+            .route(
+                "/api/public_dashboards/{slug}",
+                get(public_dashboards::public::config),
+            )
+            .route(
+                "/api/public_dashboards/{slug}/data",
+                get(public_dashboards::public::data),
+            )
+            .route_layer(middleware::from_fn(|req, next| {
+                require_features(&[Feature::Dashboards], req, next)
+            }));
+        router = router.merge(public);
+    }
+
+    // Unauthenticated like status pages: the share token is checked in the handler.
+    #[cfg(feature = "enterprise")]
+    if get_config().public_ai_chat.enabled {
+        router = router.route(
+            "/api/public/ai_chats/{token}",
+            get(openobserve_api_management::request::ai::shares::get_public).route_layer(
+                middleware::from_fn(|req, next| {
+                    require_features(&[Feature::AiAssistant], req, next)
+                }),
+            ),
+        );
+    }
+
+    router
+}
+
+/// Public workflow hooks; the handler reads the body itself, this limit is only defence in depth.
+#[cfg(feature = "enterprise")]
+fn workflow_hook_routes() -> Router {
+    Router::new()
+        .route(
+            "/api/v2/{org_id}/workflows/hooks/{trigger_id}",
+            post(workflows::hooks::invoke),
+        )
+        .route(
+            "/api/v2/{org_id}/workflows/hooks/{trigger_id}/runs/{run_id}",
+            get(workflows::hooks::run_status),
+        )
+        .layer(DefaultBodyLimit::max(
+            openobserve_core::workflows::http_trigger::HARD_BODY_CAP,
+        ))
+}
+
+/// Create config routes. `/` is served WITHOUT auth (the login page bootstraps
+/// from it), so it must expose only [`status::zo_config_bootstrap`]'s minimal
+/// payload — the full config lives at the authenticated `/api/{org_id}/config`.
+#[cfg(not(feature = "enterprise"))]
+pub fn config_routes() -> Router {
+    Router::new()
+        .route("/reload", get(status::config_reload))
+        .route_layer(middleware::from_fn(password_policy_middleware))
+        .route_layer(middleware::from_fn(auth_middleware))
+        .route("/", get(status::zo_config_bootstrap))
+        .route("/logout", get(status::logout))
+}
+
+#[cfg(feature = "enterprise")]
+pub fn config_routes() -> Router {
+    Router::new()
+        .route("/reload", get(status::config_reload))
+        .route_layer(middleware::from_fn(password_policy_middleware))
+        .route_layer(middleware::from_fn(auth_middleware))
+        .route("/", get(status::zo_config_bootstrap))
+        .route("/logout", get(status::logout))
+        .route("/redirect", get(status::redirect))
+        .route("/dex_login", get(status::dex_login))
+        .route("/dex_refresh", get(status::refresh_token_with_dex))
+        .route("/token", post(users::service_accounts::exchange_token))
+}
+
+/// Create main API service routes
+/// The AI assistant's chat, chat history and chat sharing routes.
+#[cfg(feature = "enterprise")]
+fn ai_chat_routes(router: Router) -> Router {
+    router
+        .route("/{org_id}/ai/chat", post(ai::chat::chat))
+        .route("/{org_id}/ai/chat_stream", post(ai::chat::chat_stream))
+        .route("/{org_id}/ai/feedback", post(ai::chat::feedback))
+        .route(
+            "/{org_id}/ai/confirm/{session_id}",
+            post(ai::chat::confirm_action),
+        )
+        .route(
+            "/{org_id}/ai/chats",
+            get(ai::chats::list).delete(ai::chats::delete_all),
+        )
+        .route(
+            "/{org_id}/ai/chats/{session_id}",
+            get(ai::chats::get)
+                .patch(ai::chats::rename)
+                .delete(ai::chats::delete),
+        )
+        .route(
+            "/{org_id}/ai/chats/{session_id}/cancel",
+            post(ai::chat::cancel),
+        )
+        .route(
+            "/{org_id}/ai/chats/{session_id}/shares",
+            get(ai::shares::list_for_chat).post(ai::shares::create),
+        )
+        .route("/{org_id}/ai/shares", get(ai::shares::list_mine))
+        .route(
+            "/{org_id}/ai/shares/{share_id}",
+            patch(ai::shares::update).delete(ai::shares::revoke),
+        )
+        .route("/{org_id}/ai/shared/{token}", get(ai::shares::get_shared))
+        .route("/{org_id}/ai/shared/{token}/fork", post(ai::shares::fork))
+}
+
+#[cfg(feature = "enterprise")]
+#[rustfmt::skip]
+fn alert_calibration_routes(router: Router) -> Router {
+    router
+        .route("/v2/{org_id}/alert_calibration/config", get(alert_calibration::config::get_alert_calibration_config).put(alert_calibration::config::update_alert_calibration_config))
+        .route("/v2/{org_id}/alert_calibration/status", get(alert_calibration::digests::get_status))
+        .route("/v2/{org_id}/alert_calibration/digests", get(alert_calibration::digests::list_runs))
+        .route("/v2/{org_id}/alert_calibration/digests/alerts", get(alert_calibration::digests::list_runs_for_alert))
+        .route("/v2/{org_id}/alert_calibration/digests/records", get(alert_calibration::digests::get_run_records))
+        .route("/v2/{org_id}/alert_calibration/digests/rules", get(alert_calibration::digests::count_findings_by_rule))
+        .route("/v2/{org_id}/alert_calibration/digests/run", post(alert_calibration::digests::run_alert_calibration))
+}
+
+#[rustfmt::skip]
+pub fn service_routes() -> Router {
+    let cfg = get_config();
+
+    // Set server header
+    #[cfg(feature = "enterprise")]
+    let server = format!(
+        "{}-{}",
+        get_o2_config().super_cluster.region,
+        cfg.common.instance_name_short
+    );
+    #[cfg(not(feature = "enterprise"))]
+    let server = cfg.common.instance_name_short.to_string();
+
+    // Downtimes and Slack live in their own tables to keep this function under the line limit.
+    let mut router =
+        public_dashboard_admin_routes(Router::new().merge(downtime_routes()).merge(slack_routes()));
+    // Full UI configuration — authenticated counterpart of the unauthenticated
+    // `/config` bootstrap in config_routes()
+    router = router.route("/{org_id}/config", get(status::zo_config));
+    // Users
+    // Reading one member returns their lockout counters, which only an enterprise build has.
+
+    #[cfg(not(feature = "enterprise"))]
+    {
+        router = router.route(
+            "/{org_id}/users/{email_id}",
+            post(users::add_user_to_org)
+                .put(users::update)
+                .delete(users::delete),
+        );
+    }
+    #[cfg(feature = "enterprise")]
+    {
+        router = router.route(
+            "/{org_id}/users/{email_id}",
+            post(users::add_user_to_org)
+                .put(users::update)
+                .delete(users::delete)
+                .get(users::get),
+        );
+    }
+
+    router = router.route("/{org_id}/users", get(users::list).post(users::save))
+        .route("/{org_id}/users/bulk", delete(users::delete_bulk))
+        .route("/{org_id}/users/roles", get(users::list_roles))
+        .route("/invites", get(users::list_invitations))
+        .route("/invites/{token}", delete(users::decline_invitation))
+
+        // Organizations
+        .route("/organizations", get(organization::org::organizations).post(organization::org::create_org))
+        .route("/{org_id}/organizations/assume_service_account", post(organization::assume_service_account::assume_service_account))
+        .route("/{org_id}/org_cleanup_tasks/{target_org_id}", get(organization::org::list_org_cleanup_tasks))
+        .route("/{org_id}/org_cleanup_tasks/{target_org_id}/retry", post(organization::org::retry_org_cleanup))
+        .route(
+            "/{org_id}/organizations/{target_org_id}/resurrect",
+            post(organization::org::resurrect_org_deletion),
+        )
+        .route("/{org_id}/settings", get(organization::settings::get).post(organization::settings::create))
+        .route("/{org_id}/settings/logo", post(organization::settings::upload_logo).delete(organization::settings::delete_logo))
+        .route("/{org_id}/settings/logo/text", post(organization::settings::set_logo_text).delete(organization::settings::delete_logo_text))
+
+        // System settings v2
+        .route("/{org_id}/settings/v2", get(organization::system_settings::list_settings).post(organization::system_settings::set_org_setting))
+        .route("/{org_id}/settings/v2/{key}", get(organization::system_settings::get_setting).delete(organization::system_settings::delete_org_setting))
+        .route("/{org_id}/settings/v2/user/{user_id}", post(organization::system_settings::set_user_setting))
+        .route("/{org_id}/settings/v2/user/{user_id}/{key}", delete(organization::system_settings::delete_user_setting))
+
+        // Announcement banners: read by every org, authored on the meta org
+        .route("/{org_id}/announcements", get(announcements::get_announcements))
+        .route("/{org_id}/announcements/config", get(announcements::get_announcements_config).put(announcements::set_announcements_config))
+
+        // Org info
+        .route("/{org_id}/summary", get(organization::org::org_summary))
+        .route("/{org_id}/ingest/recent_rejections", get(ingest_rejections::recent_rejections))
+        .route("/{org_id}/passcode", get(organization::org::get_user_passcode).put(organization::org::update_user_passcode))
+        .route("/{org_id}/rumtoken", get(organization::org::get_user_rumtoken).post(organization::org::create_user_rumtoken).put(organization::org::update_user_rumtoken))
+        .route("/{org_id}/ingestion-tokens", get(organization::ingestion_tokens::list_ingestion_tokens).post(organization::ingestion_tokens::create_ingestion_token))
+        .route("/{org_id}/ingestion-tokens/{name}", patch(organization::ingestion_tokens::enable_disable_ingestion_token))
+        .route("/{org_id}/node/list", get(organization::org::node_list))
+        .route("/{org_id}/cluster/info", get(organization::org::cluster_info))
+        .route("/{org_id}/rename", put(organization::org::rename_org))
+
+        // ES compatibility
+        .merge(es_compat_routes())
+
+        // Streams
+        .route("/{org_id}/streams", get(stream::list))
+        .route("/{org_id}/streams/{stream_name}", post(stream::create).delete(stream::delete))
+        .route("/{org_id}/streams/{stream_name}/schema", get(stream::schema))
+        .route("/{org_id}/streams/{stream_name}/settings", put(stream::update_settings))
+        .route("/{org_id}/streams/{stream_name}/update_fields", put(stream::update_fields))
+        .route("/{org_id}/streams/{stream_name}/delete_fields", put(stream::delete_fields))
+        .route("/{org_id}/streams/{stream_name}/cache/results", delete(stream::delete_stream_cache))
+        .route("/{org_id}/streams/{stream_name}/data_by_time_range", delete(stream::delete_stream_data_by_time_range))
+        .route("/{org_id}/streams/{stream_name}/data_by_time_range/status/{id}", get(stream::get_delete_stream_data_status))
+        .route("/{org_id}/metrics/{metric_name}/usage", get(metrics_usage::get_metric_usage))
+        .route("/{org_id}/metrics/usage", get(metrics_usage::get_org_metric_usage))
+
+        // Logs ingestion
+        .route("/{org_id}/_bulk", post(logs::ingest::bulk))
+        .route("/{org_id}/{stream_name}/_multi", post(logs::ingest::multi))
+        .route("/{org_id}/{stream_name}/_json", post(logs::ingest::json))
+        .route("/{org_id}/_hec", post(logs::ingest::hec))
+        .route("/{org_id}/loki/api/v1/push", post(logs::loki::loki_push))
+        .route("/{org_id}/v1/logs", post(logs::ingest::otlp_logs_write))
+        .route("/{org_id}/v1/metrics", post(metrics::ingest::otlp_metrics_write))
+        .route("/{org_id}/v1/profiles", post(profiles::ingest::otlp_profiles_write))
+        // OTLP Profiles is still development; otlp_http exporter defaults to this path.
+        .route("/{org_id}/v1development/profiles", post(profiles::ingest::otlp_profiles_write))
+        .route("/{org_id}/v1/traces", post(traces::traces_write))
+        .route("/{org_id}/traces", post(traces::traces_write))
+        .route("/{org_id}/otel/v1/traces", post(traces::traces_write))
+
+        // Traces
+        .route("/{org_id}/traces/time_range", get(traces::time_index::get_org_trace_time_range))
+        .route("/{org_id}/{stream_name}/traces/latest", get(traces::get_latest_traces))
+        .route("/{org_id}/{stream_name}/traces/latest_stream", get(traces::get_latest_traces_stream))
+        .route("/{org_id}/{stream_name}/traces/session", get(traces::session::get_latest_sessions))
+        .route("/{org_id}/{stream_name}/traces/session/details", get(traces::session::get_session_details))
+        .route("/{org_id}/{stream_name}/traces/user", get(traces::user::get_latest_users))
+        .route("/{org_id}/{stream_name}/traces/time_range", get(traces::time_index::get_trace_time_range))
+        .route("/{org_id}/{stream_name}/traces/{trace_id}/details", get(traces::details::get_trace_details))
+        .route("/{org_id}/{stream_name}/traces/{trace_id}/dag", get(traces::dag::get_trace_dag))
+
+        // Profiles query (ingest remains under /v1/profiles)
+        .route("/{org_id}/{stream_name}/profiles/meta", get(profiles_query::get_profiles_meta))
+        .route("/{org_id}/{stream_name}/profiles/tag_values", get(profiles_query::get_profiles_tag_values))
+        .route("/{org_id}/{stream_name}/profiles/series", get(profiles_query::profiles_series_get).post(profiles_query::profiles_series))
+        .route("/{org_id}/{stream_name}/profiles/merge", get(profiles_query::merge_profiles_get).post(profiles_query::merge_profiles))
+        .route("/{org_id}/{stream_name}/profiles/diff", post(profiles_query::diff_profiles))
+
+        // Database Monitoring — its own top-level module, not under /traces.
+        // The path segment must stay `db_monitoring` to match the OFGA resource
+        // these routes authorize against (`db_monitoring:{org}`, see o2_openfga
+        // ROUTE_PERMISSIONS).
+        //
+        // Every route below is registered in both builds; the build-type gate
+        // lives in the handlers, three of which (deadlocks/blocking/
+        // table_health) are dual-implemented and answer 403 on OSS. Registering
+        // them in the enterprise-gated block instead would 404 them, losing the
+        // distinction between "not licensed" and "no such endpoint". Runtime
+        // off-switch is ZO_DB_MONITORING_ENABLED.
+        .route("/{org_id}/db_monitoring/databases", get(db_monitoring::handler::get_dbm_databases))
+        .route("/{org_id}/db_monitoring/queries", get(db_monitoring::handler::get_dbm_queries))
+        .route("/{org_id}/db_monitoring/query/history", get(db_monitoring::handler::get_dbm_query_history))
+        .route("/{org_id}/db_monitoring/query/endpoints", get(db_monitoring::handler::get_dbm_query_endpoints))
+        .route("/{org_id}/db_monitoring/samples", get(db_monitoring::handler::get_dbm_samples))
+        // Server-vantage events (read the canonical o2_dbm_* columns)
+        .route("/{org_id}/db_monitoring/deadlocks", get(db_monitoring::handler::get_dbm_deadlocks))
+        .route("/{org_id}/db_monitoring/blocking", get(db_monitoring::handler::get_dbm_blocking))
+        .route("/{org_id}/db_monitoring/activity", get(db_monitoring::handler::get_dbm_activity))
+        // `query/insights` returns the query-detail page's Logs-side pair in one
+        // round trip; `query/plans` and `query/server_metrics` are superseded by
+        // it (same sections, same envelopes) and stay registered for
+        // compatibility.
+        .route("/{org_id}/db_monitoring/query/insights", get(db_monitoring::handler::get_dbm_query_insights))
+        .route("/{org_id}/db_monitoring/query/plans", get(db_monitoring::handler::get_dbm_query_plans))
+        .route("/{org_id}/db_monitoring/query/server_metrics", get(db_monitoring::handler::get_dbm_query_server_metrics))
+        .route("/{org_id}/db_monitoring/server_queries", get(db_monitoring::handler::get_dbm_server_queries))
+        .route("/{org_id}/db_monitoring/server_samples", get(db_monitoring::handler::get_dbm_server_samples))
+        .route("/{org_id}/db_monitoring/table_health", get(db_monitoring::handler::get_dbm_table_health))
+        .route("/{org_id}/db_monitoring/instances", get(db_monitoring::handler::get_dbm_instances))
+        .route(
+            "/{org_id}/db_monitoring/instance_metrics",
+            get(db_monitoring::handler::get_dbm_instance_metrics),
+        )
+        .route("/{org_id}/db_monitoring/badges", get(db_monitoring::handler::get_dbm_badges))
+
+        // LLM Model Pricing
+        .route("/{org_id}/llm/models", get(model_pricing::list).post(model_pricing::create))
+        // NOTE: named routes MUST be registered before {model_id} or they match as a model ID
+        .route("/{org_id}/llm/models/built-in", get(model_pricing::get_built_in))
+        .route("/{org_id}/llm/models/refresh-built-in", post(model_pricing::refresh_built_in))
+        .route("/{org_id}/llm/models/unpriced", get(model_pricing::list_unpriced))
+        // AI data health checks (LLM Insights strip, instrument skill)
+        .route("/{org_id}/gen_ai/data_health", get(gen_ai_health::get_data_health))
+        .route("/{org_id}/llm/models/test", post(model_pricing::test_model_match))
+        .route("/{org_id}/llm/models/{model_id}", get(model_pricing::get).put(model_pricing::update).delete(model_pricing::delete))
+
+        // Metrics
+        .route("/{org_id}/ingest/metrics/_json", post(metrics::ingest::json))
+
+        // PromQL
+        .route("/{org_id}/prometheus/api/v1/write", post(promql::remote_write))
+        .route("/{org_id}/prometheus/api/v1/query", get(promql::query_get).post(promql::query_post))
+        .route("/{org_id}/prometheus/api/v1/query_range", get(promql::query_range_get).post(promql::query_range_post))
+        .route("/{org_id}/prometheus/api/v1/query_exemplars", get(promql::query_exemplars_get).post(promql::query_exemplars_post))
+        .route("/{org_id}/prometheus/api/v1/metadata", get(promql::metadata))
+        .route("/{org_id}/prometheus/api/v1/series", get(promql::series_get).post(promql::series_post))
+        .route("/{org_id}/prometheus/api/v1/labels", get(promql::labels_get).post(promql::labels_post))
+        .route("/{org_id}/prometheus/api/v1/label/{label_name}/values", get(promql::label_values))
+        .route("/{org_id}/prometheus/api/v1/format_query", get(promql::format_query_get).post(promql::format_query_post))
+        .route("/{org_id}/prometheus/api/v1/parse_tree", post(promql::parse_tree))
+
+        // Search
+        .route("/{org_id}/_search", post(search::search))
+        .route("/{org_id}/query_functions", get(search::query_functions::list))
+        .route("/{org_id}/_search_partition", post(search::search_partition))
+        .route("/{org_id}/{stream_name}/_around", get(search::around_v1).post(search::around_v2))
+        .route("/{org_id}/{stream_name}/_values", get(search::values))
+        .route("/{org_id}/_search_history", post(search::search_history))
+        .route("/{org_id}/result_schema", post(search::result_schema))
+
+        // Multi-stream search
+        .route("/{org_id}/_search_multi", post(search::multi_streams::search_multi))
+        .route("/{org_id}/_search_multi_stream", post(search::multi_streams::search_multi_stream))
+        .route("/{org_id}/_search_partition_multi", post(search::multi_streams::_search_partition_multi))
+        .route("/{org_id}/{stream_names}/_around_multi", get(search::multi_streams::around_multi))
+
+        // HTTP/2 streaming
+        .route("/{org_id}/_search_stream", post(search::search_stream::search_http2_stream))
+        .route("/{org_id}/_values_stream", post(search::search_stream::values_http2_stream))
+
+        // Saved views
+        .route("/{org_id}/savedviews", get(search::saved_view::get_views).post(search::saved_view::create_view))
+        .route("/{org_id}/savedviews/{view_id}", get(search::saved_view::get_view).put(search::saved_view::update_view).delete(search::saved_view::delete_view))
+
+        .route("/{org_id}/query_history", get(query_history::list).post(query_history::record).delete(query_history::clear).layer(DefaultBodyLimit::max(query_history::MAX_BODY_BYTES)))
+        .route("/{org_id}/query_history/{id}", patch(query_history::star).delete(query_history::delete).layer(DefaultBodyLimit::max(query_history::MAX_BODY_BYTES)))
+
+        // Functions
+        .route("/{org_id}/functions", get(functions::list_functions).post(functions::save_function))
+        .route("/{org_id}/functions/test", post(functions::test_function))
+        .route("/{org_id}/functions/bulk", delete(functions::delete_function_bulk))
+        .route("/{org_id}/functions/{name}", get(functions::list_pipeline_dependencies).put(functions::update_function).delete(functions::delete_function))
+
+        // Dashboards
+        .route("/{org_id}/dashboards", get(dashboards::list_dashboards).post(dashboards::create_dashboard))
+        .route("/{org_id}/dashboards/{dashboard_id}", get(dashboards::get_dashboard).put(dashboards::update_dashboard).delete(dashboards::delete_dashboard))
+        .route("/{org_id}/dashboards/bulk", delete(dashboards::delete_dashboard_bulk))
+        .route("/{org_id}/folders/dashboards/{dashboard_id}", put(dashboards::move_dashboard))
+        .route("/{org_id}/dashboards/move", patch(dashboards::move_dashboards))
+        .route("/{org_id}/dashboards/{dashboard_id}/panels", post(dashboards::add_panel))
+        .route("/{org_id}/dashboards/{dashboard_id}/panels/{panel_id}", put(dashboards::update_panel).delete(dashboards::delete_panel))
+
+        .merge(report_routes())
+
+        // Timed annotations
+        .route("/{org_id}/dashboards/{dashboard_id}/annotations", get(dashboards::timed_annotations::get_annotations).post(dashboards::timed_annotations::create_annotations).delete(dashboards::timed_annotations::delete_annotations))
+        .route("/{org_id}/dashboards/{dashboard_id}/annotations/{timed_annotation_id}", put(dashboards::timed_annotations::update_annotations))
+        .route("/{org_id}/dashboards/{dashboard_id}/annotations/panels/{timed_annotation_id}", delete(dashboards::timed_annotations::delete_annotation_panels))
+
+        // SLOs. Deliberately NOT enterprise-gated: nothing about SLO
+        // measurement is an enterprise capability. Literal segments are
+        // registered before the {slo_id} catch-all, per the router's ordering
+        // rule.
+        .route(
+            "/{org_id}/slos",
+            get(slos::list_slos).post(slos::create_slo),
+        )
+        // Before the {slo_id} catch-all, or "move" is parsed as an SLO id.
+        .route("/{org_id}/slos/move", post(slos::move_slos))
+        .route("/{org_id}/slos/{slo_id}/enable", put(slos::enable_slo))
+        .route("/{org_id}/slos/{slo_id}/groups", get(slos::get_slo_groups))
+        .route(
+            "/{org_id}/slos/{slo_id}",
+            get(slos::get_slo)
+                .put(slos::update_slo)
+                .delete(slos::delete_slo),
+        )
+
+        // Folders (v2)
+        .route("/v2/{org_id}/folders/{folder_type}", get(folders::list_folders).post(folders::create_folder))
+        .route("/v2/{org_id}/folders/{folder_type}/{folder_id}", get(folders::get_folder).put(folders::update_folder).delete(folders::delete_folder))
+        .route("/v2/{org_id}/folders/{folder_type}/name/{folder_name}", get(folders::get_folder_by_name))
+
+        // Alerts (v2)
+        .route("/v2/{org_id}/alerts", get(alerts::list_alerts).post(alerts::create_alert))
+        .route("/v2/{org_id}/alerts/composites/validate", post(alerts::validate_composite_alert))
+        .route("/v2/{org_id}/alerts/{alert_id}/composite-references", get(alerts::get_composite_references))
+        .route("/v2/{org_id}/alerts/{alert_id}/composite-timeline", get(alerts::get_composite_timeline))
+        .route("/v2/{org_id}/alerts/{alert_id}", get(alerts::get_alert).put(alerts::update_alert).delete(alerts::delete_alert))
+        .route("/v2/{org_id}/alerts/{alert_id}/groups", get(alerts::list_alert_groups))
+        // The uptime this alert would produce as an SLI source. Sits with the
+        // other per-alert sub-resources because it reads this alert's history.
+        .route("/v2/{org_id}/alerts/{alert_id}/slo-preview", get(slos::preview_alert_sli))
+        .route("/v2/{org_id}/alerts/{alert_id}/groups/transitions", get(alerts::list_alert_group_transitions))
+        .route("/v2/{org_id}/alerts/{alert_id}/export", post(alerts::export_alert))
+        .route("/v2/{org_id}/alerts/bulk", delete(alerts::delete_alert_bulk))
+        .route("/v2/{org_id}/alerts/{alert_id}/enable", patch(alerts::enable_alert))
+        .route("/v2/{org_id}/alerts/{alert_id}/ack", post(alerts::ack::ack_alert))
+        .route("/v2/{org_id}/alerts/{alert_id}/unack", post(alerts::ack::unack_alert))
+        .route("/v2/{org_id}/alerts/{alert_id}/acks", get(alerts::ack::list_alert_acks))
+        .route("/v2/{org_id}/alerts/{alert_id}/mute", post(alerts::mute::mute_alert))
+        .route(
+            "/v2/{org_id}/alerts/{alert_id}/mute/{downtime_id}/extend",
+            post(alerts::mute::extend_alert_mute),
+        )
+        .route(
+            "/v2/{org_id}/alerts/{alert_id}/mute/{downtime_id}/cancel",
+            post(alerts::mute::cancel_alert_mute),
+        )
+        .route("/v2/{org_id}/alerts/bulk/enable", post(alerts::enable_alert_bulk))
+        .route("/v2/{org_id}/alerts/{alert_id}/trigger", patch(alerts::trigger_alert))
+        .route("/v2/{org_id}/alerts/{alert_id}/retrain", patch(alerts::retrain_alert))
+        .route("/v2/{org_id}/alerts/{alert_id}/clone", post(alerts::clone_alert))
+        .route("/v2/{org_id}/alerts/generate_sql", post(alerts::generate_sql))
+        .route("/v2/{org_id}/alerts/move", patch(alerts::move_alerts))
+        .route("/v2/{org_id}/alerts/tags", get(alerts::list_alert_tags))
+        .route("/v2/{org_id}/alerts/history", get(alerts::history::get_alert_history))
+        .route("/v2/{org_id}/alerts/auto_investigate/decisions", get(alerts::auto_investigate::list_auto_investigate_decisions))
+
+        // Alerts - incidents must be before alerts to avoid route conflicts
+        .route("/v2/{org_id}/alerts/incidents", get(alerts::incidents::list_incidents))
+        .route("/v2/{org_id}/alerts/incidents/stats", get(alerts::incidents::get_incident_stats))
+        .route("/v2/{org_id}/alerts/incidents/external-alerts/{external_alert_id}/payload", get(alerts::incidents::get_external_alert_payload))
+        .route("/v2/{org_id}/alerts/incidents/{incident_id}", get(alerts::incidents::get_incident))
+        .route("/v2/{org_id}/alerts/incidents/{incident_id}/rca", post(alerts::incidents::trigger_incident_rca).delete(alerts::incidents::cancel_incident_rca))
+        .route("/v2/{org_id}/alerts/incidents/{incident_id}/rca/runs", get(alerts::incidents::list_incident_rca_runs))
+        .route("/v2/{org_id}/alerts/incidents/{incident_id}/rca/live_stream", get(alerts::incidents::get_incident_rca_live_stream))
+        .route("/v2/{org_id}/alerts/incidents/{incident_id}/rca/runs/{run_id}", get(alerts::incidents::get_incident_rca_run))
+        .route("/v2/{org_id}/alerts/incidents/{incident_id}/rca/runs/{run_id}/thread", get(alerts::incidents::get_incident_rca_thread))
+        .route("/v2/{org_id}/alerts/incidents/{incident_id}/rca/runs/{run_id}/steer", post(alerts::incidents::steer_incident_rca_run))
+        .route("/v2/{org_id}/alerts/incidents/{incident_id}/rca/runs/{run_id}/steering", get(alerts::incidents::get_incident_rca_steering))
+        .route("/v2/{org_id}/alerts/incidents/{incident_id}/rca/runs/{run_id}/resume", post(alerts::incidents::resume_incident_rca_run))
+        .route("/v2/{org_id}/alerts/incidents/{incident_id}/rca/runs/{run_id}/summary", get(alerts::incidents::get_incident_rca_summary))
+        .route("/v2/{org_id}/alerts/incidents/{incident_id}/update", patch(alerts::incidents::update_incident))
+        .route("/v2/{org_id}/alerts/incidents/{incident_id}/acknowledge", post(alerts::ack::ack_incident))
+        .route("/v2/{org_id}/alerts/incidents/{incident_id}/unacknowledge", post(alerts::ack::unack_incident))
+        .route("/v2/{org_id}/alerts/incidents/{incident_id}/events", get(alerts::incidents::get_incident_events))
+        .route("/v2/{org_id}/alerts/incidents/{incident_id}/events/comment", post(alerts::incidents::post_incident_comment))
+        .route("/v2/{org_id}/incidents/integrations", get(alerts::incident_integrations::list_integrations).post(alerts::incident_integrations::create_integration))
+        .route("/v2/{org_id}/incidents/integrations/{integration_id}", delete(alerts::incident_integrations::delete_integration).patch(alerts::incident_integrations::update_integration))
+        .route("/v2/{org_id}/incidents/integrations/{integration_id}/enable", patch(alerts::incident_integrations::set_integration_enabled))
+        .route("/v2/{org_id}/incidents/integrations/{integration_id}/rotate", post(alerts::incident_integrations::rotate_integration_token))
+        .route("/v2/{org_id}/incidents/integrations/{integration_id}/senders", get(alerts::incident_integrations::list_integration_senders))
+
+        // Which alerts can be an SLI source, and why the rest cannot.
+        .route("/{org_id}/alerts/slo-eligible", get(slos::list_slo_eligible_alerts))
+
+        // Alert templates
+        .route("/{org_id}/alerts/templates", get(alerts::templates::list_templates).post(alerts::templates::save_template))
+        .route("/{org_id}/alerts/templates/system/prebuilt", get(alerts::templates::get_system_templates))
+        .route("/{org_id}/alerts/templates/preview", post(alerts::templates::preview_template))
+        .route("/{org_id}/alerts/templates/{template_name}", get(alerts::templates::get_template).put(alerts::templates::update_template).delete(alerts::templates::delete_template))
+        .route("/{org_id}/alerts/templates/bulk", delete(alerts::templates::delete_template_bulk))
+
+        // Alert destinations
+        .route("/{org_id}/alerts/destinations", get(alerts::destinations::list_destinations).post(alerts::destinations::save_destination))
+        .route("/{org_id}/alerts/destinations/prebuilt", get(alerts::destinations::list_prebuilt_destinations))
+        .route("/{org_id}/alerts/destinations/{destination_name}", get(alerts::destinations::get_destination).put(alerts::destinations::update_destination).delete(alerts::destinations::delete_destination))
+        .route("/{org_id}/alerts/destinations/test", post(alerts::destinations::test_destination))
+        .route("/{org_id}/alerts/destinations/jira/setup", post(alerts::destinations::jira_setup))
+        .route("/{org_id}/alerts/destinations/{destination_name}/test_send", post(alerts::destinations::test_send))
+        .route("/{org_id}/alerts/destinations/bulk", delete(alerts::destinations::delete_destination_bulk))
+
+        // Semantic field groups, under their historical path
+        .route("/{org_id}/alerts/deduplication/semantic-groups", get(alerts::deduplication::get_semantic_groups).put(alerts::deduplication::save_semantic_groups))
+        .route("/{org_id}/alerts/deduplication/semantic-groups/preview-diff", post(alerts::deduplication::preview_semantic_groups_diff));
+
+    #[cfg(feature = "enterprise")]
+    {
+        router = router
+            // Instance-wide native-user auth policy: authored on the meta org, enforced everywhere
+            .route("/{org_id}/settings/password_policy", get(organization::password_policy::get_policy).put(organization::password_policy::set_policy))
+            // Complexity requirements only: readable by any authenticated user, including one the
+            // policy middleware has blocked, who needs to know what password will satisfy it
+            .route("/{org_id}/password_complexity", get(organization::password_policy::get_password_complexity))
+
+            // Anomaly Detection
+            .route("/{org_id}/anomaly_detection", get(anomaly_detection::list_configs).post(anomaly_detection::create_config))
+            .route("/{org_id}/anomaly_detection/{config_id}", get(anomaly_detection::get_config).put(anomaly_detection::update_config).delete(anomaly_detection::delete_config))
+            .route("/{org_id}/anomaly_detection/{config_id}/train", post(anomaly_detection::train_model).delete(anomaly_detection::cancel_training))
+            .route("/{org_id}/anomaly_detection/{config_id}/detect", post(anomaly_detection::detect_anomalies))
+            .route("/{org_id}/anomaly_detection/{config_id}/history", get(anomaly_detection::get_detection_history))
+            .route("/{org_id}/anomaly_detection/history", get(alerts::history::get_all_anomaly_history));
+        router = alert_calibration_routes(router);
+    }
+
+    router = router
+        // KV store
+        .route("/{org_id}/kv/{key}", get(kv::get).post(kv::set).delete(kv::delete))
+        .route("/{org_id}/kv", get(kv::list))
+
+        // Enrichment tables
+        .route("/{org_id}/enrichment_tables/{table_name}", post(enrichment_table::save_enrichment_table))
+        .route("/{org_id}/enrichment_tables/{table_name}/url", post(enrichment_table::save_enrichment_table_from_url))
+        .route("/{org_id}/enrichment_tables/status", get(enrichment_table::get_all_enrichment_table_statuses))
+
+        // Authz/FGA
+        .route("/{org_id}/roles", get(authz::fga::get_roles).post(authz::fga::create_role))
+        .route("/{org_id}/roles/bulk", delete(authz::fga::delete_role_bulk))
+        .route("/{org_id}/roles/{role_id}", put(authz::fga::update_role).delete(authz::fga::delete_role))
+        .route("/{org_id}/roles/{role_id}/permissions", get(authz::fga::get_all_role_permissions))
+        .route("/{org_id}/roles/{role_id}/permissions/{resource}", get(authz::fga::get_role_permissions))
+        .route("/{org_id}/groups", get(authz::fga::get_groups).post(authz::fga::create_group))
+        .route("/{org_id}/groups/{group_name}", get(authz::fga::get_group_details).put(authz::fga::update_group).delete(authz::fga::delete_group))
+        .route("/{org_id}/groups/bulk", delete(authz::fga::delete_group_bulk))
+        .route("/{org_id}/resources", get(authz::fga::get_resources))
+        .route("/{org_id}/roles/{role_id}/users", get(authz::fga::get_users_with_role))
+        .route("/{org_id}/users/roles/all", get(authz::fga::get_roles_for_all_users))
+        .route("/{org_id}/users/{user_id}/roles", get(authz::fga::get_roles_for_user))
+        .route("/{org_id}/users/{user_id}/groups", get(authz::fga::get_groups_for_user))
+
+        // Clusters
+        .route("/clusters", get(clusters::list_clusters))
+
+        // Pipelines
+        .route("/{org_id}/pipelines", get(pipeline::list_pipelines).post(pipeline::save_pipeline).put(pipeline::update_pipeline))
+        .route("/{org_id}/pipelines/{pipeline_id}", get(pipeline::get_pipeline).delete(pipeline::delete_pipeline))
+        .route("/{org_id}/pipelines/bulk", delete(pipeline::delete_pipeline_bulk))
+        .route("/{org_id}/pipelines/{pipeline_id}/enable", put(pipeline::enable_pipeline))
+        .route("/{org_id}/pipelines/bulk/enable", post(pipeline::enable_pipeline_bulk))
+        .route("/{org_id}/pipelines/streams", get(pipeline::list_streams_with_pipeline))
+        .route("/{org_id}/pipelines/history", get(pipelines::history::get_pipeline_history))
+
+        // Pipeline backfills
+        .route("/{org_id}/pipelines/backfill", get(pipelines::backfill::list_backfills))
+        .route("/{org_id}/pipelines/{pipeline_id}/backfill", post(pipelines::backfill::create_backfill))
+        .route("/{org_id}/pipelines/{pipeline_id}/backfill/{job_id}", get(pipelines::backfill::get_backfill).put(pipelines::backfill::update_backfill).delete(pipelines::backfill::delete_backfill))
+        .route("/{org_id}/pipelines/{pipeline_id}/backfill/{job_id}/enable", put(pipelines::backfill::enable_backfill))
+
+        // Short URLs
+        .route("/{org_id}/short", post(short_url::shorten))
+        .route("/{org_id}/short/{short_id}", get(short_url::retrieve))
+
+        // Service accounts
+        .route("/{org_id}/service_accounts", get(service_accounts::list).post(service_accounts::save))
+        .route("/{org_id}/service_accounts/bulk", delete(service_accounts::delete_bulk))
+        .route("/{org_id}/service_accounts/{email_id}", put(service_accounts::update).delete(service_accounts::delete))
+
+        // MCP
+        .route("/{org_id}/mcp", get(mcp::handle_mcp_get).post(mcp::handle_mcp_post).delete(mcp::handle_mcp_delete))
+
+        // sourcemaps
+        .route("/{org_id}/sourcemaps",get(sourcemaps::list).post(sourcemaps::upload_maps).delete(sourcemaps::delete))
+        .route("/{org_id}/sourcemaps/values",get(sourcemaps::list_values))
+        .route("/{org_id}/sourcemaps/stacktrace",post(sourcemaps::translate_stacktrace))
+
+        // RUM trace lookup
+        .route("/{org_id}/rum/lookup", post(rum_query::lookup::lookup))
+
+        // RUM Product Analytics
+        .route("/{org_id}/rum/analytics/named_events", get(rum_analytics::list_named_events).post(rum_analytics::create_named_event))
+        .route("/{org_id}/rum/analytics/named_events/deleted_names", get(rum_analytics::deleted_event_names))
+        .route("/{org_id}/rum/analytics/named_events/{id}", get(rum_analytics::get_named_event).put(rum_analytics::update_named_event).delete(rum_analytics::delete_named_event))
+        .route("/{org_id}/rum/analytics/named_events/{id}/funnels", get(rum_analytics::named_event_funnels))
+        .route("/{org_id}/rum/analytics/funnels", get(rum_analytics::list_funnels).post(rum_analytics::create_funnel))
+        .route("/{org_id}/rum/analytics/funnels/{id}", get(rum_analytics::get_funnel).put(rum_analytics::update_funnel).delete(rum_analytics::delete_funnel))
+        .route("/{org_id}/rum/analytics/settings", get(rum_analytics::get_app_settings).put(rum_analytics::put_app_settings));
+
+    #[cfg(feature = "enterprise")]
+    {
+        router = router
+            .route("/{org_id}/prompts", get(prompts::list_prompts).post(prompts::create_prompt))
+            .route("/{org_id}/prompts/match", post(prompts::match_prompts))
+            .route("/{org_id}/prompts/resolve", get(prompts::resolve_prompt))
+            .route("/{org_id}/prompts/settings", get(prompts::get_prompt_settings).put(prompts::update_prompt_settings))
+            .route("/{org_id}/prompts/settings/secret", put(prompts::update_prompt_secret))
+            .route("/{org_id}/prompts/{entity_id}/archive", post(prompts::archive_prompt))
+            .route("/{org_id}/prompts/{entity_id}/versions/{version}", get(prompts::get_prompt_version))
+            .route("/{org_id}/prompts/{entity_id}/versions", get(prompts::list_prompt_versions).post(prompts::create_prompt_version))
+            .route("/{org_id}/prompts/{entity_id}/activity", get(prompts::list_prompt_activity))
+            .route("/{org_id}/prompts/{entity_id}/labels/{label}", put(prompts::move_prompt_label).delete(prompts::delete_prompt_label))
+            .route("/{org_id}/prompts/{entity_id}", get(prompts::get_prompt).patch(prompts::update_prompt))
+            // Gen-AI agent mapping and registry are enterprise, independent of Online Evaluations.
+            .route("/{org_id}/settings/gen_ai/agent_mapping", get(gen_ai::get_agent_mapping).put(gen_ai::save_agent_mapping))
+            .route("/{org_id}/settings/gen_ai/agent_registry", delete(gen_ai::clear_agent_registry))
+            .route("/{org_id}/gen_ai/agents", get(gen_ai::list_scored_agents));
+
+        if get_o2_config().llm_eval_config.enabled {
+            router = router
+                // Annotation Queues and Datasets (LLM Observability Phase 2.5a)
+                .route(
+                    "/{org_id}/annotation_queues",
+                    get(annotation_queues::list_annotation_queues)
+                        .post(annotation_queues::create_annotation_queue),
+                )
+                .route(
+                    "/{org_id}/annotation_queues/items",
+                    get(annotation_queues::list_annotation_queue_items),
+                )
+                .route(
+                    "/{org_id}/annotation_queues/{queue_id}/items",
+                    post(annotation_queues::enqueue_annotation_queue_item)
+                        .delete(annotation_queues::clear_annotation_queue_items),
+                )
+                .route(
+                    "/{org_id}/annotation_queues/{queue_id}/items/{queue_item_id}",
+                    get(annotation_queues::get_annotation_queue_item),
+                )
+                .route(
+                    "/{org_id}/annotation_queues/{queue_id}/items/{queue_item_id}/reviews",
+                    get(annotation_queues::list_annotation_queue_item_reviews)
+                        .post(annotation_queues::review_annotation_queue_item),
+                )
+                .route(
+                    "/{org_id}/annotation_queues/{queue_id}/items/{queue_item_id}/push_to_dataset",
+                    post(datasets::push_annotation_queue_item_to_dataset),
+                )
+                .route(
+                    "/{org_id}/annotation_queues/{queue_id}/items/archive",
+                    post(annotation_queues::archive_annotation_queue_items),
+                )
+                .route(
+                    "/{org_id}/annotation_queues/{queue_id}",
+                    get(annotation_queues::get_annotation_queue)
+                        .put(annotation_queues::update_annotation_queue)
+                        .delete(annotation_queues::delete_annotation_queue),
+                )
+                .route(
+                    "/{org_id}/datasets",
+                    get(datasets::list_datasets).post(datasets::create_dataset),
+                )
+                .route(
+                    "/{org_id}/datasets/{dataset_id}/items/import",
+                    post(datasets::import_dataset_items),
+                )
+                .route(
+                    "/{org_id}/datasets/{dataset_id}/items",
+                    get(datasets::list_dataset_items)
+                        .post(datasets::push_dataset_item)
+                        .put(datasets::upsert_dataset_items),
+                )
+                .route(
+                    "/{org_id}/datasets/{dataset_id}/rows",
+                    get(datasets::get_dataset_snapshot_rows),
+                )
+                .route(
+                    "/{org_id}/datasets/{dataset_id}/items/{item_id}",
+                    get(datasets::get_dataset_item_versions)
+                        .put(datasets::update_dataset_item)
+                        .delete(datasets::delete_dataset_item),
+                )
+                .route(
+                    "/{org_id}/datasets/{dataset_id}",
+                    get(datasets::get_dataset)
+                        .put(datasets::update_dataset)
+                        .delete(datasets::delete_dataset),
+                )
+                .route(
+                    "/{org_id}/experiments/preview",
+                    post(experiments::preview_experiment),
+                )
+                .route(
+                    "/{org_id}/experiments",
+                    get(experiments::list_experiments).post(experiments::create_experiment),
+                )
+                .route(
+                    "/{org_id}/experiments/compare",
+                    get(experiments::compare_experiments),
+                )
+                .route(
+                    "/{org_id}/experiments/{experiment_id}",
+                    get(experiments::get_experiment).delete(experiments::delete_experiment),
+                )
+                .route(
+                    "/{org_id}/experiments/{experiment_id}/baseline",
+                    put(experiments::set_experiment_baseline)
+                        .delete(experiments::clear_experiment_baseline),
+                )
+                .route(
+                    "/{org_id}/experiments/{experiment_id}/rows",
+                    get(experiments::list_experiment_result_rows),
+                )
+                .route(
+                    "/{org_id}/experiments/{experiment_id}/rows/{row_id}",
+                    get(experiments::get_experiment_row),
+                )
+                .route(
+                    "/{org_id}/experiments/{experiment_id}/rows/{row_id}/trials/{trial_index}/retry",
+                    post(experiments::retry_experiment_slot),
+                )
+                .route(
+                    "/{org_id}/experiments/{experiment_id}/slots",
+                    get(experiments::list_experiment_slots),
+                )
+                .route(
+                    "/{org_id}/experiments/{experiment_id}/records",
+                    post(experiments::submit_experiment_records),
+                )
+                .route(
+                    "/{org_id}/experiments/{experiment_id}/finalize",
+                    post(experiments::finalize_experiment),
+                )
+                .route(
+                    "/{org_id}/experiments/{experiment_id}/cancel",
+                    post(experiments::cancel_experiment),
+                )
+                    .route(
+                        "/{org_id}/experiments/{experiment_id}/retry",
+                        post(experiments::retry_experiment),
+                    )
+                    .route(
+                        "/{org_id}/experiments/{experiment_id}/clone",
+                        post(experiments::clone_experiment),
+                    )
+
+                // On-demand human annotation from Discovery
+                .route("/{org_id}/annotations", post(annotations::annotate_target))
+
+                // LLM score-based Discovery
+                .route("/{org_id}/discovery", get(discovery::list_discovery_items))
+
+                // LLM Providers (Online Eval Phase 2)
+                .route("/{org_id}/providers", get(providers::list_providers).post(providers::create_provider))
+                .route("/{org_id}/providers/test", post(providers::test_provider_config))
+                .route("/{org_id}/providers/{provider_id}", get(providers::get_provider).put(providers::update_provider).delete(providers::delete_provider))
+
+                // Score Configs (Online Eval Phase 2)
+                // NOTE: /{entity_id}/versions must precede /{entity_id} for routing correctness
+                .route("/{org_id}/tasks", get(remote_tasks::list_remote_tasks).post(remote_tasks::create_remote_task))
+                .route("/{org_id}/tasks/test", post(remote_tasks::test_remote_task))
+                .route("/{org_id}/tasks/{entity_id}/auth", put(remote_tasks::replace_remote_task_auth_secret).delete(remote_tasks::revoke_remote_task_auth_secret))
+                .route("/{org_id}/tasks/{entity_id}/headers/{header_name}/secret", put(remote_tasks::replace_remote_task_header_secret).delete(remote_tasks::revoke_remote_task_header_secret))
+                .route("/{org_id}/tasks/{entity_id}/signing/rotate", post(remote_tasks::rotate_remote_task_signing_secret))
+                .route("/{org_id}/tasks/{entity_id}/signing/test", post(remote_tasks::test_remote_task_signing_candidate))
+                .route("/{org_id}/tasks/{entity_id}/signing/activate", post(remote_tasks::activate_remote_task_signing_candidate))
+                .route("/{org_id}/tasks/{entity_id}/signing/end_grace", post(remote_tasks::end_remote_task_signing_grace))
+                .route("/{org_id}/tasks/{entity_id}/signing", get(remote_tasks::get_remote_task_signing_status).delete(remote_tasks::revoke_remote_task_signing_secret))
+                .route("/{org_id}/tasks/{entity_id}/versions", get(remote_tasks::list_remote_task_versions))
+                .route("/{org_id}/tasks/{entity_id}/stats", get(remote_tasks::get_remote_task_stats))
+                .route("/{org_id}/tasks/{entity_id}/draft", get(remote_tasks::get_remote_task_draft).delete(remote_tasks::discard_remote_task_draft))
+                .route("/{org_id}/tasks/{entity_id}/test_connection", post(remote_tasks::publish_remote_task))
+                .route("/{org_id}/tasks/{entity_id}/test_run", post(remote_tasks::test_run_remote_task))
+                .route("/{org_id}/tasks/{entity_id}", get(remote_tasks::get_remote_task).put(remote_tasks::save_remote_task_draft).delete(remote_tasks::delete_remote_task))
+                .route("/{org_id}/score_configs", get(score_configs::list_score_configs).post(score_configs::create_score_config).put(score_configs::ensure_score_config))
+                .route("/{org_id}/score_configs/{entity_id}/versions", get(score_configs::list_score_config_versions))
+                .route("/{org_id}/score_configs/quality", get(quality::list_quality_summaries))
+                .route("/{org_id}/score_configs/{entity_id}/quality", get(quality::list_quality_scores))
+                .route("/{org_id}/score_configs/{entity_id}/quality/timeline", get(quality::get_quality_timeline))
+                .route("/{org_id}/score_configs/{entity_id}", get(score_configs::get_score_config).put(score_configs::update_score_config).delete(score_configs::delete_score_config))
+
+                // Scorers (Online Eval Phase 2)
+                // NOTE: static and nested routes must precede /{entity_id}
+                .route("/{org_id}/scorers", get(scorers::list_scorers).post(scorers::create_scorer))
+                .route("/{org_id}/scorers/test", post(scorers::test_scorer))
+                .route("/{org_id}/scorers/llm_judge/output_schema", post(scorers::preview_llm_judge_output_schema))
+                .route("/{org_id}/scorers/{entity_id}/versions", get(scorers::list_scorer_versions))
+                .route("/{org_id}/scorers/{entity_id}", get(scorers::get_scorer).put(scorers::update_scorer).delete(scorers::delete_scorer))
+
+                // Playground (Phase 3.1)
+                .route("/{org_id}/playground/run", post(playground::run_playground_cell))
+                .route("/{org_id}/playground/score", post(playground::score_playground_cell))
+                .route("/{org_id}/playground/snapshots", post(playground::share_playground_snapshot))
+                .route("/{org_id}/playground/snapshots/{snapshot_id}", get(playground::get_playground_snapshot))
+
+                // Online Eval Jobs (Online Eval Phase 2)
+                // NOTE: /activate, /pause, /resume, /archive must precede /{job_id}
+                .route("/{org_id}/eval_jobs", get(eval_jobs::list_eval_jobs).post(eval_jobs::create_eval_job))
+                .route("/{org_id}/eval_jobs/{job_id}/activate", post(eval_jobs::activate_eval_job))
+                .route("/{org_id}/eval_jobs/{job_id}/pause", post(eval_jobs::pause_eval_job))
+                .route("/{org_id}/eval_jobs/{job_id}/resume", post(eval_jobs::resume_eval_job))
+                .route("/{org_id}/eval_jobs/{job_id}/archive", post(eval_jobs::archive_eval_job))
+                .route("/{org_id}/eval_jobs/{job_id}/manual_eval", post(eval_jobs::manual_eval_job))
+                .route("/{org_id}/eval_jobs/{job_id}", get(eval_jobs::get_eval_job).put(eval_jobs::update_eval_job).delete(eval_jobs::delete_eval_job));
+        }
+    }
+
+    #[cfg(feature = "enterprise")]
+    {
+        router = fleet_routes(router)
+            // Search jobs
+            .route("/{org_id}/search_jobs", get(search::search_job::list_status).post(search::search_job::submit_job))
+            .route("/{org_id}/search_jobs/{job_id}", get(search::search_job::get_status).delete(search::search_job::delete_job))
+            .route("/{org_id}/search_jobs/{job_id}/result", get(search::search_job::get_job_result))
+            .route("/{org_id}/search_jobs/{job_id}/cancel", post(search::search_job::cancel_job))
+            .route("/{org_id}/search_jobs/{job_id}/retry", post(search::search_job::retry_job))
+
+            // Query manager
+            .route("/{org_id}/query_manager/status", get(search::query_manager::query_status))
+            .route("/{org_id}/query_manager/cancel", put(search::query_manager::cancel_query))
+
+            // search inspector
+            .route("/{org_id}/search/profile", get(search::search_inspector::get_search_profile))
+
+            // Keys
+            .route("/{org_id}/cipher_keys", get(keys::list).post(keys::save))
+            .route("/{org_id}/cipher_keys/bulk", delete(keys::delete_bulk))
+            .route("/{org_id}/cipher_keys/{key_name}", get(keys::get).put(keys::update).delete(keys::delete))
+
+            // Rate limits
+            .route("/{org_id}/ratelimit/api_modules", get(ratelimit::api_modules))
+            .route("/{org_id}/ratelimit/module_list", get(ratelimit::list_module_ratelimit))
+            .route("/{org_id}/ratelimit/role_list", get(ratelimit::list_role_ratelimit))
+            .route("/{org_id}/ratelimit/update", put(ratelimit::update_ratelimit))
+
+            // AI
+            .route("/{org_id}/ai/toolsets", get(ai::toolsets::list).post(ai::toolsets::create))
+            .route("/{org_id}/ai/toolsets/{id}", get(ai::toolsets::get).put(ai::toolsets::update).delete(ai::toolsets::delete))
+
+            // RE patterns
+            .route("/{org_id}/re_patterns", get(re_pattern::list).post(re_pattern::save))
+            .route("/{org_id}/re_patterns/{pattern_id}", get(re_pattern::get).put(re_pattern::update).delete(re_pattern::delete))
+            .route("/{org_id}/re_patterns/built-in", get(re_pattern::get_built_in_patterns))
+            .route("/{org_id}/re_patterns/test", post(re_pattern::test))
+            .route("/{org_id}/re_patterns/bulk", delete(re_pattern::delete_bulk))
+
+            // Domain management
+            .route("/{org_id}/domain_management", get(domain_management::get_domain_management_config).put(domain_management::set_domain_management_config))
+
+            // License
+            .route("/license", get(license::get_license_info).post(license::store_license))
+            .route("/license/refresh", post(license::refresh_license_limits))
+
+            // Topology
+            .route("/{org_id}/traces/service_graph/topology/current", get(traces::get_current_topology))
+            .route("/{org_id}/traces/service_graph/edge/history", get(traces::get_edge_history))
+            // Agent behavior signals (loop / failure / cost) — reads the _agent_signals stream
+            .route("/{org_id}/traces/agent_signals", get(traces::get_agent_signals))
+            .route("/{org_id}/traces/agent_signals/compare", post(traces::compare_agent_versions))
+
+            // Patterns
+            .route("/{org_id}/streams/{stream_name}/patterns/extract", post(patterns::extract_patterns))
+
+            // Service streams
+            .route("/{org_id}/service_streams", get(service_streams::list_services))
+            .route("/{org_id}/service_streams/_analytics", get(service_streams::get_dimension_analytics))
+            .route("/{org_id}/service_streams/_correlate", post(service_streams::correlate_streams))
+            .route("/{org_id}/service_streams/config/identity", get(service_streams::get_identity_config).put(service_streams::save_identity_config))
+            .route("/{org_id}/service_streams/_reset", delete(service_streams::reset_services))
+            .route("/{org_id}/storage",get(organization::storage::get).post(organization::storage::save).put(organization::storage::update));
+        router = ai_chat_routes(router);
+
+        if get_o2_config().common.workflows_enabled {
+            // workflows
+            router = router
+                .route(
+                    "/{org_id}/workflows",
+                    get(workflows::list_workflows).post(workflows::save_workflow),
+                )
+                .route(
+                    "/v2/{org_id}/workflows/move",
+                    patch(workflows::move_workflows),
+                )
+                .route(
+                    "/{org_id}/workflows/{id}",
+                    delete(workflows::delete_workflows).put(workflows::update_workflows),
+                )
+                .route("/{org_id}/workflows/test", post(workflows::test_workflow))
+                .route(
+                    "/{org_id}/workflows/{id}/trigger",
+                    post(workflows::trigger_workflow),
+                )
+                .route(
+                    "/{org_id}/workflows/{id}/history",
+                    get(workflows::get_workflow_history),
+                )
+                .route(
+                    "/{org_id}/workflows/{id}/errors/{run_id}",
+                    get(workflows::get_workflow_errors),
+                )
+                .route(
+                    "/{org_id}/workflows/{id}/retry",
+                    post(workflows::retry_workflow),
+                )
+                .route(
+                    "/{org_id}/workflows/{id}/enable",
+                    put(workflows::enable_workflow),
+                )
+                .route(
+                    "/{org_id}/workflows/promote/{id}",
+                    post(workflows::promote_draft),
+                );
+            if openobserve_core::workflows::http_trigger::hooks_enabled() {
+                router = router
+                    .route(
+                        "/{org_id}/workflows/{id}/http_trigger",
+                        get(workflows::http_trigger::get_http_trigger)
+                            .put(workflows::http_trigger::put_http_trigger)
+                            .delete(workflows::http_trigger::delete_http_trigger),
+                    )
+                    .route(
+                        "/{org_id}/workflows/{id}/http_trigger/credentials",
+                        post(workflows::http_trigger::rotate_http_credential),
+                    )
+                    .route(
+                        "/{org_id}/workflows/{id}/http_trigger/credentials/{cred_id}",
+                        delete(workflows::http_trigger::revoke_http_credential),
+                    )
+                    .route(
+                        "/{org_id}/workflows/{id}/http_trigger/credentials/{cred_id}/secret",
+                        get(workflows::http_trigger::reveal_http_credential_secret),
+                    )
+                    .route(
+                        "/{org_id}/workflows/{id}/http_trigger/test",
+                        post(workflows::http_trigger::test_http_trigger),
+                    );
+            }
+        }
+    }
+
+    // Synthetics — all routes gated behind ZO_SYNTHETICS_ENABLED. When off,
+    // nothing is registered and every synthetics path 404s.
+    if config::get_config().synthetics.enabled {
+        router = router
+            // Synthetics — CRUD + locations
+            .route("/{org_id}/synthetics", get(synthetics::list_synthetics).post(synthetics::create_synthetic).delete(synthetics::delete_synthetics_bulk))
+            .route("/{org_id}/synthetics/locations", get(synthetics::list_locations).post(synthetics::create_location))
+            .route("/{org_id}/synthetics/agent-tokens", get(synthetics::list_agent_tokens).post(synthetics::create_agent_token))
+            .route("/{org_id}/synthetics/agent-tokens/rotate", post(synthetics::rotate_agent_token))
+            .route("/{org_id}/synthetics/agent-tokens/{name}", patch(synthetics::set_agent_token_enabled))
+            .route("/{org_id}/synthetics/locations/{id}", get(synthetics::get_location).put(synthetics::update_location).delete(synthetics::delete_location))
+            .route("/{org_id}/synthetics/variables", get(synthetics::list_synthetics_variables).post(synthetics::create_synthetics_variable))
+            .route("/{org_id}/synthetics/variables/{id}", put(synthetics::update_synthetics_variable).delete(synthetics::delete_synthetics_variable))
+            .route("/{org_id}/synthetics/variables/{id}/split", post(synthetics::split_synthetics_variable))
+            .route("/{org_id}/synthetics/environments", get(synthetics::list_synthetics_environments).post(synthetics::create_synthetics_environment))
+            .route("/{org_id}/synthetics/environments/_resync", post(synthetics::resync_synthetics_environments))
+            .route("/{org_id}/synthetics/environments/{env}", put(synthetics::update_synthetics_environment).delete(synthetics::delete_synthetics_environment))
+            .route("/{org_id}/synthetics/environments/{env}/duplicate", post(synthetics::duplicate_synthetics_environment))
+            .route("/{org_id}/synthetics/environments/{env}/variables", get(synthetics::list_synthetics_environment_variables).post(synthetics::create_synthetics_environment_variable))
+            .route("/{org_id}/synthetics/environments/{env}/variables/{id}", put(synthetics::update_synthetics_environment_variable).delete(synthetics::delete_synthetics_environment_variable))
+            .route("/{org_id}/synthetics/environments/{env}/variables/{id}/promote", post(synthetics::promote_environment_variable))
+            .route("/{org_id}/synthetics/{id}", get(synthetics::get_synthetic).put(synthetics::update_synthetic).delete(synthetics::delete_synthetic))
+            .route("/{org_id}/synthetics/{id}/resolved-variables", get(synthetics::get_synthetic_resolved_variables))
+            .route("/{org_id}/synthetics/{id}/variables/{name}/promote", post(synthetics::promote_synthetic_variable))
+            .route("/{org_id}/synthetics/{id}/run", post(synthetics::run_synthetic_now))
+            .route("/{org_id}/synthetics/{id}/referenced-by", get(synthetics::get_referenced_by))
+            .route("/{org_id}/synthetics/{id}/enable", put(synthetics::set_synthetic_enabled))
+            .route("/{org_id}/synthetics/{id}/artifact", get(synthetics::get_artifact))
+            .route("/{org_id}/synthetics/{id}/artifacts/presign", post(synthetics::presign_artifacts))
+            .route("/{org_id}/synthetics/{id}/runs", get(synthetics::list_runs))
+            .route("/{org_id}/synthetics/{id}/runs/{run_id}", get(synthetics::get_run_detail))
+            // Synthetics — folder move (v2 prefix to match the shared MoveAcrossFolders utility)
+            .route("/v2/{org_id}/synthetics/move", patch(synthetics::move_synthetics))
+            // Synthetics — job API (org-scoped path; authenticated via the
+            // o2syn_ token, whose org must match {org_id} in the path)
+            .route("/{org_id}/synthetics/jobs/resolve", post(synthetics::job_resolve))
+            .route("/{org_id}/synthetics/jobs/ack", post(synthetics::job_ack))
+            .route(
+                "/{org_id}/synthetics/jobs/artifact-urls",
+                post(synthetics::job_artifact_urls),
+            )
+            .route("/{org_id}/synthetics/jobs/upload", post(synthetics::job_upload));
+
+        // Status pages — authenticated admin CRUD (the public read plane lives
+        // in basic_routes, not here). Ships with synthetics, no separate
+        // toggle. RBAC is enforced by the OpenFGA route-permission middleware
+        // (resource "status_page"); the per-mapped-check folder-authz is
+        // in-handler (R-1).
+        router = router
+            .route(
+                "/{org_id}/status_pages",
+                get(status_pages::admin::list_pages).post(status_pages::admin::create_page),
+            )
+            .route(
+                "/{org_id}/status_pages/{id}",
+                get(status_pages::admin::get_page)
+                    .put(status_pages::admin::update_page)
+                    .delete(status_pages::admin::delete_page),
+            )
+            .route(
+                "/{org_id}/status_pages/{id}/components",
+                put(status_pages::admin::set_components),
+            )
+            .route(
+                "/{org_id}/status_pages/{id}/rotate_slug",
+                post(status_pages::admin::rotate_slug),
+            )
+            .route(
+                "/{org_id}/status_pages/{id}/preview",
+                get(status_pages::admin::preview),
+            )
+            .route(
+                "/{org_id}/status_pages/{id}/notices",
+                get(status_pages::admin::list_page_notices)
+                    .post(status_pages::admin::create_notice),
+            )
+            .route(
+                "/{org_id}/status_pages/notices/{nid}",
+                put(status_pages::admin::update_notice).delete(status_pages::admin::delete_notice),
+            )
+            .route(
+                "/{org_id}/status_pages/notices/{nid}/updates",
+                get(status_pages::admin::list_notice_updates)
+                    .post(status_pages::admin::add_notice_update),
+            )
+            .route(
+                "/{org_id}/status_pages/notices/{nid}/mark_false_positive",
+                post(status_pages::admin::mark_false_positive),
+            )
+            .route(
+                "/{org_id}/status_pages/{id}/domains",
+                get(status_pages::admin::list_domains).post(status_pages::admin::create_domain),
+            )
+            .route(
+                "/{org_id}/status_pages/domains/{did}",
+                delete(status_pages::admin::delete_domain),
+            )
+            .route(
+                "/{org_id}/status_pages/domains/{did}/verify",
+                post(status_pages::admin::verify_domain),
+            );
+
+        // The private-VPC-agent path, and the only part of synthetics that
+        // is enterprise. Not registered at all in an OSS build, so these
+        // 404 rather than 403 — the endpoints do not exist there.
+        //
+        // `lease` is the whole of the job API that is gated: a Lambda probe
+        // calls `resolve` and `ack` and is handed its work by the
+        // dispatcher, which leases in-process. Only a long-running agent
+        // inside a customer VPC pulls work by leasing.
+        #[cfg(feature = "enterprise")]
+        {
+            router = router
+                .route(
+                    "/{org_id}/synthetics/jobs/lease",
+                    post(synthetics::job_lease),
+                )
+                .route(
+                    "/{org_id}/synthetics/agent-setup",
+                    get(synthetics::agent_setup),
+                )
+                .route(
+                    "/{org_id}/synthetics/agent/register",
+                    post(synthetics::agent_register),
+                )
+                .route(
+                    "/{org_id}/synthetics/agent/heartbeat",
+                    post(synthetics::agent_heartbeat),
+                );
+        }
+    }
+
+    #[cfg(feature = "enterprise")]
+    if get_o2_config().oncall.enabled {
+        router = oncall_routes(router);
+    }
+
+    #[cfg(feature = "cloud")]
+    {
+        router = router
+            // Without ROUTE_PERMISSIONS rows in o2-enterprise, these 403 for non-root users.
+            .route(
+                "/{org_id}/alerts/destinations/slack/oauth/start",
+                post(alerts::slack_oauth::start),
+            )
+            .route(
+                "/{org_id}/alerts/destinations/slack/oauth/exchange",
+                post(alerts::slack_oauth::exchange),
+            )
+            .route(
+                "/{org_id}/invites",
+                get(organization::org::get_org_invites)
+                    .post(organization::org::generate_org_invite),
+            )
+            .route(
+                "/{org_id}/invites/{token}",
+                delete(organization::org::delete_org_invite),
+            )
+            .route(
+                "/{org_id}/member_subscription/{invite_token}",
+                put(organization::org::accept_org_invite),
+            )
+            .route(
+                "/{org_id}/billings/hosted_subscription_url",
+                get(cloud::billings::create_checkout_session),
+            )
+            .route(
+                "/{org_id}/billings/checkout_session_detail",
+                get(cloud::billings::process_session_detail),
+            )
+            .route(
+                "/{org_id}/billings/list_subscription",
+                get(cloud::billings::list_subscription),
+            )
+            .route(
+                "/{org_id}/billings/invoices",
+                get(cloud::billings::list_invoices),
+            )
+            .route(
+                "/{org_id}/billings/unsubscribe",
+                get(cloud::billings::unsubscribe),
+            )
+            .route(
+                "/{org_id}/billings/billing_portal",
+                get(cloud::billings::create_billing_portal_session),
+            )
+            .route("/{org_id}/ai/usage", get(cloud::billings::get_ai_usage))
+            // Pool-generic limit route. Replaced `/ai/usage_limit`, which was
+            // removed with it: one route, one ROUTE_PERMISSIONS entry, and no
+            // endpoint left that resolve_permission cannot authorize.
+            .route(
+                "/{org_id}/quota/{pool}/usage_limit",
+                put(organization::org::set_quota_usage_limit),
+            )
+            .route(
+                "/{org_id}/quota/{feature}/paid_overage",
+                get(organization::org::get_paid_overage_status)
+                    .put(organization::org::set_paid_overage_status),
+            )
+            .route(
+                "/{org_id}/billings/data_usage/{usage_date}",
+                get(cloud::org_usage::get_org_usage),
+            )
+            .route(
+                "/{org_id}/billings/new_user_attribution",
+                post(cloud::marketing::handle_new_attribution_event),
+            )
+            .route(
+                "/{org_id}/organizations",
+                get(organization::org::all_organizations)
+                    .delete(organization::org::initiate_org_deletion),
+            )
+            .route(
+                "/{org_id}/extend_trial_period",
+                put(organization::org::extend_trial_period),
+            )
+            .route(
+                "/{org_id}/external_contract",
+                post(organization::org::create_external_contract)
+                    .put(organization::org::extend_external_contract),
+            )
+            .route(
+                "/{org_id}/external_contract/{target_org_id}",
+                delete(organization::org::revoke_external_contract),
+            )
+            .route(
+                "/{org_id}/aws-marketplace/link-subscription",
+                post(cloud::aws_marketplace::link_subscription),
+            )
+            .route(
+                "/{org_id}/aws-marketplace/activation-status",
+                get(cloud::aws_marketplace::activation_status),
+            )
+            .route(
+                "/{org_id}/azure-marketplace/link-subscription",
+                post(cloud::azure_marketplace::link_subscription),
+            )
+            .route(
+                "/{org_id}/enable_org_storage",
+                put(organization::org::enable_org_storage),
+            )
+            .route(
+                "/{org_id}/billing_group/invites",
+                get(billing_group::list_invites).post(billing_group::invite),
+            )
+            .route(
+                "/{org_id}/billing_group/invites/{token}/accept",
+                post(billing_group::accept),
+            )
+            .route(
+                "/{org_id}/billing_group/invites/{token}/reject",
+                delete(billing_group::reject),
+            )
+            .route(
+                "/{org_id}/billing_group/membership",
+                get(billing_group::check_membership).delete(billing_group::leave_group),
+            )
+            .route("/{org_id}/billing_group/members", get(billing_group::check_members))
+            .route(
+                "/{org_id}/settings/domains",
+                get(org_domains::get_linked_domain).post(org_domains::link_domain)
+            )
+            .route("/{org_id}/settings/domains/requests",post(org_domains::raise_request).get(org_domains::list_requests))
+            .route("/{org_id}/settings/domain/request/{id}/approve",post(org_domains::approve_request))
+            .route("/{org_id}/settings/domain/request/{id}/reject",post(org_domains::reject_request))
+            .route("/{org_id}/settings/domains/{domain}",delete(org_domains::delete_linked_domain))
+            .route(
+                "/{org_id}/settings/domains/verify/{domain}",
+                post(org_domains::verify_domain),
+            )
+            .route(
+                "/{org_id}/billing_group/members/{member_org_id}",
+                delete(billing_group::remove_member),
+            );
+    }
+
+    // Snappy preprocessing sits outside RequestDecompressionLayer, which rejects snappy with 415.
+    router
+        .layer(middleware::from_fn(blocked_orgs_middleware))
+        .layer(middleware::from_fn(audit_middleware))
+        // Between auth and audit: it needs the email authentication resolves, and a request it
+        // refuses never reached a handler, so there is nothing for the audit trail to record.
+        .layer(middleware::from_fn(password_policy_middleware))
+        .layer(middleware::from_fn(auth_middleware))
+        .layer(RequestDecompressionLayer::new())
+        .layer(middleware::from_fn(ingest_rejections_middleware))
+        .layer(middleware::from_fn(
+            decompression::preprocess_encoding_middleware,
+        ))
+        .layer(middleware::from_fn(move |request: Request, next: Next| {
+            let server = server.clone();
+            async move {
+                let mut response = next.run(request).await;
+                response.headers_mut().insert(
+                    header::HeaderName::from_static("x-api-node"),
+                    header::HeaderValue::from_str(&server)
+                        .unwrap_or_else(|_| header::HeaderValue::from_static("")),
+                );
+                response
+            }
+        }))
+}
+
+/// Downtimes routes; the literal segments stay before the {downtime_id} catch-all.
+#[rustfmt::skip]
+pub fn downtime_routes() -> Router {
+    Router::new()
+        .route("/v2/{org_id}/downtimes", get(downtimes::list_downtimes).post(downtimes::create_downtime))
+        .route("/v2/{org_id}/downtimes/preview", post(downtimes::preview_downtime))
+        .route("/v2/{org_id}/downtimes/resources", post(downtimes::downtime_resources))
+        .route("/v2/{org_id}/downtimes/values", post(downtimes::downtime_values))
+        .route("/v2/{org_id}/downtimes/move", patch(downtimes::move_downtimes))
+        .route("/v2/{org_id}/downtimes/{downtime_id}", get(downtimes::get_downtime).put(downtimes::update_downtime).delete(downtimes::delete_downtime))
+        .route("/v2/{org_id}/downtimes/{downtime_id}/cancel", post(downtimes::cancel_downtime))
+        .route("/v2/{org_id}/downtimes/{downtime_id}/extend", post(downtimes::extend_downtime))
+}
+
+/// Dashboard report routes, v1 by name and v2 by id.
+#[rustfmt::skip]
+fn report_routes() -> Router {
+    Router::new()
+        .route("/{org_id}/reports", get(dashboards::reports::list_reports).post(dashboards::reports::create_report))
+        .route("/{org_id}/reports/{name}", get(dashboards::reports::get_report).put(dashboards::reports::update_report).delete(dashboards::reports::delete_report))
+        .route("/{org_id}/reports/bulk", delete(dashboards::reports::delete_report_bulk))
+        .route("/{org_id}/reports/{name}/enable", put(dashboards::reports::enable_report))
+        .route("/{org_id}/reports/{name}/trigger", put(dashboards::reports::trigger_report))
+        // /bulk, /move and /history must precede /{report_id} to avoid route conflicts
+        .route("/v2/{org_id}/reports", get(dashboards::reports::list_reports_v2).post(dashboards::reports::create_report_v2))
+        .route("/v2/{org_id}/reports/bulk", delete(dashboards::reports::delete_report_bulk_v2))
+        .route("/v2/{org_id}/reports/move", patch(dashboards::reports::move_reports))
+        .route("/v2/{org_id}/reports/history", get(dashboards::reports_history::get_report_history))
+        .route("/v2/{org_id}/reports/{report_id}", get(dashboards::reports::get_report_v2).put(dashboards::reports::update_report_v2).delete(dashboards::reports::delete_report_v2))
+        .route("/v2/{org_id}/reports/{report_id}/enable", patch(dashboards::reports::enable_report_v2))
+        .route("/v2/{org_id}/reports/{report_id}/trigger", put(dashboards::reports::trigger_report_v2))
+}
+
+/// On-call management routes; the caller mounts them only when on-call is enabled.
+#[cfg(feature = "enterprise")]
+fn oncall_routes(router: Router) -> Router {
+    router
+        .route(
+            "/{org_id}/oncall/teams",
+            get(oncall::list_teams).post(oncall::create_team),
+        )
+        // A literal, so axum routes it here rather than to `/teams/{team_id}`.
+        .route(
+            "/{org_id}/oncall/teams/context",
+            get(oncall::list_team_context),
+        )
+        .route(
+            "/{org_id}/oncall/teams/{team_id}",
+            get(oncall::get_team)
+                .put(oncall::update_team)
+                .delete(oncall::delete_team),
+        )
+        .route(
+            "/{org_id}/oncall/teams/{team_id}/members",
+            get(oncall::list_members)
+                .post(oncall::add_member)
+                .delete(oncall::remove_member),
+        )
+        .route(
+            "/{org_id}/oncall/teams/{team_id}/schedule",
+            get(oncall::get_schedule).put(oncall::set_schedule),
+        )
+        .route(
+            "/{org_id}/oncall/schedule-presets",
+            get(oncall::list_schedule_presets),
+        )
+        .route(
+            "/{org_id}/oncall/teams/{team_id}/schedule/from-preset",
+            post(oncall::apply_schedule_preset),
+        )
+        .route(
+            "/{org_id}/oncall/teams/{team_id}/on-call",
+            get(oncall::who_is_on_call),
+        )
+        .route(
+            "/{org_id}/oncall/teams/{team_id}/overrides",
+            get(oncall::list_overrides).post(oncall::create_override),
+        )
+        .route(
+            "/{org_id}/oncall/teams/{team_id}/overrides/{override_id}",
+            delete(oncall::delete_override),
+        )
+        // Org-scoped, not hung off a team: somebody on two teams is away from both.
+        .route(
+            "/{org_id}/oncall/unavailability",
+            get(oncall::list_unavailability).post(oncall::create_unavailability),
+        )
+        .route(
+            "/{org_id}/oncall/unavailability/{unavailability_id}",
+            delete(oncall::delete_unavailability),
+        )
+        .route(
+            "/{org_id}/oncall/teams/{team_id}/resolved-schedule",
+            get(oncall::get_resolved_schedule),
+        )
+        .route(
+            "/{org_id}/oncall/teams/{team_id}/resolved-schedule/preview",
+            post(oncall::preview_resolved_schedule),
+        )
+        .route(
+            "/{org_id}/oncall/teams/{team_id}/policy",
+            get(oncall::get_policy).put(oncall::set_policy),
+        )
+        .route(
+            "/{org_id}/oncall/teams/{team_id}/channel",
+            get(oncall::get_team_channel).put(oncall::set_team_channel),
+        )
+        // RO-6: one plain test message in the team's Slack channel; on-call PUT (RB-2).
+        .route(
+            "/{org_id}/oncall/teams/{team_id}/slack/test",
+            post(oncall::test_team_slack_channel),
+        )
+        // Derived on every read, never stored: a saved list argues with the config beside it.
+        .route(
+            "/{org_id}/oncall/teams/{team_id}/reachability",
+            get(oncall::get_team_reachability),
+        )
+        .route(
+            "/{org_id}/oncall/teams/{team_id}/config-risks",
+            get(oncall::list_team_config_risks),
+        )
+        .route(
+            "/{org_id}/oncall/teams/{team_id}/overview",
+            get(oncall::get_team_overview),
+        )
+        .route(
+            "/{org_id}/oncall/teams/{team_id}/load",
+            get(oncall::get_team_load),
+        )
+        // A dry run: must stay free of side effects, `test-page` is what actually delivers.
+        .route(
+            "/{org_id}/oncall/teams/{team_id}/escalation-preview",
+            get(oncall::get_escalation_preview),
+        )
+        .route("/{org_id}/oncall/responses", get(oncall::list_responses))
+        .route(
+            "/{org_id}/oncall/responses/{response_id}",
+            get(oncall::get_response),
+        )
+        .route(
+            "/{org_id}/oncall/responses/{response_id}/resolve",
+            post(oncall::resolve_response),
+        )
+        .route(
+            "/{org_id}/oncall/ownership",
+            get(oncall::list_ownership_rules).post(oncall::create_ownership_rule),
+        )
+        // A sibling of the list: the counts cost a grouped read the routing path must not pay.
+        .route(
+            "/{org_id}/oncall/ownership/stats",
+            get(oncall::list_ownership_rule_stats),
+        )
+        .route(
+            "/{org_id}/oncall/ownership/{rule_id}",
+            put(oncall::update_ownership_rule).delete(oncall::delete_ownership_rule),
+        )
+        .route(
+            "/{org_id}/oncall/responses/{response_id}/notes",
+            post(oncall::add_note),
+        )
+        .route(
+            "/{org_id}/oncall/incidents/{incident_id}/responses",
+            get(oncall::list_responses_for_incident),
+        )
+        .route(
+            "/{org_id}/oncall/responses/{response_id}/escalation",
+            get(oncall::get_escalation_progress),
+        )
+        // A literal, so axum routes it here rather than to `/responses/{response_id}`.
+        .route(
+            "/{org_id}/oncall/responses/escalation",
+            get(oncall::list_escalation_progress),
+        )
+        .route(
+            "/{org_id}/oncall/responses/{response_id}/prior-causes",
+            get(oncall::get_prior_causes),
+        )
+        .route(
+            "/{org_id}/oncall/responses/{response_id}/report",
+            get(oncall::get_response_report),
+        )
+        .route(
+            "/{org_id}/oncall/responses/{response_id}/acknowledge",
+            post(oncall::acknowledge_response),
+        )
+        .route(
+            "/{org_id}/oncall/responses/{response_id}/unacknowledge",
+            post(oncall::unacknowledge_response),
+        )
+        .route(
+            "/{org_id}/oncall/responses/{response_id}/snooze",
+            post(oncall::snooze_response),
+        )
+        .route(
+            "/{org_id}/oncall/responses/{response_id}/unsnooze",
+            post(oncall::unsnooze_response),
+        )
+        .route(
+            "/{org_id}/oncall/responses/{response_id}/handoff",
+            post(oncall::handoff_response),
+        )
+        .route(
+            "/{org_id}/oncall/responses/{response_id}/history",
+            get(oncall::get_response_history),
+        )
+        .route(
+            "/{org_id}/oncall/responses/{response_id}/deliveries",
+            get(oncall::list_deliveries),
+        )
+        .route(
+            "/{org_id}/oncall/routing/config",
+            get(oncall::get_routing_config).put(oncall::set_routing_config),
+        )
+        .route(
+            "/{org_id}/oncall/routing/preview",
+            post(oncall::preview_routing),
+        )
+        .route(
+            "/{org_id}/oncall/unrouted",
+            get(oncall::list_unrouted_signals),
+        )
+        .route(
+            "/{org_id}/oncall/unrouted/{signal_id}",
+            delete(oncall::dismiss_unrouted_signal),
+        )
+        .route(
+            "/{org_id}/oncall/coverage-gaps",
+            get(oncall::list_coverage_gaps),
+        )
+        .route(
+            "/{org_id}/oncall/responses/{response_id}/promote",
+            post(oncall::promote_to_incident),
+        )
+        // A saved phone pages only after the code texted to it is confirmed below.
+        .route(
+            "/{org_id}/oncall/contacts/{user_email}",
+            get(oncall::get_contact)
+                .put(oncall::set_contact)
+                .delete(oncall::delete_contact),
+        )
+        .route(
+            "/{org_id}/oncall/contacts/{user_email}/verify",
+            post(oncall::send_contact_code),
+        )
+        .route(
+            "/{org_id}/oncall/contacts/{user_email}/verify/confirm",
+            post(oncall::confirm_contact_code),
+        )
+        .route(
+            "/{org_id}/oncall/my/deliveries",
+            get(oncall::list_my_deliveries),
+        )
+        .route(
+            "/{org_id}/oncall/my/deliveries/read",
+            post(oncall::mark_deliveries_read),
+        )
+        .route("/{org_id}/oncall/my/teams", get(oncall::list_my_teams))
+        .route(
+            "/{org_id}/oncall/analytics/causes",
+            get(oncall::cause_analytics),
+        )
+        .route(
+            "/{org_id}/oncall/responses/{response_id}/confirm-recovery",
+            post(oncall::confirm_recovery),
+        )
+        .route(
+            "/{org_id}/oncall/responses/{response_id}/escalate",
+            post(oncall::escalate_response),
+        )
+        // Goes down the real dispatch path but must leave no response record behind.
+        .route(
+            "/{org_id}/oncall/teams/{team_id}/test-page",
+            post(oncall::send_test_page),
+        )
+        .route(
+            "/{org_id}/telephony",
+            get(oncall::get_telephony)
+                .put(oncall::put_telephony)
+                .delete(oncall::delete_telephony),
+        )
+        .route(
+            "/{org_id}/telephony/status",
+            get(oncall::get_telephony_status),
+        )
+}
+
+// Private and before the next `pub fn`, so the ROUTE_PERMISSIONS router scrape still reads it.
+#[cfg(feature = "enterprise")]
+fn fleet_routes(router: Router) -> Router {
+    router.merge(fleet_router())
+}
+
+// Its own router, so the gate layer covers exactly the fleet routes.
+#[cfg(feature = "enterprise")]
+fn fleet_router() -> Router {
+    Router::new()
+        .route("/{org_id}/v1/opamp", get(opamp::serve).post(opamp::serve))
+        .route("/{org_id}/fleet/collectors", get(fleet::list_collectors))
+        .route(
+            "/{org_id}/fleet/collectors/{id}",
+            get(fleet::get_collector)
+                .patch(fleet::rename_collector)
+                .delete(fleet::delete_collector),
+        )
+        .route(
+            "/{org_id}/fleet/collectors/{id}/restart",
+            post(fleet::restart_collector),
+        )
+        .route(
+            "/{org_id}/fleet/collectors/{id}/redeliver",
+            post(fleet::redeliver_collector),
+        )
+        .route(
+            "/{org_id}/fleet/fleets",
+            get(fleet::list_fleets).post(fleet::create_fleet),
+        )
+        .route(
+            "/{org_id}/fleet/fleets/{fleet_id}",
+            get(fleet::get_fleet)
+                .patch(fleet::rename_fleet)
+                .delete(fleet::delete_fleet),
+        )
+        .route(
+            "/{org_id}/fleet/fleets/{fleet_id}/settings",
+            get(fleet::get_fleet_settings).put(fleet::put_fleet_settings),
+        )
+        .route(
+            "/{org_id}/fleet/fleets/{fleet_id}/desired",
+            put(fleet::set_desired),
+        )
+        .route(
+            "/{org_id}/fleet/fleets/{fleet_id}/desired/preview",
+            post(fleet::preview_desired),
+        )
+        .route(
+            "/{org_id}/fleet/tokens",
+            get(fleet::list_tokens).post(fleet::create_token),
+        )
+        .route(
+            "/{org_id}/fleet/tokens/{id}/revoke",
+            post(fleet::revoke_token),
+        )
+        .route(
+            "/{org_id}/fleet/configs",
+            get(fleet::list_configs).post(fleet::create_config),
+        )
+        .route(
+            "/{org_id}/fleet/configs/validate",
+            post(fleet::validate_config),
+        )
+        .route(
+            "/{org_id}/fleet/configs/{id}",
+            get(fleet::get_config).delete(fleet::delete_config),
+        )
+        .route(
+            "/{org_id}/fleet/configs/{id}/draft",
+            put(fleet::save_config_draft),
+        )
+        .route(
+            "/{org_id}/fleet/configs/{id}/versions",
+            post(fleet::publish_config_version),
+        )
+        .route(
+            "/{org_id}/fleet/configs/{id}/versions/{version}",
+            get(fleet::get_config_version),
+        )
+        .route("/{org_id}/fleet/rollouts", get(fleet::list_rollouts))
+        .route("/{org_id}/fleet/rollouts/{id}", get(fleet::get_rollout))
+        .route(
+            "/{org_id}/fleet/rollouts/{id}/resume",
+            post(fleet::resume_rollout),
+        )
+        .route(
+            "/{org_id}/fleet/rollouts/{id}/skip",
+            post(fleet::skip_rollout),
+        )
+        .route(
+            "/{org_id}/fleet/rollouts/{id}/rollback",
+            post(fleet::rollback_rollout),
+        )
+        .route("/{org_id}/fleet/summary", get(fleet::summary))
+        .route("/{org_id}/fleet/pipelines", get(fleet::get_pipelines))
+        .route("/{org_id}/fleet/audit", get(fleet::list_audit))
+        .route(
+            "/{org_id}/fleet/settings",
+            get(fleet::get_settings).put(fleet::update_settings),
+        )
+        .route_layer(middleware::from_fn(fleet_gate))
+}
+
+/// With `O2_FLEET_ENABLED` off, auth refuses fleet tokens first (401); writes get 503.
+#[cfg(feature = "enterprise")]
+async fn fleet_gate(request: Request, next: Next) -> Response {
+    if openobserve_core::fleet::enabled() || request.method() == Method::GET && !is_opamp(&request)
+    {
+        return next.run(request).await;
+    }
+    let mut response = (
+        StatusCode::SERVICE_UNAVAILABLE,
+        "fleet management is disabled",
+    )
+        .into_response();
+    if is_opamp(&request) {
+        response.headers_mut().insert(
+            header::RETRY_AFTER,
+            header::HeaderValue::from_static(FLEET_RETRY_AFTER_SECS),
+        );
+    }
+    response
+}
+
+#[cfg(feature = "enterprise")]
+fn is_opamp(request: &Request) -> bool {
+    request
+        .uri()
+        .path()
+        .trim_end_matches('/')
+        .ends_with("/v1/opamp")
+}
+
+/// Slack install and settings routes (section 7.2); the paths match the ENT `SLACK_ROUTE_ROWS`.
+#[rustfmt::skip]
+pub fn slack_routes() -> Router {
+    use slack::{installations as inst, links as lnk, settings as set};
+    Router::new()
+        .route("/{org_id}/slack/link-requests/confirm", post(lnk::confirm))
+        .route("/{org_id}/slack/link-requests/{request_id}/start", post(lnk::start))
+        .route("/{org_id}/slack/link-requests/{request_id}/resend", post(lnk::resend))
+        .route("/{org_id}/slack/links/me", get(lnk::links_me))
+        .route("/{org_id}/slack/links/{link_id}", delete(lnk::delete_link))
+        .route("/{org_id}/slack/links", get(lnk::list_links))
+        .route("/{org_id}/slack/install/start", post(inst::install_start))
+        .route("/{org_id}/slack/install/exchange", post(inst::install_exchange))
+        .route("/{org_id}/slack/prerequisites", get(inst::prerequisites))
+        .route("/{org_id}/slack/connectivity", post(inst::connectivity))
+        .route("/{org_id}/slack/manifest", get(inst::manifest))
+        .route("/{org_id}/slack/connection/confirm", post(inst::connection_confirm))
+        .route("/{org_id}/slack/installations", get(inst::list_installations).post(inst::create_installation))
+        .route("/{org_id}/slack/installations/{installation_id}", delete(inst::uninstall))
+        .route("/{org_id}/slack/installations/{installation_id}/install-url", post(inst::install_url))
+        .route("/{org_id}/slack/installations/{installation_id}/credentials", put(inst::update_credentials))
+        .route("/{org_id}/slack/installations/{installation_id}/test", post(inst::test_installation))
+        .route("/{org_id}/slack/installations/{installation_id}/connection/start", post(inst::connection_start))
+        .route("/{org_id}/slack/installations/{installation_id}/connection", post(inst::connect).delete(inst::disconnect))
+        .route("/{org_id}/slack/installations/{installation_id}/linking", get(set::get_linking).put(set::put_linking))
+        .route("/{org_id}/slack/installations/{installation_id}/links/matches", get(set::link_matches))
+        .route("/{org_id}/slack/installations/{installation_id}/link-all", post(set::link_all))
+        .route("/{org_id}/slack/installations/{installation_id}/channels", get(set::channels))
+        .route("/{org_id}/slack/installations/{installation_id}/channel-defaults", get(set::channel_defaults))
+        .route("/{org_id}/slack/installations/{installation_id}/channel-defaults/{channel_id}", get(set::get_channel_default).put(set::put_channel_default).delete(set::delete_channel_default))
+        .route("/{org_id}/slack/installations/{installation_id}/help-contact", get(set::get_help_contact).put(set::put_help_contact))
+        .route("/{org_id}/slack/installations/{installation_id}/oncall-unlinked", get(set::oncall_unlinked))
+        .route("/{org_id}/slack/installations/{installation_id}/oncall-unlinked/remind", post(set::remind_oncall_unlinked))
+        .route("/{org_id}/slack/installations/{installation_id}/org-access", get(inst::get_org_access).put(inst::put_org_access))
+}
+
+/// Create other service routes (AWS, GCP, RUM)
+pub fn other_service_routes() -> Router {
+    let aws_routes = Router::new()
+        .route(
+            "/{org_id}/{stream_name}/_kinesis_firehose",
+            post(logs::ingest::handle_kinesis_request),
+        )
+        .route_layer(middleware::from_fn(blocked_org_param))
+        .layer(middleware::from_fn(|req, next| {
+            require_features(&[Feature::Logs], req, next)
+        }))
+        .layer(middleware::from_fn(aws_auth_middleware))
+        .layer(RequestDecompressionLayer::new());
+
+    let gcp_routes = Router::new()
+        .route(
+            "/{org_id}/{stream_name}/_sub",
+            post(logs::ingest::handle_gcp_request),
+        )
+        .route_layer(middleware::from_fn(blocked_org_param))
+        .layer(middleware::from_fn(|req, next| {
+            require_features(&[Feature::Logs], req, next)
+        }))
+        .layer(middleware::from_fn(gcp_auth_middleware))
+        .layer(RequestDecompressionLayer::new());
+
+    let rum_routes = Router::new()
+        .route("/v1/{org_id}/logs", post(rum::ingest::log))
+        .route("/v1/{org_id}/replay", post(rum::ingest::sessionreplay))
+        .route("/v1/{org_id}/rum", post(rum::ingest::data))
+        .route_layer(middleware::from_fn(blocked_org_param))
+        .layer(middleware::from_fn(|req, next| {
+            require_features(&[Feature::Rum], req, next)
+        }))
+        .layer(middleware::from_fn(RumExtraData::extractor_middleware))
+        .layer(middleware::from_fn(rum_auth_middleware))
+        .layer(RequestDecompressionLayer::new());
+
+    Router::new()
+        .nest("/aws", aws_routes)
+        .nest("/gcp", gcp_routes)
+        .nest("/rum", rum_routes)
+}
+
+/// Splunk-compatible HEC collector routes.
+///
+/// Registered like every other route, so a `ZO_BASE_URI` deployment serves them
+/// at `{base_uri}/services/collector`. Mounting them at the server root instead
+/// would not help there: base_uri exists because a load balancer forwards only
+/// `{base_uri}/*` to OpenObserve, so a root path never reaches the process.
+/// Splunk forwarders send to a bare host and so require a deployment without
+/// base_uri, which is the default.
+pub fn splunk_collector_routes() -> Router {
+    use logs::hec_collector;
+
+    // `route_layer` and not `layer`: auth must run only on a matched route and
+    // matched method, so a wrong method is 405 and an unknown path is 404
+    // rather than both leaking as 401.
+    let event_handler = || {
+        post(hec_collector::collector_event)
+            .route_layer(middleware::from_fn(|req, next| {
+                require_features(&[Feature::Logs], req, next)
+            }))
+            .route_layer(middleware::from_fn(hec_collector::splunk_auth_middleware))
+            .fallback(hec_collector::collector_method_not_allowed)
+    };
+
+    Router::new()
+        .route("/services/collector", event_handler())
+        .route("/services/collector/event", event_handler())
+        .route(
+            "/services/collector/health",
+            get(hec_collector::collector_health)
+                .fallback(hec_collector::collector_method_not_allowed),
+        )
+        // Applied innermost so it caps the DECOMPRESSED body: `.layer` wraps
+        // outermost-last, so everything below this runs before it.
+        .layer(DefaultBodyLimit::max(hec_collector::hec_max_body_bytes()))
+        // Root-level routers inherit nothing from `service_routes`, hence the repeated layer.
+        .layer(RequestDecompressionLayer::new())
+        // Outermost, so the 10 MiB cap is measured on the wire before any
+        // decompression can amplify an unauthenticated body.
+        .layer(middleware::from_fn(
+            hec_collector::wire_body_limit_middleware,
+        ))
+        .layer(middleware::from_fn(ingest_rejections_middleware))
+}
+
+/// Create the full application router
+pub fn create_app_router(ui_routes: fn(&str) -> Router) -> Router {
+    let cfg = get_config();
+
+    let mut app = if config::cluster::LOCAL_NODE.is_router() {
+        // Router node: use proxy routes that dispatch to backend nodes
+        // All routes under base_uri will be proxied to backend nodes
+
+        let mut router_routes = Router::new();
+        router_routes = router_routes
+            .merge(crate::router::http::create_router_routes())
+            .nest("/config", config_routes())
+            .merge(proxy_routes(true));
+
+        // Add rate limiting middleware for router nodes (enterprise feature)
+        #[cfg(feature = "enterprise")]
+        {
+            router_routes = router_routes.layer(
+                o2_ratelimit::middleware::RateLimitLayer::new_with_extractor(Some(
+                    crate::router::ratelimit::resource_extractor::default_extractor,
+                )),
+            );
+        }
+
+        // basic_routes are at root level (not under base_uri)
+        Router::new()
+            .merge(basic_routes())
+            // Exactly one shape may claim the collector path: merging a proxy
+            // route and a local route onto it gives axum two fallbacks and
+            // panics at startup.
+            .merge(crate::router::http::create_splunk_collector_proxy_routes())
+            .merge(router_routes)
+    } else {
+        local_routes()
+    };
+
+    // Ensure redirect takes into account base_uri
+    let web_path = format!("{}/web/", cfg.common.base_uri);
+    // Add UI routes at app level (outside basic_routes to avoid any middleware conflicts)
+    if cfg.common.ui_enabled {
+        // `web_path` is also the `<base href>` the UI needs; resolve it here so the
+        // web crate does not have to depend on `config`.
+        let ui = ui_routes(&web_path);
+        let web_path = web_path.clone();
+        app = app
+            .route(
+                "/",
+                get(move || core::future::ready(axum::response::Redirect::permanent(&web_path))),
+            )
+            .nest_service("/web", ui);
+    }
+
+    // Set request body size limit (equivalent to actix-web's PayloadConfig)
+    app = app
+        .layer(cors_layer())
+        .layer(DefaultBodyLimit::max(cfg.limit.req_payload_limit));
+
+    // Apply base_uri if configured
+    let mut outer = if cfg.common.base_uri.is_empty() || cfg.common.base_uri == "/" {
+        app
+    } else {
+        // In axum 0.8, nest("/abc", app) maps the inner "/" route to exactly "/abc",
+        // but NOT "/abc/" (trailing slash). Add an explicit redirect for the trailing
+        // slash case so both /abc and /abc/ work.
+        let mut outer = Router::new().nest(&cfg.common.base_uri, app);
+        if cfg.common.ui_enabled {
+            let base_uri_slash = format!("{}/", cfg.common.base_uri);
+            outer = outer.route(
+                &base_uri_slash,
+                get(move || core::future::ready(axum::response::Redirect::permanent(&web_path))),
+            );
+        }
+        outer
+    };
+
+    // Must be the LAST `.layer()` call in this function: `Router::layer` only
+    // wraps routes that exist at call time, so this has to come after the
+    // "/" redirect, "/web" mount, and base_uri trailing-slash redirect above
+    // or a custom domain's Host falls through to those unchecked.
+    if config::get_config().synthetics.enabled {
+        outer = outer.layer(middleware::from_fn(
+            status_pages::public::host_route_middleware,
+        ));
+    }
+    outer
+}
+
+/// Every route a non-router node serves itself, without the UI.
+fn local_routes() -> Router {
+    Router::new()
+        .merge(basic_routes())
+        .merge(splunk_collector_routes())
+        .nest("/config", config_routes())
+        .nest("/api", service_routes())
+        .merge(other_service_routes())
+        .merge(proxy_routes(true))
+}
+
+/// Root-only node management routes, before the authentication layers `basic_routes` adds.
+fn node_routes() -> Router {
+    let node_routes = Router::new()
+        .route("/status", get(status::cache_status))
+        .route("/enable", put(status::enable_node))
+        .route("/flush", put(status::flush_node))
+        .route("/reload", get(status::cache_reload))
+        .route("/list", get(status::list_node))
+        .route("/metrics", get(status::node_metrics));
+
+    #[cfg(feature = "enterprise")]
+    let node_routes = node_routes.route("/drain_status", get(status::drain_status));
+
+    node_routes
+        .route("/consistent_hash", post(status::consistent_hash))
+        .route("/refresh_nodes_list", get(status::refresh_nodes_list))
+        .route("/refresh_user_sessions", get(status::refresh_user_sessions))
+        .layer(middleware::from_fn(root_only_middleware))
+}
+
+/// Elasticsearch-compatibility handshake routes, merged into `service_routes` under its layers.
+#[rustfmt::skip]
+fn es_compat_routes() -> Router {
+    Router::new()
+        .route("/{org_id}/", get(organization::es::org_index).head(organization::es::org_index))
+        .route("/{org_id}/_license", get(organization::es::org_license))
+        .route("/{org_id}/_xpack", get(organization::es::org_xpack))
+        .route("/{org_id}/_ilm/policy/{name}", get(organization::es::org_ilm_policy).head(organization::es::org_ilm_policy))
+        .route("/{org_id}/_index_template/{name}", get(organization::es::org_index_template).head(organization::es::org_index_template).post(organization::es::org_index_template_create))
+        .route("/{org_id}/_data_stream/{name}", get(organization::es::org_data_stream).head(organization::es::org_data_stream).post(organization::es::org_data_stream_create))
+        .route("/{org_id}/_ingest/pipeline/{name}", get(organization::es::org_pipeline).head(organization::es::org_pipeline).post(organization::es::org_pipeline_create))
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::{body::Body, http::Request};
+    use serde_json::Value;
+    use tower::ServiceExt;
+
+    use super::*;
+
+    /// A router node merges `basic_routes()` beside its catch-all proxy
+    /// `/api/{*path}`, and axum **panics at registration** — not at request
+    /// time — when a parameter and a wildcard sit at the same position. So
+    /// `/api/{org_id}/...` in `basic_routes` crash-loops every router pod on
+    /// startup, while every single-node deployment stays perfectly healthy.
+    ///
+    /// That asymmetry is why this shipped: nothing in the test suite or in
+    /// local development builds the router-role tree. This test does.
+    ///
+    /// A **static** second segment does not conflict, which is why every
+    /// token-authenticated route here lives under `/api/v2/`. If you add one,
+    /// it must too.
+    #[test]
+    fn test_basic_routes_cannot_conflict_with_the_router_catch_all() {
+        // Registration is where the panic would happen, so building it is the
+        // whole assertion.
+        let merged = Router::<()>::new()
+            .merge(basic_routes())
+            .route("/api/{*path}", get(|| async { "proxy" }));
+        drop(merged);
+
+        // And the rule that keeps it true, stated where somebody adding a route
+        // will read it: nothing in `basic_routes` may take a path parameter
+        // directly after `/api/`.
+        // Only production code registers routes; the assertions below quote
+        // `/api/{org_id}/...` OpenAPI keys as data, and scanning those too
+        // reported a passing router as broken.
+        let src = include_str!("mod.rs");
+        let (production, _) = src
+            .split_once("\n#[cfg(test)]\nmod tests {")
+            .expect("test module marker moved; this scan would read fixtures as routes");
+        let offenders: Vec<&str> = production
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.starts_with("\"/api/{") && !l.starts_with("\"/api/{*"))
+            .collect();
+        assert!(
+            offenders.is_empty(),
+            "these routes take a parameter straight after /api/ and will panic \
+             every router pod at startup; give them a static segment such as \
+             /api/v2/: {offenders:?}"
+        );
+    }
+
+    #[cfg(feature = "enterprise")]
+    #[test]
+    fn audit_redacts_every_secret_write_body() {
+        for (method, path) in [
+            (Method::POST, "api/org/tasks"),
+            (Method::POST, "api/org/tasks/test"),
+            (Method::PUT, "api/org/tasks/task-1/auth"),
+            (Method::PUT, "api/org/tasks/task-1/headers/x-api-key/secret"),
+            (Method::POST, "api/org/tasks/task-1/signing/rotate"),
+            (Method::PUT, "api/org/prompts/settings/secret"),
+        ] {
+            assert!(is_secret_write(&method, path));
+        }
+        assert!(!is_secret_write(&Method::GET, "api/org/tasks/task-1"));
+        assert!(!is_secret_write(
+            &Method::POST,
+            "api/org/tasks/task-1/test_run"
+        ));
+        assert!(!is_secret_write(
+            &Method::GET,
+            "api/org/prompts/settings/secret"
+        ));
+    }
+
+    #[cfg(not(feature = "enterprise"))]
+    #[tokio::test]
+    async fn every_slack_route_reaches_its_oss_stub() {
+        let routes = [
+            (Method::POST, "/default/slack/install/start"),
+            (Method::POST, "/default/slack/install/exchange"),
+            (Method::GET, "/default/slack/prerequisites"),
+            (Method::POST, "/default/slack/connectivity"),
+            (Method::GET, "/default/slack/manifest"),
+            (Method::POST, "/default/slack/connection/confirm"),
+            (Method::GET, "/default/slack/installations"),
+            (Method::POST, "/default/slack/installations"),
+            (Method::DELETE, "/default/slack/installations/I1"),
+            (Method::POST, "/default/slack/installations/I1/install-url"),
+            (Method::PUT, "/default/slack/installations/I1/credentials"),
+            (Method::POST, "/default/slack/installations/I1/test"),
+            (
+                Method::POST,
+                "/default/slack/installations/I1/connection/start",
+            ),
+            (Method::POST, "/default/slack/installations/I1/connection"),
+            (Method::DELETE, "/default/slack/installations/I1/connection"),
+            (Method::GET, "/default/slack/installations/I1/linking"),
+            (Method::PUT, "/default/slack/installations/I1/linking"),
+            (Method::GET, "/default/slack/installations/I1/links/matches"),
+            (Method::POST, "/default/slack/installations/I1/link-all"),
+            (Method::GET, "/default/slack/installations/I1/channels"),
+            (
+                Method::GET,
+                "/default/slack/installations/I1/channel-defaults",
+            ),
+            (
+                Method::GET,
+                "/default/slack/installations/I1/channel-defaults/C1",
+            ),
+            (
+                Method::PUT,
+                "/default/slack/installations/I1/channel-defaults/C1",
+            ),
+            (
+                Method::DELETE,
+                "/default/slack/installations/I1/channel-defaults/C1",
+            ),
+            (Method::GET, "/default/slack/installations/I1/help-contact"),
+            (Method::PUT, "/default/slack/installations/I1/help-contact"),
+            (Method::GET, "/_meta/slack/installations/I1/org-access"),
+            (Method::PUT, "/_meta/slack/installations/I1/org-access"),
+            (Method::POST, "/default/slack/link-requests/R1/start"),
+            (Method::POST, "/default/slack/link-requests/confirm"),
+            (Method::POST, "/default/slack/link-requests/R1/resend"),
+            (Method::GET, "/default/slack/links/me"),
+            (Method::DELETE, "/default/slack/links/L1"),
+            (Method::GET, "/default/slack/links"),
+        ];
+        for (method, path) in routes {
+            let req = Request::builder()
+                .method(method.clone())
+                .uri(path)
+                .header("user_id", "root@example.com")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap();
+            let response = slack_routes().oneshot(req).await.unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{method} {path}");
+        }
+        let req = Request::builder()
+            .method(Method::PATCH)
+            .uri("/default/slack/installations")
+            .body(Body::empty())
+            .unwrap();
+        let response = slack_routes().oneshot(req).await.unwrap();
+        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+    }
+
+    /// Requests whose body or query axum's extractors refuse, one per extractor shape.
+    fn slack_requests_the_extractors_refuse() -> Vec<Request<Body>> {
+        let mut requests = Vec::new();
+        for (method, path) in [
+            (Method::POST, "/default/slack/install/start"),
+            (Method::POST, "/default/slack/installations"),
+            (Method::PUT, "/default/slack/installations/I1/credentials"),
+            (Method::PUT, "/default/slack/installations/I1/linking"),
+            (Method::PUT, "/_meta/slack/installations/I1/org-access"),
+            (Method::POST, "/default/slack/link-requests/confirm"),
+        ] {
+            for (content_type, body) in [("application/json", "{not json"), ("text/plain", "{}")] {
+                requests.push(
+                    Request::builder()
+                        .method(method.clone())
+                        .uri(path)
+                        .header("user_id", "root@example.com")
+                        .header(header::CONTENT_TYPE, content_type)
+                        .body(Body::from(body))
+                        .unwrap(),
+                );
+            }
+        }
+        requests.push(
+            Request::builder()
+                .uri("/default/slack/manifest?channel_history=maybe")
+                .header("user_id", "root@example.com")
+                .body(Body::empty())
+                .unwrap(),
+        );
+        requests
+    }
+
+    #[cfg(not(feature = "enterprise"))]
+    #[tokio::test]
+    async fn a_bad_body_or_query_is_still_not_supported_in_the_oss_build() {
+        for req in slack_requests_the_extractors_refuse() {
+            let what = format!("{} {}", req.method(), req.uri());
+            let response = slack_routes().oneshot(req).await.unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{what}");
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let json: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(json["message"], "Not Supported", "{what}");
+        }
+    }
+
+    #[cfg(feature = "enterprise")]
+    #[tokio::test]
+    async fn a_bad_body_or_query_is_404_while_slack_is_off() {
+        for req in slack_requests_the_extractors_refuse() {
+            let what = format!("{} {}", req.method(), req.uri());
+            let response = slack_routes().oneshot(req).await.unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{what}");
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let json: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                json,
+                serde_json::json!({"code": 404, "message": "Slack is not enabled"}),
+                "{what}"
+            );
+        }
+    }
+
+    #[test]
+    fn workflow_endpoint_test_bodies_are_redacted() {
+        for path in [
+            "org/workflows/wf1/http_trigger/test",
+            "api/org/workflows/wf1/http_trigger/test",
+        ] {
+            assert!(is_secret_write(&Method::POST, path), "{path}");
+            assert_eq!(
+                audited(Method::POST, path, r#"{"data":[{"password":"p"}]}"#),
+                "[REDACTED: secret write]"
+            );
+        }
+        for (method, path) in [
+            (Method::PUT, "org/workflows/wf1/http_trigger"),
+            (Method::POST, "org/workflows/wf1/http_trigger/credentials"),
+            (Method::POST, "org/workflows/test"),
+        ] {
+            assert!(!is_secret_write(&method, path), "{method} {path}");
+        }
+    }
+
+    #[test]
+    fn slack_secret_writes_are_redacted() {
+        for (method, path) in [
+            (Method::POST, "org/slack/install/exchange"),
+            (Method::POST, "org/slack/installations"),
+            (Method::PUT, "org/slack/installations/I1/credentials"),
+            (Method::POST, "org/slack/connection/confirm"),
+            (Method::POST, "org/slack/installations/I1/connection"),
+            (Method::POST, "org/slack/link-requests/confirm"),
+            (Method::POST, "api/org/slack/installations"),
+            (Method::POST, "api/slack/installations"),
+        ] {
+            assert!(is_secret_write(&method, path), "{method} {path}");
+            assert_eq!(
+                audited(method, path, r#"{"code":"c-1","state":"s-1"}"#),
+                "[REDACTED: secret write]"
+            );
+        }
+        for (method, path) in [
+            (Method::GET, "org/slack/installations"),
+            (Method::POST, "org/slack/install/start"),
+            (Method::POST, "org/slack/installations/I1/connection/start"),
+            (Method::DELETE, "org/slack/installations/I1/connection"),
+            (Method::POST, "org/slack/installations/I1/link-all"),
+            (Method::PUT, "org/slack/installations/I1/linking"),
+            (Method::PUT, "_meta/slack/installations/I1/org-access"),
+            (Method::GET, "org/slack/installations/I1/credentials"),
+            (Method::POST, "org/slack/link-requests/R1/start"),
+            (Method::POST, "org/slack/link-requests/R1/resend"),
+            (Method::POST, "org/streams/slack/installations"),
+            (Method::POST, "slack/installations"),
+        ] {
+            assert!(!is_secret_write(&method, path), "{method} {path}");
+        }
+    }
+
+    /// What `audit_middleware` would store, seen from inside the `/api` and base-URI nesting.
+    async fn audited_through_the_router(
+        base: &str,
+        method: Method,
+        uri: &str,
+        body: &str,
+    ) -> String {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = {
+            let seen = seen.clone();
+            move |request: Request<Body>, next: Next| {
+                let seen = seen.clone();
+                async move {
+                    let path = audited_path(request.uri());
+                    let method = request.method().clone();
+                    let (parts, body) = request.into_parts();
+                    let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+                    seen.lock()
+                        .unwrap()
+                        .push(audit_body(&method, &path, None, bytes.to_vec()));
+                    next.run(Request::from_parts(parts, Body::from(bytes)))
+                        .await
+                }
+            }
+        };
+        let api = Router::new().nest("/api", slack_routes().layer(middleware::from_fn(record)));
+        let app = if base.is_empty() {
+            api
+        } else {
+            Router::new().nest(base, api)
+        };
+        let req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("user_id", "root@example.com")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        app.oneshot(req).await.unwrap();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "{uri} reached the audit layer once");
+        seen[0].clone()
+    }
+
+    #[tokio::test]
+    async fn a_slack_secret_write_is_redacted_as_the_audit_layer_sees_it() {
+        let secret =
+            r#"{"code":"c-1","state":"s-1","client_secret":"cs-1","signing_secret":"ss-1"}"#;
+        for (base, method, uri) in [
+            ("", Method::POST, "/api/default/slack/install/exchange"),
+            ("", Method::POST, "/api/default/slack/installations"),
+            (
+                "",
+                Method::PUT,
+                "/api/default/slack/installations/I1/credentials",
+            ),
+            ("", Method::POST, "/api/default/slack/connection/confirm"),
+            (
+                "",
+                Method::POST,
+                "/api/default/slack/installations/I1/connection",
+            ),
+            ("", Method::POST, "/api/default/slack/link-requests/confirm"),
+            (
+                "/o2",
+                Method::POST,
+                "/o2/api/default/slack/install/exchange",
+            ),
+            (
+                "/o2",
+                Method::PUT,
+                "/o2/api/api/slack/installations/I1/credentials",
+            ),
+        ] {
+            let stored = audited_through_the_router(base, method.clone(), uri, secret).await;
+            assert_eq!(stored, "[REDACTED: secret write]", "{method} {uri}");
+        }
+        let start = audited_through_the_router(
+            "",
+            Method::POST,
+            "/api/default/slack/install/start",
+            r#"{"source":"settings"}"#,
+        )
+        .await;
+        assert_eq!(start, r#"{"source":"settings"}"#);
+    }
+
+    #[cfg(feature = "enterprise")]
+    #[test]
+    fn a_delegated_chat_is_audited_without_the_question() {
+        let body = br#"{"messages":[{"role":"user","content":"why is checkout slow?"}],"context":{"currentPage":"slack"}}"#;
+        let stored =
+            delegated_chat_audit_body(&Method::POST, "org/ai/chat", true, Some("T0:C0:Ev1"), body)
+                .expect("a delegated /ai/chat gets the Slack record");
+        assert!(!stored.contains("checkout"), "{stored}");
+        let json: Value = serde_json::from_str(&stored).unwrap();
+        assert_eq!(json["messages"], "[REDACTED: slack]");
+        assert_eq!(json["slack_event"], "T0:C0:Ev1");
+        assert_eq!(json["context"]["currentPage"], "slack");
+        for (method, path, delegated) in [
+            (Method::POST, "org/ai/chat", false),
+            (Method::POST, "org/ai/chat_stream", true),
+            (Method::POST, "org/ai/chats", true),
+            (Method::GET, "org/ai/chat", true),
+            (Method::POST, "org/streams/ai/chat", true),
+        ] {
+            assert_eq!(
+                delegated_chat_audit_body(&method, path, delegated, None, body),
+                None,
+                "{method} {path} delegated={delegated}"
+            );
+        }
+    }
+
+    fn audited(method: Method, path: &str, body: &str) -> String {
+        audit_body(&method, path, None, body.as_bytes().to_vec())
+    }
+
+    #[test]
+    fn audit_body_drops_header_values_under_any_headers_field() {
+        let body = audited(
+            Method::POST,
+            "api/default/scorers",
+            r#"{"params":{"custom_headers":[{"key":"X-Api-Key","value":"hv-1"}]}}"#,
+        );
+        assert!(!body.contains("hv-1"), "{body}");
+    }
+
+    #[test]
+    fn audit_body_drops_webhook_endpoints() {
+        let body = audited(
+            Method::PUT,
+            "api/default/prompts/settings",
+            r#"{"webhook":{"endpoint":"https://hooks.example.com/x?token=ep-1"}}"#,
+        );
+        assert!(!body.contains("ep-1"), "{body}");
+    }
+
+    #[test]
+    fn audit_body_keeps_identifiers_that_merely_end_in_key() {
+        let body = audited(
+            Method::POST,
+            "api/default/settings/v2",
+            r#"{"setting_key":"theme","setting_value":"dark","group_key":"g-1","idempotency_key":"i-1"}"#,
+        );
+        for kept in ["theme", "dark", "g-1", "i-1"] {
+            assert!(body.contains(kept), "{kept} lost: {body}");
+        }
+    }
+
+    #[test]
+    fn audit_body_keeps_form_queries_but_drops_form_secrets() {
+        let body = audit_body(
+            &Method::POST,
+            "api/default/prometheus/api/v1/query_range",
+            Some("application/x-www-form-urlencoded"),
+            b"query=up%7Bjob%3D%22api%22%7D&start=1&password=pf-1".to_vec(),
+        );
+        assert!(
+            body.contains("up%7Bjob") || body.contains(r#"up{job="api"}"#),
+            "{body}"
+        );
+        assert!(body.contains("start=1"), "{body}");
+        assert!(!body.contains("pf-1"), "{body}");
+    }
+
+    #[test]
+    fn audit_body_drops_user_passwords_but_keeps_who_was_changed() {
+        let created = audited(
+            Method::POST,
+            "api/default/users",
+            r#"{"email":"new@example.com","password":"Created#Pass1","role":"admin"}"#,
+        );
+        assert!(!created.contains("Created#Pass1"), "{created}");
+        assert!(
+            created.contains("new@example.com") && created.contains("admin"),
+            "{created}"
+        );
+
+        let changed = audited(
+            Method::PUT,
+            "api/default/users/new@example.com",
+            r#"{"change_password":true,"old_password":"Old#Pass1","new_password":"New#Pass2"}"#,
+        );
+        assert!(!changed.contains("Old#Pass1"), "{changed}");
+        assert!(!changed.contains("New#Pass2"), "{changed}");
+        assert!(changed.contains(r#""change_password":true"#), "{changed}");
+    }
+
+    #[test]
+    fn audit_body_drops_destination_urls_and_headers() {
+        let body = audited(
+            Method::POST,
+            "api/default/alerts/destinations",
+            r#"{"name":"oncall","url":"https://hooks.slack.com/services/T0/B0/XYZSECRET","method":"post","headers":{"Authorization":"Bearer tok-123","X-Routing-Key":"rk-9"}}"#,
+        );
+        for secret in ["XYZSECRET", "tok-123", "rk-9"] {
+            assert!(!body.contains(secret), "{secret} leaked: {body}");
+        }
+        assert!(body.contains("oncall"), "{body}");
+    }
+
+    #[test]
+    fn audit_body_redacts_secret_fields_at_any_depth() {
+        let body = audited(
+            Method::PUT,
+            "api/default/settings",
+            r#"{"items":[{"api_key":"k-1"}],"config":{"client_secret":"s-1","access_token":"t-1","passcode":"p-1","name":"kept"},"max_tokens":5}"#,
+        );
+        for secret in ["k-1", "s-1", "t-1", "p-1"] {
+            assert!(!body.contains(secret), "{secret} leaked: {body}");
+        }
+        assert!(
+            body.contains(r#""max_tokens":5"#) && body.contains("kept"),
+            "{body}"
+        );
+    }
+
+    #[test]
+    fn audit_body_never_stores_a_body_it_cannot_parse() {
+        let body = audited(Method::POST, "api/default/users", "password=Form#Pass1");
+        assert!(!body.contains("Form#Pass1"), "{body}");
+        assert_eq!(audited(Method::POST, "api/default/users", ""), "");
+    }
+
+    #[test]
+    fn audit_body_keeps_the_route_level_rules() {
+        assert_eq!(
+            audited(
+                Method::PUT,
+                "api/org/prompts/settings/secret",
+                r#"{"secret":"x"}"#
+            ),
+            "[REDACTED: secret write]"
+        );
+        assert_eq!(
+            audited(Method::POST, "api/org/settings/logo", "png"),
+            "cG5n"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_routed_org_must_be_the_org_the_auth_layers_check() {
+        async fn guard(request: axum::extract::Request, next: Next) -> Response {
+            let (mut parts, body) = request.into_parts();
+            if let Err(error) = validate_routed_org(&mut parts).await {
+                return error.into_response();
+            }
+            next.run(Request::from_parts(parts, body)).await
+        }
+        let app = Router::new()
+            .route("/v2/{org_id}/alerts", get(|| async { "ok" }))
+            .route("/v2/{org_id}/folders/{folder_type}", get(|| async { "ok" }))
+            .route("/{org_id}/kv/{key}", get(|| async { "ok" }))
+            .layer(middleware::from_fn(guard));
+        for (uri, expected) in [
+            ("/v2/acme/alerts", StatusCode::OK),
+            ("/acme/kv/note", StatusCode::OK),
+            ("/acme%20labs/kv/note", StatusCode::OK),
+            ("/v2/acme%2Dlabs/alerts", StatusCode::OK),
+            ("/v2/kv/note", StatusCode::OK),
+            ("/v2/kv/folders", StatusCode::FORBIDDEN),
+        ] {
+            let request = Request::get(uri).body(Body::empty()).unwrap();
+            let status = app.clone().oneshot(request).await.unwrap().status();
+            assert_eq!(status, expected, "{uri}");
+        }
+        let nested = Router::new().nest(
+            "/api",
+            Router::new()
+                .route("/{org_id}/kv/{key}", get(|| async { "ok" }))
+                .layer(middleware::from_fn(guard)),
+        );
+        for (uri, expected) in [
+            ("/api//kv/note", StatusCode::NOT_FOUND),
+            ("/api/acme/kv/note", StatusCode::OK),
+        ] {
+            let request = Request::get(uri).body(Body::empty()).unwrap();
+            let status = nested.clone().oneshot(request).await.unwrap().status();
+            assert_eq!(status, expected, "{uri}");
+        }
+    }
+
+    #[test]
+    fn a_v2_request_is_audited_under_the_org_it_serves() {
+        for (path, org, next) in [
+            ("v2/acme/alerts/a1", "acme", "alerts"),
+            ("v2/v2/folders/alerts", "v2", "folders"),
+            ("v2/acme/_search_stream", "v2", "acme"),
+            ("acme/_search_stream", "acme", "_search_stream"),
+            ("organizations", "organizations", ""),
+            ("", "", ""),
+        ] {
+            let columns: Vec<&str> = path.split('/').collect();
+            assert_eq!(audit_org_and_next(&columns), (org, next), "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_proxy_routes() {
+        let app = proxy_routes(false);
+
+        let req = Request::builder()
+            .uri("/proxy/org1/https://cloud.openobserve.ai/assets/test.woff")
+            .body(Body::empty())
+            .unwrap();
+
+        let response = app.oneshot(req).await.unwrap();
+        // The route should be reachable and return an error status.
+        assert!(
+            response.status().is_client_error() || response.status().is_server_error(),
+            "expected 4xx/5xx, got {}",
+            response.status()
+        );
+    }
+
+    #[tokio::test]
+    async fn collector_health_needs_no_auth_and_returns_code_17() {
+        let app = splunk_collector_routes();
+        let req = Request::builder()
+            .uri("/services/collector/health")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(req).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["code"], 17);
+        assert_eq!(json["text"], "HEC is healthy");
+    }
+
+    #[tokio::test]
+    async fn collector_without_authorization_is_401_code_2() {
+        let app = splunk_collector_routes();
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/services/collector")
+            .body(Body::from(r#"{"event":"x"}"#))
+            .unwrap();
+        let response = app.oneshot(req).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["code"], 2);
+    }
+
+    #[tokio::test]
+    async fn collector_with_non_splunk_scheme_is_401_code_3() {
+        let app = splunk_collector_routes();
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/services/collector")
+            .header("Authorization", "Bearer something")
+            .body(Body::from(r#"{"event":"x"}"#))
+            .unwrap();
+        let response = app.oneshot(req).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["code"], 3);
+    }
+
+    #[tokio::test]
+    async fn collector_with_non_guid_token_is_403_code_4() {
+        // A non-GUID is rejected on format alone, so this holds with no store.
+        let app = splunk_collector_routes();
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/services/collector")
+            .header("Authorization", "Splunk not-a-guid-at-all")
+            .body(Body::from(r#"{"event":"x"}"#))
+            .unwrap();
+        let response = app.oneshot(req).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["code"], 4);
+    }
+
+    #[tokio::test]
+    async fn collector_non_guid_token_is_indistinguishable_from_unknown_guid() {
+        // §12.6: every non-GUID shape must answer with one identical body, or the
+        // endpoint becomes a GUID-format oracle. An unknown *well-formed* GUID is
+        // covered in hec_collector's own tests, which need no store.
+        let mut bodies = Vec::new();
+        for token in ["not-a-guid-at-all", "o2oi_abc", "7b3d9f2c-4a11"] {
+            let app = splunk_collector_routes();
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri("/services/collector")
+                .header("Authorization", format!("Splunk {token}"))
+                .body(Body::from(r#"{"event":"x"}"#))
+                .unwrap();
+            let response = app.oneshot(req).await.unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{token}");
+            bodies.push(
+                axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap(),
+            );
+        }
+        assert!(bodies.windows(2).all(|w| w[0] == w[1]));
+    }
+
+    #[tokio::test]
+    async fn collector_rejects_other_methods_with_405() {
+        for (method, uri) in [
+            (Method::GET, "/services/collector"),
+            (Method::PUT, "/services/collector/event"),
+            (Method::POST, "/services/collector/health"),
+        ] {
+            let app = splunk_collector_routes();
+            let req = Request::builder()
+                .method(method.clone())
+                .uri(uri)
+                .body(Body::empty())
+                .unwrap();
+            let response = app.oneshot(req).await.unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::METHOD_NOT_ALLOWED,
+                "{method} {uri}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn collector_raw_and_ack_are_404() {
+        for uri in ["/services/collector/raw", "/services/collector/ack"] {
+            let app = splunk_collector_routes();
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri(uri)
+                .body(Body::empty())
+                .unwrap();
+            let response = app.oneshot(req).await.unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn collector_is_served_under_base_uri_like_every_other_route() {
+        // base_uri exists because a load balancer forwards only `{base_uri}/*`
+        // to us, so a root-mounted path would never reach the process anyway.
+        // Nesting the collector with everything else is what keeps the proxy
+        // hop free of a path special case -- the special case is what let an
+        // encoded dot segment escape the mount.
+        let nested = Router::new().nest("/o2", splunk_collector_routes());
+
+        let req = Request::builder()
+            .uri("/o2/services/collector/health")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            nested.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::OK
+        );
+
+        let req = Request::builder()
+            .uri("/services/collector/health")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            nested.oneshot(req).await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    #[tokio::test]
+    async fn an_oversized_wire_body_is_413_with_the_splunk_triple() {
+        // §8.6/§10.2: on an ingester the only cap used to be the 100 MiB
+        // decompressed one, so a single-node deployment accepted a 100 MiB
+        // unauthenticated body — and answered in plain text when it did refuse.
+        let app = splunk_collector_routes();
+        let body = vec![b'x'; logs::hec_collector::hec_max_wire_bytes() + 1];
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/services/collector")
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["code"], 6);
+        assert_eq!(v["text"], "Request entity too large");
+    }
+
+    #[tokio::test]
+    async fn a_body_that_decompresses_over_the_limit_is_413_with_the_splunk_triple() {
+        // The wire-limit test above cannot reach this: a compression bomb is
+        // tiny on the wire and only blows past the decompressed cap inside the
+        // `Bytes` extractor, where `DefaultBodyLimit` rejects with a plain-text
+        // body unless the handler maps the rejection itself.
+        const GUID: &str = "abcdabcd-0000-4000-8000-abcdabcdabcd";
+        common::infra::config::SPLUNK_HEC_TOKENS.insert(
+            GUID.to_string(),
+            infra::table::org_ingestion_tokens::SplunkHecTokenEntry {
+                org_id: "g1org".to_string(),
+                token_id: "g1tok".to_string(),
+                o2oi_token: "o2oi_g1value".to_string(),
+                enabled: true,
+            },
+        );
+        db::org_ingestion_tokens::SPLUNK_HEC_TOKENS_LOADED
+            .store(true, std::sync::atomic::Ordering::Release);
+        // §6 step 2 re-validates the `o2oi_` token the GUID converts to; seeded in
+        // memory so the check is answered without a store this test has no DB for.
+        common::infra::config::ORG_INGESTION_TOKENS
+            .insert("g1org/o2oi_g1value".to_string(), "g1".to_string());
+
+        let raw = vec![b'x'; logs::hec_collector::hec_max_body_bytes() + 1024];
+        let compressed = zstd::encode_all(&raw[..], 3).unwrap();
+        // Small enough on the wire that wire_body_limit_middleware passes it.
+        assert!(compressed.len() < logs::hec_collector::hec_max_wire_bytes());
+
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/services/collector")
+            .header("content-encoding", "zstd")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Splunk {GUID}"))
+            .body(Body::from(compressed))
+            .unwrap();
+
+        let resp = splunk_collector_routes().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["code"], 6);
+        assert_eq!(v["text"], "Request entity too large");
+
+        common::infra::config::SPLUNK_HEC_TOKENS.remove(GUID);
+        common::infra::config::ORG_INGESTION_TOKENS.remove("g1org/o2oi_g1value");
+    }
+
+    #[tokio::test]
+    async fn a_body_under_the_wire_limit_reaches_the_auth_middleware() {
+        let app = splunk_collector_routes();
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/services/collector")
+            .body(Body::from(vec![b'x'; 1024]))
+            .unwrap();
+        // No Authorization, so the auth middleware answers: the body got through.
+        assert_eq!(
+            app.oneshot(req).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "fallback")]
+    async fn merging_both_collector_shapes_on_one_path_panics() {
+        // Why the registration is role-split: both shapes carry a fallback, so
+        // claiming the path twice aborts every router node at startup.
+        let _ = Router::new()
+            .merge(crate::router::http::create_splunk_collector_proxy_routes())
+            .merge(splunk_collector_routes());
+    }
+
+    #[tokio::test]
+    async fn router_node_shape_merges_only_the_proxy_collector_routes() {
+        // Merging the proxy route and the local route onto one path gives axum
+        // two fallbacks for it and panics every router node at startup.
+        let app = Router::new()
+            .merge(crate::router::http::create_router_routes())
+            .merge(crate::router::http::create_splunk_collector_proxy_routes());
+
+        // Dispatch reaches no backend in a unit test, so anything other than a
+        // 404 proves the path is claimed by the proxy route.
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/services/collector")
+            .body(Body::empty())
+            .unwrap();
+        assert_ne!(
+            app.oneshot(req).await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    // Refused before any lookup, so a 400 proves the hook handler owns the path without a DB.
+    #[cfg(feature = "enterprise")]
+    fn credential_in_url_probe() -> Request<Body> {
+        Request::builder()
+            .method(Method::POST)
+            .uri("/api/v2/o/workflows/hooks/x?token=a")
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    // basic_routes already holds the hook routes when the process runs with hooks on.
+    #[cfg(feature = "enterprise")]
+    fn hook_routes_unless_registered() -> Router {
+        if get_o2_config().common.workflows_enabled
+            && openobserve_core::workflows::http_trigger::hooks_enabled()
+        {
+            Router::new()
+        } else {
+            workflow_hook_routes()
+        }
+    }
+
+    #[cfg(feature = "enterprise")]
+    #[tokio::test]
+    async fn create_app_router_builds_with_workflow_hook_routes() {
+        let app = Router::new()
+            .merge(basic_routes())
+            .merge(hook_routes_unless_registered())
+            .merge(splunk_collector_routes())
+            .nest("/config", config_routes())
+            .nest("/api", service_routes())
+            .merge(other_service_routes())
+            .merge(proxy_routes(true));
+        let status = app
+            .oneshot(credential_in_url_probe())
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[cfg(feature = "enterprise")]
+    #[tokio::test]
+    async fn router_node_app_builds_with_workflow_hook_routes() {
+        let router_routes = Router::new()
+            .merge(crate::router::http::create_router_routes())
+            .nest("/config", config_routes())
+            .merge(proxy_routes(true));
+        let app = Router::new()
+            .merge(basic_routes())
+            .merge(hook_routes_unless_registered())
+            .merge(crate::router::http::create_splunk_collector_proxy_routes())
+            .merge(router_routes);
+        let status = app
+            .oneshot(credential_in_url_probe())
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "the hook route wins over /api/{{*path}}"
+        );
+    }
+
+    #[tokio::test]
+    async fn non_router_node_shape_serves_the_collector_locally() {
+        let app = Router::new()
+            .nest("/api", Router::new().route("/ping", get(|| async { "" })))
+            .merge(splunk_collector_routes());
+
+        let req = Request::builder()
+            .uri("/services/collector/health")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // Served locally, so an unauthenticated POST is the collector's own
+        // 401/code 2 rather than a proxy attempt.
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/services/collector")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.oneshot(req).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    // only the real tree catches a snappy strip reordered inside the decompression layer
+    #[tokio::test]
+    async fn snappy_is_not_rejected_by_the_decompression_layer() {
+        let app = Router::new().nest("/api", service_routes());
+        let snappy_post = |uri: &str| {
+            Request::builder()
+                .method(Method::POST)
+                .uri(uri)
+                .header(header::CONTENT_ENCODING, "snappy")
+                .body(Body::from("snappy bytes"))
+                .unwrap()
+        };
+
+        for uri in [
+            "/api/default/loki/api/v1/push",
+            "/api/default/prometheus/api/v1/write",
+            "/api/default/v1/logs",
+        ] {
+            let status = app
+                .clone()
+                .oneshot(snappy_post(uri))
+                .await
+                .unwrap()
+                .status();
+            assert_ne!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{uri}");
+        }
+    }
+
+    // the Loki handler does not inflate bodies itself, so this layer pair is the only cap
+    #[tokio::test]
+    async fn loki_body_that_decompresses_over_the_limit_is_413() {
+        let limit = 64 * 1024;
+        let app = Router::new()
+            .route("/{org_id}/loki/api/v1/push", post(logs::loki::loki_push))
+            .layer(RequestDecompressionLayer::new())
+            .layer(DefaultBodyLimit::max(limit));
+        let compressed = zstd::encode_all(&vec![b' '; limit + 1][..], 3).unwrap();
+        assert!(compressed.len() < limit);
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/default/loki/api/v1/push")
+            .header(header::CONTENT_ENCODING, "zstd")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(compressed))
+            .unwrap();
+
+        let status = app.oneshot(req).await.unwrap().status();
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    // ── unauthenticated /config bootstrap ─────────────────────────────────
+    //
+    // GET /config is served WITHOUT auth so the login page can render. Its
+    // response is therefore a security surface: this exact-key-set assertion is
+    // the contract that keeps deployment details (version, license, billing
+    // orgs, storage region, …) from leaking to anonymous clients. Adding a key
+    // here needs the same scrutiny as removing auth from an endpoint.
+    #[tokio::test]
+    async fn config_bootstrap_exposes_only_login_page_fields() {
+        let app = config_routes();
+
+        let req = Request::builder().uri("/").body(Body::empty()).unwrap();
+
+        let response = app.oneshot(req).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let payload: Value = serde_json::from_slice(&body).unwrap();
+
+        let mut keys: Vec<&str> = payload
+            .as_object()
+            .expect("bootstrap config is a JSON object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            vec![
+                "build_type",
+                "commit_hash",
+                "custom_hide_self_logo",
+                "custom_logo_dark_img",
+                "custom_logo_img",
+                "custom_logo_text",
+                "editor_suggest_mode",
+                "native_login_enabled",
+                "sso_enabled",
+                "telemetry_enabled",
+            ],
+            "unauthenticated /config must expose exactly the login-page bootstrap fields"
+        );
+
+        assert_eq!(
+            payload.get("editor_suggest_mode").and_then(Value::as_str),
+            Some("automatic"),
+            "the editors need the suggest mode before the authenticated config arrives"
+        );
+
+        // The o2 CLI and o2-operator gate enterprise commands on this unauthenticated field.
+        let expected_build_type = if cfg!(feature = "cloud") {
+            "cloud"
+        } else if cfg!(feature = "enterprise") {
+            "enterprise"
+        } else {
+            "opensource"
+        };
+        assert_eq!(
+            payload.get("build_type").and_then(Value::as_str),
+            Some(expected_build_type),
+            "bootstrap build_type must carry the real build kind"
+        );
+
+        assert_eq!(
+            payload.get("commit_hash").and_then(Value::as_str),
+            Some(config::COMMIT_HASH),
+            "bootstrap commit_hash must carry the real commit for stale-build detection"
+        );
+    }
+
+    #[tokio::test]
+    async fn config_reload_still_requires_auth() {
+        let app = config_routes();
+
+        let req = Request::builder()
+            .uri("/reload")
+            .body(Body::empty())
+            .unwrap();
+
+        let response = app.oneshot(req).await.unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::UNAUTHORIZED,
+            "/config/reload must stay behind auth_middleware"
+        );
+    }
+
+    // Same testability constraint as query_functions above: service_routes()
+    // answers 401 for every path, so registration of /{org_id}/config is pinned
+    // via a minimal router carrying only this route.
+    #[tokio::test]
+    async fn config_full_route_dispatches_get_and_rejects_other_methods() {
+        let app = Router::new().route("/{org_id}/config", get(status::zo_config));
+
+        let ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/myorg/config")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+
+        let body = axum::body::to_bytes(ok.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let payload: Value = serde_json::from_slice(&body).unwrap();
+        assert!(
+            payload
+                .get("sql_reserved_keywords")
+                .and_then(Value::as_array)
+                .is_some_and(|keywords| !keywords.is_empty())
+        );
+        assert!(
+            payload.get("version").is_some(),
+            "authenticated config carries the version"
+        );
+        assert!(
+            payload.get("rum").is_some_and(Value::is_object),
+            "the RUM SDK settings are served only to signed-in callers"
+        );
+        assert!(
+            payload.get("instance").is_none(),
+            "the instance id is a fingerprinting handle no UI consumer reads; it must not be served"
+        );
+
+        let wrong_method = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/myorg/config")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wrong_method.status(), StatusCode::METHOD_NOT_ALLOWED);
+    }
+
+    #[tokio::test]
+    async fn settings_v2_refuses_an_invalid_auto_investigate_gate() {
+        let app = Router::new().route(
+            "/api/{org_id}/settings/v2",
+            post(organization::system_settings::set_org_setting),
+        );
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/default/settings/v2")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"setting_key":"auto_investigate_gate","setting_value":{"flapping_onsets_7d":1},"setting_category":"alerts"}"#,
+            ))
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&body);
+        assert!(
+            text.contains(
+                "invalid auto_investigate_gate: flapping_onsets_7d must be between 2 and 100"
+            ),
+            "{text}"
+        );
+    }
+
+    // NOTE ON WHAT IS TESTABLE HERE.
+    //
+    // service_routes() wraps the entire router in auth_middleware, which
+    // short-circuits BEFORE routing: a completely nonexistent path also answers
+    // 401. So an HTTP-level test against service_routes() cannot tell a
+    // registered route from an absent one — an assertion like "not 404", or
+    // even "== 401", passes whether or not the endpoint exists.
+    //
+    // Registration is therefore pinned two ways that DO discriminate: the route
+    // appears in the OpenAPI surface, and a minimal router carrying only this
+    // route dispatches GET to the handler and rejects other methods.
+
+    #[cfg(feature = "enterprise")]
+    #[tokio::test]
+    async fn password_policy_read_is_refused_outside_the_meta_org() {
+        // The full policy carries lockout thresholds and history depth. Gating only the write
+        // would leave those readable by any org-level settings holder — and in an OSS build,
+        // where check_permissions is a no-op, by any authenticated user at all.
+        let app = Router::new().route(
+            "/{org_id}/settings/password_policy",
+            get(organization::password_policy::get_policy),
+        );
+
+        // auth_middleware injects this header before the handler runs; the minimal router here
+        // bypasses that, so the test supplies it.
+        let refused = app
+            .oneshot(
+                Request::builder()
+                    .uri("/acme/settings/password_policy")
+                    .header("user_id", "someone@example.com")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        // Returns before touching the database, which is what makes this assertable here.
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[cfg(feature = "enterprise")]
+    #[tokio::test]
+    async fn password_policy_read_is_refused_for_a_non_admin_on_the_meta_org() {
+        // Belonging to _meta is not enough. With OpenFGA off — or in an OSS build, where
+        // check_permissions is an unconditional true — membership would otherwise be the only
+        // gate, so the role check has to hold on its own.
+        let app = Router::new().route(
+            "/{org_id}/settings/password_policy",
+            get(organization::password_policy::get_policy),
+        );
+
+        let refused = app
+            .oneshot(
+                Request::builder()
+                    .uri("/_meta/settings/password_policy")
+                    // Not present in ORG_USERS, so the role lookup finds nothing to admit.
+                    .header("user_id", "not-a-meta-admin@example.invalid")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    }
+
+    // auth_middleware answers before routing, so the limit is pinned on a router with these routes.
+    #[tokio::test]
+    async fn query_history_body_over_the_route_limit_is_413_before_the_handler() {
+        let app = Router::new()
+            .route(
+                "/{org_id}/query_history",
+                post(query_history::record)
+                    .layer(DefaultBodyLimit::max(query_history::MAX_BODY_BYTES)),
+            )
+            .layer(DefaultBodyLimit::max(get_config().limit.req_payload_limit));
+        let body_of = |len: usize| {
+            let query = "x".repeat(len);
+            serde_json::to_vec(&serde_json::json!({ "query": query, "context": {} })).unwrap()
+        };
+        let post_body = |body: Vec<u8>| {
+            Request::builder()
+                .method(Method::POST)
+                .uri("/default/query_history")
+                .header("content-type", "application/json")
+                .header("user_id", "someone@example.com")
+                .body(Body::from(body))
+                .unwrap()
+        };
+
+        let over = body_of(query_history::MAX_BODY_BYTES);
+        assert!(over.len() > query_history::MAX_BODY_BYTES);
+        let resp = app.clone().oneshot(post_body(over)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        // Under the route limit the handler runs and its own 16 KB field check answers.
+        let under = body_of(query_history::MAX_BODY_BYTES / 2);
+        let resp = app.oneshot(post_body(under)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    /// axum resolves the route table when the `Router` is built, panicking on two paths it cannot
+    /// tell apart. Nothing else here constructs the real table — the tests below use minimal
+    /// routers — so without this a conflicting path would first be discovered at startup.
+    #[test]
+    fn service_routes_table_has_no_conflicts() {
+        let _ = service_routes();
+    }
+
+    /// The lockout counters ride along with the user record, and reading them tells the account
+    /// exactly how to pace attempts underneath the threshold — so a caller who does not administer
+    /// the named org gets nothing. Which administrators *are* admitted is unit-tested against
+    /// `validate_user_admin` in the handler crate.
+    ///
+    /// The caller is seeded as a real member of both organizations, holding a role that is not an
+    /// administrator's. An unseeded caller would be refused for having no row to read a role from,
+    /// which would pass this test against a check that admitted every user it could find.
+    #[cfg(feature = "enterprise")]
+    #[tokio::test]
+    async fn user_read_refuses_a_caller_who_administers_nothing() {
+        use common::infra::config::{ORG_USERS, USERS};
+        use config::meta::user::{UserRole, UserType};
+
+        let caller = "viewer@user-read-routes.test";
+        let target = "target@example.com";
+        USERS.insert(
+            caller.to_string(),
+            infra::table::users::UserRecord {
+                email: caller.to_string(),
+                first_name: "V".to_string(),
+                last_name: "R".to_string(),
+                password: "hash".to_string(),
+                salt: "salt".to_string(),
+                is_root: false,
+                password_ext: None,
+                user_type: UserType::Internal,
+                created_at: 0,
+                updated_at: 0,
+                must_reset_password: false,
+                password_reset_reason: None,
+                flagged_at: None,
+                password_updated_at: None,
+            },
+        );
+        // The target is seeded as a member too, so the caller's role is the ONLY thing left that
+        // can refuse these requests. Without it a check that admitted the caller would still
+        // answer — for the target not being a member — and this test could not tell the two apart.
+        for (org, email) in [("acme", caller), ("_meta", caller), ("acme", target)] {
+            ORG_USERS.insert(
+                format!("{org}/{email}"),
+                infra::table::org_users::OrgUserRecord {
+                    role: UserRole::Viewer,
+                    token: "token".to_string(),
+                    rum_token: None,
+                    org_id: org.to_string(),
+                    email: email.to_string(),
+                    created_at: 0,
+                    allow_static_token: true,
+                },
+            );
+        }
+
+        let app = Router::new().route("/{org_id}/users/{email_id}", get(users::get));
+
+        for (uri, case) in [
+            (
+                "/acme/users/target@example.com",
+                "read on an org the caller does not administer",
+            ),
+            (
+                "/_meta/users/target@example.com",
+                "read by a non-admin on the meta org",
+            ),
+        ] {
+            let refused = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header("user_id", caller)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+
+            // Answered from the caches above, so this never reaches the database.
+            assert_eq!(refused.status(), StatusCode::FORBIDDEN, "{case}");
+        }
+
+        USERS.remove(caller);
+        for (org, email) in [("acme", caller), ("_meta", caller), ("acme", target)] {
+            ORG_USERS.remove(&format!("{org}/{email}"));
+        }
+    }
+
+    #[cfg(feature = "enterprise")]
+    #[tokio::test]
+    async fn password_complexity_route_is_readable_by_any_org() {
+        // The counterpart to the test above: the projection is deliberately not org-gated, since
+        // a user blocked for a forced reset holds no settings grant anywhere.
+        let app = Router::new().route(
+            "/{org_id}/password_complexity",
+            get(organization::password_policy::get_password_complexity),
+        );
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/acme/password_complexity")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_ne!(
+            response.status(),
+            StatusCode::FORBIDDEN,
+            "complexity must stay readable outside _meta"
+        );
+    }
+
+    #[tokio::test]
+    async fn query_functions_route_dispatches_get_and_rejects_other_methods() {
+        let app = Router::new().route(
+            "/{org_id}/query_functions",
+            get(search::query_functions::list),
+        );
+
+        let ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/myorg/query_functions")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+
+        let wrong_method = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/myorg/query_functions")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            wrong_method.status(),
+            StatusCode::METHOD_NOT_ALLOWED,
+            "the catalog is read-only; the frontend issues GET"
+        );
+    }
+
+    #[tokio::test]
+    async fn recent_rejections_route_reads_the_org_key_for_members_and_root_and_is_get_only() {
+        use common::{
+            infra::config::{ORG_USERS, USERS},
+            meta::ingest_rejections::{IngestRejection, RejectionReason},
+        };
+        use config::meta::user::{UserRole, UserType};
+
+        let org = "rej-route-acme";
+        let member = "member@rej-route.test";
+        let root = "root@rej-route.test";
+        let stranger = "stranger@rej-route.test";
+        USERS.insert(
+            member.to_string(),
+            infra::table::users::UserRecord {
+                email: member.to_string(),
+                first_name: "M".to_string(),
+                last_name: "R".to_string(),
+                password: "hash".to_string(),
+                salt: "salt".to_string(),
+                is_root: false,
+                password_ext: None,
+                user_type: UserType::Internal,
+                created_at: 0,
+                updated_at: 0,
+                must_reset_password: false,
+                password_reset_reason: None,
+                flagged_at: None,
+                password_updated_at: None,
+            },
+        );
+        for (org_id, email, role) in [
+            (org, member, UserRole::Viewer),
+            (config::DEFAULT_ORG, root, UserRole::Root),
+        ] {
+            ORG_USERS.insert(
+                format!("{org_id}/{email}"),
+                infra::table::org_users::OrgUserRecord {
+                    role,
+                    token: "token".to_string(),
+                    rum_token: None,
+                    org_id: org_id.to_string(),
+                    email: email.to_string(),
+                    created_at: 0,
+                    allow_static_token: true,
+                },
+            );
+        }
+        let now = config::utils::time::now_micros();
+        let entries = [
+            (now - 30, 400, RejectionReason::MalformedBody, None),
+            (
+                now - 10,
+                401,
+                RejectionReason::InvalidCredentials,
+                Some("ci"),
+            ),
+            (now - 20, 413, RejectionReason::BatchTooLarge, None),
+            (
+                now - 2 * 3_600_000_000,
+                429,
+                RejectionReason::RateOrQuota,
+                None,
+            ),
+        ]
+        .map(|(first_seen, status, reason, token)| {
+            IngestRejection::new(
+                first_seen,
+                status,
+                reason,
+                &format!("/api/{org}/default/_json"),
+                token,
+            )
+        });
+        infra::db::create_table().await.unwrap();
+        infra::coordinator::ingest_rejection::delete(org)
+            .await
+            .unwrap();
+        let value = bytes::Bytes::from(serde_json::to_vec(&entries).unwrap());
+        assert!(
+            infra::coordinator::ingest_rejection::put_if_revision(org, value, None)
+                .await
+                .unwrap()
+        );
+
+        let app = Router::new().route(
+            "/{org_id}/ingest/recent_rejections",
+            get(ingest_rejections::recent_rejections),
+        );
+        let call = |method: &str, user: &str| {
+            Request::builder()
+                .method(method)
+                .uri(format!("/{org}/ingest/recent_rejections"))
+                .header("user_id", user)
+                .body(Body::empty())
+                .unwrap()
+        };
+
+        let ok = app.clone().oneshot(call("GET", member)).await.unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(ok.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["tracked"], Value::Bool(true));
+        let list = json["list"].as_array().unwrap();
+        assert_eq!(list.len(), 3, "the entry older than an hour is absent");
+        assert_eq!(
+            list[0],
+            serde_json::json!({
+                "first_seen": now - 10,
+                "status": 401,
+                "reason": "invalid_credentials",
+                "path": format!("/api/{org}/default/_json"),
+                "token_name": "ci"
+            })
+        );
+        let reasons = list
+            .iter()
+            .map(|r| r["reason"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            reasons,
+            ["invalid_credentials", "batch_too_large", "malformed_body"],
+            "newest first"
+        );
+
+        let as_root = app.clone().oneshot(call("GET", root)).await.unwrap();
+        assert_eq!(as_root.status(), StatusCode::OK, "root has no org row");
+
+        let refused = app.clone().oneshot(call("GET", stranger)).await.unwrap();
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+
+        let wrong_method = app.oneshot(call("POST", member)).await.unwrap();
+        assert_eq!(wrong_method.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+        USERS.remove(member);
+        ORG_USERS.remove(&format!("{org}/{member}"));
+        ORG_USERS.remove(&format!("{}/{root}", config::DEFAULT_ORG));
+        infra::coordinator::ingest_rejection::delete(org)
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn query_functions_is_published_in_the_openapi_surface() {
+        // Discriminating: this fails if the handler is dropped from openapi.rs.
+        let spec = super::openapi::ApiDoc::openapi();
+        let json = serde_json::to_string(&spec).unwrap();
+        assert!(
+            json.contains("/{org_id}/query_functions"),
+            "query_functions is missing from the OpenAPI surface"
+        );
+    }
+
+    #[test]
+    fn jira_setup_is_published_with_its_403() {
+        let spec = serde_json::to_value(super::openapi::ApiDoc::openapi()).unwrap();
+        let post = &spec["paths"]["/api/{org_id}/alerts/destinations/jira/setup"]["post"];
+        assert_eq!(post["operationId"], "JiraDestinationSetup", "{post}");
+        assert!(post["responses"]["403"].is_object(), "{post}");
+    }
+
+    #[test]
+    fn query_history_list_publishes_both_response_shapes() {
+        let spec = serde_json::to_value(super::openapi::ApiDoc::openapi()).unwrap();
+        let ok = &spec["paths"]["/api/{org_id}/query_history"]["get"]["responses"]["200"];
+        assert_eq!(
+            ok["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/QueryHistoryListResponse"
+        );
+        let shapes = spec["components"]["schemas"]["QueryHistoryListResponse"]["oneOf"]
+            .as_array()
+            .expect("the list response is a oneOf");
+        let shapes = serde_json::to_string(shapes).unwrap();
+        assert!(
+            shapes.contains("#/components/schemas/QueryHistoryEntry"),
+            "{shapes}"
+        );
+        assert!(shapes.contains("\"type\":\"array\""), "{shapes}");
+        assert!(
+            shapes.contains("#/components/schemas/QueryHistoryCountResponse"),
+            "{shapes}"
+        );
+    }
+
+    #[cfg(feature = "enterprise")]
+    #[test]
+    fn experiment_lifecycle_actions_are_published_in_the_openapi_surface() {
+        let spec = super::openapi::ApiDoc::openapi();
+        let paths = spec.paths.paths;
+
+        for path in [
+            "/api/{org_id}/experiments/{experiment_id}/cancel",
+            "/api/{org_id}/experiments/{experiment_id}/retry",
+            "/api/{org_id}/experiments/{experiment_id}/clone",
+        ] {
+            let action = paths
+                .get(path)
+                .unwrap_or_else(|| panic!("missing OpenAPI path {path}"));
+            assert!(action.post.is_some(), "{path} must publish POST metadata");
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "enterprise")]
+    fn experiment_row_detail_is_published_in_the_openapi_surface() {
+        let spec = super::openapi::ApiDoc::openapi();
+        let path = spec
+            .paths
+            .paths
+            .get("/api/{org_id}/experiments/{experiment_id}/rows/{row_id}")
+            .expect("missing Experiment row-detail OpenAPI path");
+
+        assert!(path.get.is_some());
+    }
+
+    // ── tmp/code.md B4 — the query-function catalog route ─────────────────────
+    //
+    // catalog_functions() can be perfect while no HTTP route exposes it. This is
+    // the only assertion that fails if the endpoint is simply never registered.
+
+    #[tokio::test]
+    async fn query_functions_handler_returns_the_documented_payload_shape() {
+        // Calls the handler DIRECTLY, bypassing auth, so the body contract the
+        // frontend service depends on ({ list: [...] }) is actually asserted.
+        use axum::extract::Path;
+
+        let response =
+            openobserve_api_search::search::query_functions::list(Path("default".to_string()))
+                .await
+                .into_response();
+
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let payload: Value = serde_json::from_slice(&body).expect("body must be JSON");
+
+        let list = payload
+            .get("list")
+            .and_then(Value::as_array)
+            .expect("payload must be { list: [...] } — the frontend reads data.list");
+        assert!(!list.is_empty(), "catalog must not be empty");
+
+        let entry = list
+            .iter()
+            .find(|f| f.get("name").and_then(Value::as_str) == Some("match_all"))
+            .expect("match_all must be present");
+        for field in ["name", "signature", "doc", "kind", "deprecated"] {
+            assert!(
+                entry.get(field).is_some(),
+                "serialized entry is missing `{field}`"
+            );
+        }
+
+        // Assert non-empty doc on an entry the SERVER is the sole source for.
+        // The frontend catalog carries its own prose for the O2 UDFs and wins
+        // on merge, so requiring a server-side doc for match_all would pin data
+        // the UI never renders.
+        let alias = list
+            .iter()
+            .find(|f| f.get("name").and_then(Value::as_str) == Some("match_all_raw"))
+            .expect("rewriter alias must be present");
+        assert!(!alias["doc"].as_str().unwrap_or("").is_empty());
+        assert_eq!(alias["deprecated"], Value::Bool(true));
+    }
+
+    // ── is_origin_allowed unit tests ──────────────────────────────────────────
+
+    #[tokio::test]
+    async fn public_dashboard_polls_pass_cors_and_read_their_headers() {
+        let app = Router::new()
+            .route("/x", get(|| async { "ok" }))
+            .layer(cors_layer());
+        let preflight = Request::builder()
+            .method(Method::OPTIONS)
+            .uri("/x")
+            .header(header::ORIGIN, "http://localhost:5080")
+            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+            .header(header::ACCESS_CONTROL_REQUEST_HEADERS, "if-none-match")
+            .body(Body::empty())
+            .unwrap();
+        let get_req = Request::builder()
+            .uri("/x")
+            .header(header::ORIGIN, "http://localhost:5080")
+            .body(Body::empty())
+            .unwrap();
+        let preflight = app.clone().oneshot(preflight).await.unwrap();
+        let get_resp = app.oneshot(get_req).await.unwrap();
+        let allowed = preflight.headers()[header::ACCESS_CONTROL_ALLOW_HEADERS]
+            .to_str()
+            .unwrap()
+            .to_lowercase();
+        assert!(allowed.contains("if-none-match"), "{allowed}");
+        let exposed = get_resp.headers()[header::ACCESS_CONTROL_EXPOSE_HEADERS]
+            .to_str()
+            .unwrap()
+            .to_lowercase();
+        for name in ["etag", "retry-after", "date"] {
+            assert!(exposed.contains(name), "{exposed}");
+        }
+    }
+
+    #[test]
+    fn test_cors_exact_match_allowed() {
+        assert!(is_origin_allowed(
+            b"https://app.example.com",
+            "https://app.example.com"
+        ));
+    }
+
+    #[test]
+    fn test_cors_exact_match_with_port() {
+        assert!(is_origin_allowed(
+            b"https://app.example.com:8080",
+            "https://app.example.com:8080"
+        ));
+    }
+
+    #[test]
+    fn test_cors_web_url_with_path_stripped() {
+        // web_url has a path component — origin must still match scheme+host only.
+        assert!(is_origin_allowed(
+            b"https://app.example.com",
+            "https://app.example.com/o2"
+        ));
+    }
+
+    #[test]
+    fn test_cors_prefix_bypass_denied() {
+        // https://app.example.com.evil.com must NOT match https://app.example.com
+        assert!(!is_origin_allowed(
+            b"https://app.example.com.evil.com",
+            "https://app.example.com"
+        ));
+    }
+
+    #[test]
+    fn test_cors_subdomain_denied() {
+        assert!(!is_origin_allowed(
+            b"https://sub.app.example.com",
+            "https://app.example.com"
+        ));
+    }
+
+    #[test]
+    fn test_cors_different_scheme_denied() {
+        assert!(!is_origin_allowed(
+            b"http://app.example.com",
+            "https://app.example.com"
+        ));
+    }
+
+    #[test]
+    fn test_cors_different_port_denied() {
+        assert!(!is_origin_allowed(
+            b"https://app.example.com:9000",
+            "https://app.example.com:8080"
+        ));
+    }
+
+    #[test]
+    fn test_cors_malformed_web_url_denied() {
+        // web_url without "://" is malformed — should deny
+        assert!(!is_origin_allowed(
+            b"https://app.example.com",
+            "app.example.com"
+        ));
+    }
+
+    #[test]
+    fn test_cors_empty_web_url_allows_all() {
+        // Empty web_url is permissive (dev mode)
+        assert!(is_origin_allowed(b"https://any.origin.com", ""));
+    }
+
+    #[tokio::test]
+    async fn test_cors_preflight_allows_assistant_chat_headers() {
+        // One header missing from the allow-list fails the preflight and the POST is never sent.
+        let app = Router::new()
+            .route(
+                "/default/ai/chat_stream",
+                axum::routing::post(|| async { "ok" }),
+            )
+            .layer(cors_layer());
+        let req = Request::builder()
+            .method(Method::OPTIONS)
+            .uri("/default/ai/chat_stream")
+            .header(header::ORIGIN, "http://localhost:8081")
+            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+            .header(
+                header::ACCESS_CONTROL_REQUEST_HEADERS,
+                "content-type,traceparent,x-o2-assistant-session-id,x-o2-assistant-turn-id",
+            )
+            .body(Body::empty())
+            .unwrap();
+
+        let response = app.oneshot(req).await.unwrap();
+        let allowed = response
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_HEADERS)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        for name in [
+            "content-type",
+            "traceparent",
+            X_O2_ASSISTANT_SESSION_ID.as_str(),
+            X_O2_ASSISTANT_TURN_ID.as_str(),
+        ] {
+            assert!(
+                allowed.split(',').any(|h| h.trim() == name),
+                "{name} missing from access-control-allow-headers: {allowed}"
+            );
+        }
+    }
+
+    #[test]
+    fn mcp_www_authenticate_skips_non_401() {
+        let uri: Uri = "/default/mcp".parse().unwrap();
+        let resp = (StatusCode::OK, "ok").into_response();
+        let out = maybe_add_mcp_www_authenticate(&uri, resp);
+        assert!(!out.headers().contains_key(header::WWW_AUTHENTICATE));
+    }
+
+    #[test]
+    fn mcp_www_authenticate_skips_non_mcp_routes() {
+        // A stream literally named "mcp" must NOT get the MCP challenge.
+        for p in [
+            "/default/streams/mcp",
+            "/default/streams/foo",
+            "/default/dashboards/mcp",
+        ] {
+            let uri: Uri = p.parse().unwrap();
+            let resp = (StatusCode::UNAUTHORIZED, "no").into_response();
+            let out = maybe_add_mcp_www_authenticate(&uri, resp);
+            assert!(
+                !out.headers().contains_key(header::WWW_AUTHENTICATE),
+                "non-mcp path {p} must not carry an MCP WWW-Authenticate challenge"
+            );
+        }
+    }
+
+    #[test]
+    fn mcp_www_authenticate_rejects_header_injection_in_org_id() {
+        // A `"` in the org segment previously closed the quoted-string parameter
+        // and let the caller append a second challenge (e.g. `Basic realm="…"`,
+        // which browsers render as a credential prompt on our own origin).
+        // Such an org id is not valid, so no challenge must be emitted at all.
+        for org in [
+            r#"x",Basic,realm="phish"#,
+            r#"a"b"#,
+            r"back\slash",
+            "sp ace",
+            "",
+        ] {
+            let uri: Uri = format!("/{org}/mcp").parse().unwrap_or_else(|_| {
+                // Unparseable URIs can never reach the middleware; use a benign
+                // stand-in so the loop still asserts the no-header outcome.
+                "//mcp".parse().unwrap()
+            });
+            let resp = (StatusCode::UNAUTHORIZED, "no").into_response();
+            let out = maybe_add_mcp_www_authenticate(&uri, resp);
+            if let Some(v) = out.headers().get(header::WWW_AUTHENTICATE) {
+                let v = v.to_str().unwrap();
+                assert!(
+                    !v.contains(r#"","#) && !v.contains("Basic"),
+                    "injected challenge for org {org:?}: {v}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mcp_www_authenticate_targets_mcp_endpoint() {
+        let uri: Uri = "/default/mcp".parse().unwrap();
+        let resp = (StatusCode::UNAUTHORIZED, "no").into_response();
+        let out = maybe_add_mcp_www_authenticate(&uri, resp);
+        // Enterprise adds the RFC 9728 challenge (when dex is enabled); OSS never does.
+        // Assert only that the path classification did not panic and that any header
+        // present is the expected RFC 9728 shape.
+        if let Some(v) = out.headers().get(header::WWW_AUTHENTICATE) {
+            let v = v.to_str().unwrap();
+            assert!(
+                v.contains("resource_metadata="),
+                "unexpected challenge: {v}"
+            );
+            assert!(
+                v.contains("/.well-known/oauth-protected-resource/api/default/mcp"),
+                "unexpected challenge: {v}"
+            );
+        }
+    }
+
+    // Pins the half of the a36fcfc537 layer ordering that custom domains must not break.
+    #[tokio::test]
+    async fn root_still_redirects_to_web_on_an_unclaimed_host() {
+        let app = create_app_router(|_| Router::new());
+
+        let req = Request::builder()
+            .uri("/")
+            .header(header::HOST, "localhost")
+            .body(Body::empty())
+            .unwrap();
+
+        let response = app.oneshot(req).await.unwrap();
+        assert_eq!(response.status(), StatusCode::PERMANENT_REDIRECT);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok()),
+            Some("/web/")
+        );
+    }
+
+    // The a36fcfc537 ordering is what lets a claimed Host serve `/` instead of 308ing to /web/.
+    #[tokio::test]
+    async fn the_outermost_layer_intercepts_root_ahead_of_the_web_redirect() {
+        let app = create_app_router(|_| Router::new()).layer(middleware::from_fn(
+            |req: axum::extract::Request, next: middleware::Next| async move {
+                if req.uri().path() == "/" {
+                    return (StatusCode::OK, "intercepted").into_response();
+                }
+                next.run(req).await
+            },
+        ));
+
+        let req = Request::builder()
+            .uri("/")
+            .header(header::HOST, "claimed.example.com")
+            .body(Body::empty())
+            .unwrap();
+
+        let response = app.oneshot(req).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    /// `service_routes()` minus comments, whitespace and wrap commas.
+    fn service_routes_registrations() -> String {
+        let source = include_str!("mod.rs");
+        let start = source.find("pub fn service_routes() -> Router {").unwrap();
+        let end = start + source[start..].find("\npub fn ").unwrap();
+        let mut body = String::new();
+        let mut rest = &source[start..end];
+        while let Some(at) = rest.find("/*") {
+            body.push_str(&rest[..at]);
+            rest = rest[at..]
+                .find("*/")
+                .map_or("", |close| &rest[at + close + 2..]);
+        }
+        body.push_str(rest);
+        body.lines()
+            .map(|line| line.split("//").next().unwrap_or_default())
+            .collect::<String>()
+            .split_whitespace()
+            .collect::<String>()
+            .replace(",)", ")")
+    }
+
+    #[test]
+    fn metric_usage_route_is_registered_in_service_routes() {
+        assert!(
+            service_routes_registrations().contains(
+                r#".route("/{org_id}/metrics/{metric_name}/usage",get(metrics_usage::get_metric_usage))"#
+            ),
+            "GET /{{org_id}}/metrics/{{metric_name}}/usage must be registered in service_routes()"
+        );
+    }
+
+    #[test]
+    fn metric_usage_is_published_in_the_openapi_surface() {
+        let spec = super::openapi::ApiDoc::openapi();
+        let path = spec
+            .paths
+            .paths
+            .get("/api/{org_id}/metrics/{metric_name}/usage")
+            .expect("metric usage is missing from the OpenAPI surface");
+        assert_eq!(
+            path.get.as_ref().and_then(|op| op.operation_id.as_deref()),
+            Some("GetMetricUsage")
+        );
+    }
+
+    #[test]
+    fn parse_tree_is_published_in_the_openapi_surface() {
+        let spec = super::openapi::ApiDoc::openapi();
+        let path = spec
+            .paths
+            .paths
+            .get("/api/{org_id}/prometheus/api/v1/parse_tree")
+            .expect("parse_tree is missing from the OpenAPI surface");
+        assert_eq!(
+            path.post.as_ref().and_then(|op| op.operation_id.as_deref()),
+            Some("PrometheusParseTree")
+        );
+    }
+
+    #[test]
+    fn parse_tree_route_is_registered_in_service_routes() {
+        assert!(
+            service_routes_registrations().contains(
+                r#".route("/{org_id}/prometheus/api/v1/parse_tree",post(promql::parse_tree))"#
+            ),
+            "POST /{{org_id}}/prometheus/api/v1/parse_tree must be registered in service_routes()"
+        );
+    }
+
+    #[tokio::test]
+    async fn metric_usage_route_dispatches_get_and_rejects_other_methods() {
+        let app = Router::new().route(
+            "/{org_id}/metrics/{metric_name}/usage",
+            get(metrics_usage::get_metric_usage),
+        );
+        let request = |method: &str| {
+            Request::builder()
+                .method(method)
+                .uri("/myorg/metrics/http_requests_total/usage")
+                .body(Body::empty())
+                .unwrap()
+        };
+
+        // No user header: the handler's own extractor answers, before any scan.
+        let get = app.clone().oneshot(request("GET")).await.unwrap();
+        assert_eq!(get.status(), StatusCode::BAD_REQUEST);
+
+        let post = app.oneshot(request("POST")).await.unwrap();
+        assert_eq!(post.status(), StatusCode::METHOD_NOT_ALLOWED);
+    }
+
+    #[test]
+    fn org_metric_usage_route_is_registered_and_published() {
+        assert!(
+            service_routes_registrations().contains(
+                r#".route("/{org_id}/metrics/usage",get(metrics_usage::get_org_metric_usage))"#
+            ),
+            "GET /{{org_id}}/metrics/usage must be registered in service_routes()"
+        );
+        let spec = super::openapi::ApiDoc::openapi();
+        let path = spec
+            .paths
+            .paths
+            .get("/api/{org_id}/metrics/usage")
+            .expect("org metric usage is missing from the OpenAPI surface");
+        assert_eq!(
+            path.get.as_ref().and_then(|op| op.operation_id.as_deref()),
+            Some("GetOrgMetricUsage")
+        );
+    }
+
+    #[tokio::test]
+    async fn rca_steer_route_refuses_put_and_delete() {
+        const STEER_PATH: &str =
+            "/v2/{org_id}/alerts/incidents/{incident_id}/rca/runs/{run_id}/steer";
+        assert!(
+            service_routes_registrations().contains(&format!(
+                r#".route("{STEER_PATH}",post(alerts::incidents::steer_incident_rca_run))"#
+            )),
+            "the steer path must be registered in service_routes() for POST only"
+        );
+        let app = Router::new().route(STEER_PATH, post(alerts::incidents::steer_incident_rca_run));
+        for method in ["PUT", "DELETE"] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri("/v2/myorg/alerts/incidents/inc1/rca/runs/run1/steer")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::METHOD_NOT_ALLOWED,
+                "{method}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rca_resume_route_takes_only_post() {
+        const RESUME_PATH: &str =
+            "/v2/{org_id}/alerts/incidents/{incident_id}/rca/runs/{run_id}/resume";
+        let registrations = service_routes_registrations();
+        assert!(
+            registrations.contains(&format!(
+                r#".route("{RESUME_PATH}",post(alerts::incidents::resume_incident_rca_run))"#
+            )),
+            "the resume path must be registered in service_routes() for POST only"
+        );
+
+        let app = Router::new().route(
+            RESUME_PATH,
+            post(alerts::incidents::resume_incident_rca_run),
+        );
+        for (method, uri) in [
+            (
+                "GET",
+                "/v2/myorg/alerts/incidents/inc1/rca/runs/run1/resume",
+            ),
+            (
+                "PUT",
+                "/v2/myorg/alerts/incidents/inc1/rca/runs/run1/resume",
+            ),
+            (
+                "DELETE",
+                "/v2/myorg/alerts/incidents/inc1/rca/runs/run1/resume",
+            ),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::METHOD_NOT_ALLOWED,
+                "{method} {uri}"
+            );
+        }
+    }
+
+    fn node_request(user_id: &str) -> Request<Body> {
+        Request::builder()
+            .uri("/metrics")
+            .header("user_id", user_id)
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn node_routes_refuse_a_non_root_caller() {
+        let response = node_routes()
+            .oneshot(node_request("member@node-routes.test"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn node_routes_serve_the_root_user() {
+        let root = "root@node-routes.test";
+        common::infra::config::ORG_USERS.insert(
+            format!("{}/{root}", config::DEFAULT_ORG),
+            infra::table::org_users::OrgUserRecord {
+                role: config::meta::user::UserRole::Root,
+                token: "token".to_string(),
+                rum_token: None,
+                org_id: config::DEFAULT_ORG.to_string(),
+                email: root.to_string(),
+                created_at: 0,
+                allow_static_token: true,
+            },
+        );
+        let response = node_routes().oneshot(node_request(root)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    async fn refusal_parts(error: AuthError, denied: bool) -> (StatusCode, String) {
+        let denial = denied.then(|| {
+            let err = infra::errors::ErrorCodes::LicenseFeatureNotEntitled("workflows".into());
+            (
+                StatusCode::FORBIDDEN,
+                axum::Json(common::meta::http::HttpResponse::error_code(err)),
+            )
+                .into_response()
+        });
+        let response = refusal_response(error, denial);
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    #[tokio::test]
+    async fn only_a_refused_role_on_a_locked_route_answers_with_the_license_denial() {
+        let role = || AuthError::RoleRefused("Unauthorized Access".to_string());
+        let (status, body) = refusal_parts(role(), true).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(body.contains("40001"), "{body}");
+        assert!(body.contains("Workflows"), "{body}");
+
+        assert_eq!(
+            refusal_parts(role(), false).await,
+            (StatusCode::FORBIDDEN, "Unauthorized Access".to_string())
+        );
+        assert_eq!(
+            refusal_parts(AuthError::Unauthorized("no".to_string()), true).await,
+            (StatusCode::UNAUTHORIZED, "no".to_string())
+        );
+        assert_eq!(
+            refusal_parts(AuthError::Forbidden("Not allowed".to_string()), true).await,
+            (StatusCode::FORBIDDEN, "Not allowed".to_string())
+        );
+    }
+
+    /// Paths of the `.route(` calls in `source` that no `require_features` covers.
+    fn routes_without_a_gate(source: &str) -> Vec<String> {
+        const GATE: &str = "require_features";
+        fn call_args(text: &str) -> &str {
+            let mut depth = 1;
+            for (at, c) in text.char_indices() {
+                depth += match c {
+                    '(' => 1,
+                    ')' => -1,
+                    _ => 0,
+                };
+                if depth == 0 {
+                    return &text[..at];
+                }
+            }
+            text
+        }
+
+        let code = source
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut ungated = Vec::new();
+        for (at, _) in code.match_indices(".route(") {
+            let rest = &code[at + ".route(".len()..];
+            let args = call_args(rest);
+            let after = &rest[args.len()..];
+            let section_end = ["router = ", "let public"]
+                .iter()
+                .filter_map(|stop| after.find(stop))
+                .min()
+                .unwrap_or(after.len());
+            // A router-level layer covers the routes above it; a sibling's own layer does not.
+            let mut chain = String::new();
+            let mut tail = &after[..section_end];
+            while let Some(next) = tail.find(".route(") {
+                chain.push_str(&tail[..next]);
+                let sibling = &tail[next + ".route(".len()..];
+                tail = &sibling[call_args(sibling).len()..];
+            }
+            chain.push_str(tail);
+            let router_gated = chain
+                .match_indices(".route_layer(")
+                .any(|(at, _)| call_args(&chain[at + ".route_layer(".len()..]).contains(GATE));
+            if !args.contains(GATE) && !router_gated {
+                ungated.push(args.split('"').nth(1).unwrap_or(args).to_string());
+            }
+        }
+        ungated
+    }
+
+    #[test]
+    fn the_route_scan_tells_a_gate_from_a_sibling_gate() {
+        let source = r#"
+            router = router.route("/own", post(a).route_layer(require_features));
+            router = router.route("/none", get(a));
+            router = router.route("/mention_only", get(a)).named(require_features);
+            router = router
+                .route("/before_sibling", get(a))
+                .route("/sibling", get(a).route_layer(require_features));
+            // .route("/commented", get(a));
+            let public = Router::new()
+                .route("/chained", get(a))
+                .route_layer(require_features)
+                .route("/after_layer", get(a));
+            router = router.merge(public);
+        "#;
+        assert_eq!(
+            routes_without_a_gate(source),
+            ["/none", "/mention_only", "/before_sibling", "/after_layer"]
+        );
+    }
+
+    /// The route table cannot see routes served outside `auth_middleware`, so this reads them.
+    #[test]
+    fn every_public_route_has_a_license_gate_or_is_listed() {
+        let mut public_ungated = vec![
+            "/.well-known/oauth-authorization-server",
+            "/.well-known/oauth-protected-resource",
+            "/.well-known/oauth-protected-resource/{*resource_path}",
+            "/api/slack/commands",
+            "/api/slack/events",
+            "/api/slack/interactions",
+            "/api/v2/{org_id}/alerts/charts/render",
+            // These four are refused inside their handlers, only after the credential is verified.
+            "/api/v2/{org_id}/oncall/ack",
+            "/api/v2/{org_id}/oncall/ack/voice/{token}",
+            "/api/v2/{org_id}/workflows/hooks/{trigger_id}",
+            "/api/v2/{org_id}/workflows/hooks/{trigger_id}/runs/{run_id}",
+            "/azure",
+            "/docs",
+            "/healthz",
+            "/login",
+            "/marketplace/aws/register",
+            "/metrics",
+            "/presigned-url",
+            "/profile/cpu",
+            "/profile/memory",
+            "/profile/stats",
+            "/schedulez",
+            "/stripe",
+        ];
+        public_ungated.sort_unstable();
+        let src = include_str!("mod.rs");
+        let (production, _) = src
+            .split_once("\n#[cfg(test)]\nmod tests {")
+            .expect("test module marker moved; this scan would read fixtures as routes");
+        let body = |signature: &str| {
+            let start = production
+                .find(signature)
+                .unwrap_or_else(|| panic!("{signature} moved; point this scan at the new name"));
+            &production[start..start + production[start..].find("\n}\n").unwrap()]
+        };
+        let mut found = routes_without_a_gate(body("pub fn basic_routes() -> Router {"));
+        found.extend(routes_without_a_gate(body(
+            "fn workflow_hook_routes() -> Router {",
+        )));
+        found.sort_unstable();
+        assert_eq!(
+            found, public_ungated,
+            "left is what the source registers without a route gate, right is the allowed list: gate \
+             a new public route, list it if it stays open by design or checks in its handler, and \
+             remove an entry once it has a gate"
+        );
+    }
+
+    /// Every (method, template) the `/api` tree serves, parsed from this file's production code.
+    fn api_routes() -> std::collections::BTreeMap<String, std::collections::BTreeSet<String>> {
+        let src = include_str!("mod.rs");
+        let (production, _) = src.split_once("\n#[cfg(test)]\nmod tests {").unwrap();
+        let section = |from: &str, to: &str| {
+            let start = production.find(from).unwrap();
+            let end = start + production[start..].find(to).unwrap();
+            &production[start..end]
+        };
+        let api_tree = [
+            section("fn ai_chat_routes(", "pub fn other_service_routes("),
+            section("fn es_compat_routes(", "\n}\n"),
+        ];
+        let methods =
+            regex::Regex::new(r"(?:^|[\s(.,])(get|post|put|delete|patch|head)\(").unwrap();
+        let mut routes =
+            std::collections::BTreeMap::<String, std::collections::BTreeSet<String>>::new();
+        for text in api_tree {
+            for (at, _) in text.match_indices(".route(") {
+                let args = &text[at + ".route(".len()..];
+                let mut depth = 1;
+                let end = args
+                    .char_indices()
+                    .find(|(_, c)| {
+                        depth += match c {
+                            '(' => 1,
+                            ')' => -1,
+                            _ => 0,
+                        };
+                        depth == 0
+                    })
+                    .unwrap()
+                    .0;
+                let args = &args[..end];
+                let template = args.split('"').nth(1).unwrap().to_string();
+                let found: Vec<String> = methods
+                    .captures_iter(args)
+                    .map(|c| c[1].to_uppercase())
+                    .collect();
+                assert!(!found.is_empty(), "no method parsed for {template}");
+                routes.entry(template).or_default().extend(found);
+            }
+        }
+        routes
+    }
+
+    fn template_segments(template: &str) -> Vec<&str> {
+        template.trim_start_matches('/').split('/').collect()
+    }
+
+    fn is_param(segment: &str) -> bool {
+        segment.starts_with('{')
+    }
+
+    fn neutral_path(template: &str) -> String {
+        template_segments(template)
+            .iter()
+            .map(|s| if is_param(s) { "zz" } else { s })
+            .collect::<Vec<_>>()
+            .join("/")
+    }
+
+    /// The route axum dispatches to: at the first differing segment a literal beats a parameter.
+    fn owner<'a>(templates: &[&'a str], path: &[&str]) -> Option<&'a str> {
+        let matches = |t: &&str| {
+            let segs = template_segments(t);
+            segs.len() == path.len() && segs.iter().zip(path).all(|(s, p)| is_param(s) || s == p)
+        };
+        templates.iter().copied().filter(matches).max_by(|a, b| {
+            let rank = |t: &str| -> Vec<bool> {
+                template_segments(t).iter().map(|s| !is_param(s)).collect()
+            };
+            rank(a).cmp(&rank(b))
+        })
+    }
+
+    /// Every `METHOD template` of the router that `in_scope` admits, sorted.
+    fn scope_allows(in_scope: fn(&Method, &str) -> bool) -> Vec<String> {
+        let mut allowed = Vec::new();
+        for (template, methods) in api_routes() {
+            for method in methods {
+                let m = Method::from_bytes(method.as_bytes()).unwrap();
+                if in_scope(&m, &neutral_path(&template)) {
+                    allowed.push(format!("{method} {template}"));
+                }
+            }
+        }
+        allowed.sort();
+        allowed
+    }
+
+    fn sorted(expected: &[&str]) -> Vec<String> {
+        let mut expected: Vec<String> = expected.iter().map(|s| s.to_string()).collect();
+        expected.sort();
+        expected
+    }
+
+    /// Paths where `in_scope` admits a request that axum hands to a route it refuses, or back.
+    fn dispatch_disagreements(in_scope: fn(&Method, &str) -> bool) -> Vec<String> {
+        let routes = api_routes();
+        let templates: Vec<&str> = routes.keys().map(String::as_str).collect();
+        let mut wrong = Vec::new();
+        for r in &templates {
+            for a in &templates {
+                let (rs, as_) = (template_segments(r), template_segments(a));
+                if rs.len() != as_.len() {
+                    continue;
+                }
+                let merged: Option<Vec<&str>> = rs
+                    .iter()
+                    .zip(&as_)
+                    .map(|(x, y)| match (is_param(x), is_param(y)) {
+                        (false, false) => (x == y).then_some(*x),
+                        (false, true) => Some(*x),
+                        (true, false) => Some(*y),
+                        (true, true) => Some("zz"),
+                    })
+                    .collect();
+                let Some(path) = merged else { continue };
+                let Some(owner) = owner(&templates, &path) else {
+                    continue;
+                };
+                for method in &routes[owner] {
+                    let m = Method::from_bytes(method.as_bytes()).unwrap();
+                    let joined = path.join("/");
+                    if in_scope(&m, &joined) != in_scope(&m, &neutral_path(owner)) {
+                        wrong.push(format!("{method} {joined} dispatches to {owner}"));
+                    }
+                }
+            }
+        }
+        wrong.sort();
+        wrong.dedup();
+        wrong
+    }
+
+    #[test]
+    fn assistant_scope_is_exactly_these_router_routes() {
+        use openobserve_api_common::auth::delegation::in_assistant_scope;
+
+        let expected = [
+            "GET /v2/{org_id}/alerts",
+            "GET /v2/{org_id}/alerts/history",
+            "GET /v2/{org_id}/alerts/incidents",
+            "GET /v2/{org_id}/alerts/incidents/stats",
+            "GET /v2/{org_id}/alerts/incidents/{incident_id}",
+            "GET /v2/{org_id}/alerts/incidents/{incident_id}/events",
+            "GET /v2/{org_id}/alerts/incidents/{incident_id}/rca/runs",
+            "GET /v2/{org_id}/alerts/incidents/{incident_id}/rca/runs/{run_id}",
+            "GET /v2/{org_id}/alerts/tags",
+            "GET /v2/{org_id}/alerts/{alert_id}",
+            "GET /v2/{org_id}/alerts/{alert_id}/groups",
+            "GET /v2/{org_id}/alerts/{alert_id}/groups/transitions",
+            "GET /v2/{org_id}/folders/{folder_type}",
+            "GET /v2/{org_id}/folders/{folder_type}/name/{folder_name}",
+            "GET /v2/{org_id}/folders/{folder_type}/{folder_id}",
+            "GET /{org_id}/dashboards",
+            "GET /{org_id}/dashboards/{dashboard_id}",
+            "GET /{org_id}/functions",
+            "GET /{org_id}/mcp",
+            "GET /{org_id}/oncall/incidents/{incident_id}/responses",
+            "GET /{org_id}/oncall/responses",
+            "GET /{org_id}/oncall/responses/escalation",
+            "GET /{org_id}/oncall/responses/{response_id}",
+            "GET /{org_id}/oncall/responses/{response_id}/escalation",
+            "GET /{org_id}/oncall/responses/{response_id}/history",
+            "GET /{org_id}/oncall/teams",
+            "GET /{org_id}/oncall/teams/context",
+            "GET /{org_id}/oncall/teams/{team_id}",
+            "GET /{org_id}/oncall/teams/{team_id}/members",
+            "GET /{org_id}/oncall/teams/{team_id}/on-call",
+            "GET /{org_id}/oncall/teams/{team_id}/overrides",
+            "GET /{org_id}/oncall/teams/{team_id}/overview",
+            "GET /{org_id}/oncall/teams/{team_id}/resolved-schedule",
+            "GET /{org_id}/oncall/teams/{team_id}/schedule",
+            "GET /{org_id}/prometheus/api/v1/query",
+            "GET /{org_id}/prometheus/api/v1/query_range",
+            "GET /{org_id}/streams",
+            "GET /{org_id}/streams/{stream_name}/schema",
+            "GET /{org_id}/{stream_name}/_around",
+            "GET /{org_id}/{stream_name}/_values",
+            "GET /{org_id}/{stream_name}/traces/latest",
+            "GET /{org_id}/{stream_name}/traces/latest_stream",
+            "GET /{org_id}/{stream_name}/traces/session",
+            "GET /{org_id}/{stream_name}/traces/session/details",
+            "GET /{org_id}/{stream_name}/traces/time_range",
+            "GET /{org_id}/{stream_name}/traces/user",
+            "GET /{org_id}/{stream_name}/traces/{trace_id}/dag",
+            "GET /{org_id}/{stream_name}/traces/{trace_id}/details",
+            "PATCH /v2/{org_id}/alerts/incidents/{incident_id}/update",
+            "POST /v2/{org_id}/alerts/incidents/{incident_id}/events/comment",
+            "POST /v2/{org_id}/downtimes",
+            "POST /v2/{org_id}/downtimes/{downtime_id}/cancel",
+            "POST /{org_id}/_search",
+            "POST /{org_id}/ai/chat",
+            "POST /{org_id}/ai/chat_stream",
+            "POST /{org_id}/ai/chats/{session_id}/cancel",
+            "POST /{org_id}/ai/confirm/{session_id}",
+            "POST /{org_id}/ai/feedback",
+            "POST /{org_id}/mcp",
+            "POST /{org_id}/oncall/responses/{response_id}/acknowledge",
+            "POST /{org_id}/oncall/responses/{response_id}/resolve",
+            "POST /{org_id}/oncall/responses/{response_id}/snooze",
+            "POST /{org_id}/oncall/responses/{response_id}/unsnooze",
+            "POST /{org_id}/prometheus/api/v1/query",
+            "POST /{org_id}/prometheus/api/v1/query_range",
+            "POST /{org_id}/{stream_name}/_around",
+        ];
+        assert_eq!(scope_allows(in_assistant_scope), sorted(&expected));
+    }
+
+    #[test]
+    fn slack_action_scope_routes_are_exactly() {
+        use openobserve_api_common::auth::delegation::in_slack_action_scope;
+
+        let expected = [
+            "GET /v2/{org_id}/alerts/{alert_id}",
+            "GET /v2/{org_id}/alerts/{alert_id}/acks",
+            "GET /v2/{org_id}/alerts/{alert_id}/groups",
+            "PATCH /v2/{org_id}/alerts/incidents/{incident_id}/update",
+            "POST /v2/{org_id}/alerts/{alert_id}/ack",
+            "POST /v2/{org_id}/alerts/{alert_id}/mute",
+            "POST /v2/{org_id}/alerts/{alert_id}/mute/{downtime_id}/cancel",
+            "POST /v2/{org_id}/alerts/{alert_id}/mute/{downtime_id}/extend",
+            "POST /v2/{org_id}/alerts/{alert_id}/unack",
+            "POST /{org_id}/oncall/responses/{response_id}/acknowledge",
+            "POST /{org_id}/oncall/responses/{response_id}/resolve",
+            "POST /{org_id}/oncall/responses/{response_id}/snooze",
+            "POST /{org_id}/oncall/responses/{response_id}/unacknowledge",
+        ];
+        assert_eq!(scope_allows(in_slack_action_scope), sorted(&expected));
+    }
+
+    /// A pattern parameter must not admit a path that axum hands to a more specific route.
+    #[test]
+    fn assistant_scope_agrees_with_axum_dispatch() {
+        use openobserve_api_common::auth::delegation::in_assistant_scope;
+
+        let wrong = dispatch_disagreements(in_assistant_scope);
+        assert!(
+            wrong.is_empty(),
+            "add the literal to RESERVED_STREAM_SLOTS in api/common auth/delegation.rs: {wrong:#?}"
+        );
+    }
+
+    #[test]
+    fn slack_action_scope_agrees_with_axum_dispatch() {
+        use openobserve_api_common::auth::delegation::in_slack_action_scope;
+
+        let wrong = dispatch_disagreements(in_slack_action_scope);
+        assert!(
+            wrong.is_empty(),
+            "add the literal to ALERT_ID_LITERALS in api/common auth/delegation.rs: {wrong:#?}"
+        );
+    }
+
+    // Router-role pods merge basic_routes the same way, so this covers both node shapes.
+    #[tokio::test]
+    async fn slack_inbound_routes_need_no_o2_auth_and_cap_the_body_at_1_mib() {
+        let app = Router::new()
+            .merge(basic_routes())
+            .nest("/api", service_routes());
+        for path in [
+            "/api/slack/events",
+            "/api/slack/commands",
+            "/api/slack/interactions",
+        ] {
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri(path)
+                .body(Body::from("{}"))
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{path}");
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["message"], "Slack is not enabled", "{path}");
+
+            let big = vec![b' '; slack::inbound::MAX_BODY_BYTES + 1];
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri(path)
+                .body(Body::from(big))
+                .unwrap();
+            let status = app.clone().oneshot(req).await.unwrap().status();
+            assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_org_named_slack_still_reaches_its_own_routes() {
+        let app = Router::new()
+            .merge(basic_routes())
+            .nest("/api", service_routes());
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/slack/streams")
+            .body(Body::empty())
+            .unwrap();
+        let status = app.oneshot(req).await.unwrap().status();
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn invites_are_not_served_unauthenticated_with_a_forged_identity_header() {
+        let app = Router::new()
+            .merge(basic_routes())
+            .nest("/api", service_routes());
+        for (method, uri, expected) in [
+            (Method::GET, "/auth/invites", StatusCode::NOT_FOUND),
+            (Method::DELETE, "/auth/invites/x", StatusCode::NOT_FOUND),
+            (Method::GET, "/api/invites", StatusCode::UNAUTHORIZED),
+            (Method::DELETE, "/api/invites/x", StatusCode::UNAUTHORIZED),
+        ] {
+            let req = Request::builder()
+                .method(method.clone())
+                .uri(uri)
+                .header("user_id", "someone@example.com")
+                .body(Body::empty())
+                .unwrap();
+            let status = app.clone().oneshot(req).await.unwrap().status();
+            assert_eq!(status, expected, "{method} {uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_public_link_take_over_route_is_mounted_for_post_only() {
+        let app = public_dashboard_admin_routes(Router::new());
+        let request = |method: &str, path: &str| {
+            Request::builder()
+                .method(method)
+                .uri(format!("/o1/dashboards/d1/public_links/l1/{path}"))
+                .body(Body::empty())
+                .unwrap()
+        };
+        let status = |req: Request<Body>| {
+            let app = app.clone();
+            async move { app.oneshot(req).await.unwrap().status() }
+        };
+        assert_eq!(
+            status(request("GET", "take_over")).await,
+            StatusCode::METHOD_NOT_ALLOWED
+        );
+        // No user header: the handler's own extractor answers, so the route reached take_over.
+        assert_eq!(
+            status(request("POST", "take_over")).await,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            status(request("POST", "take_overs")).await,
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    // OSS documents enterprise-only operations without routing them, so this holds only there.
+    #[cfg(feature = "enterprise")]
+    /// `METHOD /path` OpenAPI operations a non-router node does not route.
+    const UNROUTED_OPENAPI_OPERATIONS: &[&str] = &[
+        // The deprecated v1 folder API is still documented; only `/v2/{org_id}/folders` is routed.
+        "DELETE /api/{org_id}/folders/{folder_id}",
+        "GET /api/{org_id}/folders",
+        "GET /api/{org_id}/folders/name/{folder_name}",
+        "GET /api/{org_id}/folders/{folder_id}",
+        "POST /api/{org_id}/folders",
+        "PUT /api/{org_id}/folders/{folder_id}",
+    ];
+
+    #[cfg(feature = "enterprise")]
+    fn any_param(template: &str) -> String {
+        template
+            .split('/')
+            .map(|s| if is_param(s) { "{}" } else { s })
+            .collect::<Vec<_>>()
+            .join("/")
+    }
+
+    #[cfg(feature = "enterprise")]
+    /// An unrouted documented path meets the auth layer's 401, failing its MCP tool.
+    #[tokio::test]
+    async fn every_openapi_operation_reaches_the_route_it_documents() {
+        // On-call is mounted only when enabled at runtime; the spec documents it regardless.
+        let routes = if get_o2_config().oncall.enabled {
+            local_routes()
+        } else {
+            local_routes().nest("/api", oncall_routes(Router::new()))
+        };
+        let app = routes.route_layer(middleware::from_fn(
+            |req: Request<Body>, _next: Next| async move {
+                let matched = req
+                    .extensions()
+                    .get::<axum::extract::MatchedPath>()
+                    .map(|p| p.as_str().to_string())
+                    .unwrap_or_default();
+                (StatusCode::IM_A_TEAPOT, matched).into_response()
+            },
+        ));
+        let spec = super::openapi::ApiDoc::openapi();
+        let mut unrouted = Vec::new();
+        for (template, item) in &spec.paths.paths {
+            let operations = [
+                (Method::GET, item.get.is_some()),
+                (Method::PUT, item.put.is_some()),
+                (Method::POST, item.post.is_some()),
+                (Method::DELETE, item.delete.is_some()),
+                (Method::PATCH, item.patch.is_some()),
+                (Method::HEAD, item.head.is_some()),
+            ];
+            let uri = template
+                .split('/')
+                .map(|s| if is_param(s) { "zz" } else { s })
+                .collect::<Vec<_>>()
+                .join("/");
+            for (method, _) in operations.into_iter().filter(|(_, documented)| *documented) {
+                let req = Request::builder()
+                    .method(method.clone())
+                    .uri(&uri)
+                    .body(Body::empty())
+                    .unwrap();
+                let resp = app.clone().oneshot(req).await.unwrap();
+                let status = resp.status();
+                let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                let matched = String::from_utf8_lossy(&bytes);
+                if status != StatusCode::IM_A_TEAPOT || any_param(&matched) != any_param(template) {
+                    unrouted.push(format!("{method} {template}"));
+                }
+            }
+        }
+        unrouted.sort();
+        let mut allowed = UNROUTED_OPENAPI_OPERATIONS.to_vec();
+        allowed.sort_unstable();
+        assert_eq!(
+            unrouted, allowed,
+            "each documented operation must resolve to the route of the same template; fix the \
+             utoipa `path`, or list a path no local route serves in UNROUTED_OPENAPI_OPERATIONS"
+        );
+    }
+}

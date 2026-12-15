@@ -16,392 +16,483 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 <template>
   <div
-    class="services-catalog tw:h-full! tw:flex tw:flex-col tw:bg-[var(--o2-card-bg-solid)] card-container tw:px-[0.625rem]"
+    ref="catalogContainerRef"
+    class="services-catalog bg-card-glass-bg relative flex h-full! flex-col overflow-hidden px-2.5"
   >
-    <!-- Toolbar: stream selector + filter + chips + legend -->
-    <div class="tw:flex tw:items-center tw:gap-2 tw:py-[0.625rem]">
-      <!-- Stream selector -->
-      <div
-        data-test="services-catalog-stream-selector"
-        class="tw:w-[11rem] tw:flex-shrink-0"
-      >
-        <q-select
-          v-model="streamFilter"
-          :options="
-            availableStreams.length > 0
-              ? availableStreams.map((s) => ({ label: s, value: s }))
-              : []
-          "
-          dense
-          borderless
-          emit-value
-          map-options
-          class="tw:w-[auto] tw:flex-shrink-0 tw:rounded"
+    <!-- Toolbar: stream selector (width-matched to the rail below) + search
+         (width-matched to the table below) + status pills. The stream selector
+         sits exactly above the 230px left rail; the search + pills group starts
+         exactly at the table's left edge (no gap between the two columns), so
+         the toolbar columns line up with the body columns. -->
+    <div class="flex items-center py-2.5">
+      <!-- Stream selector — same 230px width as the left rail below it. -->
+      <div data-test="services-catalog-stream-selector" class="w-rail flex-shrink-0">
+        <OSelect
+          :model-value="streamFilter"
+          :options="availableStreams.map((s) => ({ label: raw(s), value: s }))"
+          labelKey="label"
+          valueKey="value"
+          class="rounded-default w-full"
+          :disabled="availableStreams.length === 0"
           @update:model-value="onStreamFilterChange"
-          :disable="availableStreams.length === 0"
-        >
-          <q-tooltip v-if="availableStreams.length === 0">
-            {{ t("traces.servicesCatalog.noStreamsDetected") }}
-          </q-tooltip>
-        </q-select>
+        />
+        <OTooltip
+          v-if="availableStreams.length === 0"
+          :content="t('traces.servicesCatalog.noStreamsDetected')"
+        />
       </div>
 
-      <!-- Search input -->
-      <div data-test="services-catalog-filter-input">
-        <q-input
-          v-model="filterText"
-          :placeholder="t('traces.servicesCatalog.filterPlaceholder')"
-          borderless
-          dense
-          clearable
-          debounce="300"
-          class="no-border tw:w-[14rem]! tw:h-[36px] tw:rounded tw:border tw:border-[var(--o2-border-color)]!"
-        >
-          <template #prepend>
-            <q-icon class="o2-search-input-icon" size="1rem" name="search" />
-          </template>
-        </q-input>
-      </div>
-
-      <template v-if="!isLoading && services.length > 0">
-        <!-- Combined pill: total count + colored status dots with counts -->
-        <div
-          class="tw:flex tw:items-center tw:gap-[0.375rem] tw:px-[0.625rem] tw:py-[0.25rem] tw:rounded tw:text-[0.75rem] tw:text-[var(--o2-text-4)] tw:bg-[var(--o2-tag-grey-1)]"
-          data-test="services-catalog-status-pill"
-        >
-          <template v-if="filterText">
-            {{ filteredServices.length }}/{{ services.length }}
-          </template>
-          <template v-else> {{ services.length }} </template>
-          {{
-            services.length === 1
-              ? t("traces.servicesCatalog.serviceLabel")
-              : t("traces.servicesCatalog.servicesLabel")
-          }}
+      <!-- Search + pills group — occupies the table's column (everything right
+           of the rail). A left pad adds breathing room after the stream
+           selector while the column's outer edge still aligns to the table. -->
+      <div class="flex min-w-0 flex-1 items-center gap-2 ps-2">
+        <!-- Search input — grows to fill, aligning to the table below. -->
+        <div class="min-w-0 flex-1">
+          <OSearchInput
+            v-model="filterText"
+            :placeholder="t('traces.servicesCatalog.filterPlaceholder')"
+            clearable
+            :debounce="300"
+            class="w-full!"
+            data-test="services-catalog-filter-input"
+          />
         </div>
 
-        <template v-if="statusCounts.critical > 0">
-          <div
-            class="tw:inline-flex tw:items-center tw:gap-[0.375rem] tw:px-[0.625rem] tw:py-[0.25rem] tw:rounded tw:text-[0.75rem] tw:font-medium tw:bg-[color-mix(in_srgb,var(--o2-service-health-critical)_12%,transparent)] tw:text-[var(--o2-service-health-critical)]"
-            data-test="services-catalog-pill-critical"
-          >
-            <span>{{ statusCounts.critical }}</span>
-            <span>{{ t("traces.servicesCatalog.status.critical") }}</span>
-            <q-tooltip>
-              {{ t("traces.servicesCatalog.status.critical") }}: &gt; 10%
-              {{ t("traces.servicesCatalog.legend.title").toLowerCase() }}
-            </q-tooltip>
-          </div>
-        </template>
-        <template v-if="statusCounts.warning > 0">
-          <div
-            class="tw:inline-flex tw:items-center tw:gap-[0.375rem] tw:px-[0.625rem] tw:py-[0.25rem] tw:rounded tw:text-[0.75rem] tw:font-medium tw:bg-[color-mix(in_srgb,var(--o2-service-health-warning)_12%,transparent)] tw:text-[var(--o2-service-health-warning)]"
-            data-test="services-catalog-pill-warning"
-          >
-            <span>{{ statusCounts.warning }}</span>
-            <span>{{ t("traces.servicesCatalog.status.warning") }}</span>
-            <q-tooltip>
-              {{ t("traces.servicesCatalog.status.warning") }}: 5 – 10%
-              {{ t("traces.servicesCatalog.legend.title").toLowerCase() }}
-            </q-tooltip>
-          </div>
-        </template>
-        <template v-if="statusCounts.degraded > 0">
-          <div
-            class="tw:inline-flex tw:items-center tw:gap-[0.375rem] tw:px-[0.625rem] tw:py-[0.25rem] tw:rounded tw:text-[0.75rem] tw:font-medium tw:bg-[color-mix(in_srgb,var(--o2-service-health-degraded)_12%,transparent)] tw:text-[var(--o2-service-health-degraded)]"
-            data-test="services-catalog-pill-degraded"
-          >
-            <span>{{ statusCounts.degraded }}</span>
-            <span>{{ t("traces.servicesCatalog.status.degraded") }}</span>
-            <q-tooltip>
-              {{ t("traces.servicesCatalog.status.degraded") }}: 1 – 5%
-              {{ t("traces.servicesCatalog.legend.title").toLowerCase() }}
-            </q-tooltip>
-          </div>
-        </template>
-      </template>
-
-      <!-- pagination controls -->
-      <div
-        v-if="services.length > 0"
-        class="row items-center tw:justify-end tw:px-[0.5rem] tw:py-[0.25rem] tw:ml-auto"
-        data-test="services-catalog-pagination-bar"
-      >
-        <q-select
-          v-model="rowsPerPage"
-          :options="rowsPerPageOptions"
-          class="select-pagination tw:mr-[0.25rem] tw:mt-0!"
-          size="sm"
-          dense
-          borderless
-          data-test="services-catalog-records-per-page"
-          @update:model-value="changeRowsPerPage"
-        />
-        <q-pagination
-          v-model="currentPage"
-          :max="totalPages"
-          :input="false"
-          direction-links
-          :boundary-numbers="false"
-          :max-pages="5"
-          :ellipses="false"
-          icon-first="skip_previous"
-          icon-last="skip_next"
-          icon-prev="fast_rewind"
-          icon-next="fast_forward"
-          class="float-right paginator-section tw:mt-0!"
-          data-test="services-catalog-pagination"
-          @update:model-value="changePage"
-        />
+        <!-- Health-status pills, kept grouped on the right (search flexes to fill
+           the gap). Entity totals are shown per-tab in the type rail, so no
+           separate total pill here. -->
+        <div
+          v-if="!isLoading && services.length > 0"
+          class="flex flex-shrink-0 items-center gap-2"
+          data-test="services-catalog-status-pills"
+        >
+          <template v-if="statusCounts.critical > 0">
+            <div
+              class="rounded-default text-service-health-critical bg-service-health-critical/12 inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium"
+              data-test="services-catalog-pill-critical"
+            >
+              <span>{{ statusCounts.critical }}</span>
+              <span>{{ t("traces.servicesCatalog.status.critical") }}</span>
+              <OTooltip>
+                <template #content>
+                  {{ t("traces.servicesCatalog.status.critical") }}:
+                  {{ t("traces.servicesCatalog.status.criticalThreshold") }}
+                  {{ t("traces.servicesCatalog.legend.title").toLowerCase() }}
+                </template>
+              </OTooltip>
+            </div>
+          </template>
+          <template v-if="statusCounts.warning > 0">
+            <div
+              class="rounded-default text-service-health-warning bg-service-health-warning/12 inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium"
+              data-test="services-catalog-pill-warning"
+            >
+              <span>{{ statusCounts.warning }}</span>
+              <span>{{ t("traces.servicesCatalog.status.warning") }}</span>
+              <OTooltip>
+                <template #content>
+                  {{ t("traces.servicesCatalog.status.warning") }}:
+                  {{ t("traces.servicesCatalog.status.warningThreshold") }}
+                  {{ t("traces.servicesCatalog.legend.title").toLowerCase() }}
+                </template>
+              </OTooltip>
+            </div>
+          </template>
+          <template v-if="statusCounts.degraded > 0">
+            <div
+              class="rounded-default text-service-health-degraded bg-service-health-degraded/12 inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium"
+              data-test="services-catalog-pill-degraded"
+            >
+              <span>{{ statusCounts.degraded }}</span>
+              <span>{{ t("traces.servicesCatalog.status.degraded") }}</span>
+              <OTooltip>
+                <template #content>
+                  {{ t("traces.servicesCatalog.status.degraded") }}:
+                  {{ t("traces.servicesCatalog.status.degradedThreshold") }}
+                  {{ t("traces.servicesCatalog.legend.title").toLowerCase() }}
+                </template>
+              </OTooltip>
+            </div>
+          </template>
+        </div>
       </div>
       <!-- Status legend -->
       <!-- <div
-        class="tw:ml-auto tw:flex tw:items-center tw:gap-3 tw:px-[0.625rem] tw:py-[0.325rem] tw:rounded tw:border tw:border-[var(--o2-border-color)]"
+        class="ms-auto flex items-center gap-3 px-2.5 py-[0.325rem] rounded-default border border-card-glass-border"
         data-test="services-catalog-status-legend"
       >
         <span
-          class="tw:text-[0.7rem] tw:font-bold tw:text-[var(--o2-text-4)] tw:whitespace-nowrap"
+          class="text-2xs font-bold text-text-heading whitespace-nowrap"
         >
           {{ t("traces.servicesCatalog.legend.title") }}
         </span>
-        <div class="tw:flex tw:items-center tw:gap-[0.875rem]">
+        <div class="flex items-center gap-3.5">
           <div
-            class="tw:flex tw:items-center tw:gap-[0.375rem]"
+            class="flex items-center gap-1.5"
             data-test="services-catalog-legend-healthy"
           >
             <span class="sc-legend-dot sc-legend-dot--healthy" />
             <span
-              class="tw:text-[0.7rem] tw:font-semibold tw:text-[var(--o2-text-2)]"
+              class="text-2xs font-semibold text-text-secondary"
               >{{ t("traces.servicesCatalog.status.healthy") }}</span
             >
             <span
-              class="tw:text-[0.65rem] tw:opacity-55 tw:text-[var(--o2-text-4)]"
+              class="text-3xs opacity-55 text-text-label"
               >&lt;&nbsp;1%</span
             >
           </div>
           <div
-            class="tw:flex tw:items-center tw:gap-[0.375rem]"
+            class="flex items-center gap-1.5"
             data-test="services-catalog-legend-degraded"
           >
             <span class="sc-legend-dot sc-legend-dot--degraded" />
             <span
-              class="tw:text-[0.7rem] tw:font-semibold tw:text-[var(--o2-text-2)]"
+              class="text-2xs font-semibold text-text-secondary"
               >{{ t("traces.servicesCatalog.status.degraded") }}</span
             >
             <span
-              class="tw:text-[0.65rem] tw:opacity-55 tw:text-[var(--o2-text-4)]"
+              class="text-3xs opacity-55 text-text-label"
               >1&nbsp;–&nbsp;5%</span
             >
           </div>
           <div
-            class="tw:flex tw:items-center tw:gap-[0.375rem]"
+            class="flex items-center gap-1.5"
             data-test="services-catalog-legend-warning"
           >
             <span class="sc-legend-dot sc-legend-dot--warning" />
             <span
-              class="tw:text-[0.7rem] tw:font-semibold tw:text-[var(--o2-text-2)]"
+              class="text-2xs font-semibold text-text-secondary"
               >{{ t("traces.servicesCatalog.status.warning") }}</span
             >
             <span
-              class="tw:text-[0.65rem] tw:opacity-55 tw:text-[var(--o2-text-4)]"
+              class="text-3xs opacity-55 text-text-label"
               >5&nbsp;–&nbsp;10%</span
             >
           </div>
           <div
-            class="tw:flex tw:items-center tw:gap-[0.375rem]"
+            class="flex items-center gap-1.5"
             data-test="services-catalog-legend-critical"
           >
             <span class="sc-legend-dot sc-legend-dot--critical" />
             <span
-              class="tw:text-[0.7rem] tw:font-semibold tw:text-[var(--o2-text-2)]"
+              class="text-2xs font-semibold text-text-secondary"
               >{{ t("traces.servicesCatalog.status.critical") }}</span
             >
             <span
-              class="tw:text-[0.65rem] tw:opacity-55 tw:text-[var(--o2-text-4)]"
+              class="text-3xs opacity-55 text-text-label"
               >&gt;&nbsp;10%</span
             >
           </div>
         </div>
       </div> -->
+
+      <!-- A real wrapper carries ms-2: OTableColumnToggle's root is a reka-ui
+           DropdownMenuRoot that renders no DOM node, so a class on it is dropped. -->
+      <div class="ms-2 flex shrink-0 items-center gap-2">
+        <OTableColumnToggle
+          :columns="tableColumns"
+          :column-visibility="columnVisibility"
+          @update:column-visibility="setColumnVisibility"
+        />
+      </div>
     </div>
 
-    <!-- Empty state (shown when not loading and no data) -->
     <div
-      v-if="!isLoading && services.length === 0"
-      class="tw:flex tw:flex-col tw:items-center tw:justify-center tw:flex-1 tw:text-[var(--o2-text-secondary)]"
-      data-test="services-catalog-empty"
+      v-if="insights.length > 0"
+      class="border-border-default bg-surface-panel rounded-surface mb-2 flex flex-wrap items-center gap-x-4 gap-y-1 border px-3 py-1.5 text-xs"
+      data-test="services-catalog-insights"
     >
-      <q-icon name="layers" size="3rem" class="tw:mb-3 tw:opacity-40" />
-      <p class="tw:text-[0.9rem]">
-        {{ t("traces.servicesCatalog.noServicesFound") }}
-      </p>
-    </div>
-
-    <!-- Table -->
-    <div
-      v-else
-      class="tw:w-full tw:h-auto! tw:overflow-x-auto tw:relative tw:flex-1"
-    >
-      <TenstackTable
-        class="tw:h-auto!"
-        :rows="paginatedServices"
-        :columns="tableColumns"
-        :loading="isLoading"
-        :sort-by="sortBy"
-        :sort-order="sortOrder"
-        :row-height="28"
-        :enable-column-reorder="true"
-        :enable-row-expand="false"
-        :enable-text-highlight="false"
-        :enable-status-bar="false"
-        :default-columns="false"
-        data-test="services-catalog-table"
-        @click:dataRow="handleRowClick"
-        @sort-change="handleSortChange"
+      <span class="text-text-heading font-semibold">{{
+        t("traces.servicesCatalog.insights.title")
+      }}</span>
+      <div
+        v-for="(entry, i) in insights"
+        :key="entry.key"
+        class="flex items-center gap-1.5"
+        :data-test="`services-catalog-insight-entry-${i}`"
       >
-        <!-- Status badge -->
-        <template #cell-status="{ item }">
-          <span
-            class="tw:rounded tw:py-[0.125rem] tw:inline-flex tw:items-center tw:w-fit tw:text-[0.75rem] tw:font-semibold"
-            :class="statusBadgeClass(item.status)"
-            :data-test="`services-catalog-status-${item.service_name}`"
-          >
-            {{ t(`traces.servicesCatalog.status.${item.status}`) }}
-          </span>
-        </template>
-
-        <!-- Service name via TraceServiceCell -->
-        <template #cell-service_name="{ item }">
-          <TraceServiceCell
-            :item="item"
-            class="tw:cursor-pointer"
-            :data-test="`services-catalog-service-link-${item.service_name}`"
-            @click.stop="handleRowClick(item)"
-          />
-        </template>
-
-        <!-- Error rate with color coding -->
-        <template #cell-error_rate="{ item }">
-          <span
-            :class="errorRateClass(item.error_rate)"
-            :data-test="`services-catalog-error-rate-${item.service_name}`"
-          >
-            {{ formatPercent(item.error_rate) }}
-          </span>
-        </template>
-
-        <!-- Request / error count columns -->
-        <template #cell-total_requests="{ item }">
-          <span :data-test="`services-catalog-requests-${item.service_name}`">
-            {{ formatLargeNumber(item.total_requests) }}
-            <q-tooltip>{{ item.total_requests.toLocaleString() }}</q-tooltip>
-          </span>
-        </template>
-
-        <template #cell-error_count="{ item }">
-          <span :data-test="`services-catalog-errors-${item.service_name}`">
-            {{ formatLargeNumber(item.error_count) }}
-            <q-tooltip>{{ item.error_count.toLocaleString() }}</q-tooltip>
-          </span>
-        </template>
-
-        <!-- Latency / duration columns -->
-        <template #cell-p50_latency_ns="{ item }">
-          <span>
-            {{ formatLat(item.p50_latency_ns) }}
-            <q-tooltip>{{ item.p50_latency_ns.toLocaleString() }} ns</q-tooltip>
-          </span>
-        </template>
-
-        <template #cell-p95_latency_ns="{ item }">
-          <span>
-            {{ formatLat(item.p95_latency_ns) }}
-            <q-tooltip>{{ item.p95_latency_ns.toLocaleString() }} ns</q-tooltip>
-          </span>
-        </template>
-
-        <template #cell-p99_latency_ns="{ item }">
-          <span
-            :class="
-              item.p99_latency_ns > P99_WARN_NS ? 'tw:text-orange-500' : ''
-            "
-          >
-            {{ formatLat(item.p99_latency_ns) }}
-            <q-tooltip>{{ item.p99_latency_ns.toLocaleString() }} ns</q-tooltip>
-          </span>
-        </template>
-
-        <template #cell-avg_duration_ns="{ item }">
-          <span>
-            {{ formatLat(item.avg_duration_ns) }}
-            <q-tooltip
-              >{{ item.avg_duration_ns.toLocaleString() }} ns</q-tooltip
+        <span class="font-medium">{{ entry.service }}</span>
+        <span class="text-text-secondary">{{
+          t(`traces.servicesCatalog.insights.signals.${entry.signal}`)
+        }}</span>
+        <span class="text-text-secondary tabular-nums">{{
+          formatInsightTime(entry.timestampUs)
+        }}</span>
+        <span class="text-text-secondary tabular-nums">{{
+          t("traces.servicesCatalog.insights.scoreAbove", {
+            percent: entry.deviationPercent.toFixed(1),
+          })
+        }}</span>
+        <OButton
+          variant="ghost-primary"
+          size="xs"
+          :data-test="`services-catalog-insight-traces-${i}`"
+          @click="openInsightTraces(entry)"
+        >
+          {{ t("traces.servicesCatalog.insights.viewTraces") }}
+        </OButton>
+        <OTooltip v-if="entry.folder && alertsLocked" :content="alertsLockedReason">
+          <span class="inline-flex">
+            <OButton
+              variant="ghost-primary"
+              size="xs"
+              disabled
+              icon-left="lock"
+              :data-test="`services-catalog-insight-charts-${i}`"
             >
+              {{ t("traces.servicesCatalog.insights.viewCharts") }}
+            </OButton>
           </span>
-        </template>
+        </OTooltip>
+        <OButton
+          v-else-if="entry.folder"
+          variant="ghost-primary"
+          size="xs"
+          :data-test="`services-catalog-insight-charts-${i}`"
+          @click="openInsightCharts(entry)"
+        >
+          {{ t("traces.servicesCatalog.insights.viewCharts") }}
+        </OButton>
+      </div>
+    </div>
 
-        <template #cell-max_duration_ns="{ item }">
-          <span>
-            {{ formatLat(item.max_duration_ns) }}
-            <q-tooltip
-              >{{ item.max_duration_ns.toLocaleString() }} ns</q-tooltip
-            >
-          </span>
-        </template>
-
-        <!-- Loading banner: shown above rows while a next page is fetching -->
-        <template #loading-banner>
-          <div
-            class="row no-wrap items-center q-px-sm tw:min-w-max tw:min-h-[3.25rem] tw:bg-[var(--o2-card-bg)] tw:border-b tw:border-[var(--o2-border-2)]!"
+    <!-- Body: left rail (entity-type filter) + table — mirrors the Dashboards
+         folder-rail + table layout (panel bg + vertical separator, 230px). -->
+    <div class="flex min-h-0 flex-1 max-md:flex-col">
+      <!-- Left rail: the entity-type filter. Panel background + right border
+           match FolderList.vue so the rail reads like the app's other left
+           rails. The stream selector lives in the top toolbar alongside the
+           search. -->
+      <div
+        class="w-rail bg-surface-panel border-border-default flex h-full shrink-0 flex-col gap-2 border-e px-1.5 py-2 max-md:h-auto max-md:w-full max-md:flex-row max-md:flex-wrap max-md:border-e-0 max-md:border-b"
+      >
+        <!-- Entity-type filter: All / Services / Datastores / Queues /
+             External / RPC. A vertical nav rail — same OTabs pattern as the
+             Dashboards folder list, so the active row shows the tint + primary
+             text the app's other left rails use. Row = label left, total +
+             unhealthy badge right. -->
+        <div v-if="!isLoading && services.length > 0" class="catalog-type-filter overflow-y-auto">
+          <OTabs
+            :orientation="isMobile ? 'horizontal' : 'vertical'"
+            dense
+            :model-value="typeFilter"
+            data-test="services-catalog-type-filter"
+            @update:model-value="(v) => onTypeFilterChange(v as string)"
           >
-            <q-spinner-hourglass
-              color="primary"
-              size="1.25rem"
-              class="tw:mx-[0.25rem]"
-            />
-            <span
-              class="tw:tracking-[0.03rem] tw:text-[0.85rem] tw:text-[var(--o2-text-1)] tw:font-bold"
+            <OTab
+              v-for="cat in visibleTypeFilters"
+              :key="cat"
+              :name="cat"
+              class="min-h-7"
+              :data-test="`services-catalog-type-${cat}`"
             >
-              {{ t("traces.servicesCatalog.loading") }}
-            </span>
-          </div>
-        </template>
+              <div class="flex w-full flex-nowrap items-center justify-between gap-2">
+                <OTruncatedText class="flex-1 text-left">{{
+                  t(`traces.servicesCatalog.types.${cat}`)
+                }}</OTruncatedText>
+                <span class="flex shrink-0 items-center gap-1">
+                  <span class="text-text-tertiary tabular-nums">{{ categoryCounts[cat] }}</span>
+                  <!-- Unhealthy count in a filled circle, colored by the tab's
+                       worst status. Reads as "N problems", distinct from the
+                       plain total to its left. Hover explains it. -->
+                  <span
+                    v-if="categoryUnhealthyCounts[cat] > 0"
+                    class="text-3xs inline-flex h-[1.05rem] min-w-[1.05rem] items-center justify-center rounded-full px-1 leading-none font-semibold text-white"
+                    :style="{ backgroundColor: tabStatusColorVar(cat) }"
+                    :data-test="`services-catalog-type-unhealthy-${cat}`"
+                  >
+                    {{ categoryUnhealthyCounts[cat] }}
+                    <OTooltip
+                      :content="
+                        t('traces.servicesCatalog.unhealthyTooltip', {
+                          count: categoryUnhealthyCounts[cat],
+                          status: t(`traces.servicesCatalog.status.${categoryWorstStatus[cat]}`),
+                        })
+                      "
+                    />
+                  </span>
+                </span>
+              </div>
+            </OTab>
+          </OTabs>
+        </div>
+      </div>
 
-        <!-- Loading row: shown when no rows exist yet (first fetch) -->
-        <template #loading>
-          <div
-            data-test="services-catalog-loading"
-            class="row no-wrap items-center q-px-sm tw:min-w-max tw:min-h-[3.25rem] tw:bg-[var(--o2-card-bg)] tw:border-b tw:border-[var(--o2-border-2)]!"
+      <div
+        v-if="!isLoading && loadError !== null"
+        class="flex flex-1 items-center justify-center"
+        data-test="services-catalog-error"
+      >
+        <OEmptyState
+          size="hero"
+          preset="load-error"
+          :description="loadError"
+          @action="loadServicesCatalog"
+        />
+      </div>
+
+      <!-- Empty state (shown when not loading and no data) -->
+      <div
+        v-else-if="!isLoading && services.length === 0"
+        class="flex flex-1 flex-col items-center justify-center"
+        data-test="services-catalog-empty"
+      >
+        <ServicesCatalogNoDataState
+          @jump-to-stream-data="(from, to) => emit('jump-to-stream-data', from, to)"
+        />
+      </div>
+
+      <!-- Table — shared OTable (same component as the Dashboards list), so the
+           header, rows, in-frame toolbar and footer (count + "Showing X–Y of N"
+           + records-per-page + pager) all match. OTable owns pagination, so we
+           feed it the full sorted list and it paginates internally. -->
+      <div v-else class="h-full min-w-0 flex-1 max-md:h-auto max-md:min-h-0">
+        <div class="bg-card-glass-bg h-full">
+          <OTable
+            ref="oTableRef"
+            :data="sortedServices"
+            :columns="tableColumns"
+            :column-visibility="columnVisibility"
+            row-key="id"
+            :loading="isLoading"
+            :frame="false"
+            :default-columns="false"
+            :show-global-filter="false"
+            :sort-by="sortBy"
+            :sort-order="sortOrder"
+            sorting="server"
+            pagination="client"
+            :page-size="rowsPerPage"
+            :page-size-options="rowsPerPageOptions"
+            :current-page="currentPage"
+            @update:current-page="currentPage = $event"
+            @update:page-size="rowsPerPage = $event"
+            table-id="services-catalog"
+            data-test="services-catalog-table"
+            @row-click="(row) => handleRowClick(row)"
+            @sort-change="(p) => handleSortChange(p.column)"
           >
-            <q-spinner-hourglass
-              color="primary"
-              size="1.25rem"
-              class="tw:mr-[0.25rem]"
-            />
-            <span
-              class="tw:tracking-[0.03rem] tw:text-[0.85rem] tw:text-[var(--o2-text-1)] tw:font-bold"
-            >
-              {{ t("traces.servicesCatalog.loading") }}
-            </span>
-          </div>
-        </template>
+            <!-- Status badge; a row with no requests has no health to report -->
+            <template #cell-status="{ row }">
+              <span v-if="row.total_requests === 0" class="text-text-muted">—</span>
+              <OTag
+                v-else
+                type="serviceStatus"
+                :value="row.status"
+                :data-test="`services-catalog-status-${row.service_name}`"
+              >
+                {{ t(`traces.servicesCatalog.status.${row.status}`) }}
+              </OTag>
+            </template>
 
-        <!-- Cell actions overlay -->
-        <template #cell-actions="{ row, column, active }">
-          <CellActions
-            v-if="active && !column.columnDef.meta?.disableCellAction"
-            :column="column"
-            :row="row"
-            :selected-stream-fields="searchObj.data.stream.selectedStreamFields"
-            :hide-search-term-actions="false"
-            :hide-ai="true"
-            @copy="qCopyToClipboard(String(row[column.id]))"
-            @add-search-term="addSearchTerm"
-          />
-        </template>
+            <!-- Service name via TraceServiceCell -->
+            <template #cell-service_name="{ row }">
+              <div class="flex min-w-0 items-center gap-1.5">
+                <TraceServiceCell
+                  :item="row"
+                  class="min-w-0 cursor-pointer"
+                  :data-test="`services-catalog-service-link-${row.service_name}`"
+                  @click.stop="handleRowClick(row)"
+                />
+                <span
+                  v-if="row.infer_service_name && row.infer_service_system"
+                  class="text-text-secondary max-w-24 shrink-0 truncate text-xs"
+                  :title="row.infer_service_system"
+                  data-test="services-catalog-service-system"
+                  >{{ row.infer_service_system }}</span
+                >
+              </div>
+            </template>
 
-        <template #empty />
-      </TenstackTable>
+            <!-- Error rate with progress bar -->
+            <template #cell-error_rate="{ row }">
+              <span v-if="row.total_requests === 0" class="text-text-muted">—</span>
+              <ServiceCatalogBarCell
+                v-else
+                :value="row.error_rate"
+                :max="columnMaxes.error_rate"
+                :label="raw(formatPercent(row.error_rate))"
+                :variant="
+                  row.error_rate > 10 ? 'danger' : row.error_rate > 5 ? 'warning' : 'default'
+                "
+                :data-test="`services-catalog-error-rate-${row.service_name}`"
+              />
+            </template>
+
+            <!-- Request / error count columns -->
+            <template #cell-total_requests="{ row }">
+              <span :data-test="`services-catalog-requests-${row.service_name}`">
+                {{ formatLargeNumber(row.total_requests) }}
+                <OTooltip :content="raw(row.total_requests.toLocaleString())" />
+              </span>
+            </template>
+
+            <template #cell-error_count="{ row }">
+              <span :data-test="`services-catalog-errors-${row.service_name}`">
+                {{ formatLargeNumber(row.error_count) }}
+                <OTooltip :content="raw(row.error_count.toLocaleString())" />
+              </span>
+            </template>
+
+            <!-- Latency / duration columns -->
+            <template #cell-p50_latency_ns="{ row }">
+              <span v-if="row.total_requests === 0" class="text-text-muted">—</span>
+              <ServiceCatalogBarCell
+                v-else
+                :value="row.p50_latency_ns"
+                :max="columnMaxes.p50_latency_ns"
+                :label="raw(formatLat(row.p50_latency_ns))"
+                :tooltip="raw(row.p50_latency_ns.toLocaleString() + ' µs')"
+              />
+            </template>
+
+            <template #cell-p95_latency_ns="{ row }">
+              <span v-if="row.total_requests === 0" class="text-text-muted">—</span>
+              <ServiceCatalogBarCell
+                v-else
+                :value="row.p95_latency_ns"
+                :max="columnMaxes.p95_latency_ns"
+                :label="raw(formatLat(row.p95_latency_ns))"
+                :tooltip="raw(row.p95_latency_ns.toLocaleString() + ' µs')"
+              />
+            </template>
+
+            <template #cell-p99_latency_ns="{ row }">
+              <span v-if="row.total_requests === 0" class="text-text-muted">—</span>
+              <ServiceCatalogBarCell
+                v-else
+                :value="row.p99_latency_ns"
+                :max="columnMaxes.p99_latency_ns"
+                :label="raw(formatLat(row.p99_latency_ns))"
+                :tooltip="raw(row.p99_latency_ns.toLocaleString() + ' µs')"
+                :variant="row.p99_latency_ns > P99_WARN_US ? 'warning' : 'default'"
+              />
+            </template>
+
+            <template #cell-avg_duration_ns="{ row }">
+              <span v-if="row.total_requests === 0" class="text-text-muted">—</span>
+              <ServiceCatalogBarCell
+                v-else
+                :value="row.avg_duration_ns"
+                :max="columnMaxes.avg_duration_ns"
+                :label="raw(formatLat(row.avg_duration_ns))"
+                :tooltip="raw(row.avg_duration_ns.toLocaleString() + ' µs')"
+              />
+            </template>
+
+            <template #cell-max_duration_ns="{ row }">
+              <span v-if="row.total_requests === 0" class="text-text-muted">—</span>
+              <ServiceCatalogBarCell
+                v-else
+                :value="row.max_duration_ns"
+                :max="columnMaxes.max_duration_ns"
+                :label="raw(formatLat(row.max_duration_ns))"
+                :tooltip="raw(row.max_duration_ns.toLocaleString() + ' µs')"
+              />
+            </template>
+          </OTable>
+        </div>
+      </div>
     </div>
 
     <!-- Service node side panel -->
@@ -412,6 +503,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
       :time-range="timeRange"
       :visible="showSidePanel"
       :stream-filter="streamFilter"
+      :container-el="catalogContainerRef"
       data-test="services-catalog-node-side-panel"
       @close="handleCloseSidePanel"
       @view-traces="viewTraces"
@@ -421,47 +513,85 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 <script setup lang="ts">
 import { ref, computed, watch, onMounted, onUnmounted } from "vue";
-import { useI18n } from "vue-i18n";
-import { useStore } from "vuex";
-import { copyToClipboard as qCopyToClipboard } from "quasar";
-import TenstackTable from "@/components/TenstackTable.vue";
-import CellActions from "@/plugins/logs/data-table/CellActions.vue";
+import { raw, useI18nTyped, type I18nText } from "@/types/i18n";
+import OTable from "@/lib/core/Table/OTable.vue";
+import type { OTableColumnDef } from "@/lib/core/Table/OTable.types";
+import OTableColumnToggle from "@/lib/core/Table/sub-components/OTableColumnToggle.vue";
+import useExternalColumnToggle from "@/composables/useExternalColumnToggle";
 import TraceServiceCell from "./components/TraceServiceCell.vue";
+import ServiceCatalogBarCell from "./components/ServiceCatalogBarCell.vue";
 import ServiceGraphNodeSidePanel from "./ServiceGraphNodeSidePanel.vue";
+import useBreakpoint from "@/composables/useBreakpoint";
 import useTraces from "@/composables/useTraces";
 import useStreams from "@/composables/useStreams";
 import useHttpStreaming from "@/composables/useStreamingSearch";
-import { formatLatency } from "@/utils/traces/treeTooltipHelpers";
+import { streamSchemaQuery } from "@/services/stream.queries";
+import { queryClient } from "@/composables/query/queryClient";
+import { classifyEntity } from "@/utils/traces/serviceClassification";
 import {
   b64EncodeUnicode,
   generateTraceContext,
   formatLargeNumber,
   formatTimeWithSuffix,
 } from "@/utils/zincutils";
-import { getConsumableRelativeTime } from "@/utils/date";
-import { cloneDeep } from "lodash-es";
+import { getEffectiveTimeRange } from "@/utils/date";
+import OTooltip from "@/lib/overlay/Tooltip/OTooltip.vue";
+import OTruncatedText from "@/lib/core/Typography/OTruncatedText.vue";
+import OSelect from "@/lib/forms/Select/OSelect.vue";
+import type { SelectModelValue } from "@/lib/forms/Select/OSelect.types";
+import OSearchInput from "@/lib/forms/SearchInput/OSearchInput.vue";
+import OButton from "@/lib/core/Button/OButton.vue";
+import OEmptyState from "@/lib/core/EmptyState/OEmptyState.vue";
+import OTag from "@/lib/core/Badge/OTag.vue";
+import OTabs from "@/lib/navigation/Tabs/OTabs.vue";
+import OTab from "@/lib/navigation/Tabs/OTab.vue";
+import ServicesCatalogNoDataState from "./ServicesCatalogNoDataState.vue";
+import { resolveTraceStream } from "@/utils/traces/streamSelection";
+import { useStore } from "vuex";
+import { useRouter } from "vue-router";
+import searchService from "@/services/search";
+import config from "@/aws-exports";
+import { anomalyConfigsQuery } from "@/services/anomaly_detection.queries";
+import { useLicenseLock } from "@/composables/useFeatureLock";
+import { timestampToTimezoneDate } from "@/utils/timezone";
+import { useListViewState } from "@/composables/useListViewState";
 
-const { t } = useI18n();
-const store = useStore();
+const { t } = useI18nTyped();
+const { isMobile } = useBreakpoint();
+const { columnVisibility, setColumnVisibility } = useExternalColumnToggle("services-catalog");
+const catalogContainerRef = ref<HTMLElement | null>(null);
 const { searchObj } = useTraces();
-const { getStreams } = useStreams();
-const { fetchQueryDataWithHttpStream, cancelStreamQueryBasedOnRequestId } =
-  useHttpStreaming();
+const { getStreams } = useStreams(t);
+const { fetchQueryDataWithHttpStream, cancelStreamQueryBasedOnRequestId } = useHttpStreaming();
+const store = useStore();
+const router = useRouter();
 
 const emit = defineEmits<{
-  "view-traces": [serviceName: string];
+  "view-traces": [data: string | Record<string, any>];
+  "request:stream-change": [stream: string];
+  "jump-to-stream-data": [fromUs: number, toUs: number];
 }>();
 
-// p99 > 1 second triggers the orange highlight
-const P99_WARN_NS = 1_000_000_000;
+// Latencies are in µs, so this is a p99 above 1 second.
+const P99_WARN_US = 1_000_000;
+
+const RED_MANAGED_TAG = "auto:red-insights";
+const RED_NAME_PATTERN = /^RED (rate|errors|p95) · /;
+const RED_NAME_SEPARATOR = " · ";
+// Alert names forbid "/", so the backend writes U+2215 in its place.
+const RED_NAME_SLASH = "\u2215";
+const RED_BUCKET_US = 300_000_000;
+const MAX_INSIGHTS = 5;
 
 // Stream filter — synced from traces page selected stream
 const tracesStream = searchObj.data.stream?.selectedStream?.value || "";
 const storedStreamFilter = localStorage.getItem("servicesCatalog_streamFilter");
-const streamFilter = ref(tracesStream || storedStreamFilter || "default");
+const streamFilter = ref(tracesStream || storedStreamFilter || "");
 const availableStreams = ref<string[]>([]);
+const streamsLoaded = ref(false);
 
 interface ServiceRow {
+  id: string;
   service_name: string;
   status: "healthy" | "degraded" | "warning" | "critical";
   total_requests: number;
@@ -472,42 +602,150 @@ interface ServiceRow {
   p50_latency_ns: number;
   p95_latency_ns: number;
   p99_latency_ns: number;
+  infer_service_name?: string;
+  infer_service_system?: string;
+  infer_service_type?: string;
+  /** 1 when this entity emits its own spans (a real instrumented service). */
+  is_real_service?: number;
 }
 
-const isLoading = ref(false);
-const services = ref<ServiceRow[]>([]);
-const filterText = ref("");
-const currentPage = ref(1);
-const rowsPerPage = ref(25);
-const rowsPerPageOptions = [10, 25, 50, 100];
-const sortBy = ref<string>("status");
-const sortOrder = ref<"asc" | "desc">("desc");
+// Entity categories mirror the trace-inference taxonomy (infer_service_type).
+// Instrumented services have no infer_service_type; inferred dependencies carry
+// one of database/queue/external/rpc. A row always resolves to exactly one of
+// these concrete categories.
+type EntityCategory = "service" | "datastore" | "queue" | "external" | "rpc";
+// The type-filter selector additionally offers "all" (every category mixed).
+// "all" is a filter value only — a row is never classified as "all".
+type TypeFilter = "all" | EntityCategory;
+const CATEGORY_ORDER: EntityCategory[] = ["service", "datastore", "queue", "external", "rpc"];
+// Tab order in the type filter: All first, then each concrete category.
+const TYPE_FILTER_ORDER: TypeFilter[] = ["all", ...CATEGORY_ORDER];
 
-const totalPages = computed(() =>
-  filteredServices.value.length && rowsPerPage.value
-    ? Math.max(1, Math.ceil(filteredServices.value.length / rowsPerPage.value))
-    : 1,
+/**
+ * Map a row to a catalog category using the shared classifier — the single
+ * source of truth (mirrored in the Rust backend + the Service Graph). A real
+ * service (emits its own spans) stays a Service even if it was ALSO inferred as
+ * external/rpc (a collision); genuine dependencies keep their inferred type; rpc
+ * is kept as its own category. `classifyEntity`'s `EntityKind` values line up
+ * with `EntityCategory` exactly.
+ */
+function categoryOf(row: ServiceRow): EntityCategory {
+  return classifyEntity(Boolean(row.is_real_service), row.infer_service_type) as EntityCategory;
+}
+
+function serviceRowId(row: {
+  service_name: string;
+  infer_service_name?: string;
+  infer_service_system?: string;
+  infer_service_type?: string;
+}): string {
+  return JSON.stringify([
+    row.service_name,
+    row.infer_service_name ?? null,
+    row.infer_service_type ?? null,
+    row.infer_service_system ?? null,
+  ]);
+}
+
+// Starts true: until the first load settles, no services means "not fetched yet", not "none found".
+const isLoading = ref(true);
+// A search in flight with results still on screen — the spinner, not the
+// empty state.
+const isSearching = ref(false);
+// Epoch-ms of the last completed load, shown on the catalog's refresh control.
+const lastRunAt = ref<number | null>(null);
+const services = ref<ServiceRow[]>([]);
+// The failed search's server message; shown instead of the empty state so a broken query never reads as "no services".
+const loadError = ref<I18nText | null>(null);
+const viewState = useListViewState("servicesCatalog", {
+  filterText: "",
+  typeFilter: "service" as TypeFilter,
+  currentPage: 1,
+  rowsPerPage: 25,
+  sortBy: "status",
+  sortOrder: "desc" as "asc" | "desc",
+});
+const filterText = ref(viewState.filterText);
+const typeFilter = ref<TypeFilter>(viewState.typeFilter);
+const currentPage = ref(viewState.currentPage);
+const rowsPerPage = ref(viewState.rowsPerPage);
+const rowsPerPageOptions = [10, 25, 50, 100];
+const sortBy = ref<string>(viewState.sortBy);
+const sortOrder = ref<"asc" | "desc">(viewState.sortOrder);
+const oTableRef = ref<any>(null);
+watch(filterText, () => (currentPage.value = 1));
+watch([filterText, typeFilter, currentPage, rowsPerPage, sortBy, sortOrder], () => {
+  Object.assign(viewState, {
+    filterText: filterText.value,
+    typeFilter: typeFilter.value,
+    currentPage: currentPage.value,
+    rowsPerPage: rowsPerPage.value,
+    sortBy: sortBy.value,
+    sortOrder: sortOrder.value,
+  });
+});
+let pageRestored = false;
+watch(isLoading, (loadingNow) => {
+  if (loadingNow || pageRestored) return;
+  pageRestored = true;
+  // Macrotask so the restored page wins over the table's own reset on data change.
+  setTimeout(() => oTableRef.value?.restorePage?.(currentPage.value), 0);
+});
+interface StreamSchemaFlags {
+  org: string;
+  stream: string;
+  hasInferColumns: boolean;
+  hasInferSystemColumn: boolean;
+  hasInferTypeColumn: boolean;
+  hasParentColumn: boolean;
+}
+const schemaFlags = ref<StreamSchemaFlags | null>(null);
+
+interface RedInsight {
+  key: string;
+  anomalyId: string;
+  signal: string;
+  stream: string;
+  service: string;
+  timestampUs: number;
+  deviationPercent: number;
+  folder?: string;
+}
+const insights = ref<RedInsight[]>([]);
+let insightsRequest = 0;
+let catalogLoad = 0;
+// The RED insights job is enterprise-only, so OSS never fetches the _anomalies schema for it.
+const { locked: anomalyLocked } = useLicenseLock("anomaly_detection");
+const { locked: alertsLocked, lockedReason: alertsLockedReason } = useLicenseLock("alerts");
+const redInsightsEnabled = computed(
+  () =>
+    config.isEnterprise == "true" &&
+    !anomalyLocked.value &&
+    store.state.organizationData?.organizationSettings?.red_insights_enabled === true,
 );
 
-const paginatedServices = computed(() => {
-  const all = sortedServices.value;
-  if (!all.length) return [];
-  const start = (currentPage.value - 1) * rowsPerPage.value;
-  return all.slice(start, start + rowsPerPage.value);
-});
-
-function changePage(page: number) {
-  currentPage.value = page;
-}
-
-function changeRowsPerPage(val: number) {
-  rowsPerPage.value = val;
-  currentPage.value = 1;
-}
-
-function handleSortChange(field: string, order: "asc" | "desc") {
-  sortBy.value = field;
-  sortOrder.value = order;
+// OTable owns pagination internally; `currentPage` is retained only as the
+// "reset to page 1 on sort/filter change" signal the tests assert against.
+//
+// OTable server-mode sort is a 3-state cycle (asc → desc → cleared). The catalog
+// always shows sorted data, so we collapse it to a simple 2-state toggle:
+//   - click a NEW column      → sort it descending (worst-first, matching the
+//     default status sort)
+//   - click the SAME column   → flip its direction
+// We derive the column from OTable's payload but ignore its emitted order (which
+// includes the "cleared" step), computing the direction ourselves. When OTable
+// emits its clear step (empty column), that means the currently-sorted column
+// was clicked again → flip it.
+function handleSortChange(field: string) {
+  const clickedField = field || sortBy.value;
+  if (clickedField === sortBy.value && sortBy.value) {
+    // Same column re-clicked → flip direction (2-state toggle).
+    sortOrder.value = sortOrder.value === "asc" ? "desc" : "asc";
+  } else {
+    // New column → start descending (worst / highest first).
+    sortBy.value = clickedField;
+    sortOrder.value = "desc";
+  }
   currentPage.value = 1;
 }
 
@@ -517,126 +755,266 @@ const showSidePanel = ref(false);
 const selectedServiceNode = computed(() =>
   selectedServiceRow.value
     ? {
-        id: selectedServiceRow.value.service_name,
+        id: selectedServiceRow.value.id,
         name: selectedServiceRow.value.service_name,
+        service_type: selectedServiceRow.value.infer_service_type,
+        service_system: selectedServiceRow.value.infer_service_system,
       }
     : null,
 );
 
 const emptyGraphData = { nodes: [], edges: [] };
 
-const timeRange = computed(() => ({
-  startTime: searchObj.data.datetime.startTime,
-  endTime: searchObj.data.datetime.endTime,
-}));
+// The panel shows the window the rows were loaded with, so both always cover the same span.
+const timeRange = ref(getEffectiveTimeRange(searchObj.data.datetime));
 
 let currentTraceId: string | null = null;
 
-const tableColumns = computed(() => [
+// OTable column defs. Sorting is `server` mode on the table (it emits
+// sort-change; the catalog reorders `sortedServices` itself), so each sortable
+// column just sets `sortable: true`. The service-name column is the `flex`
+// filler so the table fills its container like the Dashboards name column.
+const tableColumns = computed<OTableColumnDef<ServiceRow>[]>(() => [
   {
     id: "service_name",
+    hideable: true,
     header: t("traces.servicesCatalog.columns.serviceName"),
     accessorKey: "service_name",
-    enableSorting: true,
-    size: 200,
-    meta: { slot: true, align: "left", sortable: true },
+    sortable: true,
+    resizable: true,
+    size: 260,
+    minSize: 180,
+    meta: { align: "left", flex: true },
   },
   {
     id: "status",
+    hideable: true,
     header: t("traces.servicesCatalog.columns.status"),
     accessorKey: "status",
-    size: 90,
-    enableSorting: true,
-    sortingFn: (rowA: any, rowB: any) => {
-      const order = { healthy: 0, degraded: 1, warning: 2, critical: 3 };
-      return (
-        (order[rowA.original.status as keyof typeof order] ?? 0) -
-        (order[rowB.original.status as keyof typeof order] ?? 0)
-      );
-    },
-    meta: {
-      slot: true,
-      align: "left",
-      disableCellAction: true,
-      sortable: true,
-    },
+    sortable: true,
+    resizable: true,
+    size: 110,
+    meta: { align: "left" },
   },
   {
     id: "total_requests",
+    hideable: true,
     header: t("traces.servicesCatalog.columns.requests"),
     accessorKey: "total_requests",
+    sortable: true,
+    resizable: true,
     size: 110,
-    enableSorting: true,
-    meta: { slot: true, align: "right", sortable: true },
-  },
-  {
-    id: "error_rate",
-    header: t("traces.servicesCatalog.columns.errorRate"),
-    accessorKey: "error_rate",
-    size: 110,
-    enableSorting: true,
-    meta: { slot: true, align: "right", sortable: true },
+    meta: { align: "right", headerTooltip: t("traces.servicesCatalog.columns.requestsTooltip") },
   },
   {
     id: "error_count",
+    hideable: true,
     header: t("traces.servicesCatalog.columns.errors"),
     accessorKey: "error_count",
+    sortable: true,
+    resizable: true,
     size: 90,
-    enableSorting: true,
-    meta: { slot: true, align: "right", sortable: true },
+    meta: { align: "right" },
+  },
+  {
+    id: "error_rate",
+    hideable: true,
+    header: t("traces.servicesCatalog.columns.errorRate"),
+    accessorKey: "error_rate",
+    sortable: true,
+    resizable: true,
+    size: 130,
+    meta: { align: "right" },
   },
   {
     id: "p50_latency_ns",
-    header: t("traces.servicesCatalog.columns.p50Latency"),
+    hideable: true,
+    header: raw("P50"),
     accessorKey: "p50_latency_ns",
-    size: 100,
-    enableSorting: true,
-    meta: { slot: true, align: "right", sortable: true },
+    sortable: true,
+    resizable: true,
+    size: 120,
+    meta: { align: "right" },
   },
   {
     id: "p95_latency_ns",
-    header: t("traces.servicesCatalog.columns.p95Latency"),
+    hideable: true,
+    header: raw("P95"),
     accessorKey: "p95_latency_ns",
-    size: 100,
-    enableSorting: true,
-    meta: { slot: true, align: "right", sortable: true },
+    sortable: true,
+    resizable: true,
+    size: 120,
+    meta: { align: "right" },
   },
   {
     id: "p99_latency_ns",
-    header: t("traces.servicesCatalog.columns.p99Latency"),
+    hideable: true,
+    header: raw("P99"),
     accessorKey: "p99_latency_ns",
-    size: 100,
-    enableSorting: true,
-    meta: { slot: true, align: "right", sortable: true },
+    sortable: true,
+    resizable: true,
+    size: 120,
+    meta: { align: "right" },
   },
   {
     id: "avg_duration_ns",
+    hideable: true,
     header: t("traces.servicesCatalog.columns.avgDuration"),
     accessorKey: "avg_duration_ns",
-    size: 120,
-    enableSorting: true,
-    meta: { slot: true, align: "right", sortable: true },
+    sortable: true,
+    resizable: true,
+    size: 130,
+    meta: { align: "right" },
   },
   {
     id: "max_duration_ns",
+    hideable: true,
     header: t("traces.servicesCatalog.columns.maxDuration"),
     accessorKey: "max_duration_ns",
-    size: 120,
-    enableSorting: true,
-    meta: { slot: true, align: "right", sortable: true },
+    sortable: true,
+    resizable: true,
+    size: 130,
+    meta: { align: "right" },
   },
 ]);
 
+// Health pill counts are scoped to the active type tab so they reflect the
+// currently filtered set (e.g. "1 Degraded" among Datastores), not all entities.
 const statusCounts = computed(() => ({
-  critical: services.value.filter((s) => s.status === "critical").length,
-  warning: services.value.filter((s) => s.status === "warning").length,
-  degraded: services.value.filter((s) => s.status === "degraded").length,
+  critical: typeFilteredServices.value.filter((s) => s.status === "critical").length,
+  warning: typeFilteredServices.value.filter((s) => s.status === "warning").length,
+  degraded: typeFilteredServices.value.filter((s) => s.status === "degraded").length,
 }));
 
+function colMax(key: keyof ServiceRow): number {
+  const vals = filteredServices.value.map((s) => (s[key] as number) ?? 0);
+  return vals.length ? Math.max(...vals) : 1;
+}
+
+const columnMaxes = computed(() => ({
+  error_rate: colMax("error_rate"),
+  p50_latency_ns: colMax("p50_latency_ns"),
+  p95_latency_ns: colMax("p95_latency_ns"),
+  p99_latency_ns: colMax("p99_latency_ns"),
+  avg_duration_ns: colMax("avg_duration_ns"),
+  max_duration_ns: colMax("max_duration_ns"),
+}));
+
+// Rows matching the active type tab, before the text filter is applied.
+// "all" passes everything through; otherwise match the concrete category.
+// Used both for the table and to compute the search-pill "N of M" totals.
+const typeFilteredServices = computed(() =>
+  typeFilter.value === "all"
+    ? services.value
+    : services.value.filter((s) => categoryOf(s) === typeFilter.value),
+);
+
 const filteredServices = computed(() => {
-  if (!filterText.value.trim()) return services.value;
-  const q = filterText.value.trim().toLowerCase();
-  return services.value.filter((s) => s.service_name.toLowerCase().includes(q));
+  const byType = typeFilteredServices.value;
+  if (!filterText?.value?.trim()) return byType;
+  const q = filterText.value?.trim().toLowerCase();
+  return byType.filter((s) => s.service_name.toLowerCase().includes(q));
+});
+
+// Count of entities per category, plus the "all" total, for the tab badges.
+const categoryCounts = computed<Record<TypeFilter, number>>(() => {
+  const counts: Record<TypeFilter, number> = {
+    all: services.value.length,
+    service: 0,
+    datastore: 0,
+    queue: 0,
+    external: 0,
+    rpc: 0,
+  };
+  for (const s of services.value) counts[categoryOf(s)]++;
+  return counts;
+});
+
+// Show "all" + Services always (so the default tab never disappears), plus any
+// concrete category that has at least one entity.
+const visibleTypeFilters = computed(() =>
+  TYPE_FILTER_ORDER.filter((c) => c === "all" || c === "service" || categoryCounts.value[c] > 0),
+);
+
+/** Rows belonging to a type-filter tab ("all" spans everything). */
+function rowsForFilter(filter: TypeFilter): ServiceRow[] {
+  return filter === "all" ? services.value : services.value.filter((s) => categoryOf(s) === filter);
+}
+
+// Worst health status present in each tab's entities. Drives the tab's color
+// accent so an unhealthy bucket is visible without opening it. "critical" wins
+// over "warning" over "degraded"; "healthy" means no accent.
+const UNHEALTHY_RANK: Record<string, number> = {
+  degraded: 1,
+  warning: 2,
+  critical: 3,
+};
+const categoryWorstStatus = computed<Record<TypeFilter, string>>(() => {
+  const worst: Record<TypeFilter, string> = {
+    all: "healthy",
+    service: "healthy",
+    datastore: "healthy",
+    queue: "healthy",
+    external: "healthy",
+    rpc: "healthy",
+  };
+  for (const filter of TYPE_FILTER_ORDER) {
+    for (const s of rowsForFilter(filter)) {
+      if ((UNHEALTHY_RANK[s.status] ?? 0) > (UNHEALTHY_RANK[worst[filter]] ?? 0)) {
+        worst[filter] = s.status;
+      }
+    }
+  }
+  return worst;
+});
+
+// Count of non-healthy (degraded/warning/critical) entities per tab, shown in
+// brackets next to the tab's total (e.g. "Datastores 2 (1)").
+const categoryUnhealthyCounts = computed<Record<TypeFilter, number>>(() => {
+  const counts: Record<TypeFilter, number> = {
+    all: 0,
+    service: 0,
+    datastore: 0,
+    queue: 0,
+    external: 0,
+    rpc: 0,
+  };
+  for (const filter of TYPE_FILTER_ORDER) {
+    counts[filter] = rowsForFilter(filter).filter(
+      (s) => (UNHEALTHY_RANK[s.status] ?? 0) > 0,
+    ).length;
+  }
+  return counts;
+});
+
+// CSS color (var reference) for a tab's worst-status badge fill; empty when
+// healthy. Used as the filled-circle background for the unhealthy count.
+function tabStatusColorVar(filter: TypeFilter): string {
+  switch (categoryWorstStatus.value[filter]) {
+    case "critical":
+      return "var(--color-service-health-critical)";
+    case "warning":
+      return "var(--color-service-health-warning)";
+    case "degraded":
+      return "var(--color-service-health-degraded)";
+    default:
+      return "";
+  }
+}
+
+function onTypeFilterChange(value: string) {
+  typeFilter.value = value as TypeFilter;
+  currentPage.value = 1;
+}
+
+// If the active type tab disappears (e.g. after switching to a stream with no
+// datastores), fall back to Services so the table never shows an orphaned empty
+// state for a hidden tab.
+watch(visibleTypeFilters, (tabs) => {
+  if (!tabs.includes(typeFilter.value)) {
+    typeFilter.value = "service";
+    currentPage.value = 1;
+  }
 });
 
 const statusOrder: Record<string, number> = {
@@ -669,27 +1047,11 @@ const sortedServices = computed(() => {
   });
 });
 
-function deriveStatus(
-  errorRate: number,
-): "healthy" | "degraded" | "warning" | "critical" {
+function deriveStatus(errorRate: number): "healthy" | "degraded" | "warning" | "critical" {
   if (errorRate > 10) return "critical";
   if (errorRate > 5) return "warning";
   if (errorRate > 1) return "degraded";
   return "healthy";
-}
-
-function statusBadgeClass(status: string): string {
-  if (status === "critical") return "o2-status-badge--error";
-  if (status === "warning") return "o2-status-badge--warning";
-  if (status === "degraded") return "o2-status-badge--degraded";
-  return "o2-status-badge--success";
-}
-
-function errorRateClass(rate: number): string {
-  if (rate > 10) return "tw:text-red-500 tw:font-medium";
-  if (rate > 5) return "tw:text-orange-500";
-  if (rate > 1) return "tw:text-yellow-500";
-  return "";
 }
 
 function formatPercent(value: number): string {
@@ -700,22 +1062,8 @@ function formatLat(us: number): string {
   return formatTimeWithSuffix(us);
 }
 
-function addSearchTerm(
-  field: string,
-  fieldValue: string | number | boolean,
-  action: string,
-) {
-  const operator = action === "include" ? "=" : "!=";
-  if (fieldValue === null || fieldValue === "" || fieldValue === "null") {
-    const isOp = action === "include" ? "is" : "is not";
-    searchObj.data.stream.addToFilter = `${field} ${isOp} null`;
-  } else {
-    searchObj.data.stream.addToFilter = `${field} ${operator} '${String(fieldValue).replace(/\\/g, "\\\\").replace(/'/g, "\\'")}'`;
-  }
-}
-
 function handleRowClick(row: ServiceRow) {
-  if (selectedServiceRow.value?.service_name === row.service_name) {
+  if (selectedServiceRow.value?.id === row.id) {
     showSidePanel.value = false;
     selectedServiceRow.value = null;
   } else {
@@ -730,54 +1078,256 @@ function handleCloseSidePanel() {
 }
 
 function viewTraces(data: string | Record<string, any>) {
-  const serviceName =
-    typeof data === "string" ? data : (data?.serviceName ?? "");
-  emit("view-traces", serviceName);
+  emit("view-traces", data);
 }
 
 function getTimeRange(): { start_time: number; end_time: number } {
-  if (searchObj.data.datetime.type === "relative") {
-    const relTime = getConsumableRelativeTime(
-      searchObj.data.datetime.relativeTimePeriod,
-    );
-    return {
-      start_time: relTime.startTime,
-      end_time: relTime.endTime,
-    };
-  }
-  const dt = cloneDeep(searchObj.data.datetime);
-  return {
-    start_time: dt.startTime,
-    end_time: dt.endTime,
-  };
+  const { startTime, endTime } = getEffectiveTimeRange(searchObj.data.datetime);
+  return { start_time: startTime, end_time: endTime };
 }
 
 // Load trace streams using the same method as the Traces search page
 const loadAvailableStreams = async () => {
   try {
-    const res = await getStreams("traces", false, false);
-    if (res?.list?.length > 0) {
-      availableStreams.value = res.list.map((stream: any) => stream.name);
-    }
+    const res: any = await getStreams("traces", false, false);
+    const streams = res?.list ?? [];
+    availableStreams.value = streams.map((stream: any) => stream.name);
+    streamFilter.value = resolveTraceStream(streams, [
+      searchObj.data.stream.selectedStream.value,
+      storedStreamFilter,
+      streamFilter.value,
+    ]);
   } catch (e) {
+    availableStreams.value = [];
+    streamFilter.value = "";
     console.error("Error loading trace streams:", e);
   }
 };
 
-const onStreamFilterChange = (stream: string) => {
-  streamFilter.value = stream;
-  localStorage.setItem("servicesCatalog_streamFilter", stream);
-  loadServicesCatalog();
+const onStreamFilterChange = (stream: SelectModelValue) => {
+  // Single-select stream picker → the emitted value is the stream name string.
+  emit("request:stream-change", String(stream ?? ""));
 };
+
+async function fetchSchemaFlags(org: string, stream: string): Promise<StreamSchemaFlags> {
+  try {
+    const schemaPayload = await queryClient.fetchQuery(streamSchemaQuery(org, stream, "traces"));
+    const schemaFields: any[] = schemaPayload?.schema || schemaPayload?.fields || [];
+    const has = (name: string) => schemaFields.some((f: any) => f.name === name);
+    return {
+      org,
+      stream,
+      hasInferColumns: has("infer_service_name"),
+      hasInferSystemColumn: has("infer_service_system"),
+      hasInferTypeColumn: has("infer_service_type"),
+      hasParentColumn: has("reference_parent_span_id"),
+    };
+  } catch {
+    return {
+      org,
+      stream,
+      hasInferColumns: false,
+      hasInferSystemColumn: false,
+      hasInferTypeColumn: false,
+      hasParentColumn: false,
+    };
+  }
+}
+
+function requestPredicate(hasParentColumn: boolean): string {
+  const kinds = "CAST(span_kind AS VARCHAR) IN ('2','5')";
+  if (!hasParentColumn) return `(${kinds})`;
+  // Any root counts, whatever its kind: a trace that starts at a client span still entered the system there.
+  return `(${kinds} OR (reference_parent_span_id IS NULL OR reference_parent_span_id = ''))`;
+}
+
+// Conditional aggregation, not WHERE, so services with no request spans still get a row.
+function redAggregates(pred: string): string {
+  const requests = `COUNT(*) FILTER (WHERE ${pred})`;
+  const errors = `COUNT(*) FILTER (WHERE ${pred} AND span_status = 'ERROR')`;
+  const duration = `CASE WHEN ${pred} THEN duration END`;
+  return [
+    `${requests} AS total_requests`,
+    `${errors} AS error_count`,
+    `CASE WHEN ${requests} = 0 THEN 0 ELSE CAST(${errors} AS DOUBLE) / CAST(${requests} AS DOUBLE) * 100 END AS error_rate`,
+    `AVG(${duration}) AS avg_duration_ns`,
+    `MAX(${duration}) AS max_duration_ns`,
+    `approx_percentile_cont(${duration}, 0.5) AS p50_latency_ns`,
+    `approx_percentile_cont(${duration}, 0.95) AS p95_latency_ns`,
+    `approx_percentile_cont(${duration}, 0.99) AS p99_latency_ns`,
+  ]
+    .map((item) => `  ${item}`)
+    .join(",\n");
+}
+
+function catalogSql(streamName: string, flags: StreamSchemaFlags): string {
+  const requestPred = requestPredicate(flags.hasParentColumn);
+  if (!flags.hasInferColumns) {
+    return `SELECT
+  service_name,
+${redAggregates(requestPred)}
+FROM "${streamName}"
+GROUP BY service_name
+ORDER BY total_requests DESC`;
+  }
+  // infer_service_name is only set on CLIENT and PRODUCER spans (traces/inferred.rs).
+  const inferPred = `((NULLIF(infer_service_name, '') IS NOT NULL AND CAST(span_kind AS VARCHAR) IN ('3','4')) OR ${requestPred})`;
+  const inferredColumn = (column: string) =>
+    `CASE WHEN NULLIF(infer_service_name, '') IS NULL THEN NULL ELSE NULLIF(${column}, '') END`;
+  // A column the stream has never seen makes the whole query fail, so absent ones select NULL and stay out of GROUP BY.
+  const systemExpr = flags.hasInferSystemColumn ? inferredColumn("infer_service_system") : null;
+  const typeExpr = flags.hasInferTypeColumn ? inferredColumn("infer_service_type") : null;
+  const groupBy = [
+    "COALESCE(NULLIF(infer_service_name, ''), service_name)",
+    "NULLIF(infer_service_name, '')",
+    systemExpr,
+    typeExpr,
+  ].filter((expr): expr is string => expr !== null);
+  return `SELECT
+  COALESCE(NULLIF(infer_service_name, ''), service_name) AS service_name,
+  NULLIF(infer_service_name, '') AS _infer_service_name,
+  ${systemExpr ?? "NULL"} AS _infer_service_system,
+  ${typeExpr ?? "NULL"} AS _infer_service_type,
+  MAX(CASE WHEN service_name IS NOT NULL AND (infer_service_name IS NULL OR infer_service_name = '') THEN 1 ELSE 0 END) AS _is_real_service,
+${redAggregates(inferPred)}
+FROM "${streamName}"
+GROUP BY
+${groupBy.map((expr) => `  ${expr}`).join(",\n")}
+ORDER BY total_requests DESC`;
+}
+
+function parseRedInsight(row: any): RedInsight | null {
+  const name = String(row.anomaly_name ?? "");
+  const stream = String(row.stream_name ?? "");
+  const match = RED_NAME_PATTERN.exec(name);
+  if (!match || !stream) return null;
+  const prefix = match[0] + stream.replaceAll("/", RED_NAME_SLASH) + RED_NAME_SEPARATOR;
+  if (!name.startsWith(prefix)) return null;
+  const timestampUs = Number(row._timestamp);
+  return {
+    key: `${row.anomaly_id}:${timestampUs}`,
+    anomalyId: String(row.anomaly_id),
+    signal: match[1],
+    stream,
+    service: name.slice(prefix.length).replaceAll(RED_NAME_SLASH, "/"),
+    timestampUs,
+    deviationPercent: Number(row.deviation_percent ?? 0),
+  };
+}
+
+// Overlapping detection windows re-score a bucket, so the same anomaly can arrive twice.
+function toInsights(hits: any[]): RedInsight[] {
+  const seen = new Set<string>();
+  const out: RedInsight[] = [];
+  for (const hit of hits) {
+    const entry = parseRedInsight(hit);
+    if (!entry || seen.has(entry.key)) continue;
+    seen.add(entry.key);
+    out.push(entry);
+    if (out.length === MAX_INSIGHTS) break;
+  }
+  return out;
+}
+
+// A filter on a column the stream never wrote fails the whole query, so it is added per schema.
+function insightsSql(columns: Set<string>): string {
+  const clauses = ["stream_type = 'traces'", "anomaly_name LIKE 'RED %'", "is_anomaly = true"];
+  if (columns.has("is_absence")) clauses.push("(is_absence IS NULL OR is_absence = false)");
+  // Rate is watched in both directions; errors and latency only matter going up.
+  clauses.push(
+    columns.has("direction")
+      ? "(anomaly_name LIKE 'RED rate %' OR direction = 'above')"
+      : "anomaly_name LIKE 'RED rate %'",
+  );
+  return `SELECT _timestamp, anomaly_id, anomaly_name, stream_name, deviation_percent FROM "_anomalies" WHERE ${clauses.join(" AND ")} ORDER BY _timestamp DESC LIMIT 100`;
+}
+
+async function anomaliesColumns(org: string): Promise<Set<string> | null> {
+  try {
+    const payload = await queryClient.fetchQuery(streamSchemaQuery(org, "_anomalies", "logs"));
+    const fields: any[] = payload?.schema || payload?.fields || [];
+    const names = new Set(fields.map((f: any) => String(f.name)));
+    return names.has("anomaly_name") ? names : null;
+  } catch {
+    return null;
+  }
+}
+
+// The config list needs alert-folder permission, which the job-created folder grants only to admins.
+async function managedFolders(org: string): Promise<Map<string, string>> {
+  try {
+    const configs = await queryClient.fetchQuery(anomalyConfigsQuery(org));
+    return new Map(
+      configs
+        .filter((c: any) => (c.tags ?? []).includes(RED_MANAGED_TAG) && c.folder_id)
+        .map((c: any) => [String(c.anomaly_id), String(c.folder_id)]),
+    );
+  } catch {
+    return new Map();
+  }
+}
+
+async function loadInsights() {
+  const request = ++insightsRequest;
+  const org = searchObj.organizationIdentifier;
+  const columns = redInsightsEnabled.value ? await anomaliesColumns(org) : null;
+  if (request !== insightsRequest) return;
+  if (!columns) {
+    insights.value = [];
+    return;
+  }
+  const { start_time, end_time } = getTimeRange();
+  try {
+    const res = await searchService.search(
+      {
+        org_identifier: org,
+        query: {
+          query: { sql: insightsSql(columns), start_time, end_time, from: 0, size: 100 },
+        },
+        page_type: "logs",
+      },
+      "ui",
+    );
+    const entries = toInsights(res?.data?.hits ?? []);
+    const folders = entries.length ? await managedFolders(org) : new Map<string, string>();
+    if (request !== insightsRequest) return;
+    insights.value = entries.map((entry) => ({ ...entry, folder: folders.get(entry.anomalyId) }));
+  } catch {
+    if (request === insightsRequest) insights.value = [];
+  }
+}
+
+function formatInsightTime(timestampUs: number): string {
+  return timestampToTimezoneDate(timestampUs / 1000, store.state.timezone, "yyyy-MM-dd HH:mm");
+}
+
+function openInsightTraces(entry: RedInsight) {
+  emit("view-traces", {
+    serviceName: entry.service,
+    stream: entry.stream,
+    mode: "traces",
+    timeRange: { startTime: entry.timestampUs, endTime: entry.timestampUs + RED_BUCKET_US },
+  });
+}
+
+function openInsightCharts(entry: RedInsight) {
+  router.push({
+    name: "alertDetail",
+    params: { alert_id: entry.anomalyId },
+    query: { org_identifier: searchObj.organizationIdentifier, folder: entry.folder },
+  });
+}
 
 async function loadServicesCatalog() {
   const streamName = streamFilter.value?.replaceAll('"', "");
-  if (!streamName) return;
+  if (!streamName) {
+    if (!isSearching.value) isLoading.value = false;
+    return;
+  }
+  void loadInsights();
 
-  if (
-    availableStreams.value.length &&
-    !availableStreams.value.includes(streamName)
-  ) {
+  if (availableStreams.value.length && !availableStreams.value.includes(streamName)) {
+    if (!isSearching.value) isLoading.value = false;
     return;
   }
 
@@ -788,26 +1338,58 @@ async function loadServicesCatalog() {
     });
   }
 
-  isLoading.value = true;
-  services.value = [];
+  // Search-driven, so deliberately never cached — but the previous results
+  // stay on screen while the next search runs rather than the panel emptying.
+  isLoading.value = services.value.length === 0;
+  isSearching.value = true;
+  loadError.value = null;
+  const load = ++catalogLoad;
 
   const { start_time, end_time } = getTimeRange();
 
-  const sql = `SELECT
-  service_name,
-  COUNT(*) AS total_requests,
-  SUM(CASE WHEN span_status = 'ERROR' THEN 1 ELSE 0 END) AS error_count,
-  CAST(SUM(CASE WHEN span_status = 'ERROR' THEN 1 ELSE 0 END) AS DOUBLE) / CAST(COUNT(*) AS DOUBLE) * 100 AS error_rate,
-  AVG(duration) AS avg_duration_ns,
-  MAX(duration) AS max_duration_ns,
-  approx_percentile_cont(duration, 0.5) AS p50_latency_ns,
-  approx_percentile_cont(duration, 0.95) AS p95_latency_ns,
-  approx_percentile_cont(duration, 0.99) AS p99_latency_ns
-FROM "${streamName}"
-GROUP BY service_name
-ORDER BY total_requests DESC`;
+  const org = searchObj.organizationIdentifier;
+  let flags = schemaFlags.value;
+  if (!flags || flags.org !== org || flags.stream !== streamName) {
+    flags = await fetchSchemaFlags(org, streamName);
+    // A newer load owns the catalog once it started or the org or stream changed during the fetch.
+    if (
+      load !== catalogLoad ||
+      org !== searchObj.organizationIdentifier ||
+      streamName !== streamFilter.value?.replaceAll('"', "")
+    ) {
+      // A newer load that got this far owns the flags; otherwise nothing would ever clear them.
+      if (load === catalogLoad) {
+        isLoading.value = false;
+        isSearching.value = false;
+      }
+      return;
+    }
+    schemaFlags.value = flags;
+  }
+  const sql = catalogSql(streamName, flags);
 
-  currentTraceId = generateTraceContext().traceId;
+  const traceId = generateTraceContext().traceId;
+  currentTraceId = traceId;
+  // Owned by this request so a superseded search cannot leak rows or real names into the current one.
+  const rows = new Map<string, ServiceRow>();
+  const realNames = new Set<string>();
+  const publish = () => {
+    // Inferred HTTP/RPC rows named like an instrumented service are its callers' view of the same calls; datastores and queues are distinct backends.
+    services.value = Array.from(rows.values()).filter(
+      (r) =>
+        !(
+          r.infer_service_name &&
+          realNames.has(r.service_name) &&
+          ["external", "rpc", "service"].includes(classifyEntity(false, r.infer_service_type))
+        ),
+    );
+  };
+  const closePanelIfRowGone = () => {
+    const selectedId = selectedServiceRow.value?.id;
+    if (selectedId && !services.value.some((r) => r.id === selectedId)) {
+      handleCloseSidePanel();
+    }
+  };
 
   await fetchQueryDataWithHttpStream(
     {
@@ -824,22 +1406,30 @@ ORDER BY total_requests DESC`;
       type: "search",
       pageType: "traces",
       searchType: "ui",
-      traceId: currentTraceId,
+      traceId,
       org_id: searchObj.organizationIdentifier,
     },
     {
       data: (_payload: any, response: any) => {
+        if (load !== catalogLoad) return;
         if (
           response.type === "search_response_hits" ||
           response.type === "search_response_metadata"
         ) {
           const hits: any[] = response.content?.results?.hits ?? [];
-          const serviceMap = new Map(
-            services.value.map((s) => [s.service_name, s]),
-          );
           for (const hit of hits) {
             const name = hit.service_name ?? "";
-            serviceMap.set(name, {
+            const inferredName = hit._infer_service_name ?? undefined;
+            const inferredSystem = hit._infer_service_system ?? undefined;
+            const inferredType = hit._infer_service_type ?? undefined;
+            const id = serviceRowId({
+              service_name: name,
+              infer_service_name: inferredName,
+              infer_service_system: inferredSystem,
+              infer_service_type: inferredType,
+            });
+            rows.set(id, {
+              id,
               service_name: name,
               total_requests: hit.total_requests ?? 0,
               error_count: hit.error_count ?? 0,
@@ -850,27 +1440,69 @@ ORDER BY total_requests DESC`;
               p95_latency_ns: hit.p95_latency_ns ?? 0,
               p99_latency_ns: hit.p99_latency_ns ?? 0,
               status: deriveStatus(hit.error_rate ?? 0),
+              is_real_service: hit._is_real_service ?? 0,
+              infer_service_name: inferredName,
+              infer_service_system: inferredSystem,
+              infer_service_type: inferredType,
             });
+            if (hit._is_real_service) realNames.add(name);
           }
-          services.value = Array.from(serviceMap.values());
+          // Metadata arrives before any hits, so publishing it would blank the previous rows mid-refresh.
+          if (hits.length > 0) publish();
         }
       },
-      error: (_payload: any, _response: any) => {
+      error: (_payload: any, err: any) => {
+        if (load !== catalogLoad) return;
+        const errData = err?.content ?? err;
+        loadError.value = raw(
+          errData?.message || errData?.error_detail || t("common.unknownError"),
+        );
+        // Rows from an earlier search (possibly another stream) would otherwise sit beside the error.
+        services.value = [];
+        closePanelIfRowGone();
         isLoading.value = false;
+        isSearching.value = false;
       },
-      complete: (_payload: any, _response: any) => {
+      complete: () => {
+        if (load !== catalogLoad) return;
+        // Publishing here also clears the previous search's rows when this one returned no batches.
+        publish();
+        closePanelIfRowGone();
+        timeRange.value = { startTime: start_time, endTime: end_time };
         isLoading.value = false;
+        isSearching.value = false;
+        lastRunAt.value = Date.now();
       },
-      reset: (_payload: any, _response: any) => {
+      reset: () => {
+        if (load !== catalogLoad) return;
         services.value = [];
         isLoading.value = false;
+        isSearching.value = false;
       },
     },
   );
 }
 
-// Expose for parent ref access
-defineExpose({ loadServicesCatalog, streamFilter });
+// Public API for the parent page header (mirrors ServiceGraph's shape:
+// refresh + loading + lastRunAt) plus the catalog's own members.
+defineExpose({
+  loadServicesCatalog,
+  streamFilter,
+  refresh: loadServicesCatalog,
+  loading: computed(() => isLoading.value || isSearching.value),
+  lastRunAt,
+});
+
+// Keep streamFilter in sync when Traces/Spans tab changes the global stream
+watch(
+  () => searchObj.data.stream.selectedStream.value,
+  (newStream) => {
+    if (newStream && newStream !== streamFilter.value) {
+      streamFilter.value = newStream;
+      localStorage.setItem("servicesCatalog_streamFilter", newStream);
+    }
+  },
+);
 
 watch(
   () => [
@@ -880,14 +1512,16 @@ watch(
     searchObj.data.datetime.relativeTimePeriod,
   ],
   () => {
-    if (searchObj.meta.searchMode === "services-catalog") {
-      loadServicesCatalog();
-    }
+    if (!streamsLoaded.value) return;
+    // This component only renders on its own route now, so no search-mode
+    // guard is needed — if it is mounted, it is the visible view.
+    loadServicesCatalog();
   },
 );
 
 onMounted(async () => {
   await loadAvailableStreams();
+  streamsLoaded.value = true;
   loadServicesCatalog();
 });
 
@@ -901,26 +1535,26 @@ onUnmounted(() => {
 });
 </script>
 
-<style lang="scss" scoped>
-@import "@/styles/pagination.scss";
-
-:deep(.services-catalog-table-container) {
-  .container {
-    border-radius: 0 !important;
-  }
+<style scoped>
+/* keep(lib-override:o-tabs): the vertical entity-type rail restyles OTabs' own
+   .o-tabs / .o-tabs--vertical / .o-tab DOM (rendered by the OTabs/OTab library
+   components) so the active row matches the Dashboards folder-list rail —
+   reachable only via :deep. */
+.catalog-type-filter :deep(.o-tabs) {
+  height: auto !important;
+  max-height: none !important;
 }
 
-// Table status badges — use service-health colors for consistency with ServiceGraph
-.o2-status-badge--success {
-  color: var(--o2-service-health-healthy);
+.catalog-type-filter :deep(.o-tabs--vertical) {
+  margin: 0;
 }
-.o2-status-badge--degraded {
-  color: var(--o2-service-health-degraded);
-}
-.o2-status-badge--warning {
-  color: var(--o2-service-health-warning);
-}
-.o2-status-badge--error {
-  color: var(--o2-service-health-critical);
+
+/* Horizontal padding intentionally omitted — OTab's vertical variant derives it
+   from --spacing-page-edge so this rail lines up with the page header. */
+.catalog-type-filter :deep(.o-tabs--vertical .o-tab) {
+  justify-content: flex-start;
+  border-radius: 0.5rem;
+  font-weight: 500;
+  width: 100%;
 }
 </style>

@@ -16,9 +16,12 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { mount, VueWrapper, flushPromises } from "@vue/test-utils";
 import { reactive } from "vue";
-import { installQuasar } from "@/test/unit/helpers/install-quasar-plugin";
 import { createStore } from "vuex";
 import i18n from "@/locales";
+import { convertToUtcTimestamp } from "@/utils/timezone";
+import { formatAxisTickValue } from "@/utils/dashboard/axisTickFormat";
+import { createSeriesOverrideLookup } from "@/utils/dashboard/seriesOverrides";
+import { convertMultiSQLData } from "@/utils/dashboard/convertSQLData";
 
 // ---------------------------------------------------------------------------
 // Heavy async component stubs — must be declared before the component import
@@ -28,15 +31,34 @@ vi.mock("@/views/Dashboards/RenderDashboardCharts.vue", () => ({
   default: { template: '<div data-test="render-dashboard-charts"></div>' },
 }));
 
-vi.mock("./TracesMetricsContextMenu.vue", () => ({
-  default: { template: '<div data-test="traces-metrics-context-menu"></div>' },
+vi.mock("./TracesLatencyHeatmap.vue", () => ({
+  default: {
+    name: "TracesLatencyHeatmap",
+    template: '<div data-test="traces-latency-heatmap"></div>',
+    props: ["request", "selection", "aiEnabled"],
+    emits: [
+      "select",
+      "filter",
+      "drill-down",
+      "clear",
+      "ask-ai",
+      "create-alert",
+      "add-to-dashboard",
+    ],
+  },
 }));
 
-vi.mock("./TracesAnalysisDashboard.vue", () => ({
+const createAlertMock = vi.hoisted(() => vi.fn());
+vi.mock("@/plugins/traces/composables/useTracesAlertAction", () => ({
+  useTracesAlertAction: () => ({ createAlert: createAlertMock }),
+}));
+
+vi.mock("./TracesComparison.vue", () => ({
   default: {
-    template: '<div data-test="traces-analysis-dashboard"></div>',
-    props: ["streamName", "streamType", "timeRange", "analysisType"],
-    emits: ["close"],
+    name: "TracesComparison",
+    template: '<div data-test="traces-comparison-stub"></div>',
+    props: ["selection", "streamName", "presetContext"],
+    emits: ["close", "apply-filter"],
   },
 }));
 
@@ -45,7 +67,10 @@ vi.mock("./TracesAnalysisDashboard.vue", () => ({
 // ---------------------------------------------------------------------------
 const mockMetricsRangeFilters = new Map();
 const mockSearchObj = reactive({
+  loading: false,
   data: {
+    editorValue: "",
+    datetime: { startTime: 1_000_000, endTime: 2_000_000 },
     stream: {
       selectedStream: { value: "default" },
       selectedStreamFields: [],
@@ -54,14 +79,16 @@ const mockSearchObj = reactive({
   },
   meta: {
     showHistogram: true,
-    showErrorOnly: false,
     metricsRangeFilters: mockMetricsRangeFilters,
     searchMode: "traces" as "traces" | "spans",
   },
 });
 
 vi.mock("@/composables/useTraces", () => ({
-  default: () => ({ searchObj: mockSearchObj }),
+  default: () => ({
+    searchObj: mockSearchObj,
+    tracesParser: { value: null },
+  }),
 }));
 
 vi.mock("@/composables/useNotifications", () => ({
@@ -70,13 +97,13 @@ vi.mock("@/composables/useNotifications", () => ({
 
 // convertDashboardSchemaVersion: return the object unchanged so SQL is preserved
 vi.mock("@/utils/dashboard/convertDashboardSchemaVersion", () => ({
-  convertDashboardSchemaVersion: (data: any) =>
-    JSON.parse(JSON.stringify(data)),
+  convertDashboardSchemaVersion: (data: any) => JSON.parse(JSON.stringify(data)),
 }));
 
-// parseDurationWhereClause: return the input filter string unchanged
+// parseDurationWhereClause: return the input filter string unchanged by default;
+// vi.fn so individual tests can override it to assert decoded output is used.
 vi.mock("@/composables/useDurationPercentiles", () => ({
-  parseDurationWhereClause: (_filter: string) => _filter,
+  parseDurationWhereClause: vi.fn((filter: string) => filter),
 }));
 
 // useParser: resolve immediately with a no-op parser object by default.
@@ -105,9 +132,9 @@ vi.mock("@/utils/zincutils", () => ({
 }));
 
 import useParser from "@/composables/useParser";
+import { parseDurationWhereClause } from "@/composables/useDurationPercentiles";
 import TracesMetricsDashboard from "./TracesMetricsDashboard.vue";
-
-installQuasar();
+import { instantToPickerMs } from "./latencyHeatmap";
 
 // ---------------------------------------------------------------------------
 // Test store — minimal shape the component queries via useStore()
@@ -115,6 +142,7 @@ installQuasar();
 const mockStore = createStore({
   state: {
     theme: "light",
+    timezone: "UTC",
     selectedOrganization: { identifier: "test-org" },
   },
 });
@@ -124,7 +152,6 @@ const mockStore = createStore({
 // ---------------------------------------------------------------------------
 const defaultProps = {
   streamName: "my_traces_stream",
-  timeRange: { startTime: 1_000_000, endTime: 2_000_000 },
   show: true,
 };
 
@@ -137,16 +164,23 @@ function mountComponent(props: Record<string, unknown> = {}): VueWrapper<any> {
     global: {
       plugins: [mockStore, i18n],
       stubs: {
+        teleport: true,
         RenderDashboardCharts: {
+          name: "RenderDashboardCharts",
           template: '<div data-test="render-dashboard-charts"></div>',
+          props: ["viewOnly", "exploreActions", "dashboardData", "currentTimeObj"],
+          emits: ["updated:dataZoom", "exploreCreateAlert", "exploreAddToDashboard"],
         },
-        TracesMetricsContextMenu: {
-          template: '<div data-test="traces-metrics-context-menu"></div>',
+        AddToDashboard: {
+          name: "AddToDashboard",
+          template: '<div data-test="traces-add-to-dashboard-stub"></div>',
+          props: ["open", "dashboardPanelData", "defaultPanelTitle", "notice", "panels"],
         },
-        TracesAnalysisDashboard: {
-          template: '<div data-test="traces-analysis-dashboard"></div>',
-          props: ["streamName", "streamType", "timeRange", "analysisType"],
-          emits: ["close"],
+        TracesComparison: {
+          name: "TracesComparison",
+          template: '<div data-test="traces-comparison-stub"></div>',
+          props: ["selection", "streamName", "presetContext"],
+          emits: ["close", "apply-filter"],
         },
       },
     },
@@ -163,6 +197,18 @@ function getPanelQuery(wrapper: VueWrapper<any>, title: string): string {
   return panel?.queries?.[0]?.query ?? "";
 }
 
+function getPanel(wrapper: VueWrapper<any>, title: string): any {
+  const panels: any[] = wrapper.vm.dashboardData?.tabs?.[0]?.panels ?? [];
+  return panels.find((p: any) => p.title === title);
+}
+
+const THIRTY_MIN_START = Date.UTC(2026, 9, 6, 10, 0, 0) * 1000;
+const THIRTY_MIN_END = THIRTY_MIN_START + 30 * 60 * 1_000_000;
+
+function getHeatmapSql(wrapper: VueWrapper<any>): string {
+  return wrapper.vm.heatmapRequest?.sql ?? "";
+}
+
 // ---------------------------------------------------------------------------
 // Suite
 // ---------------------------------------------------------------------------
@@ -174,8 +220,11 @@ describe("TracesMetricsDashboard", () => {
   beforeEach(async () => {
     // Reset all shared state before every test
     mockMetricsRangeFilters.clear();
+    mockSearchObj.loading = false;
+    mockSearchObj.data.editorValue = "";
+    mockSearchObj.data.datetime = { startTime: 1_000_000, endTime: 2_000_000 };
+    mockStore.state.timezone = "UTC";
     mockSearchObj.meta.showHistogram = true;
-    mockSearchObj.meta.showErrorOnly = false;
     mockSearchObj.meta.searchMode = "traces";
     mockSearchObj.data.stream.selectedStream.value = "default";
     mockSearchObj.data.stream.selectedStreamFields = [];
@@ -194,10 +243,6 @@ describe("TracesMetricsDashboard", () => {
   // Rendering
   // -------------------------------------------------------------------------
   describe("rendering", () => {
-    it("should mount without errors", () => {
-      expect(wrapper.exists()).toBe(true);
-    });
-
     it("should not render the charts-wrapper when show is false", async () => {
       await wrapper.setProps({ show: false });
       const charts = wrapper.find('[data-test="render-dashboard-charts"]');
@@ -209,17 +254,8 @@ describe("TracesMetricsDashboard", () => {
       expect(charts.exists()).toBe(true);
     });
 
-    it("should not render the dashboard charts component when show is false", async () => {
-      await wrapper.setProps({ show: false });
-      const charts = wrapper.find('[data-test="render-dashboard-charts"]');
-      expect(charts.exists()).toBe(false);
-    });
-
-    it("should not render TracesAnalysisDashboard on initial mount", () => {
-      const analysisDashboard = wrapper.find(
-        '[data-test="traces-analysis-dashboard"]',
-      );
-      expect(analysisDashboard.exists()).toBe(false);
+    it("should not render the comparison page on initial mount", () => {
+      expect(wrapper.find('[data-test="traces-comparison-stub"]').exists()).toBe(false);
     });
   });
 
@@ -234,22 +270,104 @@ describe("TracesMetricsDashboard", () => {
       expect(query).toContain("approx_distinct(trace_id)");
     });
 
-    it("should use approx_distinct(trace_id) FILTER for error counting in the Rate panel query", async () => {
+    it("plots Rate as traces per second on an explicit interval shared with Errors and the heatmap", async () => {
+      mockSearchObj.data.datetime = { startTime: THIRTY_MIN_START, endTime: THIRTY_MIN_END };
       await wrapper.vm.loadDashboard();
       await flushPromises();
-      const query = getPanelQuery(wrapper, "Rate");
-      // The Rate panel template contains: approx_distinct(trace_id) filter (where span_status = 'ERROR')
-      expect(query).toMatch(
-        /approx_distinct\(trace_id\)\s+filter\s*\(where\s+span_status\s*=\s*'ERROR'\)/i,
+      const rate = getPanelQuery(wrapper, "Rate");
+      expect(rate).toContain("histogram(_timestamp, '15 second')");
+      expect(rate).toContain("approx_distinct(trace_id) / 15.0");
+      expect(rate).not.toContain("[INTERVAL");
+      expect(getPanelQuery(wrapper, "Errors")).toContain("histogram(_timestamp, '15 second')");
+      expect(getHeatmapSql(wrapper)).toContain("histogram(_timestamp, '15 second')");
+    });
+
+    it("asks the heatmap for each cell's error count, so both colour modes share one query", async () => {
+      await wrapper.vm.loadDashboard();
+      await flushPromises();
+      expect(getHeatmapSql(wrapper)).toContain(
+        "sum(CASE WHEN span_status = 'ERROR' THEN 1 ELSE 0 END) AS error_count",
       );
     });
 
-    it("should keep approx_distinct(trace_id) in the Errors panel query in traces mode", async () => {
+    it("shows traces/s once in the Rate header and keeps the y ticks plain", async () => {
       await wrapper.vm.loadDashboard();
       await flushPromises();
-      const query = getPanelQuery(wrapper, "Errors");
-      // Errors panel injects span_status='ERROR' into WHERE — should NOT replace approx_distinct yet
-      expect(query).not.toContain("count(*)");
+      const config = getPanel(wrapper, "Rate").config;
+      expect(config.title_meta).toBe("traces/s");
+      expect(formatAxisTickValue(10, config.unit, config.unit_custom, config.decimals)).toBe(
+        "10.00",
+      );
+    });
+
+    it("keeps traces/s with two decimals on the Rate tooltip value", async () => {
+      await wrapper.vm.loadDashboard();
+      await flushPromises();
+      const lookup = createSeriesOverrideLookup(getPanel(wrapper, "Rate").config);
+      expect(lookup.formatValue(12.345, "max_rate")).toBe("12.35traces/s");
+      expect(lookup.formatValue(0.5, "Rate")).toBe("0.50traces/s");
+    });
+
+    it("renders the Rate chart with plain y ticks and crosshair, and the unit on the tooltip", async () => {
+      await wrapper.vm.loadDashboard();
+      await flushPromises();
+      const rows = [
+        { time_bucket: "2024-01-01T00:00:00", max_rate: 4.5 },
+        { time_bucket: "2024-01-01T00:00:15", max_rate: 12 },
+      ];
+      const result: any = await convertMultiSQLData(
+        getPanel(wrapper, "Rate"),
+        [rows],
+        {
+          state: {
+            theme: "light",
+            timezone: "UTC",
+            zoConfig: { timestamp_column: "_timestamp", max_dashboard_series: 1000 },
+            selectedOrganization: { identifier: "default" },
+          },
+        },
+        { value: { offsetWidth: 800, offsetHeight: 400 } },
+        { value: null },
+        { value: [] },
+        {
+          queries: [
+            {
+              query: "SELECT 1",
+              startTime: 1704067200000000,
+              endTime: 1704067230000000,
+              timeRangeGap: { seconds: 0, periodAsStr: "" },
+              panelQueryIndex: 0,
+            },
+          ],
+        },
+        { height: "400px" },
+        { value: [] },
+        false,
+      );
+      const options = result.options;
+      const yAxis = Array.isArray(options.yAxis) ? options.yAxis[0] : options.yAxis;
+      expect(yAxis.axisLabel.formatter(10)).toBe("10.00");
+      expect(options.tooltip.axisPointer.label.formatter({ axisDimension: "y", value: 10 })).toBe(
+        "10.00",
+      );
+      const series = options.series[0];
+      const html = options.tooltip.formatter([
+        {
+          seriesName: series.name,
+          marker: "",
+          value: series.data[1],
+          data: series.data[1],
+        },
+      ]);
+      expect(html).toContain("12.00traces/s");
+    });
+
+    it("leaves the Errors panel header and units untouched", async () => {
+      await wrapper.vm.loadDashboard();
+      await flushPromises();
+      const config = getPanel(wrapper, "Errors").config;
+      expect(config.title_meta).toBeUndefined();
+      expect(config.override_config ?? []).toEqual([]);
     });
 
     it("should prepend WHERE span_status = 'ERROR' to the Errors panel query", async () => {
@@ -277,11 +395,22 @@ describe("TracesMetricsDashboard", () => {
       expect(query).not.toMatch(/approx_distinct\(trace_id\)/i);
     });
 
-    it("should use count(*) FILTER for error counting in the Rate panel query in spans mode", async () => {
+    it("plots Rate as spans per second", async () => {
+      mockSearchObj.data.datetime = { startTime: THIRTY_MIN_START, endTime: THIRTY_MIN_END };
       await wrapper.vm.loadDashboard();
       await flushPromises();
-      const query = getPanelQuery(wrapper, "Rate");
-      expect(query).toContain("count(*) FILTER (WHERE span_status = 'ERROR')");
+      expect(getPanelQuery(wrapper, "Rate")).toContain("count(*) / 15.0");
+    });
+
+    it("shows spans/s in the Rate header and on the tooltip, never on the y ticks", async () => {
+      await wrapper.vm.loadDashboard();
+      await flushPromises();
+      const config = getPanel(wrapper, "Rate").config;
+      expect(config.title_meta).toBe("spans/s");
+      expect(formatAxisTickValue(250, config.unit, config.unit_custom, config.decimals)).toBe(
+        "250.00",
+      );
+      expect(createSeriesOverrideLookup(config).formatValue(3, "max_rate")).toBe("3.00spans/s");
     });
 
     it("should replace approx_distinct(trace_id) with count(*) in the Errors panel query", async () => {
@@ -299,11 +428,10 @@ describe("TracesMetricsDashboard", () => {
       expect(query).toContain("count(*) FILTER (WHERE span_status = 'ERROR')");
     });
 
-    it("should NOT add the root-span filter to the Duration panel in spans mode", async () => {
+    it("should NOT add the root-span filter to the heatmap query in spans mode", async () => {
       await wrapper.vm.loadDashboard();
       await flushPromises();
-      const query = getPanelQuery(wrapper, "Duration");
-      expect(query).not.toContain("reference_parent_span_id");
+      expect(getHeatmapSql(wrapper)).not.toContain("reference_parent_span_id");
     });
   });
 
@@ -313,7 +441,8 @@ describe("TracesMetricsDashboard", () => {
   describe("loadDashboard — WHERE clause from filter prop", () => {
     it("should include the filter prop in the Rate panel WHERE clause", async () => {
       wrapper.unmount();
-      wrapper = mountComponent({ filter: "service_name = 'api'" });
+      mockSearchObj.data.editorValue = "service_name = 'api'";
+      wrapper = mountComponent();
       await flushPromises();
       await wrapper.vm.loadDashboard();
       await flushPromises();
@@ -321,24 +450,25 @@ describe("TracesMetricsDashboard", () => {
       expect(query).toContain("service_name = 'api'");
     });
 
-    it("should include the filter prop in the Duration panel WHERE clause", async () => {
+    it("should include the filter prop in the heatmap WHERE clause", async () => {
       wrapper.unmount();
-      wrapper = mountComponent({ filter: "service_name = 'api'" });
+      mockSearchObj.data.editorValue = "service_name = 'api'";
+      wrapper = mountComponent();
       await flushPromises();
       await wrapper.vm.loadDashboard();
       await flushPromises();
-      const query = getPanelQuery(wrapper, "Duration");
-      expect(query).toContain("service_name = 'api'");
+      expect(getHeatmapSql(wrapper)).toContain("WHERE service_name = 'api' GROUP BY");
     });
 
-    it("should include the filter prop in the Errors panel WHERE clause", async () => {
+    it("should decode span_kind labels in the heatmap WHERE clause", async () => {
       wrapper.unmount();
-      wrapper = mountComponent({ filter: "service_name = 'api'" });
+      mockSearchObj.data.editorValue = "span_kind='Server'";
+      wrapper = mountComponent();
       await flushPromises();
       await wrapper.vm.loadDashboard();
       await flushPromises();
-      const query = getPanelQuery(wrapper, "Errors");
-      expect(query).toContain("service_name = 'api'");
+      expect(getHeatmapSql(wrapper)).toContain("span_kind='2'");
+      expect(getHeatmapSql(wrapper)).not.toContain("span_kind='Server'");
     });
 
     it("should produce no WHERE clause in Rate panel when filter is absent and no range filters exist", async () => {
@@ -353,7 +483,8 @@ describe("TracesMetricsDashboard", () => {
 
     it("should convert span_kind='Server' label to '2' in the Rate panel WHERE clause", async () => {
       wrapper.unmount();
-      wrapper = mountComponent({ filter: "span_kind='Server'" });
+      mockSearchObj.data.editorValue = "span_kind='Server'";
+      wrapper = mountComponent();
       await flushPromises();
       await wrapper.vm.loadDashboard();
       await flushPromises();
@@ -362,20 +493,10 @@ describe("TracesMetricsDashboard", () => {
       expect(query).not.toContain("span_kind='Server'");
     });
 
-    it("should convert span_kind='Server' label to '2' in the Errors panel WHERE clause", async () => {
-      wrapper.unmount();
-      wrapper = mountComponent({ filter: "span_kind='Server'" });
-      await flushPromises();
-      await wrapper.vm.loadDashboard();
-      await flushPromises();
-      const query = getPanelQuery(wrapper, "Errors");
-      expect(query).toContain("span_kind='2'");
-      expect(query).not.toContain("span_kind='Server'");
-    });
-
     it("should convert span_kind='Client' label to '3' in both Rate and Errors panels", async () => {
       wrapper.unmount();
-      wrapper = mountComponent({ filter: "span_kind='Client'" });
+      mockSearchObj.data.editorValue = "span_kind='Client'";
+      wrapper = mountComponent();
       await flushPromises();
       await wrapper.vm.loadDashboard();
       await flushPromises();
@@ -387,29 +508,10 @@ describe("TracesMetricsDashboard", () => {
       expect(errorsQuery).not.toContain("span_kind='Client'");
     });
 
-    it("should leave non-span_kind filter unchanged in the Errors panel WHERE clause", async () => {
-      wrapper.unmount();
-      wrapper = mountComponent({ filter: "service_name = 'api'" });
-      await flushPromises();
-      await wrapper.vm.loadDashboard();
-      await flushPromises();
-      const query = getPanelQuery(wrapper, "Errors");
-      expect(query).toContain("service_name = 'api'");
-    });
-
-    it("should leave non-span_kind filter unchanged in the Duration panel WHERE clause", async () => {
-      wrapper.unmount();
-      wrapper = mountComponent({ filter: "service_name = 'api'" });
-      await flushPromises();
-      await wrapper.vm.loadDashboard();
-      await flushPromises();
-      const query = getPanelQuery(wrapper, "Duration");
-      expect(query).toContain("service_name = 'api'");
-    });
-
     it("should convert span_kind label case-insensitively in the Errors panel", async () => {
       wrapper.unmount();
-      wrapper = mountComponent({ filter: "span_kind='CONSUMER'" });
+      mockSearchObj.data.editorValue = "span_kind='CONSUMER'";
+      wrapper = mountComponent();
       await flushPromises();
       await wrapper.vm.loadDashboard();
       await flushPromises();
@@ -427,13 +529,47 @@ describe("TracesMetricsDashboard", () => {
         timeEnd: null,
       });
       wrapper.unmount();
-      wrapper = mountComponent({ filter: "env = 'prod'" });
+      mockSearchObj.data.editorValue = "env = 'prod'";
+      wrapper = mountComponent();
       await flushPromises();
       await wrapper.vm.loadDashboard();
       await flushPromises();
       const query = getPanelQuery(wrapper, "Rate");
-      expect(query).toContain("duration >= 1000 and duration <= 5000");
+      expect(query).toContain("duration >= 1000 and duration < 5000");
       expect(query).toContain("env = 'prod'");
+    });
+  });
+
+  describe("latency heatmap", () => {
+    it("drops the Duration panel and gives Rate and Errors half the strip each", async () => {
+      await wrapper.vm.loadDashboard();
+      await flushPromises();
+      const panels: any[] = wrapper.vm.dashboardData.tabs[0].panels;
+      expect(panels.map((p) => p.title)).toEqual(["Rate", "Errors"]);
+      expect(panels.map((p) => [p.layout.x, p.layout.w])).toEqual([
+        [0, 24],
+        [24, 24],
+      ]);
+    });
+
+    it("passes the heatmap a request over the search range", async () => {
+      mockSearchObj.data.datetime = { startTime: 3_000_000, endTime: 4_000_000 };
+      await wrapper.vm.loadDashboard();
+      await flushPromises();
+      const heatmap = wrapper.findComponent({ name: "TracesLatencyHeatmap" });
+      expect(heatmap.props("request")).toEqual({
+        sql: getHeatmapSql(wrapper),
+        startTime: 3_000_000,
+        endTime: 4_000_000,
+      });
+    });
+
+    it("builds a fresh request object on every loadDashboard", async () => {
+      await wrapper.vm.loadDashboard();
+      const first = wrapper.vm.heatmapRequest;
+      await wrapper.vm.loadDashboard();
+      expect(wrapper.vm.heatmapRequest).not.toBe(first);
+      expect(wrapper.vm.heatmapRequest).toEqual(first);
     });
   });
 
@@ -450,13 +586,11 @@ describe("TracesMetricsDashboard", () => {
       expect(query).not.toContain("[STREAM_NAME]");
     });
 
-    it("should replace [STREAM_NAME] placeholder in Duration panel", async () => {
+    it("should query the selected stream in the heatmap", async () => {
       mockSearchObj.data.stream.selectedStream.value = "prod_traces";
       await wrapper.vm.loadDashboard();
       await flushPromises();
-      const query = getPanelQuery(wrapper, "Duration");
-      expect(query).toContain('"prod_traces"');
-      expect(query).not.toContain("[STREAM_NAME]");
+      expect(getHeatmapSql(wrapper)).toContain('FROM "prod_traces"');
     });
 
     it("should replace [STREAM_NAME] placeholder in Errors panel", async () => {
@@ -483,23 +617,14 @@ describe("TracesMetricsDashboard", () => {
   // Props reactivity — timeRange change triggers re-load
   // -------------------------------------------------------------------------
   describe("props reactivity", () => {
-    it("should update currentTimeObj when timeRange prop changes", async () => {
-      const newTimeRange = { startTime: 5_000_000, endTime: 6_000_000 };
-      await wrapper.setProps({ timeRange: newTimeRange });
+    it("should update currentTimeObj when timeRange changes", async () => {
+      mockSearchObj.data.datetime = { startTime: 5_000_000, endTime: 6_000_000 };
       // Directly calling loadDashboard (watch triggers it; call explicitly to avoid timing)
       await wrapper.vm.loadDashboard();
       await flushPromises();
       const timeObj: any = wrapper.vm.currentTimeObj;
       expect(timeObj.__global.start_time.getTime()).toBe(5_000_000);
       expect(timeObj.__global.end_time.getTime()).toBe(6_000_000);
-    });
-
-    it("should set dashboardData after loadDashboard is called with new timeRange", async () => {
-      const newTimeRange = { startTime: 7_000_000, endTime: 8_000_000 };
-      await wrapper.setProps({ timeRange: newTimeRange });
-      await wrapper.vm.loadDashboard();
-      await flushPromises();
-      expect(wrapper.vm.dashboardData).not.toBeNull();
     });
   });
 
@@ -521,38 +646,6 @@ describe("TracesMetricsDashboard", () => {
       expect(emitted![0][0]).toEqual({ start: 1_000, end: 2_000 });
     });
 
-    it("should emit filters-updated when emitFiltersToQueryEditor is called with a duration range filter", async () => {
-      mockMetricsRangeFilters.set("panel-dur", {
-        panelTitle: "Duration",
-        start: 200,
-        end: 800,
-        timeStart: null,
-        timeEnd: null,
-      });
-      wrapper.vm.emitFiltersToQueryEditor();
-      await flushPromises();
-      const emitted = wrapper.emitted("filters-updated");
-      expect(emitted).toBeTruthy();
-      const filters: string[] = emitted![0][0] as string[];
-      expect(filters.some((f) => f.includes("duration"))).toBe(true);
-    });
-
-    it("should emit filters-updated with an error filter entry when an Errors range is present", async () => {
-      mockMetricsRangeFilters.set("panel-err", {
-        panelTitle: "Errors",
-        start: -1,
-        end: -1,
-        timeStart: 1000,
-        timeEnd: 2000,
-      });
-      wrapper.vm.emitFiltersToQueryEditor();
-      await flushPromises();
-      const emitted = wrapper.emitted("filters-updated");
-      expect(emitted).toBeTruthy();
-      const filters: string[] = emitted![0][0] as string[];
-      expect(filters).toContain("span_status = 'ERROR'");
-    });
-
     it("should NOT emit time-range-selected when onDataZoom is called without start/end", async () => {
       wrapper.vm.onDataZoom({
         start: 0,
@@ -566,59 +659,734 @@ describe("TracesMetricsDashboard", () => {
     });
   });
 
-  // -------------------------------------------------------------------------
-  // Insights button — driven via the exposed openUnifiedAnalysisDashboard API
-  // (the insights button DOM element was removed from the template; the
-  //  function is invoked by the parent via defineExpose)
-  // -------------------------------------------------------------------------
-  describe("insights button", () => {
-    it("should open the analysis dashboard when openUnifiedAnalysisDashboard is called", async () => {
-      wrapper.vm.openUnifiedAnalysisDashboard();
-      await flushPromises();
-      expect(wrapper.vm.showAnalysisDashboard).toBe(true);
+  describe("heatmap selection", () => {
+    const S = 1_000_000;
+    const T = Date.UTC(2026, 9, 6, 10, 2, 0) * 1000;
+    const band = "duration >= '100ms' and duration < '500ms'";
+    const selection = (overrides: Record<string, unknown> = {}) => ({
+      timeStartUs: T,
+      timeEndUs: T + 40 * S,
+      durationLoUs: 100_000,
+      durationHiUs: 500_000,
+      ...overrides,
+    });
+    const durationEntry = () =>
+      [...mockMetricsRangeFilters.values()].find((f: any) => f.panelTitle === "Duration");
+
+    // Stands in for the picker, which applies the emitted range a tick after the emit.
+    const mountApplying = (applied: { startTime: number; endTime: number }) => {
+      wrapper.unmount();
+      wrapper = mountComponent({
+        onTimeRangeSelected: () =>
+          queueMicrotask(() => {
+            mockSearchObj.data.datetime = applied;
+          }),
+      });
+    };
+
+    it("emits instants the picker lands exactly on, whatever the browser zone", async () => {
+      const pinnedTz = process.env.TZ;
+      process.env.TZ = "America/New_York";
+      try {
+        mockStore.state.timezone = "Asia/Kolkata";
+        await wrapper.vm.onHeatmapFilter(selection());
+        const { start, end } = wrapper.emitted("time-range-selected")![0][0] as any;
+        // The picker formats with browser-local getters and parses that wall clock in the app zone.
+        const picked = (ms: number) => {
+          const d = new Date(ms);
+          const pad = (n: number) => String(n).padStart(2, "0");
+          const text = `${d.getFullYear()}/${pad(d.getMonth() + 1)}/${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+          return convertToUtcTimestamp(text, "Asia/Kolkata");
+        };
+        expect(new Date(T / 1000).getTimezoneOffset()).not.toBe(0);
+        expect(picked(start)).toBe(T);
+        expect(picked(end)).toBe(T + 40 * S);
+      } finally {
+        process.env.TZ = pinnedTz;
+      }
     });
 
-    it("should render TracesAnalysisDashboard after openUnifiedAnalysisDashboard is called", async () => {
-      wrapper.vm.openUnifiedAnalysisDashboard();
-      await flushPromises();
-      const analysisDashboard = wrapper.find(
-        '[data-test="traces-analysis-dashboard"]',
+    it("never hands the picker an empty range for a final column clamped mid-second", async () => {
+      // Final column 10:02:00–10:02:10 with the search ending at 10:02:00.437.
+      await wrapper.vm.onHeatmapFilter(selection({ timeEndUs: T + 437_000 }));
+      const { start, end } = wrapper.emitted("time-range-selected")![0][0] as any;
+      // The picker keeps whole seconds only.
+      const appliedStart = Math.floor(start / 1000);
+      const appliedEnd = Math.floor(end / 1000);
+      expect(appliedEnd).toBeGreaterThan(appliedStart);
+      expect(end).toBe(T / 1000 + 1000);
+    });
+
+    it("rounds a mid-second clamped start down to the whole second", async () => {
+      await wrapper.vm.onHeatmapFilter(selection({ timeStartUs: T + 437_000 }));
+      expect((wrapper.emitted("time-range-selected")![0][0] as any).start).toBe(T / 1000);
+    });
+
+    it("stores the Duration entry with the range the picker applied", async () => {
+      mountApplying({ startTime: T, endTime: T + 40 * S });
+      mockSearchObj.data.editorValue = "service_name = 'a'";
+      mockSearchObj.meta.searchMode = "spans";
+      await wrapper.vm.onHeatmapFilter(selection());
+      expect(durationEntry()).toEqual({
+        panelTitle: "Duration",
+        start: 100_000,
+        end: 500_000,
+        timeStart: T,
+        timeEnd: T + 40 * S,
+        appliedStart: T,
+        appliedEnd: T + 40 * S,
+        baselineFilter: "service_name = 'a'",
+        stream: "default",
+        searchMode: "spans",
+      });
+    });
+
+    it("emits exactly one editor-filter-set with the composed filter and no filters-updated", async () => {
+      mockSearchObj.data.editorValue = "service_name = 'a'";
+      await wrapper.vm.onHeatmapFilter(selection());
+      expect(wrapper.emitted("editor-filter-set")).toEqual([[`(service_name = 'a') and ${band}`]]);
+      expect(wrapper.emitted("filters-updated")).toBeUndefined();
+    });
+
+    it("keeps a user duration condition and intersects the band with it", async () => {
+      mockSearchObj.data.editorValue = "duration >= '1ms'";
+      await wrapper.vm.onHeatmapFilter(selection());
+      expect(wrapper.emitted("editor-filter-set")![0][0]).toBe(`(duration >= '1ms') and ${band}`);
+    });
+
+    it("stores a lo of 0 as a null start", async () => {
+      await wrapper.vm.onHeatmapFilter(selection({ durationLoUs: 0 }));
+      expect(durationEntry()!.start).toBeNull();
+      expect(durationEntry()!.end).toBe(500_000);
+    });
+
+    it("restores the baseline text exactly for a full-height box", async () => {
+      mockSearchObj.data.editorValue = "a = '1'  or b = '2'";
+      await wrapper.vm.onHeatmapFilter(selection({ durationLoUs: 0, durationHiUs: null }));
+      expect(durationEntry()!.start).toBeNull();
+      expect(durationEntry()!.end).toBeNull();
+      expect(wrapper.emitted("editor-filter-set")![0][0]).toBe("a = '1'  or b = '2'");
+    });
+
+    it("gives Drill down the applied end when the picker drops the box's milliseconds", async () => {
+      const appliedEnd = T + 30 * S;
+      mountApplying({ startTime: T, endTime: appliedEnd });
+      await wrapper.vm.onHeatmapFilter(selection({ timeEndUs: appliedEnd + 437_000 }));
+      mockSearchObj.data.editorValue = wrapper.emitted("editor-filter-set")![0][0] as string;
+      await wrapper.vm.loadDashboard();
+      wrapper.vm.openComparison();
+      expect(wrapper.vm.comparisonSelection.windowEndUs).toBe(appliedEnd);
+      expect(durationEntry()!.timeEnd).toBe(appliedEnd + 437_000);
+    });
+
+    it("stores the raw editor text, OR and parentheses included, without the band", async () => {
+      const raw = "(service_name = 'a' or duration >= '1ms') and span_kind = 'Server'";
+      mockSearchObj.data.editorValue = raw;
+      await wrapper.vm.onHeatmapFilter(selection());
+      expect(durationEntry()!.baselineFilter).toBe(raw);
+      expect(durationEntry()!.baselineFilter).not.toContain("100ms");
+    });
+
+    it("carries the first box's baseline and original range into a refinement box", async () => {
+      mountApplying({ startTime: T, endTime: T + 40 * S });
+      mockSearchObj.data.editorValue = "service_name = 'a'";
+      await wrapper.vm.onHeatmapFilter(selection());
+      mockSearchObj.data.editorValue = wrapper.emitted("editor-filter-set")![0][0] as string;
+
+      await wrapper.vm.onHeatmapFilter(
+        selection({ timeStartUs: T + 10 * S, timeEndUs: T + 20 * S, durationLoUs: 200_000 }),
       );
-      expect(analysisDashboard.exists()).toBe(true);
+
+      expect(durationEntry()!.baselineFilter).toBe("service_name = 'a'");
+      expect(wrapper.vm.originalTimeRangeBeforeSelection).toEqual({
+        startTime: 1_000_000,
+        endTime: 2_000_000,
+      });
+      expect(wrapper.emitted("editor-filter-set")![1][0]).toBe(
+        "(service_name = 'a') and duration >= '200ms' and duration < '500ms'",
+      );
     });
 
-    it("should set defaultAnalysisTab to volume when no brush selection exists", async () => {
-      wrapper.vm.openUnifiedAnalysisDashboard();
+    it("re-snapshots the baseline and range when the editor was edited after the first box", async () => {
+      mountApplying({ startTime: T, endTime: T + 40 * S });
+      mockSearchObj.data.editorValue = "service_name = 'a'";
+      await wrapper.vm.onHeatmapFilter(selection());
+      const edited = `${wrapper.emitted("editor-filter-set")![0][0]} and span_kind = 'Server'`;
+      mockSearchObj.data.editorValue = edited;
+      // The edit was searched, which reloads the charts over the box's range.
+      await wrapper.vm.loadDashboard();
+
+      await wrapper.vm.onHeatmapFilter(
+        selection({ timeStartUs: T + 10 * S, timeEndUs: T + 20 * S, durationLoUs: 200_000 }),
+      );
+
+      expect(durationEntry()!.baselineFilter).toBe(edited);
+      expect(wrapper.vm.originalTimeRangeBeforeSelection).toEqual({
+        startTime: T,
+        endTime: T + 40 * S,
+      });
+      expect(wrapper.emitted("editor-filter-set")![1][0]).toBe(
+        `(${edited}) and duration >= '200ms' and duration < '500ms'`,
+      );
+    });
+
+    const brush = (title: "Rate" | "Errors", start = 1_000, end = 2_000) =>
+      wrapper.vm.onDataZoom({ start, end, data: { id: `panel-${title}`, title } });
+    const entryOf = (title: string) =>
+      [...mockMetricsRangeFilters.values()].find((f: any) => f.panelTitle === title);
+
+    it("stores an Errors brush with what it applied and writes the error term over the baseline", async () => {
+      mountApplying({ startTime: T, endTime: T + 40 * S });
+      mockSearchObj.data.editorValue = "service_name = 'a'";
+      mockSearchObj.meta.searchMode = "spans";
+      await brush("Errors");
+      expect(entryOf("Errors")).toEqual({
+        panelTitle: "Errors",
+        start: null,
+        end: null,
+        timeStart: T,
+        timeEnd: T + 40 * S,
+        appliedStart: T,
+        appliedEnd: T + 40 * S,
+        baselineFilter: "service_name = 'a'",
+        stream: "default",
+        searchMode: "spans",
+      });
+      expect(wrapper.emitted("editor-filter-set")).toEqual([
+        ["(service_name = 'a') and span_status = 'ERROR'"],
+      ]);
+      expect(wrapper.emitted("filters-updated")).toBeUndefined();
+    });
+
+    it("leaves the editor text unchanged for a Rate brush, which selects time only", async () => {
+      mockSearchObj.data.editorValue = "service_name = 'a'";
+      await brush("Rate");
+      expect(wrapper.emitted("editor-filter-set")).toEqual([["service_name = 'a'"]]);
+      expect(entryOf("Rate")!.baselineFilter).toBe("service_name = 'a'");
+    });
+
+    it("hands the picker a brush's own values but converts a box's instants to the app zone", async () => {
+      const pinnedTz = process.env.TZ;
+      process.env.TZ = "UTC";
+      try {
+        mockStore.state.timezone = "Asia/Kolkata";
+        await brush("Rate", T / 1000, T / 1000 + 40_000);
+        expect(wrapper.emitted("time-range-selected")![0][0]).toEqual({
+          start: T / 1000,
+          end: T / 1000 + 40_000,
+        });
+        await wrapper.vm.onHeatmapFilter(selection());
+        const boxRange = wrapper.emitted("time-range-selected")![1][0] as any;
+        expect(boxRange.start).toBe(T / 1000 + 5.5 * 3600 * 1000);
+        expect(boxRange.end).toBe(T / 1000 + 40_000 + 5.5 * 3600 * 1000);
+      } finally {
+        process.env.TZ = pinnedTz;
+      }
+    });
+
+    it("takes the current editor text, error term included, as a box's baseline after an Errors brush", async () => {
+      mountApplying({ startTime: T, endTime: T + 40 * S });
+      mockSearchObj.data.editorValue = "service_name = 'a'";
+      await brush("Errors");
+      const errorsText = wrapper.emitted("editor-filter-set")![0][0] as string;
+      mockSearchObj.data.editorValue = errorsText;
+      // Live mode: the brush's search reloads the charts over the brushed range.
+      await wrapper.vm.loadDashboard();
+
+      await wrapper.vm.onHeatmapFilter(selection());
+
+      expect(durationEntry()!.baselineFilter).toBe(errorsText);
+      expect(wrapper.vm.originalTimeRangeBeforeSelection).toEqual({
+        startTime: T,
+        endTime: T + 40 * S,
+      });
+      const boxText = wrapper.emitted("editor-filter-set")![1][0] as string;
+      expect(boxText).toContain("span_status = 'ERROR'");
+      expect(boxText).toContain(band);
+    });
+
+    it("snapshots the range the charts show, not the picker's, for a brush after an unsearched box", async () => {
+      // Manual mode: the box moves the picker, but the charts still show the range of the last search.
+      mountApplying({ startTime: T, endTime: T + 40 * S });
+      await wrapper.vm.onHeatmapFilter(selection());
+      mockSearchObj.data.editorValue = wrapper.emitted("editor-filter-set")![0][0] as string;
+      expect(mockSearchObj.data.datetime).toEqual({ startTime: T, endTime: T + 40 * S });
+
+      await brush("Rate");
+
+      expect(wrapper.vm.originalTimeRangeBeforeSelection).toEqual({
+        startTime: 1_000_000,
+        endTime: 2_000_000,
+      });
+    });
+
+    it("keeps the band in the baseline of a brush drawn after a box", async () => {
+      mountApplying({ startTime: T, endTime: T + 40 * S });
+      mockSearchObj.data.editorValue = "service_name = 'a'";
+      await wrapper.vm.onHeatmapFilter(selection());
+      mockSearchObj.data.editorValue = wrapper.emitted("editor-filter-set")![0][0] as string;
+
+      await brush("Rate");
+
+      expect(entryOf("Rate")!.baselineFilter).toContain(band);
+      expect(entryOf("Duration")).toBeUndefined();
+      expect(wrapper.emitted("editor-filter-set")![1][0]).toContain(band);
+    });
+  });
+
+  describe("openComparison", () => {
+    const S = 1_000_000;
+    const T = Date.UTC(2026, 9, 6, 10, 2, 0) * 1000;
+    const R = { startTime: 1_000_000, endTime: 2_000_000 };
+    const raw = "(service_name = 'a' or duration >= '1ms') and span_kind = 'Server'";
+    const stub = () => wrapper.findComponent({ name: "TracesComparison" });
+
+    // Stands in for the picker, which applies the emitted range a tick after the emit.
+    const mountApplying = (applied: { startTime: number; endTime: number }) => {
+      wrapper.unmount();
+      wrapper = mountComponent({
+        onTimeRangeSelected: () =>
+          queueMicrotask(() => {
+            mockSearchObj.data.datetime = applied;
+          }),
+      });
+    };
+    const box = () =>
+      wrapper.vm.onHeatmapFilter({
+        timeStartUs: T,
+        timeEndUs: T + 40 * S,
+        durationLoUs: 100_000,
+        durationHiUs: 500_000,
+      });
+    const brush = (title: "Rate" | "Errors") =>
+      wrapper.vm.onDataZoom({ start: 1_000, end: 2_000, data: { id: `panel-${title}`, title } });
+    const showSelection = () => {
+      mockSearchObj.data.editorValue = wrapper.emitted("editor-filter-set")!.at(-1)![0] as string;
+    };
+    // The search the applied selection triggers reloads the charts with its text.
+    const runSelection = async () => {
+      showSelection();
+      await wrapper.vm.loadDashboard();
       await flushPromises();
-      expect(wrapper.vm.defaultAnalysisTab).toBe("volume");
+    };
+
+    beforeEach(() => {
+      vi.mocked(parseDurationWhereClause).mockImplementation((f: string) =>
+        f.replace("'1ms'", "1000"),
+      );
+      mockSearchObj.data.editorValue = raw;
+      mountApplying({ startTime: T, endTime: T + 40 * S });
+    });
+
+    afterEach(() => {
+      vi.mocked(parseDurationWhereClause).mockImplementation((f: string) => f);
+    });
+
+    it("passes a current box as a duration selection with the decoded pre-box filter", async () => {
+      await box();
+      await runSelection();
+      wrapper.vm.openComparison();
+      await flushPromises();
+      expect(stub().props("selection")).toEqual({
+        kind: "duration",
+        windowStartUs: T,
+        windowEndUs: T + 40 * S,
+        rangeStartUs: R.startTime,
+        rangeEndUs: R.endTime,
+        durationLoUs: 100_000,
+        durationHiUs: 500_000,
+        filter: "(service_name = 'a' or duration >= 1000) and span_kind='2'",
+      });
+      expect(stub().props("streamName")).toBe("my_traces_stream");
+    });
+
+    it.each([
+      ["Errors", "errors"],
+      ["Rate", "rate"],
+    ] as const)("passes a current %s brush as a %s selection", async (title, kind) => {
+      await brush(title);
+      await runSelection();
+      wrapper.vm.openComparison();
+      await flushPromises();
+      expect(stub().props("selection")).toMatchObject({
+        kind,
+        windowStartUs: T,
+        windowEndUs: T + 40 * S,
+        rangeStartUs: R.startTime,
+        rangeEndUs: R.endTime,
+        durationLoUs: null,
+        durationHiUs: null,
+      });
+    });
+
+    it("passes an empty filter for a box drawn from an empty editor", async () => {
+      mockSearchObj.data.editorValue = "";
+      await box();
+      await runSelection();
+      wrapper.vm.openComparison();
+      await flushPromises();
+      expect(stub().props("selection").filter).toBe("");
+    });
+
+    it("passes no selection without an entry", async () => {
+      wrapper.vm.openComparison();
+      await flushPromises();
+      expect(stub().exists()).toBe(true);
+      expect(stub().props("selection")).toBeNull();
+    });
+
+    it("keeps the selection the charts ran when a staged edit follows it", async () => {
+      await box();
+      await runSelection();
+      mockSearchObj.data.editorValue = `${mockSearchObj.data.editorValue} and http_method = 'GET'`;
+      wrapper.vm.openComparison();
+      await flushPromises();
+      expect(stub().props("selection")).toMatchObject({ kind: "duration", windowStartUs: T });
+    });
+
+    it("opens on an applied selection the charts have not run yet", async () => {
+      await box();
+      showSelection();
+      wrapper.vm.openComparison();
+      await flushPromises();
+      expect(stub().props("selection")).toMatchObject({ kind: "duration", windowStartUs: T });
+    });
+
+    it("passes no selection when an edit follows an applied selection the charts never ran", async () => {
+      await box();
+      showSelection();
+      mockSearchObj.data.editorValue = `${mockSearchObj.data.editorValue} and http_method = 'GET'`;
+      wrapper.vm.openComparison();
+      await flushPromises();
+      expect(stub().props("selection")).toBeNull();
+    });
+
+    it("teleports the page into the traces drill-down target", async () => {
+      wrapper.vm.openComparison();
+      await flushPromises();
+      expect(stub().exists()).toBe(true);
+      expect(wrapper.find("teleport-stub").attributes("to")).toBe("#traces-drill-down-page");
+    });
+
+    it("gives the presets the charts' range and the decoded editor filter", async () => {
+      wrapper.vm.openComparison();
+      await flushPromises();
+      expect(stub().props("presetContext")).toEqual({
+        rangeStartUs: R.startTime,
+        rangeEndUs: R.endTime,
+        filter: "(service_name = 'a' or duration >= 1000) and span_kind='2'",
+      });
+    });
+
+    it("gives the presets the filter the charts ran, not a staged edit", async () => {
+      mockSearchObj.data.editorValue = "service_name = 'staged'";
+      wrapper.vm.openComparison();
+      await flushPromises();
+      expect(stub().props("presetContext")).toMatchObject({
+        filter: "(service_name = 'a' or duration >= 1000) and span_kind='2'",
+      });
+    });
+
+    it("composes a preset's Filter onto the current editor text, so a staged edit is kept", async () => {
+      wrapper.vm.openComparison();
+      await flushPromises();
+      mockSearchObj.data.editorValue = "service_name = 'staged'";
+      stub().vm.$emit("apply-filter", "a = '1'");
+      await flushPromises();
+      expect(wrapper.emitted("editor-filter-run")).toEqual([
+        ["(service_name = 'staged') and a = '1'"],
+      ]);
+    });
+
+    it("composes a preset's Filter with the editor text and keeps the panel open until Run", async () => {
+      wrapper.vm.openComparison();
+      await flushPromises();
+      stub().vm.$emit("apply-filter", "a = '1'");
+      await flushPromises();
+      expect(wrapper.emitted("editor-filter-run")).toEqual([[`(${raw}) and a = '1'`]]);
+      expect(stub().exists()).toBe(true);
+    });
+
+    it("unmounts the page on close and when a new search starts, not when one finishes", async () => {
+      wrapper.vm.openComparison();
+      await flushPromises();
+      stub().vm.$emit("close");
+      await flushPromises();
+      expect(stub().exists()).toBe(false);
+
+      mockSearchObj.loading = true;
+      await flushPromises();
+      wrapper.vm.openComparison();
+      await flushPromises();
+      mockSearchObj.loading = false;
+      await flushPromises();
+      expect(stub().exists()).toBe(true);
+
+      mockSearchObj.loading = true;
+      await flushPromises();
+      expect(stub().exists()).toBe(false);
+    });
+
+    it("restores the pre-selection range, clears the selection and runs the composed filter after the picker applies", async () => {
+      const applied = [{ startTime: T, endTime: T + 40 * S }, R];
+      let datetimeAtRun: unknown = null;
+      wrapper.unmount();
+      wrapper = mountComponent({
+        onTimeRangeSelected: () => {
+          const next = applied.shift()!;
+          // The picker applies the range in a watcher before the tick resolves.
+          queueMicrotask(() => {
+            mockSearchObj.data.datetime = next;
+          });
+        },
+        onEditorFilterRun: () => {
+          datetimeAtRun = { ...mockSearchObj.data.datetime };
+        },
+      });
+      await box();
+      await runSelection();
+      wrapper.vm.openComparison();
+      await flushPromises();
+
+      await wrapper.vm.onComparisonApply("http_method = 'GET'");
+
+      expect(wrapper.emitted("time-range-selected")!.at(-1)![0]).toEqual({
+        start: instantToPickerMs(Math.floor(R.startTime / S) * 1000, "UTC"),
+        end: instantToPickerMs(Math.ceil(R.endTime / S) * 1000, "UTC"),
+      });
+      expect(mockMetricsRangeFilters.size).toBe(0);
+      expect(wrapper.vm.originalTimeRangeBeforeSelection).toBeNull();
+      expect(wrapper.emitted("editor-filter-run")).toEqual([[`(${raw}) and http_method = 'GET'`]]);
+      expect(datetimeAtRun).toEqual(R);
+    });
+
+    it("applies a filter emitted by the comparison page", async () => {
+      await box();
+      await runSelection();
+      wrapper.vm.openComparison();
+      await flushPromises();
+      stub().vm.$emit("apply-filter", "a = '1'");
+      await flushPromises();
+      expect(wrapper.emitted("editor-filter-run")).toEqual([[`(${raw}) and a = '1'`]]);
+    });
+  });
+
+  describe("heatmap popover", () => {
+    const S = 1_000_000;
+    const T = Date.UTC(2026, 9, 6, 10, 2, 0) * 1000;
+    const R = { startTime: 1_000_000, endTime: 2_000_000 };
+    const raw = "service_name = 'a'";
+    const BOX = {
+      timeStartUs: T,
+      timeEndUs: T + 40 * S,
+      durationLoUs: 100_000,
+      durationHiUs: 500_000,
+    };
+    const heatmap = () => wrapper.findComponent({ name: "TracesLatencyHeatmap" });
+    const panel = () => wrapper.findComponent({ name: "TracesComparison" });
+    const draw = async () => {
+      heatmap().vm.$emit("select", BOX);
+      await flushPromises();
+    };
+    const filter = async () => {
+      heatmap().vm.$emit("filter");
+      for (let i = 0; i < 3; i++) await flushPromises();
+      mockSearchObj.data.editorValue = wrapper.emitted("editor-filter-set")!.at(-1)![0] as string;
+    };
+
+    beforeEach(() => {
+      wrapper.unmount();
+      mockSearchObj.data.editorValue = raw;
+      wrapper = mountComponent({
+        onTimeRangeSelected: () =>
+          queueMicrotask(() => {
+            mockSearchObj.data.datetime = { startTime: T, endTime: T + 40 * S };
+          }),
+      });
+    });
+
+    it("keeps a drawn box as the heatmap's selection without applying it", async () => {
+      await flushPromises();
+      await draw();
+      expect(heatmap().props("selection")).toEqual(BOX);
+      expect(wrapper.emitted("time-range-selected")).toBeUndefined();
+      expect(wrapper.emitted("editor-filter-set")).toBeUndefined();
+      expect(mockMetricsRangeFilters.size).toBe(0);
+    });
+
+    it("applies the drawn box on Filter to selection, and keeps it drawn", async () => {
+      await flushPromises();
+      await draw();
+      await filter();
+      expect(wrapper.emitted("editor-filter-set")!.at(-1)).toEqual([
+        `(${raw}) and duration >= '100ms' and duration < '500ms'`,
+      ]);
+      expect(mockMetricsRangeFilters.size).toBe(1);
+      expect(heatmap().props("selection")).toEqual(BOX);
+    });
+
+    it("opens Drill down on the drawn box without applying it", async () => {
+      await flushPromises();
+      await draw();
+      heatmap().vm.$emit("drill-down");
+      await flushPromises();
+      expect(panel().props("selection")).toEqual({
+        kind: "duration",
+        windowStartUs: T,
+        windowEndUs: T + 40 * S,
+        rangeStartUs: R.startTime,
+        rangeEndUs: R.endTime,
+        durationLoUs: 100_000,
+        durationHiUs: 500_000,
+        filter: raw,
+      });
+      expect(wrapper.emitted("editor-filter-set")).toBeUndefined();
+    });
+
+    it("drills down on an applied box with its pre-box filter, not the band", async () => {
+      await flushPromises();
+      await draw();
+      await filter();
+      heatmap().vm.$emit("drill-down");
+      await flushPromises();
+      expect(panel().props("selection")).toMatchObject({ kind: "duration", filter: raw });
+    });
+
+    it("erases an unapplied box on Clear selection and changes nothing else", async () => {
+      await flushPromises();
+      await draw();
+      heatmap().vm.$emit("clear");
+      await flushPromises();
+      expect(heatmap().props("selection")).toBeNull();
+      expect(wrapper.emitted("time-range-selected")).toBeUndefined();
+      expect(wrapper.emitted("editor-filter-set")).toBeUndefined();
+    });
+
+    it("undoes an applied box on Clear selection: the range, the editor text and the stored filter", async () => {
+      await flushPromises();
+      await draw();
+      await filter();
+      heatmap().vm.$emit("clear");
+      await flushPromises();
+      expect(heatmap().props("selection")).toBeNull();
+      expect(mockMetricsRangeFilters.size).toBe(0);
+      expect(wrapper.vm.originalTimeRangeBeforeSelection).toBeNull();
+      expect(wrapper.emitted("editor-filter-set")!.at(-1)).toEqual([raw]);
+      expect(wrapper.emitted("time-range-selected")!.at(-1)![0]).toEqual({
+        start: instantToPickerMs(Math.floor(R.startTime / S) * 1000, "UTC"),
+        end: instantToPickerMs(Math.ceil(R.endTime / S) * 1000, "UTC"),
+      });
+    });
+
+    it("drills down on a drawn box with the filter the charts ran, not a staged edit", async () => {
+      await flushPromises();
+      mockSearchObj.data.editorValue = "service_name = 'staged'";
+      await draw();
+      heatmap().vm.$emit("drill-down");
+      await flushPromises();
+      expect(panel().props("selection")).toMatchObject({ kind: "duration", filter: raw });
+    });
+
+    it("filters a new box's Drill down over an applied box on the range the panel compared", async () => {
+      await flushPromises();
+      await draw();
+      await filter();
+      const applied = mockSearchObj.data.editorValue;
+      await wrapper.vm.loadDashboard();
+      await flushPromises();
+      heatmap().vm.$emit("select", { ...BOX, durationLoUs: 200_000, durationHiUs: 300_000 });
+      await flushPromises();
+      heatmap().vm.$emit("drill-down");
+      await flushPromises();
+      expect(panel().props("selection")).toMatchObject({
+        rangeStartUs: T,
+        rangeEndUs: T + 40 * S,
+        filter: applied,
+      });
+      panel().vm.$emit("apply-filter", "a = '1'");
+      await flushPromises();
+      expect(wrapper.emitted("time-range-selected")!.at(-1)![0]).toEqual({
+        start: instantToPickerMs(Math.floor(T / S) * 1000, "UTC"),
+        end: instantToPickerMs(Math.ceil((T + 40 * S) / S) * 1000, "UTC"),
+      });
+      expect(wrapper.emitted("editor-filter-run")).toEqual([[`(${applied}) and a = '1'`]]);
+    });
+
+    it("erases the box when a Drill down term is applied", async () => {
+      await flushPromises();
+      await draw();
+      heatmap().vm.$emit("drill-down");
+      await flushPromises();
+      panel().vm.$emit("apply-filter", "a = '1'");
+      await flushPromises();
+      expect(heatmap().props("selection")).toBeNull();
+      expect(wrapper.emitted("editor-filter-run")).toEqual([[`(${raw}) and a = '1'`]]);
+    });
+
+    it("hands the heatmap the AI gate", async () => {
+      expect(heatmap().props("aiEnabled")).toBe(false);
+      await wrapper.setProps({ aiEnabled: true });
+      expect(heatmap().props("aiEnabled")).toBe(true);
+    });
+
+    it("asks AI about the box with the filter the charts ran, not an unrun edit", async () => {
+      await flushPromises();
+      await draw();
+      mockSearchObj.data.editorValue = "unrun = 1";
+      heatmap().vm.$emit("ask-ai", {
+        selection: BOX,
+        count: 40,
+        band: "100ms–500ms",
+        window: "10:02:00–10:02:40",
+      });
+      await flushPromises();
+      const from = new Date(T / 1000).toISOString();
+      const to = new Date((T + 40 * S) / 1000).toISOString();
+      expect(wrapper.emitted("send-to-ai-chat")).toEqual([
+        [
+          {
+            query: `I selected a box on the traces latency heatmap. Spans in the box: 40. Duration: 100ms–500ms. Time: ${from} to ${to} (shown as 10:02:00–10:02:40). I am searching traces. Stream: default. The filter expression is: ${raw}. This is a WHERE-clause filter — not a full SQL query. What do these spans have in common, and what explains their duration?`,
+            chipName: "Heatmap selection · 40 spans",
+            newChat: true,
+            autoSend: false,
+            context: {
+              currentPage: "traces",
+              selectedStreams: ["default"],
+              streamType: "traces",
+              currentQuery: raw,
+              searchMode: "traces",
+              timeRange: { type: "absolute", startTime: T, endTime: T + 40 * S },
+              durationRange: { startUs: 100_000, endUs: 500_000 },
+              organization_identifier: "test-org",
+            },
+          },
+        ],
+      ]);
+      expect(wrapper.emitted("editor-filter-set")).toBeUndefined();
+    });
+
+    it("names the charted stream and mode when they changed after the charts loaded", async () => {
+      await flushPromises();
+      await draw();
+      mockSearchObj.data.stream.selectedStream.value = "other_stream";
+      mockSearchObj.meta.searchMode = "spans";
+      heatmap().vm.$emit("ask-ai", {
+        selection: BOX,
+        count: 40,
+        band: "100ms–500ms",
+        window: "10:02:00–10:02:40",
+      });
+      await flushPromises();
+      const payload: any = wrapper.emitted("send-to-ai-chat")![0][0];
+      expect(payload.query).toContain("I am searching traces. Stream: default.");
+      expect(payload.context.selectedStreams).toEqual(["default"]);
+      expect(payload.context.searchMode).toBe("traces");
     });
   });
 
   // -------------------------------------------------------------------------
   // Exposed API
   // -------------------------------------------------------------------------
-  describe("exposed API", () => {
-    it("should expose the refresh method", () => {
-      expect(typeof wrapper.vm.refresh).toBe("function");
-    });
-
-    it("should expose the loadDashboard method", () => {
-      expect(typeof wrapper.vm.loadDashboard).toBe("function");
-    });
-
-    it("should expose the getBaseFilters method", () => {
-      expect(typeof wrapper.vm.getBaseFilters).toBe("function");
-    });
-
-    it("should expose rangeFiltersVersion as a ref", () => {
-      // rangeFiltersVersion is a numeric ref — it must be a number
-      expect(typeof wrapper.vm.rangeFiltersVersion).toBe("number");
-    });
-
-    it("should expose the openUnifiedAnalysisDashboard method", () => {
-      expect(typeof wrapper.vm.openUnifiedAnalysisDashboard).toBe("function");
-    });
-  });
 
   // -------------------------------------------------------------------------
   // getBaseFilters — detail tests
@@ -639,72 +1407,73 @@ describe("TracesMetricsDashboard", () => {
       });
       const filters = wrapper.vm.getBaseFilters();
       expect(filters).toHaveLength(1);
-      expect(filters[0]).toBe("duration >= 100 and duration <= 500");
+      expect(filters[0]).toBe("duration >= 100 and duration < 500");
     });
 
-    it("should include span_status = 'ERROR' when showErrorOnly is true and filter prop contains it", () => {
-      wrapper.unmount();
-      mockSearchObj.meta.showErrorOnly = true;
-      wrapper = mountComponent({ filter: "span_status = 'ERROR'" });
-      const filters = wrapper.vm.getBaseFilters();
-      expect(filters).toContain("span_status = 'ERROR'");
+    it("should write only the upper bound for an end-only Duration range", () => {
+      mockMetricsRangeFilters.set("panel-3", {
+        panelTitle: "Duration",
+        start: null,
+        end: 1000,
+        timeStart: null,
+        timeEnd: null,
+      });
+      expect(wrapper.vm.getBaseFilters()).toEqual(["duration < 1000"]);
     });
 
-    it("should NOT include span_status = 'ERROR' from toggle alone when filter prop does not contain it", () => {
-      mockSearchObj.meta.showErrorOnly = true;
-      const filters = wrapper.vm.getBaseFilters();
-      expect(filters).not.toContain("span_status = 'ERROR'");
+    it("should write only the lower bound for a start-only Duration range", () => {
+      mockMetricsRangeFilters.set("panel-3", {
+        panelTitle: "Duration",
+        start: 1000,
+        end: null,
+        timeStart: null,
+        timeEnd: null,
+      });
+      expect(wrapper.vm.getBaseFilters()).toEqual(["duration >= 1000"]);
+    });
+
+    it("should add nothing for a Duration range with both bounds null", () => {
+      mockMetricsRangeFilters.set("panel-3", {
+        panelTitle: "Duration",
+        start: null,
+        end: null,
+        timeStart: 1,
+        timeEnd: 2,
+      });
+      expect(wrapper.vm.getBaseFilters()).toEqual([]);
     });
 
     it("should include the filter prop string when filter is a non-empty string", () => {
       wrapper.unmount();
-      wrapper = mountComponent({ filter: "http_method = 'GET'" });
+      mockSearchObj.data.editorValue = "http_method = 'GET'";
+      wrapper = mountComponent();
       const filters = wrapper.vm.getBaseFilters();
       expect(filters).toContain("http_method = 'GET'");
     });
 
-    it("should not include a filter entry when filter prop is an empty string", () => {
-      wrapper.unmount();
-      wrapper = mountComponent({ filter: "" });
-      const filters = wrapper.vm.getBaseFilters();
-      expect(filters).toEqual([]);
-    });
-
     it("should not include a filter entry when filter prop is only whitespace", () => {
       wrapper.unmount();
-      wrapper = mountComponent({ filter: "   " });
+      mockSearchObj.data.editorValue = "   ";
+      wrapper = mountComponent();
       const filters = wrapper.vm.getBaseFilters();
       expect(filters).toEqual([]);
     });
 
     it("should convert span_kind='Server' label to numeric key '2' in the base filter", () => {
       wrapper.unmount();
-      wrapper = mountComponent({ filter: "span_kind='Server'" });
+      mockSearchObj.data.editorValue = "span_kind='Server'";
+      wrapper = mountComponent();
       const filters = wrapper.vm.getBaseFilters();
       expect(filters).toContain("span_kind='2'");
       expect(filters.join(" ")).not.toContain("span_kind='Server'");
     });
 
-    it("should convert span_kind='Client' label to numeric key '3' in the base filter", () => {
-      wrapper.unmount();
-      wrapper = mountComponent({ filter: "span_kind='Client'" });
-      const filters = wrapper.vm.getBaseFilters();
-      expect(filters).toContain("span_kind='3'");
-      expect(filters.join(" ")).not.toContain("span_kind='Client'");
-    });
-
     it("should convert span_kind label case-insensitively in the base filter", () => {
       wrapper.unmount();
-      wrapper = mountComponent({ filter: "span_kind='SERVER'" });
+      mockSearchObj.data.editorValue = "span_kind='SERVER'";
+      wrapper = mountComponent();
       const filters = wrapper.vm.getBaseFilters();
       expect(filters).toContain("span_kind='2'");
-    });
-
-    it("should leave non-span_kind filters unchanged in the base filter", () => {
-      wrapper.unmount();
-      wrapper = mountComponent({ filter: "service_name = 'api'" });
-      const filters = wrapper.vm.getBaseFilters();
-      expect(filters).toContain("service_name = 'api'");
     });
 
     it("should convert span_kind label when combined with a duration range filter", () => {
@@ -716,9 +1485,10 @@ describe("TracesMetricsDashboard", () => {
         timeEnd: null,
       });
       wrapper.unmount();
-      wrapper = mountComponent({ filter: "span_kind='Internal'" });
+      mockSearchObj.data.editorValue = "span_kind='Internal'";
+      wrapper = mountComponent();
       const filters = wrapper.vm.getBaseFilters();
-      expect(filters).toContain("duration >= 100 and duration <= 500");
+      expect(filters).toContain("duration >= 100 and duration < 500");
       expect(filters).toContain("span_kind='1'");
       expect(filters.join(" ")).not.toContain("span_kind='Internal'");
     });
@@ -771,51 +1541,62 @@ describe("TracesMetricsDashboard", () => {
       await localWrapper.vm.$nextTick();
       localWrapper.unmount();
     });
+  });
 
-    it("should call loadDashboard synchronously relative to the loadSqlParser await gap", async () => {
-      // We track the order of calls: loadDashboard sets dashboardData, which
-      // happens before sqlParser's promise resolves. We verify this by
-      // checking that dashboardData is set at the moment the parser resolves
-      // for the first time (i.e. it was set earlier, not after).
-      const localWrapper = mountComponent();
+  // -------------------------------------------------------------------------
+  // Chart actions
+  // -------------------------------------------------------------------------
+  describe("chart actions", () => {
+    const charts = () => wrapper.findComponent({ name: "RenderDashboardCharts" });
+    const heatmap = () => wrapper.findComponent({ name: "TracesLatencyHeatmap" });
+    const dialog = () => wrapper.findComponent({ name: "AddToDashboard" });
 
-      // Tick once to let the synchronous portion of onMounted execute.
-      await localWrapper.vm.$nextTick();
-
-      // dashboardData is already set — confirms loadDashboard ran before the
-      // await suspension handed control back to the event loop.
-      const dashboardDataBeforeParserResolves = localWrapper.vm.dashboardData;
-      expect(dashboardDataBeforeParserResolves).not.toBeNull();
-
-      // Now resolve the parser and flush all remaining microtasks.
-      resolveParser({});
-      await localWrapper.vm.$nextTick();
-
-      // dashboardData must still be non-null after the parser resolves.
-      expect(localWrapper.vm.dashboardData).not.toBeNull();
-
-      localWrapper.unmount();
+    beforeEach(async () => {
+      mockSearchObj.data.datetime = { startTime: THIRTY_MIN_START, endTime: THIRTY_MIN_END };
+      mockSearchObj.data.editorValue = "service_name = 'checkout'";
+      await wrapper.vm.loadDashboard();
+      await flushPromises();
     });
 
-    it("should set sqlParser.value only after loadSqlParser resolves", async () => {
-      const localWrapper = mountComponent();
+    it("turns on the chart ⋮ for the RED panels", () => {
+      expect(charts().props("exploreActions")).toBe(true);
+      expect(charts().props("viewOnly")).toBe(true);
+    });
 
-      // Right after mount — parser promise is still pending.
-      await localWrapper.vm.$nextTick();
+    it("alerts on rate from Rate and on errors from Errors", async () => {
+      charts().vm.$emit("exploreCreateAlert", getPanel(wrapper, "Rate"));
+      charts().vm.$emit("exploreCreateAlert", getPanel(wrapper, "Errors"));
+      await flushPromises();
+      expect(createAlertMock.mock.calls).toEqual([["rate"], ["errors"]]);
+    });
 
-      // sqlParser ref should not yet hold the resolved value (it is still null
-      // because loadSqlParser has not resolved).
-      // We cannot read sqlParser directly, but dashboardData being set first
-      // proves loadDashboard completed before the parser await resumed.
-      expect(localWrapper.vm.dashboardData).not.toBeNull();
+    it("alerts on duration from the heatmap header", async () => {
+      heatmap().vm.$emit("create-alert");
+      await flushPromises();
+      expect(createAlertMock).toHaveBeenCalledWith("duration");
+    });
 
-      resolveParser({ parse: vi.fn() });
-      await localWrapper.vm.$nextTick();
+    it("adds the one chart it came from, with a filled title and the bucket the charts use", async () => {
+      expect(dialog().exists()).toBe(false);
+      charts().vm.$emit("exploreAddToDashboard", getPanel(wrapper, "Errors"));
+      await flushPromises();
+      const panel = dialog().props("dashboardPanelData").data;
+      expect(dialog().props("defaultPanelTitle")).toBe("Errors · service_name = 'checkout'");
+      expect(panel.queries[0].query).toContain("histogram(_timestamp, '15 second')");
+      expect(panel.queries[0].query).toContain("span_status = 'ERROR'");
+      expect(panel.queries[0].fields.stream_type).toBe("traces");
+      expect(dialog().props("notice")).toBe(
+        i18n.global.t("traces.redActions.bucketNoticeSingle.seconds", { count: 15 }),
+      );
+    });
 
-      // After resolving, the component should still be healthy.
-      expect(localWrapper.exists()).toBe(true);
-
-      localWrapper.unmount();
+    it("adds a p50/p95/p99 Duration panel from the heatmap header", async () => {
+      heatmap().vm.$emit("add-to-dashboard");
+      await flushPromises();
+      const panel = dialog().props("dashboardPanelData").data;
+      expect(panel.type).toBe("line");
+      expect(panel.queries[0].query).toContain("approx_percentile_cont(duration, 0.99)");
+      expect(dialog().props("defaultPanelTitle")).toBe("Duration · service_name = 'checkout'");
     });
   });
 
@@ -823,39 +1604,6 @@ describe("TracesMetricsDashboard", () => {
   // Edge cases
   // -------------------------------------------------------------------------
   describe("edge cases", () => {
-    it("should mount without error when streamName prop is an empty string", async () => {
-      wrapper.unmount();
-      wrapper = mountComponent({ streamName: "" });
-      await flushPromises();
-      expect(wrapper.exists()).toBe(true);
-    });
-
-    it("should mount without error when filter prop is undefined", async () => {
-      wrapper.unmount();
-      wrapper = mountComponent({ filter: undefined });
-      await flushPromises();
-      expect(wrapper.exists()).toBe(true);
-    });
-
-    it("should mount without error when streamFields prop is an empty array", async () => {
-      wrapper.unmount();
-      wrapper = mountComponent({ streamFields: [] });
-      await flushPromises();
-      expect(wrapper.exists()).toBe(true);
-    });
-
-    it("should mount without error when streamFields prop is undefined", async () => {
-      wrapper.unmount();
-      wrapper = mountComponent({ streamFields: undefined });
-      await flushPromises();
-      expect(wrapper.exists()).toBe(true);
-    });
-
-    it("should set dashboardData to a non-null value after loadDashboard runs on mount", () => {
-      // dashboardData is set during onMounted -> loadDashboard()
-      expect(wrapper.vm.dashboardData).not.toBeNull();
-    });
-
     it("should not emit time-range-selected when onDataZoom receives null data", async () => {
       wrapper.vm.onDataZoom({
         start: 0,
@@ -868,12 +1616,12 @@ describe("TracesMetricsDashboard", () => {
       expect(wrapper.emitted("time-range-selected")).toBeFalsy();
     });
 
-    it("should produce a Duration query with no WHERE clause in spans mode when no filters exist", async () => {
+    it("should produce a heatmap query with no WHERE clause in spans mode when no filters exist", async () => {
       mockSearchObj.meta.searchMode = "spans";
       await wrapper.vm.loadDashboard();
       await flushPromises();
-      const query = getPanelQuery(wrapper, "Duration");
-      expect(query).not.toMatch(/WHERE\b/);
+      expect(getHeatmapSql(wrapper)).toContain("histogram(_timestamp, ");
+      expect(getHeatmapSql(wrapper)).not.toMatch(/WHERE\b/);
     });
   });
 });

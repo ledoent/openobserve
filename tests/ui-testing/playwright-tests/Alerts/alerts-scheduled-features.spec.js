@@ -2,7 +2,7 @@
  * Scheduled Alert Features E2E Tests
  *
  * Tests scheduled alert features:
- * 1. Alert History/Details dialog (q-dialog with paginated table)
+ * 1. Alert History/Details dialog (with paginated table)
  * 2. Aggregation configuration in Step 2 (QueryConfig)
  * 3. PromQL alert creation with trigger condition
  * 4. SQL preview chart rendering
@@ -25,6 +25,7 @@ const testLogger = require('../utils/test-logger.js');
 const PageManager = require('../../pages/page-manager.js');
 const { ensureMetricsIngested } = require('../utils/shared-metrics-setup.js');
 const { getAuthHeaders, getOrgIdentifier } = require('../utils/cloud-auth.js');
+const { ingestBase } = require('../utils/ingest-url.js');
 
 // ============================================================================
 // TEST DATA CONFIGURATION
@@ -42,8 +43,8 @@ const FOLDER_NAME = `E2E Scheduled ${RUN_ID}`;
 // SETUP HELPER FUNCTIONS (API-based, same pattern as incident-correlation tests)
 // ============================================================================
 
-async function apiCall(page, method, path, body = null) {
-    const baseUrl = process.env.ZO_BASE_URL || 'http://localhost:5080';
+async function apiCall(page, method, path, body = null, base = null) {
+    const baseUrl = base || process.env.ZO_BASE_URL || 'http://localhost:5080';
     const headers = getAuthHeaders();
 
     return page.evaluate(async ({ url, method, headers, body }) => {
@@ -145,7 +146,7 @@ async function ingestTestData(page) {
             country: 'test_country'
         });
     }
-    const resp = await apiCall(page, 'POST', `/api/${org}/${STREAM_NAME}/_json`, records);
+    const resp = await apiCall(page, 'POST', `/api/${org}/${STREAM_NAME}/_json`, records, ingestBase(process.env.ZO_BASE_URL));
     testLogger.info('Ingested test data', { status: resp.status, records: records.length });
 }
 
@@ -295,7 +296,6 @@ test.describe("Scheduled Alert Features", () => {
         testLogger.info('=== PHASE 1: Navigate to folder with API-created alert ===');
 
         await pm.alertsPage.navigateToFolder(FOLDER_NAME);
-        await page.waitForTimeout(1500);
 
         testLogger.info('=== PHASE 2: Open alert details dialog ===');
 
@@ -316,7 +316,7 @@ test.describe("Scheduled Alert Features", () => {
 
         testLogger.info('=== PHASE 4: Test refresh button ===');
 
-        const refreshBtn = page.locator(pm.alertsPage.locators.alertDetailsRefreshButton);
+        const refreshBtn = pm.alertsPage.getAlertDetailsRefreshButtonLocator();
         const refreshBtnVisible = await refreshBtn.isVisible({ timeout: 3000 }).catch(() => false);
         if (refreshBtnVisible) {
             await pm.alertsPage.clickAlertDetailsRefreshButton();
@@ -328,7 +328,7 @@ test.describe("Scheduled Alert Features", () => {
 
         testLogger.info('=== PHASE 5: Test copy conditions button ===');
 
-        const copyBtn = page.locator(pm.alertsPage.locators.alertDetailsCopyConditionsButton);
+        const copyBtn = pm.alertsPage.getAlertDetailsCopyConditionsButtonLocator();
         const copyBtnVisible = await copyBtn.isVisible({ timeout: 3000 }).catch(() => false);
         if (copyBtnVisible) {
             await pm.alertsPage.clickAlertDetailsCopyButton();
@@ -358,7 +358,6 @@ test.describe("Scheduled Alert Features", () => {
         testLogger.info('=== PHASE 1: Navigate to test folder ===');
 
         await pm.alertsPage.navigateToFolder(FOLDER_NAME);
-        await page.waitForTimeout(1000);
 
         testLogger.info('=== PHASE 2: Create alert with aggregation ===');
 
@@ -385,7 +384,6 @@ test.describe("Scheduled Alert Features", () => {
         testLogger.info('=== PHASE 1: Navigate to folder ===');
 
         await pm.alertsPage.navigateToFolder(FOLDER_NAME);
-        await page.waitForTimeout(1000);
 
         testLogger.info('=== PHASE 2: Create PromQL alert ===');
 
@@ -415,100 +413,117 @@ test.describe("Scheduled Alert Features", () => {
         testLogger.info('=== PHASE 1: Start alert wizard with SQL mode ===');
 
         await pm.alertsPage.navigateToFolder(FOLDER_NAME);
-        await page.waitForTimeout(1000);
 
         await pm.alertsPage.setupScheduledAlertWizardToStep2(STREAM_NAME, 'auto_preview_test_' + RUN_ID);
 
         testLogger.info('=== PHASE 2: Switch to SQL tab and enter query ===');
 
-        // Click SQL tab
-        const sqlTab = page.locator(pm.alertsPage.locators.tabSql);
-        await sqlTab.waitFor({ state: 'visible', timeout: 10000 });
-        await sqlTab.click();
-        await page.waitForTimeout(1000);
-
-        // Open editor and write SQL query
-        const viewEditorBtn = page.locator(pm.alertsPage.locators.viewEditorButton);
-        await viewEditorBtn.waitFor({ state: 'visible', timeout: 10000 });
-        await viewEditorBtn.click();
-        await page.waitForTimeout(1000);
-
-        const sqlEditor = page.locator(pm.alertsPage.locators.sqlEditorDialog).locator('.inputarea');
-        await page.locator(pm.alertsPage.locators.viewLineLocator).first().click();
-        await sqlEditor.fill(`SELECT COUNT(*) as cnt FROM "${STREAM_NAME}"`);
-
-        // Run query
-        await page.locator(pm.alertsPage.locators.runQueryButton).click();
-        await page.waitForTimeout(3000);
-
-        // Close editor
-        try {
-            const closeButton = page.locator(pm.alertsPage.locators.alertBackButton).first();
-            if (await closeButton.isVisible({ timeout: 3000 })) {
-                await closeButton.click();
-            }
-        } catch (error) {
-            await page.keyboard.press('Escape');
-        }
-        await page.waitForTimeout(1500);
+        // Run the SQL flow end-to-end via PO method (Monaco-API driven, deterministic waits).
+        await pm.alertsPage.runSqlAndCloseEditor(`SELECT COUNT(*) as cnt FROM "${STREAM_NAME}"`);
+        // Cleanup: residual portal elements occasionally intercept clicks after dialog close.
+        await pm.alertsPage.removeResidualPortals();
 
         testLogger.info('=== PHASE 3: Verify preview chart is visible ===');
 
         // The preview chart should now render for SQL mode (PR #10470 change)
         // Verify the old "not available" message is gone regardless
         const notAvailableMsg = pm.alertsPage.getPreviewNotAvailableMessage();
-        const msgVisible = await notAvailableMsg.isVisible({ timeout: 3000 }).catch(() => false);
+        const msgVisible = await notAvailableMsg.isVisible({ timeout: 3000 });
         expect(msgVisible).toBe(false);
         testLogger.info('SQL "not available" message is gone');
 
         // Verify preview chart rendered (PR #10470 enables SQL mode chart preview)
-        const previewChart = page.locator(pm.alertsPage.locators.alertPreviewChart);
+        const previewChart = pm.alertsPage.getAlertPreviewChartLocator();
         const chartVisible = await previewChart.isVisible({ timeout: 10000 }).catch(() => false);
         expect(chartVisible).toBe(true);
         testLogger.info('SQL preview chart is visible');
 
         testLogger.info('=== PHASE 4: Clean up - go back ===');
         await pm.alertsPage.clickBackButton();
-        await page.waitForTimeout(1000);
 
         testLogger.info('=== SQL preview test COMPLETE ===');
     });
 
     // ========================================================================
     // TEST 5: P2 - "Would Trigger" indicator displays for scheduled alerts
+    //
+    // KEY INSIGHT: PreviewAlert.handleChartDataUpdate() has a guard at its top
+    // that returns early if `props.formData.trigger_condition` is null/undefined
+    // (PreviewAlert.vue ~line 653). This means the evaluation status is NEVER
+    // computed unless trigger_condition is already populated when chart data
+    // arrives from PanelSchemaRenderer.
+    //
+    // Therefore the order of operations is CRITICAL:
+    //   WRONG: Run query first, then set threshold
+    //          → chart data arrives when trigger_condition is null
+    //          → handleChartDataUpdate returns early → no evaluation
+    //   CORRECT: Set threshold first, then run query
+    //            → trigger_condition is populated before chart data arrives
+    //            → handleChartDataUpdate evaluates → indicator appears
+    //
+    // Approach:
+    // 1. Open scheduled alert wizard (stays in "Alert Rules" tab, Custom/Builder mode)
+    // 2. Set threshold operator (>=) and value (1) in the "Alert if row" FIRST
+    // 3. Switch to SQL tab, enter query, and run it
+    // 4. Close SQL editor dialog, clean up portal elements
+    // 5. Check for evaluation status indicator
     // ========================================================================
     test("Would Trigger indicator displays for scheduled alerts", {
         tag: ['@alertScheduled', '@preview', '@edgeCase', '@P2', '@all', '@alerts']
     }, async ({ page }) => {
-        testLogger.info('=== PHASE 1: Open existing scheduled alert for editing ===');
+        testLogger.info('=== PHASE 1: Open fresh scheduled alert wizard ===');
 
         await pm.alertsPage.navigateToFolder(FOLDER_NAME);
-        await page.waitForTimeout(1000);
 
-        // Edit the API-created alert
-        await pm.alertsPage.clickAlertUpdateButton(API_ALERT_NAME);
-        await page.waitForTimeout(2000);
+        // Use setupScheduledAlertWizardToStep2 to create a fresh scheduled alert wizard
+        // (no destination needed since we won't save — just evaluating the preview)
+        await pm.alertsPage.setupScheduledAlertWizardToStep2(STREAM_NAME, 'auto_eval_test_' + RUN_ID);
 
-        testLogger.info('=== PHASE 2: Check for evaluation status indicator ===');
+        testLogger.info('=== PHASE 2: Set trigger condition threshold FIRST ===');
 
-        // The "Would Trigger" indicator should be visible for scheduled alerts
-        // It's in the AlertWizardRightColumn persistent panel
-        // Wait for the preview to potentially load and evaluate
+        // Set trigger_condition BEFORE running any query so that when chart data
+        // arrives, handleChartDataUpdate can evaluate instead of returning early.
+        // The "Alert if" row is auto-rendered in v3 for scheduled alerts.
+        const alertIfRow = pm.alertsPage.getAlertIfRowLogsLocator();
+        const rowVisible = await alertIfRow.isVisible({ timeout: 5000 }).catch(() => false);
+
+        if (rowVisible) {
+            // Set threshold operator — QueryConfig.vue uses an OSelect with auto-derived
+            // -trigger / -popover / -option data-tests (post-OSelect-migration).
+            await pm.alertsPage.setAlertIfOperator('>=');
+            testLogger.info('Set threshold operator to >=');
+
+            // Set threshold value — OInput exposes data-test=alert-trigger-threshold-input-field
+            await pm.alertsPage.setAlertIfThreshold(1);
+            testLogger.info('Set threshold value to 1');
+        } else {
+            testLogger.info('Alert if row not found — skipping threshold setup; preview may not evaluate');
+        }
+
+        testLogger.info('=== PHASE 3: Switch to SQL tab, enter query, and run ===');
+
+        // Run SQL query end-to-end (deterministic, Monaco-API driven).
+        // Run query triggers PanelSchemaRenderer @result-metadata-update →
+        // handleChartDataUpdate evaluates trigger_condition (set in Phase 2) and emits status.
+        await pm.alertsPage.runSqlAndCloseEditor(`SELECT COUNT(*) as cnt FROM "${STREAM_NAME}"`);
+        // Remove any residual portal elements that intercept clicks
+        await pm.alertsPage.removeResidualPortals();
+
+        testLogger.info('=== PHASE 4: Check for evaluation status indicator ===');
+
         await pm.alertsPage.expectEvaluationStatusIndicatorVisible();
 
         const statusText = await pm.alertsPage.getEvaluationStatusText();
         testLogger.info('Evaluation status indicator visible', { text: statusText });
 
-        // Should contain either "WOULD TRIGGER" or "WOULD NOT TRIGGER"
-        const hasExpectedText = statusText.includes('WOULD TRIGGER') || statusText.includes('WOULD NOT TRIGGER');
+        // Should contain either "Would Trigger" or "Would Not Trigger" (case-insensitive)
+        const hasExpectedText = /would trigger/i.test(statusText) || /would not trigger/i.test(statusText);
         expect(hasExpectedText).toBe(true);
         testLogger.info('Status indicator has expected text');
 
-        testLogger.info('=== PHASE 3: Verify indicator hidden for real-time context ===');
+        testLogger.info('=== PHASE 5: Clean up - go back ===');
 
-        // Go back
         await pm.alertsPage.clickBackButton();
-        await page.waitForTimeout(1000);
 
         testLogger.info('=== Would Trigger indicator test COMPLETE ===');
     });
@@ -516,41 +531,44 @@ test.describe("Scheduled Alert Features", () => {
     // ========================================================================
     // TEST 6: P2 - Aggregation toggle off clears configuration
     // ========================================================================
-    test("Aggregation toggle off clears group-by fields", {
+    test("Aggregation function dropdown enables/disables group-by fields", {
         tag: ['@alertScheduled', '@aggregation', '@edgeCase', '@P2', '@all', '@alerts']
     }, async ({ page }) => {
-        testLogger.info('=== PHASE 1: Open alert wizard and navigate to Step 2 ===');
+        testLogger.info('=== PHASE 1: Open alert wizard (v3 flat UI) ===');
 
         await pm.alertsPage.navigateToFolder(FOLDER_NAME);
-        await page.waitForTimeout(1000);
 
         await pm.alertsPage.setupScheduledAlertWizardToStep2(STREAM_NAME, 'auto_agg_toggle_' + RUN_ID);
 
-        testLogger.info('=== PHASE 2: Toggle aggregation ON ===');
+        testLogger.info('=== PHASE 2: Enable aggregation via function dropdown ===');
 
-        // Find and click the aggregation toggle
-        // The aggregation toggle is the only q-toggle in the step-query-config section
-        const aggregationToggle = pm.alertsPage.getAggregationToggle();
-        await aggregationToggle.waitFor({ state: 'visible', timeout: 5000 });
-        await aggregationToggle.click();
-        await page.waitForTimeout(1000);
+        // In v3, aggregation is controlled by the function dropdown in the "Alert if" row
+        // Default is "total events" (no aggregation). Select "count" to enable aggregation.
+        // The "Alert if" condition row is auto-created in v3, so no "Add Condition" click needed.
+        await pm.alertsPage.enableAggregation();
 
-        // Verify group-by section appeared
+        // Verify group-by section appeared (v-if="selectedFunction !== 'total_events'")
         const groupByLabel = pm.alertsPage.getGroupByLabel().first();
         await expect(groupByLabel).toBeVisible({ timeout: 5000 });
         testLogger.info('Aggregation ON: Group By section visible');
 
-        // Verify aggregation threshold section appeared (i18n: "Alert If Any Groups *")
+        // Add a group-by field so that "Having groups" section appears
+        // (v-if="selectedFunction !== 'total_events' && hasLogGroupByFields")
+        // QueryConfig.vue uses OSelect post-migration with a per-index data-test.
+        await pm.alertsPage.addFirstGroupByField();
+        testLogger.info('Added group-by field');
+
+        // Verify aggregation threshold section appeared (i18n: "alerts.queryConfig.havingGroups" = "Having groups")
         const aggThresholdLabel = pm.alertsPage.getAggregationThresholdLabel().first();
         await expect(aggThresholdLabel).toBeVisible({ timeout: 5000 });
         testLogger.info('Aggregation ON: Threshold section visible');
 
-        testLogger.info('=== PHASE 3: Toggle aggregation OFF ===');
+        testLogger.info('=== PHASE 3: Disable aggregation via function dropdown ===');
 
-        await aggregationToggle.click();
-        await page.waitForTimeout(1000);
+        // Select "total events" from the function dropdown to disable aggregation
+        await pm.alertsPage.disableAggregation();
 
-        // Verify group-by section disappeared
+        // Verify group-by section disappeared (hidden when function === 'total_events')
         await expect(groupByLabel).not.toBeVisible({ timeout: 5000 });
         testLogger.info('Aggregation OFF: Group By section hidden');
 
@@ -560,9 +578,8 @@ test.describe("Scheduled Alert Features", () => {
 
         testLogger.info('=== PHASE 4: Clean up - go back ===');
         await pm.alertsPage.clickBackButton();
-        await page.waitForTimeout(1000);
 
-        testLogger.info('=== Aggregation toggle test COMPLETE ===');
+        testLogger.info('=== Aggregation function dropdown test COMPLETE ===');
     });
 
     // Bug #10899 test moved to RegressionSet/alerts-regression.spec.js to avoid duplication

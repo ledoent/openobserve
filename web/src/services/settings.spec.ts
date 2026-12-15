@@ -16,6 +16,9 @@
 import { describe, expect, it, beforeEach, vi } from "vitest";
 import settings from "@/services/settings";
 import http from "@/services/http";
+import analytics from "@/services/product_analytics";
+
+vi.mock("@/services/product_analytics", () => ({ default: { track: vi.fn() } }));
 
 // Mock the http service
 vi.mock("@/services/http", () => ({
@@ -31,12 +34,12 @@ describe("settings service", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
-    
+
     mockHttpInstance = {
       post: vi.fn(),
       delete: vi.fn(),
     };
-    
+
     mockHttpWithHeaders = {
       post: vi.fn(),
       delete: vi.fn(),
@@ -48,6 +51,19 @@ describe("settings service", () => {
         return mockHttpWithHeaders;
       }
       return mockHttpInstance;
+    });
+  });
+
+  describe("setOrgSetting", () => {
+    it("forwards silentForbidden for a background write", async () => {
+      await settings.setOrgSetting("org1", "home", { id: "a" }, "ui", undefined, {
+        silentForbidden: true,
+      });
+      expect(mockHttpInstance.post).toHaveBeenCalledWith(
+        "/api/org1/settings/v2",
+        { setting_key: "home", setting_value: { id: "a" }, setting_category: "ui" },
+        { silentForbidden: true },
+      );
     });
   });
 
@@ -73,7 +89,7 @@ describe("settings service", () => {
       // Verify POST request was made with correct URL and form data (default theme is 'light')
       expect(mockHttpWithHeaders.post).toHaveBeenCalledWith(
         `/api/${params.org_identifier}/settings/logo?theme=light`,
-        params.formData
+        params.formData,
       );
     });
 
@@ -96,7 +112,7 @@ describe("settings service", () => {
 
       expect(mockHttpWithHeaders.post).toHaveBeenCalledWith(
         `/api/${params.org_identifier}/settings/logo?theme=dark`,
-        params.formData
+        params.formData,
       );
     });
 
@@ -112,7 +128,7 @@ describe("settings service", () => {
 
       expect(mockHttpWithHeaders.post).toHaveBeenCalledWith(
         `/api/${params.org_identifier}/settings/logo?theme=light`,
-        params.formData
+        params.formData,
       );
     });
 
@@ -125,9 +141,9 @@ describe("settings service", () => {
       const error = new Error("File too large");
       mockHttpWithHeaders.post.mockRejectedValue(error);
 
-      await expect(
-        settings.createLogo(params.org_identifier, params.formData)
-      ).rejects.toThrow("File too large");
+      await expect(settings.createLogo(params.org_identifier, params.formData)).rejects.toThrow(
+        "File too large",
+      );
     });
   });
 
@@ -144,7 +160,7 @@ describe("settings service", () => {
 
       // Verify DELETE request was made with correct URL (default theme is 'light')
       expect(mockHttpInstance.delete).toHaveBeenCalledWith(
-        `/api/${org_identifier}/settings/logo?theme=light`
+        `/api/${org_identifier}/settings/logo?theme=light`,
       );
     });
 
@@ -159,7 +175,7 @@ describe("settings service", () => {
       expect(http).toHaveBeenCalledWith();
 
       expect(mockHttpInstance.delete).toHaveBeenCalledWith(
-        `/api/${org_identifier}/settings/logo?theme=dark`
+        `/api/${org_identifier}/settings/logo?theme=dark`,
       );
     });
 
@@ -190,11 +206,7 @@ describe("settings service", () => {
 
       mockHttpInstance.post.mockResolvedValue({ data: { success: true } });
 
-      await settings.updateCustomText(
-        params.org_identifier,
-        params.key,
-        params.value
-      );
+      await settings.updateCustomText(params.org_identifier, params.key, params.value);
 
       // Verify http was called without headers
       expect(http).toHaveBeenCalledWith();
@@ -202,7 +214,7 @@ describe("settings service", () => {
       // Verify POST request was made with correct URL and value
       expect(mockHttpInstance.post).toHaveBeenCalledWith(
         `/api/${params.org_identifier}/settings/logo/text`,
-        params.value
+        params.value,
       );
     });
 
@@ -215,15 +227,11 @@ describe("settings service", () => {
 
       mockHttpInstance.post.mockResolvedValue({ data: { success: true } });
 
-      await settings.updateCustomText(
-        params.org_identifier,
-        params.key,
-        params.value
-      );
+      await settings.updateCustomText(params.org_identifier, params.key, params.value);
 
       expect(mockHttpInstance.post).toHaveBeenCalledWith(
         `/api/${params.org_identifier}/settings/logo/text`,
-        params.value
+        params.value,
       );
     });
 
@@ -236,15 +244,11 @@ describe("settings service", () => {
 
       mockHttpInstance.post.mockResolvedValue({ data: { success: true } });
 
-      await settings.updateCustomText(
-        params.org_identifier,
-        params.key,
-        params.value
-      );
+      await settings.updateCustomText(params.org_identifier, params.key, params.value);
 
       expect(mockHttpInstance.post).toHaveBeenCalledWith(
         `/api/${params.org_identifier}/settings/logo/text`,
-        params.value
+        params.value,
       );
     });
 
@@ -257,15 +261,11 @@ describe("settings service", () => {
 
       mockHttpInstance.post.mockResolvedValue({ data: { success: true } });
 
-      await settings.updateCustomText(
-        params.org_identifier,
-        params.key,
-        params.value
-      );
+      await settings.updateCustomText(params.org_identifier, params.key, params.value);
 
       expect(mockHttpInstance.post).toHaveBeenCalledWith(
         `/api/${params.org_identifier}/settings/logo/text`,
-        params.value
+        params.value,
       );
     });
 
@@ -278,15 +278,11 @@ describe("settings service", () => {
 
       mockHttpInstance.post.mockResolvedValue({ data: { success: true } });
 
-      await settings.updateCustomText(
-        params.org_identifier,
-        params.key,
-        params.value
-      );
+      await settings.updateCustomText(params.org_identifier, params.key, params.value);
 
       expect(mockHttpInstance.post).toHaveBeenCalledWith(
         `/api/${params.org_identifier}/settings/logo/text`,
-        params.value
+        params.value,
       );
     });
 
@@ -301,11 +297,7 @@ describe("settings service", () => {
       mockHttpInstance.post.mockRejectedValue(error);
 
       await expect(
-        settings.updateCustomText(
-          params.org_identifier,
-          params.key,
-          params.value
-        )
+        settings.updateCustomText(params.org_identifier, params.key, params.value),
       ).rejects.toThrow("Validation error");
     });
   });
@@ -330,11 +322,11 @@ describe("settings service", () => {
 
       expect(mockHttpWithHeaders.post).toHaveBeenCalledWith(
         `/api/${org_identifier}/settings/logo?theme=light`,
-        formData
+        formData,
       );
 
       expect(mockHttpInstance.delete).toHaveBeenCalledWith(
-        `/api/${org_identifier}/settings/logo?theme=light`
+        `/api/${org_identifier}/settings/logo?theme=light`,
       );
     });
 
@@ -357,11 +349,11 @@ describe("settings service", () => {
 
       expect(mockHttpWithHeaders.post).toHaveBeenCalledWith(
         `/api/${org_identifier}/settings/logo?theme=dark`,
-        formData
+        formData,
       );
 
       expect(mockHttpInstance.delete).toHaveBeenCalledWith(
-        `/api/${org_identifier}/settings/logo?theme=dark`
+        `/api/${org_identifier}/settings/logo?theme=dark`,
       );
     });
 
@@ -375,8 +367,28 @@ describe("settings service", () => {
 
       expect(mockHttpInstance.post).toHaveBeenCalledWith(
         `/api/${org_identifier}/settings/logo/text`,
-        customText
+        customText,
       );
     });
+  });
+});
+
+describe("settings product analytics", () => {
+  beforeEach(() => {
+    vi.mocked(analytics.track).mockClear();
+  });
+
+  it("tracks after createLogo succeeds", async () => {
+    (http as any).mockImplementation(() => ({ post: vi.fn().mockResolvedValue({ data: {} }) }));
+    await settings.createLogo("org1", new FormData(), "dark");
+    expect(analytics.track).toHaveBeenCalledWith("org_logo_uploaded", { theme: "dark" });
+  });
+
+  it("does not track when createLogo fails and keeps the rejection", async () => {
+    (http as any).mockImplementation(() => ({
+      post: vi.fn().mockRejectedValue(new Error("boom")),
+    }));
+    await expect(settings.createLogo("org1", new FormData(), "dark")).rejects.toThrow("boom");
+    expect(analytics.track).not.toHaveBeenCalled();
   });
 });

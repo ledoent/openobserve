@@ -17,20 +17,50 @@ import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
 import { mount, VueWrapper, flushPromises } from "@vue/test-utils";
 import { reactive } from "vue";
 import { createStore } from "vuex";
-import { installQuasar } from "@/test/unit/helpers/install-quasar-plugin";
 import i18n from "@/locales";
+import { resetListViewState, useListViewState } from "@/composables/useListViewState";
 
-installQuasar();
+// web/.env sets VITE_OPENOBSERVE_ENTERPRISE=true locally but CI does not, so pin it.
+vi.mock("@/aws-exports", async (importOriginal) => {
+  const actual: any = await importOriginal();
+  return { default: { ...actual.default, isEnterprise: "false", isCloud: "false" } };
+});
 
 // ---------------------------------------------------------------------------
 // Mock search service
 // ---------------------------------------------------------------------------
 const mockSearchFn = vi.fn().mockResolvedValue({ data: {} });
-vi.mock("@/services/search", () => ({
-  default: {
-    search: (...args: any[]) => mockSearchFn(...args),
-  },
-}));
+vi.mock("@/services/search", async (importOriginal) => {
+  const { overlayServiceMock } = await import("@/test/unit/helpers/mockService");
+  return overlayServiceMock(await importOriginal(), {
+    default: {
+      search: (...args: any[]) => mockSearchFn(...args),
+    },
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Mock stream service
+// ---------------------------------------------------------------------------
+const mockStreamSchema = vi.fn().mockResolvedValue({ data: { schema: [] } });
+vi.mock("@/services/stream", async (importOriginal) => {
+  const { overlayServiceMock } = await import("@/test/unit/helpers/mockService");
+  return overlayServiceMock(await importOriginal(), {
+    default: {
+      schema: (...args: any[]) => mockStreamSchema(...args),
+    },
+  });
+});
+
+const mockAnomalyList = vi.fn().mockResolvedValue({ data: [] });
+vi.mock("@/services/anomaly_detection", async (importOriginal) => {
+  const { overlayServiceMock } = await import("@/test/unit/helpers/mockService");
+  return overlayServiceMock(await importOriginal(), {
+    default: {
+      list: (...args: any[]) => mockAnomalyList(...args),
+    },
+  });
+});
 
 // ---------------------------------------------------------------------------
 // Shared reactive searchObj
@@ -42,8 +72,6 @@ const mockSearchObj = reactive({
   loading: false,
   loadingStream: false,
   meta: {
-    refreshInterval: 0,
-    refreshIntervalLabel: "Off",
     showFields: true,
     showQuery: true,
     showHistogram: true,
@@ -54,11 +82,7 @@ const mockSearchObj = reactive({
     serviceColors: {} as Record<string, string>,
     redirectedFromLogs: false,
     searchApplied: false,
-    metricsRangeFilters: new Map<
-      string,
-      { panelTitle: string; start: number; end: number }
-    >(),
-    showErrorOnly: false,
+    metricsRangeFilters: new Map<string, { panelTitle: string; start: number; end: number }>(),
     queryEditorPlaceholderFlag: true,
     liveMode: false,
     serviceGraphVisualizationType: "tree" as "tree" | "graph",
@@ -137,8 +161,7 @@ const mockSearchObj = reactive({
 // Mock useTraces composable
 // ---------------------------------------------------------------------------
 const mockGetOrSetServiceColor = vi.fn(
-  (serviceName: string) =>
-    mockSearchObj.meta.serviceColors[serviceName] ?? "#9e9e9e",
+  (serviceName: string) => mockSearchObj.meta.serviceColors[serviceName] ?? "#9e9e9e",
 );
 
 vi.mock("@/composables/useTraces", () => ({
@@ -190,6 +213,7 @@ vi.mock("vue-router", async () => {
 // Import the component (must come after all vi.mock calls so hoisting applies)
 // ---------------------------------------------------------------------------
 import ServicesCatalog from "./ServicesCatalog.vue";
+import config from "@/aws-exports";
 
 // ---------------------------------------------------------------------------
 // Mock store
@@ -210,6 +234,7 @@ function createMockStore(overrides: Record<string, any> = {}) {
         organizationSettings: {
           trace_id_field_name: "trace_id",
           span_id_field_name: "span_id",
+          red_insights_enabled: true,
         },
         streams: {},
       },
@@ -306,6 +331,7 @@ const mockServices: ServiceRow[] = [
 function mountServicesCatalog(
   options: {
     storeOverrides?: Record<string, any>;
+    stubs?: Record<string, any>;
   } = {},
 ) {
   const mockStore = options.storeOverrides
@@ -319,14 +345,18 @@ function mountServicesCatalog(
         store: mockStore,
       },
       stubs: {
-        TenstackTable: {
+        OTable: {
+          // Mirrors the OTable contract the catalog now uses: `:data` (not
+          // `:rows`), `row-click` (not `click:dataRow`), and `{ row }` cell
+          // slots. The catalog feeds OTable the FULL sorted list; OTable owns
+          // pagination + footer internally, so the stub just renders all rows.
           template: `
               <div data-test="services-catalog-table" :data-loading="loading">
-                <template v-if="rows.length > 0">
-                  <div v-for="(row, idx) in rows" :key="idx"
+                <template v-if="data.length > 0">
+                  <div v-for="(row, idx) in data" :key="idx"
                     :data-test="'services-catalog-status-' + row.service_name"
                     :data-status="row.status"
-                    @click="$emit('click:dataRow', row)">
+                    @click="$emit('row-click', row, {})">
                     <span :data-test="'services-catalog-row-name-' + row.service_name">
                       {{ row.service_name }}
                     </span>
@@ -347,29 +377,25 @@ function mountServicesCatalog(
               </div>
             `,
           props: [
-            "rows",
+            "data",
             "columns",
             "loading",
             "sortBy",
             "sortOrder",
-            "rowHeight",
-            "enableColumnReorder",
-            "enableRowExpand",
-            "enableTextHighlight",
-            "enableStatusBar",
+            "sorting",
+            "pagination",
+            "pageSize",
+            "pageSizeOptions",
+            "frame",
             "defaultColumns",
+            "rowKey",
+            "tableId",
           ],
-          emits: ["click:dataRow", "sort-change"],
+          emits: ["row-click", "sort-change"],
         },
         CellActions: {
           template: '<div data-test="services-catalog-cell-actions" />',
-          props: [
-            "column",
-            "row",
-            "selectedStreamFields",
-            "hideSearchTermActions",
-            "hideAi",
-          ],
+          props: ["column", "row", "selectedStreamFields", "hideSearchTermActions", "hideAi"],
           emits: ["copy", "add-search-term"],
         },
         TraceServiceCell: {
@@ -384,20 +410,11 @@ function mountServicesCatalog(
         },
         ServiceGraphNodeSidePanel: {
           template: '<div data-test="services-catalog-node-side-panel" />',
-          props: [
-            "selectedNode",
-            "graphData",
-            "timeRange",
-            "visible",
-            "streamFilter",
-          ],
+          props: ["selectedNode", "graphData", "timeRange", "visible", "streamFilter"],
           emits: ["close", "view-traces"],
         },
-        "q-input": false,
-        "q-btn": false,
-        "q-icon": false,
-        "q-tooltip": false,
-        "q-spinner-hourglass": false,
+        OIcon: false,
+        ...options.stubs,
       },
     },
   });
@@ -411,6 +428,7 @@ describe("ServicesCatalog", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    resetListViewState();
     localStorage.removeItem("servicesCatalog_streamFilter");
 
     // Reset searchObj to baseline before each test
@@ -424,6 +442,9 @@ describe("ServicesCatalog", () => {
     };
     mockSearchObj.meta.searchMode = "services-catalog";
     mockSearchObj.meta.serviceColors = {};
+    mockGetStreams.mockResolvedValue({
+      list: [{ name: "default" }, { name: "production" }],
+    });
 
     // Default: fetch does nothing (no data, no complete call)
     mockFetchQueryDataWithHttpStream.mockReset();
@@ -445,19 +466,40 @@ describe("ServicesCatalog", () => {
     it("should show empty state when services array is empty and not loading", async () => {
       // Mock fetch to immediately call complete without any data, so
       // isLoading transitions back to false and the empty state renders.
-      mockFetchQueryDataWithHttpStream.mockImplementation(
-        (_req: any, callbacks: any) => {
-          if (callbacks?.complete) {
-            callbacks.complete(null, {});
-          }
-        },
-      );
+      mockFetchQueryDataWithHttpStream.mockImplementation((_req: any, callbacks: any) => {
+        if (callbacks?.complete) {
+          callbacks.complete(null, {});
+        }
+      });
 
       wrapper = mountServicesCatalog();
       await flushPromises();
 
       const emptyDiv = wrapper.find('[data-test="services-catalog-empty"]');
       expect(emptyDiv.exists()).toBe(true);
+    });
+
+    it("does not show the empty state while the stream list is still loading", async () => {
+      mockGetStreams.mockReturnValueOnce(new Promise(() => {}));
+
+      wrapper = mountServicesCatalog();
+      await flushPromises();
+
+      expect(wrapper.find('[data-test="services-catalog-empty"]').exists()).toBe(false);
+      expect(wrapper.find('[data-test="services-catalog-table"]').attributes("data-loading")).toBe(
+        "true",
+      );
+    });
+
+    it("shows the empty state for an org with no trace stream", async () => {
+      mockSearchObj.data.stream.selectedStream = { label: "", value: "" };
+      mockGetStreams.mockResolvedValueOnce({ list: [] });
+
+      wrapper = mountServicesCatalog();
+      await flushPromises();
+
+      expect(wrapper.find('[data-test="services-catalog-empty"]').exists()).toBe(true);
+      expect(mockFetchQueryDataWithHttpStream).not.toHaveBeenCalled();
     });
 
     it("should not show empty state when loading", async () => {
@@ -501,31 +543,29 @@ describe("ServicesCatalog", () => {
     it("should pass loading=false to TenstackTable when data is loaded", async () => {
       // Mock fetch to call the data callback first (so the table has rows and
       // is shown via v-else), then call complete to set isLoading to false.
-      mockFetchQueryDataWithHttpStream.mockImplementation(
-        (_req: any, callbacks: any) => {
-          const hits = mockServices.slice(0, 1).map((s) => ({
-            service_name: s.service_name,
-            total_requests: s.total_requests,
-            error_count: s.error_count,
-            error_rate: s.error_rate,
-            avg_duration_ns: s.avg_duration_ns,
-            max_duration_ns: s.max_duration_ns,
-            p50_latency_ns: s.p50_latency_ns,
-            p95_latency_ns: s.p95_latency_ns,
-            p99_latency_ns: s.p99_latency_ns,
-          }));
+      mockFetchQueryDataWithHttpStream.mockImplementation((_req: any, callbacks: any) => {
+        const hits = mockServices.slice(0, 1).map((s) => ({
+          service_name: s.service_name,
+          total_requests: s.total_requests,
+          error_count: s.error_count,
+          error_rate: s.error_rate,
+          avg_duration_ns: s.avg_duration_ns,
+          max_duration_ns: s.max_duration_ns,
+          p50_latency_ns: s.p50_latency_ns,
+          p95_latency_ns: s.p95_latency_ns,
+          p99_latency_ns: s.p99_latency_ns,
+        }));
 
-          if (callbacks?.data) {
-            callbacks.data(null, {
-              type: "search_response_hits",
-              content: { results: { hits } },
-            });
-          }
-          if (callbacks?.complete) {
-            callbacks.complete(null, {});
-          }
-        },
-      );
+        if (callbacks?.data) {
+          callbacks.data(null, {
+            type: "search_response_hits",
+            content: { results: { hits } },
+          });
+        }
+        if (callbacks?.complete) {
+          callbacks.complete(null, {});
+        }
+      });
 
       wrapper = mountServicesCatalog();
       await flushPromises();
@@ -544,31 +584,29 @@ describe("ServicesCatalog", () => {
   describe("table renders services", () => {
     it("should render service rows when services array has items", async () => {
       // Mock fetch to call the data callback with mock hits and then complete
-      mockFetchQueryDataWithHttpStream.mockImplementation(
-        (_req: any, callbacks: any) => {
-          const hits = mockServices.map((s) => ({
-            service_name: s.service_name,
-            total_requests: s.total_requests,
-            error_count: s.error_count,
-            error_rate: s.error_rate,
-            avg_duration_ns: s.avg_duration_ns,
-            max_duration_ns: s.max_duration_ns,
-            p50_latency_ns: s.p50_latency_ns,
-            p95_latency_ns: s.p95_latency_ns,
-            p99_latency_ns: s.p99_latency_ns,
-          }));
+      mockFetchQueryDataWithHttpStream.mockImplementation((_req: any, callbacks: any) => {
+        const hits = mockServices.map((s) => ({
+          service_name: s.service_name,
+          total_requests: s.total_requests,
+          error_count: s.error_count,
+          error_rate: s.error_rate,
+          avg_duration_ns: s.avg_duration_ns,
+          max_duration_ns: s.max_duration_ns,
+          p50_latency_ns: s.p50_latency_ns,
+          p95_latency_ns: s.p95_latency_ns,
+          p99_latency_ns: s.p99_latency_ns,
+        }));
 
-          if (callbacks?.data) {
-            callbacks.data(null, {
-              type: "search_response_hits",
-              content: { results: { hits } },
-            });
-          }
-          if (callbacks?.complete) {
-            callbacks.complete(null, {});
-          }
-        },
-      );
+        if (callbacks?.data) {
+          callbacks.data(null, {
+            type: "search_response_hits",
+            content: { results: { hits } },
+          });
+        }
+        if (callbacks?.complete) {
+          callbacks.complete(null, {});
+        }
+      });
 
       wrapper = mountServicesCatalog();
       await flushPromises();
@@ -582,40 +620,6 @@ describe("ServicesCatalog", () => {
         expect(nameCell.text()).toBe(service.service_name);
       }
     });
-
-    it("should render the table component", async () => {
-      mockFetchQueryDataWithHttpStream.mockImplementation(
-        (_req: any, callbacks: any) => {
-          const hits = mockServices.slice(0, 1).map((s) => ({
-            service_name: s.service_name,
-            total_requests: s.total_requests,
-            error_count: s.error_count,
-            error_rate: s.error_rate,
-            avg_duration_ns: s.avg_duration_ns,
-            max_duration_ns: s.max_duration_ns,
-            p50_latency_ns: s.p50_latency_ns,
-            p95_latency_ns: s.p95_latency_ns,
-            p99_latency_ns: s.p99_latency_ns,
-          }));
-
-          if (callbacks?.data) {
-            callbacks.data(null, {
-              type: "search_response_hits",
-              content: { results: { hits } },
-            });
-          }
-          if (callbacks?.complete) {
-            callbacks.complete(null, {});
-          }
-        },
-      );
-
-      wrapper = mountServicesCatalog();
-      await flushPromises();
-
-      const table = wrapper.find('[data-test="services-catalog-table"]');
-      expect(table.exists()).toBe(true);
-    });
   });
 
   // -----------------------------------------------------------------------
@@ -624,31 +628,29 @@ describe("ServicesCatalog", () => {
   describe("filter input", () => {
     it("should filter the services list when text is entered", async () => {
       // Populate services via the streaming callback
-      mockFetchQueryDataWithHttpStream.mockImplementation(
-        (_req: any, callbacks: any) => {
-          const hits = mockServices.map((s) => ({
-            service_name: s.service_name,
-            total_requests: s.total_requests,
-            error_count: s.error_count,
-            error_rate: s.error_rate,
-            avg_duration_ns: s.avg_duration_ns,
-            max_duration_ns: s.max_duration_ns,
-            p50_latency_ns: s.p50_latency_ns,
-            p95_latency_ns: s.p95_latency_ns,
-            p99_latency_ns: s.p99_latency_ns,
-          }));
+      mockFetchQueryDataWithHttpStream.mockImplementation((_req: any, callbacks: any) => {
+        const hits = mockServices.map((s) => ({
+          service_name: s.service_name,
+          total_requests: s.total_requests,
+          error_count: s.error_count,
+          error_rate: s.error_rate,
+          avg_duration_ns: s.avg_duration_ns,
+          max_duration_ns: s.max_duration_ns,
+          p50_latency_ns: s.p50_latency_ns,
+          p95_latency_ns: s.p95_latency_ns,
+          p99_latency_ns: s.p99_latency_ns,
+        }));
 
-          if (callbacks?.data) {
-            callbacks.data(null, {
-              type: "search_response_hits",
-              content: { results: { hits } },
-            });
-          }
-          if (callbacks?.complete) {
-            callbacks.complete(null, {});
-          }
-        },
-      );
+        if (callbacks?.data) {
+          callbacks.data(null, {
+            type: "search_response_hits",
+            content: { results: { hits } },
+          });
+        }
+        if (callbacks?.complete) {
+          callbacks.complete(null, {});
+        }
+      });
 
       wrapper = mountServicesCatalog();
       await flushPromises();
@@ -661,37 +663,33 @@ describe("ServicesCatalog", () => {
       await flushPromises();
 
       expect(wrapper.vm.filteredServices).toHaveLength(1);
-      expect(wrapper.vm.filteredServices[0].service_name).toBe(
-        "payment-service",
-      );
+      expect(wrapper.vm.filteredServices[0].service_name).toBe("payment-service");
     });
 
     it("should be case-insensitive when filtering", async () => {
-      mockFetchQueryDataWithHttpStream.mockImplementation(
-        (_req: any, callbacks: any) => {
-          const hits = mockServices.map((s) => ({
-            service_name: s.service_name,
-            total_requests: s.total_requests,
-            error_count: s.error_count,
-            error_rate: s.error_rate,
-            avg_duration_ns: s.avg_duration_ns,
-            max_duration_ns: s.max_duration_ns,
-            p50_latency_ns: s.p50_latency_ns,
-            p95_latency_ns: s.p95_latency_ns,
-            p99_latency_ns: s.p99_latency_ns,
-          }));
+      mockFetchQueryDataWithHttpStream.mockImplementation((_req: any, callbacks: any) => {
+        const hits = mockServices.map((s) => ({
+          service_name: s.service_name,
+          total_requests: s.total_requests,
+          error_count: s.error_count,
+          error_rate: s.error_rate,
+          avg_duration_ns: s.avg_duration_ns,
+          max_duration_ns: s.max_duration_ns,
+          p50_latency_ns: s.p50_latency_ns,
+          p95_latency_ns: s.p95_latency_ns,
+          p99_latency_ns: s.p99_latency_ns,
+        }));
 
-          if (callbacks?.data) {
-            callbacks.data(null, {
-              type: "search_response_hits",
-              content: { results: { hits } },
-            });
-          }
-          if (callbacks?.complete) {
-            callbacks.complete(null, {});
-          }
-        },
-      );
+        if (callbacks?.data) {
+          callbacks.data(null, {
+            type: "search_response_hits",
+            content: { results: { hits } },
+          });
+        }
+        if (callbacks?.complete) {
+          callbacks.complete(null, {});
+        }
+      });
 
       wrapper = mountServicesCatalog();
       await flushPromises();
@@ -705,31 +703,29 @@ describe("ServicesCatalog", () => {
     });
 
     it("should show all services when filter text is cleared", async () => {
-      mockFetchQueryDataWithHttpStream.mockImplementation(
-        (_req: any, callbacks: any) => {
-          const hits = mockServices.map((s) => ({
-            service_name: s.service_name,
-            total_requests: s.total_requests,
-            error_count: s.error_count,
-            error_rate: s.error_rate,
-            avg_duration_ns: s.avg_duration_ns,
-            max_duration_ns: s.max_duration_ns,
-            p50_latency_ns: s.p50_latency_ns,
-            p95_latency_ns: s.p95_latency_ns,
-            p99_latency_ns: s.p99_latency_ns,
-          }));
+      mockFetchQueryDataWithHttpStream.mockImplementation((_req: any, callbacks: any) => {
+        const hits = mockServices.map((s) => ({
+          service_name: s.service_name,
+          total_requests: s.total_requests,
+          error_count: s.error_count,
+          error_rate: s.error_rate,
+          avg_duration_ns: s.avg_duration_ns,
+          max_duration_ns: s.max_duration_ns,
+          p50_latency_ns: s.p50_latency_ns,
+          p95_latency_ns: s.p95_latency_ns,
+          p99_latency_ns: s.p99_latency_ns,
+        }));
 
-          if (callbacks?.data) {
-            callbacks.data(null, {
-              type: "search_response_hits",
-              content: { results: { hits } },
-            });
-          }
-          if (callbacks?.complete) {
-            callbacks.complete(null, {});
-          }
-        },
-      );
+        if (callbacks?.data) {
+          callbacks.data(null, {
+            type: "search_response_hits",
+            content: { results: { hits } },
+          });
+        }
+        if (callbacks?.complete) {
+          callbacks.complete(null, {});
+        }
+      });
 
       wrapper = mountServicesCatalog();
       await flushPromises();
@@ -746,31 +742,29 @@ describe("ServicesCatalog", () => {
     });
 
     it("should show an empty filtered list when no services match the filter", async () => {
-      mockFetchQueryDataWithHttpStream.mockImplementation(
-        (_req: any, callbacks: any) => {
-          const hits = mockServices.map((s) => ({
-            service_name: s.service_name,
-            total_requests: s.total_requests,
-            error_count: s.error_count,
-            error_rate: s.error_rate,
-            avg_duration_ns: s.avg_duration_ns,
-            max_duration_ns: s.max_duration_ns,
-            p50_latency_ns: s.p50_latency_ns,
-            p95_latency_ns: s.p95_latency_ns,
-            p99_latency_ns: s.p99_latency_ns,
-          }));
+      mockFetchQueryDataWithHttpStream.mockImplementation((_req: any, callbacks: any) => {
+        const hits = mockServices.map((s) => ({
+          service_name: s.service_name,
+          total_requests: s.total_requests,
+          error_count: s.error_count,
+          error_rate: s.error_rate,
+          avg_duration_ns: s.avg_duration_ns,
+          max_duration_ns: s.max_duration_ns,
+          p50_latency_ns: s.p50_latency_ns,
+          p95_latency_ns: s.p95_latency_ns,
+          p99_latency_ns: s.p99_latency_ns,
+        }));
 
-          if (callbacks?.data) {
-            callbacks.data(null, {
-              type: "search_response_hits",
-              content: { results: { hits } },
-            });
-          }
-          if (callbacks?.complete) {
-            callbacks.complete(null, {});
-          }
-        },
-      );
+        if (callbacks?.data) {
+          callbacks.data(null, {
+            type: "search_response_hits",
+            content: { results: { hits } },
+          });
+        }
+        if (callbacks?.complete) {
+          callbacks.complete(null, {});
+        }
+      });
 
       wrapper = mountServicesCatalog();
       await flushPromises();
@@ -780,6 +774,53 @@ describe("ServicesCatalog", () => {
 
       expect(wrapper.vm.filteredServices).toHaveLength(0);
     });
+
+    it("should handle null/undefined filterText gracefully when filterText is not initialized", async () => {
+      // Populate services via the streaming callback
+      mockFetchQueryDataWithHttpStream.mockImplementation((_req: any, callbacks: any) => {
+        const hits = mockServices.map((s) => ({
+          service_name: s.service_name,
+          total_requests: s.total_requests,
+          error_count: s.error_count,
+          error_rate: s.error_rate,
+          avg_duration_ns: s.avg_duration_ns,
+          max_duration_ns: s.max_duration_ns,
+          p50_latency_ns: s.p50_latency_ns,
+          p95_latency_ns: s.p95_latency_ns,
+          p99_latency_ns: s.p99_latency_ns,
+        }));
+
+        if (callbacks?.data) {
+          callbacks.data(null, {
+            type: "search_response_hits",
+            content: { results: { hits } },
+          });
+        }
+        if (callbacks?.complete) {
+          callbacks.complete(null, {});
+        }
+      });
+
+      wrapper = mountServicesCatalog();
+      await flushPromises();
+
+      // All 5 services should be present before setting filterText to null
+      expect(wrapper.vm.filteredServices).toHaveLength(5);
+
+      // Set filterText to null — the optional chaining filterText?.value?.trim()
+      // prevents a crash that would occur with filterText.value.trim()
+      wrapper.vm.filterText = null;
+      await flushPromises();
+
+      // Should return all services (no crash, empty-filter fallback)
+      expect(wrapper.vm.filteredServices).toHaveLength(5);
+
+      // Set filterText to undefined — same null-safety applies
+      wrapper.vm.filterText = undefined;
+      await flushPromises();
+
+      expect(wrapper.vm.filteredServices).toHaveLength(5);
+    });
   });
 
   // -----------------------------------------------------------------------
@@ -787,31 +828,29 @@ describe("ServicesCatalog", () => {
   // -----------------------------------------------------------------------
   describe("status bar", () => {
     beforeEach(() => {
-      mockFetchQueryDataWithHttpStream.mockImplementation(
-        (_req: any, callbacks: any) => {
-          const hits = mockServices.map((s) => ({
-            service_name: s.service_name,
-            total_requests: s.total_requests,
-            error_count: s.error_count,
-            error_rate: s.error_rate,
-            avg_duration_ns: s.avg_duration_ns,
-            max_duration_ns: s.max_duration_ns,
-            p50_latency_ns: s.p50_latency_ns,
-            p95_latency_ns: s.p95_latency_ns,
-            p99_latency_ns: s.p99_latency_ns,
-          }));
+      mockFetchQueryDataWithHttpStream.mockImplementation((_req: any, callbacks: any) => {
+        const hits = mockServices.map((s) => ({
+          service_name: s.service_name,
+          total_requests: s.total_requests,
+          error_count: s.error_count,
+          error_rate: s.error_rate,
+          avg_duration_ns: s.avg_duration_ns,
+          max_duration_ns: s.max_duration_ns,
+          p50_latency_ns: s.p50_latency_ns,
+          p95_latency_ns: s.p95_latency_ns,
+          p99_latency_ns: s.p99_latency_ns,
+        }));
 
-          if (callbacks?.data) {
-            callbacks.data(null, {
-              type: "search_response_hits",
-              content: { results: { hits } },
-            });
-          }
-          if (callbacks?.complete) {
-            callbacks.complete(null, {});
-          }
-        },
-      );
+        if (callbacks?.data) {
+          callbacks.data(null, {
+            type: "search_response_hits",
+            content: { results: { hits } },
+          });
+        }
+        if (callbacks?.complete) {
+          callbacks.complete(null, {});
+        }
+      });
     });
 
     it("should show correct critical count", async () => {
@@ -822,71 +861,9 @@ describe("ServicesCatalog", () => {
       expect(wrapper.vm.statusCounts.critical).toBe(1);
     });
 
-    it("should show correct warning count", async () => {
-      wrapper = mountServicesCatalog();
-      await flushPromises();
-
-      // "payment-service" has status "warning" (error_rate 7.0 > 5, <= 10)
-      expect(wrapper.vm.statusCounts.warning).toBe(1);
-    });
-
-    it("should show correct degraded count", async () => {
-      wrapper = mountServicesCatalog();
-      await flushPromises();
-
-      // "auth-service" has status "degraded" (error_rate 2.0 > 1, <= 5)
-      expect(wrapper.vm.statusCounts.degraded).toBe(1);
-    });
-
-    it("should render the pill with only total when all services are healthy", async () => {
-      mockFetchQueryDataWithHttpStream.mockReset();
-      mockFetchQueryDataWithHttpStream.mockImplementation(
-        (_req: any, callbacks: any) => {
-          const hits = [
-            {
-              service_name: "svc-a",
-              total_requests: 100,
-              error_count: 0,
-              error_rate: 0,
-              avg_duration_ns: 1000,
-              max_duration_ns: 2000,
-              p50_latency_ns: 800,
-              p95_latency_ns: 1500,
-              p99_latency_ns: 1800,
-            },
-          ];
-
-          if (callbacks?.data) {
-            callbacks.data(null, {
-              type: "search_response_hits",
-              content: { results: { hits } },
-            });
-          }
-          if (callbacks?.complete) {
-            callbacks.complete(null, {});
-          }
-        },
-      );
-
-      wrapper = mountServicesCatalog();
-      await flushPromises();
-
-      const pill = wrapper.find('[data-test="services-catalog-status-pill"]');
-      expect(pill.exists()).toBe(true);
-      // Just the total — no colored status dots
-      expect(pill.text()).toContain("1 service");
-      expect(wrapper.vm.statusCounts.critical).toBe(0);
-    });
-
     it("should show individual status pills when non-healthy statuses exist", async () => {
       wrapper = mountServicesCatalog();
       await flushPromises();
-
-      // Total count pill
-      const totalPill = wrapper.find('[data-test="services-catalog-status-pill"]');
-      expect(totalPill.exists()).toBe(true);
-      expect(totalPill.text()).toContain("5");
-      expect(totalPill.text()).toContain("services");
 
       // Individual status pills for non-zero counts
       expect(wrapper.find('[data-test="services-catalog-pill-critical"]').exists()).toBe(true);
@@ -901,40 +878,36 @@ describe("ServicesCatalog", () => {
     it("should only show relevant status counts", async () => {
       // Override: only healthy services (no critical)
       mockFetchQueryDataWithHttpStream.mockReset();
-      mockFetchQueryDataWithHttpStream.mockImplementation(
-        (_req: any, callbacks: any) => {
-          const hits = [
-            {
-              service_name: "svc-a",
-              total_requests: 100,
-              error_count: 0,
-              error_rate: 0,
-              avg_duration_ns: 1000,
-              max_duration_ns: 2000,
-              p50_latency_ns: 800,
-              p95_latency_ns: 1500,
-              p99_latency_ns: 1800,
-            },
-          ];
+      mockFetchQueryDataWithHttpStream.mockImplementation((_req: any, callbacks: any) => {
+        const hits = [
+          {
+            service_name: "svc-a",
+            total_requests: 100,
+            error_count: 0,
+            error_rate: 0,
+            avg_duration_ns: 1000,
+            max_duration_ns: 2000,
+            p50_latency_ns: 800,
+            p95_latency_ns: 1500,
+            p99_latency_ns: 1800,
+          },
+        ];
 
-          if (callbacks?.data) {
-            callbacks.data(null, {
-              type: "search_response_hits",
-              content: { results: { hits } },
-            });
-          }
-          if (callbacks?.complete) {
-            callbacks.complete(null, {});
-          }
-        },
-      );
+        if (callbacks?.data) {
+          callbacks.data(null, {
+            type: "search_response_hits",
+            content: { results: { hits } },
+          });
+        }
+        if (callbacks?.complete) {
+          callbacks.complete(null, {});
+        }
+      });
 
       wrapper = mountServicesCatalog();
       await flushPromises();
 
-      const pill = wrapper.find('[data-test="services-catalog-status-pill"]');
-      expect(pill.exists()).toBe(true);
-      // No non-healthy statuses, so pill only shows total
+      // No non-healthy statuses among the (Services) tab entities.
       expect(wrapper.vm.statusCounts.critical).toBe(0);
     });
   });
@@ -944,31 +917,29 @@ describe("ServicesCatalog", () => {
   // -----------------------------------------------------------------------
   describe("sorting", () => {
     beforeEach(() => {
-      mockFetchQueryDataWithHttpStream.mockImplementation(
-        (_req: any, callbacks: any) => {
-          const hits = mockServices.map((s) => ({
-            service_name: s.service_name,
-            total_requests: s.total_requests,
-            error_count: s.error_count,
-            error_rate: s.error_rate,
-            avg_duration_ns: s.avg_duration_ns,
-            max_duration_ns: s.max_duration_ns,
-            p50_latency_ns: s.p50_latency_ns,
-            p95_latency_ns: s.p95_latency_ns,
-            p99_latency_ns: s.p99_latency_ns,
-          }));
+      mockFetchQueryDataWithHttpStream.mockImplementation((_req: any, callbacks: any) => {
+        const hits = mockServices.map((s) => ({
+          service_name: s.service_name,
+          total_requests: s.total_requests,
+          error_count: s.error_count,
+          error_rate: s.error_rate,
+          avg_duration_ns: s.avg_duration_ns,
+          max_duration_ns: s.max_duration_ns,
+          p50_latency_ns: s.p50_latency_ns,
+          p95_latency_ns: s.p95_latency_ns,
+          p99_latency_ns: s.p99_latency_ns,
+        }));
 
-          if (callbacks?.data) {
-            callbacks.data(null, {
-              type: "search_response_hits",
-              content: { results: { hits } },
-            });
-          }
-          if (callbacks?.complete) {
-            callbacks.complete(null, {});
-          }
-        },
-      );
+        if (callbacks?.data) {
+          callbacks.data(null, {
+            type: "search_response_hits",
+            content: { results: { hits } },
+          });
+        }
+        if (callbacks?.complete) {
+          callbacks.complete(null, {});
+        }
+      });
     });
 
     it("should default sortBy to 'status' and sortOrder to 'desc'", async () => {
@@ -989,9 +960,7 @@ describe("ServicesCatalog", () => {
 
       const names = wrapper.vm.sortedServices.map((s: any) => s.service_name);
       // healthy first (api-gateway, database-proxy), then degraded, warning, critical
-      expect(names.slice(0, 2)).toEqual(
-        expect.arrayContaining(["api-gateway", "database-proxy"]),
-      );
+      expect(names.slice(0, 2)).toEqual(expect.arrayContaining(["api-gateway", "database-proxy"]));
       expect(names[2]).toBe("auth-service");
       expect(names[3]).toBe("payment-service");
       expect(names[4]).toBe("notification-service");
@@ -1007,9 +976,7 @@ describe("ServicesCatalog", () => {
       expect(names[0]).toBe("notification-service");
       expect(names[1]).toBe("payment-service");
       expect(names[2]).toBe("auth-service");
-      expect(names.slice(3, 5)).toEqual(
-        expect.arrayContaining(["api-gateway", "database-proxy"]),
-      );
+      expect(names.slice(3, 5)).toEqual(expect.arrayContaining(["api-gateway", "database-proxy"]));
     });
 
     it("should sort by numeric column correctly when sortOrder is asc", async () => {
@@ -1020,9 +987,7 @@ describe("ServicesCatalog", () => {
       wrapper.vm.sortOrder = "asc";
       await flushPromises();
 
-      const counts = wrapper.vm.sortedServices.map(
-        (s: any) => s.total_requests,
-      );
+      const counts = wrapper.vm.sortedServices.map((s: any) => s.total_requests);
       expect(counts).toEqual([800, 2000, 5000, 10000, 20000]);
     });
 
@@ -1044,16 +1009,51 @@ describe("ServicesCatalog", () => {
       ]);
     });
 
-    it("should update sortBy, sortOrder, and reset currentPage on handleSortChange", async () => {
+    it("clicking a NEW column sorts it descending and resets currentPage", async () => {
       wrapper = mountServicesCatalog();
       await flushPromises();
 
       wrapper.vm.currentPage = 3;
+      // A new column starts descending (worst/highest first). OTable's emitted
+      // order is ignored — the catalog computes direction itself for a clean
+      // 2-state toggle.
       wrapper.vm.handleSortChange("total_requests", "asc");
 
       expect(wrapper.vm.sortBy).toBe("total_requests");
-      expect(wrapper.vm.sortOrder).toBe("asc");
+      expect(wrapper.vm.sortOrder).toBe("desc");
       expect(wrapper.vm.currentPage).toBe(1);
+    });
+
+    it("clicking the SAME column flips the direction (2-state toggle)", async () => {
+      wrapper = mountServicesCatalog();
+      await flushPromises();
+
+      // Default: status / desc.
+      expect(wrapper.vm.sortBy).toBe("status");
+      expect(wrapper.vm.sortOrder).toBe("desc");
+
+      // Re-click status → flips to asc.
+      wrapper.vm.handleSortChange("status", "asc");
+      expect(wrapper.vm.sortBy).toBe("status");
+      expect(wrapper.vm.sortOrder).toBe("asc");
+
+      // Re-click again → flips back to desc (never a "cleared" 3rd state).
+      wrapper.vm.handleSortChange("status", "desc");
+      expect(wrapper.vm.sortBy).toBe("status");
+      expect(wrapper.vm.sortOrder).toBe("desc");
+    });
+
+    it("treats OTable's cleared-sort emit (empty column) as a flip of the current column", async () => {
+      wrapper = mountServicesCatalog();
+      await flushPromises();
+
+      // OTable's 3-state cycle emits column:"" on its clear step; the catalog
+      // reinterprets that as re-clicking the current column → flip, so the table
+      // is never left unsorted.
+      expect(wrapper.vm.sortOrder).toBe("desc");
+      wrapper.vm.handleSortChange("", "asc");
+      expect(wrapper.vm.sortBy).toBe("status");
+      expect(wrapper.vm.sortOrder).toBe("asc");
     });
   });
 
@@ -1062,31 +1062,29 @@ describe("ServicesCatalog", () => {
   // -----------------------------------------------------------------------
   describe("status pills", () => {
     beforeEach(() => {
-      mockFetchQueryDataWithHttpStream.mockImplementation(
-        (_req: any, callbacks: any) => {
-          const hits = mockServices.map((s) => ({
-            service_name: s.service_name,
-            total_requests: s.total_requests,
-            error_count: s.error_count,
-            error_rate: s.error_rate,
-            avg_duration_ns: s.avg_duration_ns,
-            max_duration_ns: s.max_duration_ns,
-            p50_latency_ns: s.p50_latency_ns,
-            p95_latency_ns: s.p95_latency_ns,
-            p99_latency_ns: s.p99_latency_ns,
-          }));
+      mockFetchQueryDataWithHttpStream.mockImplementation((_req: any, callbacks: any) => {
+        const hits = mockServices.map((s) => ({
+          service_name: s.service_name,
+          total_requests: s.total_requests,
+          error_count: s.error_count,
+          error_rate: s.error_rate,
+          avg_duration_ns: s.avg_duration_ns,
+          max_duration_ns: s.max_duration_ns,
+          p50_latency_ns: s.p50_latency_ns,
+          p95_latency_ns: s.p95_latency_ns,
+          p99_latency_ns: s.p99_latency_ns,
+        }));
 
-          if (callbacks?.data) {
-            callbacks.data(null, {
-              type: "search_response_hits",
-              content: { results: { hits } },
-            });
-          }
-          if (callbacks?.complete) {
-            callbacks.complete(null, {});
-          }
-        },
-      );
+        if (callbacks?.data) {
+          callbacks.data(null, {
+            type: "search_response_hits",
+            content: { results: { hits } },
+          });
+        }
+        if (callbacks?.complete) {
+          callbacks.complete(null, {});
+        }
+      });
     });
 
     it("should render critical pill when statusCounts.critical > 0", async () => {
@@ -1121,202 +1119,85 @@ describe("ServicesCatalog", () => {
 
     it("should not render any status pills when all services are healthy", async () => {
       mockFetchQueryDataWithHttpStream.mockReset();
-      mockFetchQueryDataWithHttpStream.mockImplementation(
-        (_req: any, callbacks: any) => {
-          const hits = [
-            {
-              service_name: "svc-a",
-              total_requests: 100,
-              error_count: 0,
-              error_rate: 0,
-              avg_duration_ns: 1000,
-              max_duration_ns: 2000,
-              p50_latency_ns: 800,
-              p95_latency_ns: 1500,
-              p99_latency_ns: 1800,
-            },
-          ];
+      mockFetchQueryDataWithHttpStream.mockImplementation((_req: any, callbacks: any) => {
+        const hits = [
+          {
+            service_name: "svc-a",
+            total_requests: 100,
+            error_count: 0,
+            error_rate: 0,
+            avg_duration_ns: 1000,
+            max_duration_ns: 2000,
+            p50_latency_ns: 800,
+            p95_latency_ns: 1500,
+            p99_latency_ns: 1800,
+          },
+        ];
 
-          if (callbacks?.data) {
-            callbacks.data(null, {
-              type: "search_response_hits",
-              content: { results: { hits } },
-            });
-          }
-          if (callbacks?.complete) {
-            callbacks.complete(null, {});
-          }
-        },
-      );
+        if (callbacks?.data) {
+          callbacks.data(null, {
+            type: "search_response_hits",
+            content: { results: { hits } },
+          });
+        }
+        if (callbacks?.complete) {
+          callbacks.complete(null, {});
+        }
+      });
 
       wrapper = mountServicesCatalog();
       await flushPromises();
 
-      expect(
-        wrapper.find('[data-test="services-catalog-pill-critical"]').exists(),
-      ).toBe(false);
-      expect(
-        wrapper.find('[data-test="services-catalog-pill-warning"]').exists(),
-      ).toBe(false);
-      expect(
-        wrapper.find('[data-test="services-catalog-pill-degraded"]').exists(),
-      ).toBe(false);
-
-      // Total pill should still be visible
-      expect(
-        wrapper.find('[data-test="services-catalog-status-pill"]').exists(),
-      ).toBe(true);
+      expect(wrapper.find('[data-test="services-catalog-pill-critical"]').exists()).toBe(false);
+      expect(wrapper.find('[data-test="services-catalog-pill-warning"]').exists()).toBe(false);
+      expect(wrapper.find('[data-test="services-catalog-pill-degraded"]').exists()).toBe(false);
     });
   });
 
   // -----------------------------------------------------------------------
-  // Status legend
+  // Entity counts live in the type-filter tabs (no separate count pill)
   // -----------------------------------------------------------------------
-  describe.skip("status legend", () => {
-    it("should render the status legend", async () => {
-      mockFetchQueryDataWithHttpStream.mockImplementation(
-        (_req: any, callbacks: any) => {
-          if (callbacks?.complete) {
-            callbacks.complete(null, {});
-          }
-        },
-      );
+  describe("type-filter tab counts", () => {
+    function mockAllServices() {
+      mockFetchQueryDataWithHttpStream.mockImplementation((_req: any, callbacks: any) => {
+        const hits = mockServices.map((s) => ({
+          service_name: s.service_name,
+          total_requests: s.total_requests,
+          error_count: s.error_count,
+          error_rate: s.error_rate,
+          avg_duration_ns: s.avg_duration_ns,
+          max_duration_ns: s.max_duration_ns,
+          p50_latency_ns: s.p50_latency_ns,
+          p95_latency_ns: s.p95_latency_ns,
+          p99_latency_ns: s.p99_latency_ns,
+        }));
+        if (callbacks?.data) {
+          callbacks.data(null, {
+            type: "search_response_hits",
+            content: { results: { hits } },
+          });
+        }
+        if (callbacks?.complete) {
+          callbacks.complete(null, {});
+        }
+      });
+    }
 
+    it("shows the total on the All tab and the count on the Services tab", async () => {
+      mockAllServices();
       wrapper = mountServicesCatalog();
       await flushPromises();
 
-      const legend = wrapper.find(
-        '[data-test="services-catalog-status-legend"]',
-      );
-      expect(legend.exists()).toBe(true);
+      // mockServices has no infer_service_type → all classified as Services.
+      expect(wrapper.vm.categoryCounts.all).toBe(mockServices.length);
+      expect(wrapper.vm.categoryCounts.service).toBe(mockServices.length);
+
+      const allTab = wrapper.find('[data-test="services-catalog-type-all"]');
+      expect(allTab.exists()).toBe(true);
+      expect(allTab.text()).toContain(String(mockServices.length));
     });
 
-    it("should render all four legend items", async () => {
-      mockFetchQueryDataWithHttpStream.mockImplementation(
-        (_req: any, callbacks: any) => {
-          if (callbacks?.complete) {
-            callbacks.complete(null, {});
-          }
-        },
-      );
-
-      wrapper = mountServicesCatalog();
-      await flushPromises();
-
-      const healthyLegend = wrapper.find(
-        '[data-test="services-catalog-legend-healthy"]',
-      );
-      const degradedLegend = wrapper.find(
-        '[data-test="services-catalog-legend-degraded"]',
-      );
-      const warningLegend = wrapper.find(
-        '[data-test="services-catalog-legend-warning"]',
-      );
-      const criticalLegend = wrapper.find(
-        '[data-test="services-catalog-legend-critical"]',
-      );
-
-      expect(healthyLegend.exists()).toBe(true);
-      expect(degradedLegend.exists()).toBe(true);
-      expect(warningLegend.exists()).toBe(true);
-      expect(criticalLegend.exists()).toBe(true);
-    });
-
-    it("should render legend even when services array is empty", async () => {
-      wrapper = mountServicesCatalog();
-      await flushPromises();
-
-      const legend = wrapper.find(
-        '[data-test="services-catalog-status-legend"]',
-      );
-      // Legend is outside the v-if="!isLoading && services.length > 0" block,
-      // so it always renders.
-      expect(legend.exists()).toBe(true);
-    });
-  });
-
-  // -----------------------------------------------------------------------
-  // Service count badge
-  // -----------------------------------------------------------------------
-  describe("service count badge", () => {
-    it("should show total count when no filter is active", async () => {
-      mockFetchQueryDataWithHttpStream.mockImplementation(
-        (_req: any, callbacks: any) => {
-          const hits = mockServices.map((s) => ({
-            service_name: s.service_name,
-            total_requests: s.total_requests,
-            error_count: s.error_count,
-            error_rate: s.error_rate,
-            avg_duration_ns: s.avg_duration_ns,
-            max_duration_ns: s.max_duration_ns,
-            p50_latency_ns: s.p50_latency_ns,
-            p95_latency_ns: s.p95_latency_ns,
-            p99_latency_ns: s.p99_latency_ns,
-          }));
-
-          if (callbacks?.data) {
-            callbacks.data(null, {
-              type: "search_response_hits",
-              content: { results: { hits } },
-            });
-          }
-          if (callbacks?.complete) {
-            callbacks.complete(null, {});
-          }
-        },
-      );
-
-      wrapper = mountServicesCatalog();
-      await flushPromises();
-
-      const badge = wrapper.find('[data-test="services-catalog-status-pill"]');
-      expect(badge.exists()).toBe(true);
-      // Without filter, shows just the total
-      expect(badge.text()).toContain("5");
-    });
-
-    it("should show filtered / total when filter is active", async () => {
-      mockFetchQueryDataWithHttpStream.mockImplementation(
-        (_req: any, callbacks: any) => {
-          const hits = mockServices.map((s) => ({
-            service_name: s.service_name,
-            total_requests: s.total_requests,
-            error_count: s.error_count,
-            error_rate: s.error_rate,
-            avg_duration_ns: s.avg_duration_ns,
-            max_duration_ns: s.max_duration_ns,
-            p50_latency_ns: s.p50_latency_ns,
-            p95_latency_ns: s.p95_latency_ns,
-            p99_latency_ns: s.p99_latency_ns,
-          }));
-
-          if (callbacks?.data) {
-            callbacks.data(null, {
-              type: "search_response_hits",
-              content: { results: { hits } },
-            });
-          }
-          if (callbacks?.complete) {
-            callbacks.complete(null, {});
-          }
-        },
-      );
-
-      wrapper = mountServicesCatalog();
-      await flushPromises();
-
-      wrapper.vm.filterText = "gateway";
-      await flushPromises();
-
-      const badge = wrapper.find('[data-test="services-catalog-status-pill"]');
-      expect(badge.exists()).toBe(true);
-      // With filter, shows "filtered / total"
-      expect(badge.text()).toContain("1");
-      expect(badge.text()).toContain("5");
-      expect(badge.text()).toContain("/");
-    });
-
-    it("should not render the count badge when loading", async () => {
+    it("does not render the type filter when loading", async () => {
       mockFetchQueryDataWithHttpStream.mockImplementation(() => {
         // Keep loading — never calls complete
       });
@@ -1324,9 +1205,8 @@ describe("ServicesCatalog", () => {
       wrapper = mountServicesCatalog();
       await flushPromises();
 
-      const badge = wrapper.find('[data-test="services-catalog-status-pill"]');
-      // The badge is inside v-if="!isLoading && services.length > 0"
-      expect(badge.exists()).toBe(false);
+      // Type filter is inside v-if="!isLoading && services.length > 0".
+      expect(wrapper.find('[data-test="services-catalog-type-filter"]').exists()).toBe(false);
     });
   });
 
@@ -1335,31 +1215,29 @@ describe("ServicesCatalog", () => {
   // -----------------------------------------------------------------------
   describe("row click", () => {
     it("should toggle side panel open when a row is clicked", async () => {
-      mockFetchQueryDataWithHttpStream.mockImplementation(
-        (_req: any, callbacks: any) => {
-          const hits = mockServices.slice(0, 1).map((s) => ({
-            service_name: s.service_name,
-            total_requests: s.total_requests,
-            error_count: s.error_count,
-            error_rate: s.error_rate,
-            avg_duration_ns: s.avg_duration_ns,
-            max_duration_ns: s.max_duration_ns,
-            p50_latency_ns: s.p50_latency_ns,
-            p95_latency_ns: s.p95_latency_ns,
-            p99_latency_ns: s.p99_latency_ns,
-          }));
+      mockFetchQueryDataWithHttpStream.mockImplementation((_req: any, callbacks: any) => {
+        const hits = mockServices.slice(0, 1).map((s) => ({
+          service_name: s.service_name,
+          total_requests: s.total_requests,
+          error_count: s.error_count,
+          error_rate: s.error_rate,
+          avg_duration_ns: s.avg_duration_ns,
+          max_duration_ns: s.max_duration_ns,
+          p50_latency_ns: s.p50_latency_ns,
+          p95_latency_ns: s.p95_latency_ns,
+          p99_latency_ns: s.p99_latency_ns,
+        }));
 
-          if (callbacks?.data) {
-            callbacks.data(null, {
-              type: "search_response_hits",
-              content: { results: { hits } },
-            });
-          }
-          if (callbacks?.complete) {
-            callbacks.complete(null, {});
-          }
-        },
-      );
+        if (callbacks?.data) {
+          callbacks.data(null, {
+            type: "search_response_hits",
+            content: { results: { hits } },
+          });
+        }
+        if (callbacks?.complete) {
+          callbacks.complete(null, {});
+        }
+      });
 
       wrapper = mountServicesCatalog();
       await flushPromises();
@@ -1368,9 +1246,7 @@ describe("ServicesCatalog", () => {
       expect(wrapper.vm.showSidePanel).toBe(false);
 
       // Click the first row via the TenstackTable stub
-      const firstRow = wrapper.find(
-        '[data-test="services-catalog-row-name-api-gateway"]',
-      );
+      const firstRow = wrapper.find('[data-test="services-catalog-row-name-api-gateway"]');
       await firstRow.trigger("click");
 
       expect(wrapper.vm.showSidePanel).toBe(true);
@@ -1378,38 +1254,34 @@ describe("ServicesCatalog", () => {
     });
 
     it("should close side panel when same row is clicked again", async () => {
-      mockFetchQueryDataWithHttpStream.mockImplementation(
-        (_req: any, callbacks: any) => {
-          const hits = mockServices.slice(0, 1).map((s) => ({
-            service_name: s.service_name,
-            total_requests: s.total_requests,
-            error_count: s.error_count,
-            error_rate: s.error_rate,
-            avg_duration_ns: s.avg_duration_ns,
-            max_duration_ns: s.max_duration_ns,
-            p50_latency_ns: s.p50_latency_ns,
-            p95_latency_ns: s.p95_latency_ns,
-            p99_latency_ns: s.p99_latency_ns,
-          }));
+      mockFetchQueryDataWithHttpStream.mockImplementation((_req: any, callbacks: any) => {
+        const hits = mockServices.slice(0, 1).map((s) => ({
+          service_name: s.service_name,
+          total_requests: s.total_requests,
+          error_count: s.error_count,
+          error_rate: s.error_rate,
+          avg_duration_ns: s.avg_duration_ns,
+          max_duration_ns: s.max_duration_ns,
+          p50_latency_ns: s.p50_latency_ns,
+          p95_latency_ns: s.p95_latency_ns,
+          p99_latency_ns: s.p99_latency_ns,
+        }));
 
-          if (callbacks?.data) {
-            callbacks.data(null, {
-              type: "search_response_hits",
-              content: { results: { hits } },
-            });
-          }
-          if (callbacks?.complete) {
-            callbacks.complete(null, {});
-          }
-        },
-      );
+        if (callbacks?.data) {
+          callbacks.data(null, {
+            type: "search_response_hits",
+            content: { results: { hits } },
+          });
+        }
+        if (callbacks?.complete) {
+          callbacks.complete(null, {});
+        }
+      });
 
       wrapper = mountServicesCatalog();
       await flushPromises();
 
-      const firstRow = wrapper.find(
-        '[data-test="services-catalog-row-name-api-gateway"]',
-      );
+      const firstRow = wrapper.find('[data-test="services-catalog-row-name-api-gateway"]');
 
       // First click opens
       await firstRow.trigger("click");
@@ -1420,103 +1292,119 @@ describe("ServicesCatalog", () => {
       expect(wrapper.vm.showSidePanel).toBe(false);
       expect(wrapper.vm.selectedServiceRow).toBeNull();
     });
+
+    it("should switch the open side panel to another row in place", async () => {
+      mockFetchQueryDataWithHttpStream.mockImplementation((_req: any, callbacks: any) => {
+        const hits = mockServices.slice(0, 2).map((s) => ({
+          service_name: s.service_name,
+          total_requests: s.total_requests,
+          error_count: s.error_count,
+          error_rate: s.error_rate,
+          avg_duration_ns: s.avg_duration_ns,
+          max_duration_ns: s.max_duration_ns,
+          p50_latency_ns: s.p50_latency_ns,
+          p95_latency_ns: s.p95_latency_ns,
+          p99_latency_ns: s.p99_latency_ns,
+        }));
+
+        if (callbacks?.data) {
+          callbacks.data(null, {
+            type: "search_response_hits",
+            content: { results: { hits } },
+          });
+        }
+        if (callbacks?.complete) {
+          callbacks.complete(null, {});
+        }
+      });
+
+      wrapper = mountServicesCatalog();
+      await flushPromises();
+
+      await wrapper.find('[data-test="services-catalog-row-name-api-gateway"]').trigger("click");
+      expect(wrapper.vm.showSidePanel).toBe(true);
+      expect(wrapper.vm.selectedServiceRow?.service_name).toBe("api-gateway");
+      const panelBefore = wrapper.findComponent('[data-test="services-catalog-node-side-panel"]');
+      expect(panelBefore.exists()).toBe(true);
+
+      await wrapper.find('[data-test="services-catalog-row-name-auth-service"]').trigger("click");
+      expect(wrapper.vm.showSidePanel).toBe(true);
+      expect(wrapper.vm.selectedServiceRow?.service_name).toBe("auth-service");
+      const panelAfter = wrapper.findComponent('[data-test="services-catalog-node-side-panel"]');
+      expect(panelAfter.vm).toBe(panelBefore.vm);
+      expect(panelAfter.props("selectedNode")?.name).toBe("auth-service");
+    });
   });
 
   // -----------------------------------------------------------------------
   // Status badge classes per row
   // -----------------------------------------------------------------------
   describe("status badges", () => {
-    it("should apply correct badge class for healthy status", () => {
-      expect(wrapper?.vm?.statusBadgeClass("healthy")).toBe(
-        "o2-status-badge--success",
-      );
-    });
-
-    it("should apply correct badge class for degraded status", () => {
-      expect(wrapper?.vm?.statusBadgeClass("degraded")).toBe(
-        "o2-status-badge--degraded",
-      );
-    });
-
-    it("should apply correct badge class for warning status", () => {
-      expect(wrapper?.vm?.statusBadgeClass("warning")).toBe(
-        "o2-status-badge--warning",
-      );
-    });
-
-    it("should apply correct badge class for critical status", () => {
-      expect(wrapper?.vm?.statusBadgeClass("critical")).toBe(
-        "o2-status-badge--error",
-      );
-    });
-
     it("should derive correct status from error rate", async () => {
       // Load services with known error rates and verify the derived status
       // per row matches the expected status.
-      mockFetchQueryDataWithHttpStream.mockImplementation(
-        (_req: any, callbacks: any) => {
-          const hits = [
-            // 0.5% -> healthy
-            {
-              service_name: "svc-healthy",
-              total_requests: 100,
-              error_count: 0,
-              error_rate: 0.5,
-              avg_duration_ns: 1000,
-              max_duration_ns: 2000,
-              p50_latency_ns: 800,
-              p95_latency_ns: 1500,
-              p99_latency_ns: 1800,
-            },
-            // 2% -> degraded
-            {
-              service_name: "svc-degraded",
-              total_requests: 100,
-              error_count: 2,
-              error_rate: 2,
-              avg_duration_ns: 1000,
-              max_duration_ns: 2000,
-              p50_latency_ns: 800,
-              p95_latency_ns: 1500,
-              p99_latency_ns: 1800,
-            },
-            // 7% -> warning
-            {
-              service_name: "svc-warning",
-              total_requests: 100,
-              error_count: 7,
-              error_rate: 7,
-              avg_duration_ns: 1000,
-              max_duration_ns: 2000,
-              p50_latency_ns: 800,
-              p95_latency_ns: 1500,
-              p99_latency_ns: 1800,
-            },
-            // 12% -> critical
-            {
-              service_name: "svc-critical",
-              total_requests: 100,
-              error_count: 12,
-              error_rate: 12,
-              avg_duration_ns: 1000,
-              max_duration_ns: 2000,
-              p50_latency_ns: 800,
-              p95_latency_ns: 1500,
-              p99_latency_ns: 1800,
-            },
-          ];
+      mockFetchQueryDataWithHttpStream.mockImplementation((_req: any, callbacks: any) => {
+        const hits = [
+          // 0.5% -> healthy
+          {
+            service_name: "svc-healthy",
+            total_requests: 100,
+            error_count: 0,
+            error_rate: 0.5,
+            avg_duration_ns: 1000,
+            max_duration_ns: 2000,
+            p50_latency_ns: 800,
+            p95_latency_ns: 1500,
+            p99_latency_ns: 1800,
+          },
+          // 2% -> degraded
+          {
+            service_name: "svc-degraded",
+            total_requests: 100,
+            error_count: 2,
+            error_rate: 2,
+            avg_duration_ns: 1000,
+            max_duration_ns: 2000,
+            p50_latency_ns: 800,
+            p95_latency_ns: 1500,
+            p99_latency_ns: 1800,
+          },
+          // 7% -> warning
+          {
+            service_name: "svc-warning",
+            total_requests: 100,
+            error_count: 7,
+            error_rate: 7,
+            avg_duration_ns: 1000,
+            max_duration_ns: 2000,
+            p50_latency_ns: 800,
+            p95_latency_ns: 1500,
+            p99_latency_ns: 1800,
+          },
+          // 12% -> critical
+          {
+            service_name: "svc-critical",
+            total_requests: 100,
+            error_count: 12,
+            error_rate: 12,
+            avg_duration_ns: 1000,
+            max_duration_ns: 2000,
+            p50_latency_ns: 800,
+            p95_latency_ns: 1500,
+            p99_latency_ns: 1800,
+          },
+        ];
 
-          if (callbacks?.data) {
-            callbacks.data(null, {
-              type: "search_response_hits",
-              content: { results: { hits } },
-            });
-          }
-          if (callbacks?.complete) {
-            callbacks.complete(null, {});
-          }
-        },
-      );
+        if (callbacks?.data) {
+          callbacks.data(null, {
+            type: "search_response_hits",
+            content: { results: { hits } },
+          });
+        }
+        if (callbacks?.complete) {
+          callbacks.complete(null, {});
+        }
+      });
 
       wrapper = mountServicesCatalog();
       await flushPromises();
@@ -1529,82 +1417,15 @@ describe("ServicesCatalog", () => {
   });
 
   // -----------------------------------------------------------------------
-  // Error rate colors
-  // -----------------------------------------------------------------------
-  describe("error rate color classes", () => {
-    it("should return correct class for critical error rate (>10%)", async () => {
-      mockFetchQueryDataWithHttpStream.mockImplementation(
-        (_req: any, callbacks: any) => {
-          if (callbacks?.complete) {
-            callbacks.complete(null, {});
-          }
-        },
-      );
-
-      wrapper = mountServicesCatalog();
-      await flushPromises();
-
-      expect(wrapper.vm.errorRateClass(15)).toContain("tw:text-red-500");
-    });
-
-    it("should return correct class for warning error rate (5-10%)", async () => {
-      mockFetchQueryDataWithHttpStream.mockImplementation(
-        (_req: any, callbacks: any) => {
-          if (callbacks?.complete) {
-            callbacks.complete(null, {});
-          }
-        },
-      );
-
-      wrapper = mountServicesCatalog();
-      await flushPromises();
-
-      expect(wrapper.vm.errorRateClass(7)).toContain("tw:text-orange-500");
-    });
-
-    it("should return correct class for degraded error rate (1-5%)", async () => {
-      mockFetchQueryDataWithHttpStream.mockImplementation(
-        (_req: any, callbacks: any) => {
-          if (callbacks?.complete) {
-            callbacks.complete(null, {});
-          }
-        },
-      );
-
-      wrapper = mountServicesCatalog();
-      await flushPromises();
-
-      expect(wrapper.vm.errorRateClass(2)).toContain("tw:text-yellow-500");
-    });
-
-    it("should return empty string for healthy error rate (<=1%)", async () => {
-      mockFetchQueryDataWithHttpStream.mockImplementation(
-        (_req: any, callbacks: any) => {
-          if (callbacks?.complete) {
-            callbacks.complete(null, {});
-          }
-        },
-      );
-
-      wrapper = mountServicesCatalog();
-      await flushPromises();
-
-      expect(wrapper.vm.errorRateClass(0.5)).toBe("");
-    });
-  });
-
-  // -----------------------------------------------------------------------
   // formatPercent utility
   // -----------------------------------------------------------------------
   describe("formatPercent", () => {
     it("should format a number with two decimal places and percent sign", async () => {
-      mockFetchQueryDataWithHttpStream.mockImplementation(
-        (_req: any, callbacks: any) => {
-          if (callbacks?.complete) {
-            callbacks.complete(null, {});
-          }
-        },
-      );
+      mockFetchQueryDataWithHttpStream.mockImplementation((_req: any, callbacks: any) => {
+        if (callbacks?.complete) {
+          callbacks.complete(null, {});
+        }
+      });
 
       wrapper = mountServicesCatalog();
       await flushPromises();
@@ -1618,9 +1439,64 @@ describe("ServicesCatalog", () => {
   // -----------------------------------------------------------------------
   // loadServicesCatalog
   // -----------------------------------------------------------------------
+  describe("refresh (driven by the traces toolbar)", () => {
+    it("has no refresh button of its own", async () => {
+      wrapper = mountServicesCatalog();
+      await flushPromises();
+
+      expect(wrapper.find('[data-test="services-catalog-refresh-btn"]').exists()).toBe(false);
+    });
+
+    it("reloads the rows", async () => {
+      wrapper = mountServicesCatalog();
+      await flushPromises();
+      mockFetchQueryDataWithHttpStream.mockClear();
+
+      await wrapper.vm.refresh();
+      await flushPromises();
+
+      expect(mockFetchQueryDataWithHttpStream).toHaveBeenCalledTimes(1);
+    });
+
+    it("keeps the last successful run time when a reload fails", async () => {
+      mockFetchQueryDataWithHttpStream.mockImplementation((_req: any, callbacks: any) => {
+        callbacks.complete(null, {});
+      });
+      wrapper = mountServicesCatalog();
+      await flushPromises();
+      const lastGood = wrapper.vm.lastRunAt;
+      expect(lastGood).toEqual(expect.any(Number));
+
+      mockFetchQueryDataWithHttpStream.mockImplementation((_req: any, callbacks: any) => {
+        callbacks.error(null, { type: "error", content: { message: "boom" } });
+      });
+      const now = vi.spyOn(Date, "now").mockReturnValue(lastGood + 60_000);
+      try {
+        await wrapper.vm.refresh();
+        await flushPromises();
+        expect(wrapper.vm.loadError).toBeTruthy();
+        expect(wrapper.vm.lastRunAt).toBe(lastGood);
+      } finally {
+        now.mockRestore();
+      }
+    });
+
+    it("reports loading while a reload runs behind rows already on screen", async () => {
+      wrapper = mountServicesCatalog();
+      await flushPromises();
+      wrapper.vm.isLoading = false;
+      wrapper.vm.isSearching = true;
+      await flushPromises();
+      expect(wrapper.vm.loading).toBe(true);
+
+      wrapper.vm.isSearching = false;
+      await flushPromises();
+      expect(wrapper.vm.loading).toBe(false);
+    });
+  });
+
   describe("loadServicesCatalog", () => {
     it("should call fetch with default stream when both selectedStream and localStorage are empty", async () => {
-      // Set both sources to empty so streamFilter cascades to "default"
       localStorage.removeItem("servicesCatalog_streamFilter");
       mockSearchObj.data.stream.selectedStream = {
         label: "",
@@ -1630,8 +1506,7 @@ describe("ServicesCatalog", () => {
       wrapper = mountServicesCatalog();
       await flushPromises();
 
-      // With the cascade "tracesStream || storedStreamFilter || 'default'",
-      // streamFilter becomes "default" when both sources are empty.
+      expect(wrapper.vm.streamFilter).toBe("default");
       expect(mockFetchQueryDataWithHttpStream).toHaveBeenCalledTimes(1);
     });
 
@@ -1656,70 +1531,21 @@ describe("ServicesCatalog", () => {
   });
 
   // -----------------------------------------------------------------------
-  // P99 latency warning threshold
-  // -----------------------------------------------------------------------
-  describe("P99 warning threshold", () => {
-    it("should have P99_WARN_NS set to 1 second (1,000,000,000 ns)", async () => {
-      mockFetchQueryDataWithHttpStream.mockImplementation(
-        (_req: any, callbacks: any) => {
-          if (callbacks?.complete) {
-            callbacks.complete(null, {});
-          }
-        },
-      );
-
-      wrapper = mountServicesCatalog();
-      await flushPromises();
-
-      expect(wrapper.vm.P99_WARN_NS).toBe(1_000_000_000);
-    });
-  });
-
-  // -----------------------------------------------------------------------
-  // defineExpose
-  // -----------------------------------------------------------------------
-  describe("defineExpose", () => {
-    it("should expose loadServicesCatalog method", async () => {
-      wrapper = mountServicesCatalog();
-      await flushPromises();
-
-      expect(typeof wrapper.vm.loadServicesCatalog).toBe("function");
-    });
-
-    it("should expose streamFilter", async () => {
-      wrapper = mountServicesCatalog();
-      await flushPromises();
-
-      expect(wrapper.vm.streamFilter).toBeDefined();
-    });
-  });
-
-  // -----------------------------------------------------------------------
   // Stream selection
   // -----------------------------------------------------------------------
   describe("stream selection", () => {
     describe("stream selector renders", () => {
       it("should render stream selector and populate availableStreams when streams are returned", async () => {
         mockGetStreams.mockResolvedValueOnce({
-          list: [
-            { name: "default" },
-            { name: "production" },
-            { name: "staging" },
-          ],
+          list: [{ name: "default" }, { name: "production" }, { name: "staging" }],
         });
 
         wrapper = mountServicesCatalog();
         await flushPromises();
 
-        const selector = wrapper.find(
-          '[data-test="services-catalog-stream-selector"]',
-        );
+        const selector = wrapper.find('[data-test="services-catalog-stream-selector"]');
         expect(selector.exists()).toBe(true);
-        expect(wrapper.vm.availableStreams).toEqual([
-          "default",
-          "production",
-          "staging",
-        ]);
+        expect(wrapper.vm.availableStreams).toEqual(["default", "production", "staging"]);
       });
 
       it("should render stream selector when no streams are available", async () => {
@@ -1728,16 +1554,32 @@ describe("ServicesCatalog", () => {
         wrapper = mountServicesCatalog();
         await flushPromises();
 
-        const selector = wrapper.find(
-          '[data-test="services-catalog-stream-selector"]',
-        );
+        const selector = wrapper.find('[data-test="services-catalog-stream-selector"]');
         expect(selector.exists()).toBe(true);
         expect(wrapper.vm.availableStreams).toEqual([]);
+        expect(wrapper.vm.streamFilter).toBe("");
+        expect(mockFetchQueryDataWithHttpStream).not.toHaveBeenCalled();
+      });
+
+      it("should select the stream with the latest data when default is unavailable", async () => {
+        mockSearchObj.data.stream.selectedStream = { label: "", value: "" };
+        mockGetStreams.mockResolvedValueOnce({
+          list: [
+            { name: "older", stats: { doc_time_max: 10 } },
+            { name: "newer", stats: { doc_time_max: 20 } },
+          ],
+        });
+
+        wrapper = mountServicesCatalog();
+        await flushPromises();
+
+        expect(wrapper.vm.streamFilter).toBe("newer");
+        expect(mockFetchQueryDataWithHttpStream).toHaveBeenCalledTimes(1);
       });
     });
 
-    describe("changing stream triggers data reload", () => {
-      it("should update streamFilter, persist to localStorage, and trigger reload", async () => {
+    describe("onStreamFilterChange — emits request:stream-change", () => {
+      it("should emit request:stream-change with the new stream value when stream selection changes", async () => {
         mockGetStreams.mockResolvedValueOnce({
           list: [{ name: "default" }, { name: "production" }],
         });
@@ -1745,18 +1587,138 @@ describe("ServicesCatalog", () => {
         wrapper = mountServicesCatalog();
         await flushPromises();
 
-        // Clear the call from onMounted so we can assert the reload call
         mockFetchQueryDataWithHttpStream.mockClear();
 
-        wrapper.vm.streamFilter = "production";
         wrapper.vm.onStreamFilterChange("production");
         await flushPromises();
 
-        expect(localStorage.getItem("servicesCatalog_streamFilter")).toBe(
-          "production",
-        );
+        const emitted = wrapper.emitted("request:stream-change");
+        expect(emitted).toBeTruthy();
+        expect(emitted![0]).toEqual(["production"]);
+      });
+
+      it("should NOT update streamFilter immediately when onStreamFilterChange is called", async () => {
+        mockGetStreams.mockResolvedValueOnce({
+          list: [{ name: "default" }, { name: "production" }],
+        });
+
+        // Ensure selectedStream starts as "default" so streamFilter initialises to "default"
+        mockSearchObj.data.stream.selectedStream = {
+          label: "default",
+          value: "default",
+        };
+
+        wrapper = mountServicesCatalog();
+        await flushPromises();
+
+        expect(wrapper.vm.streamFilter).toBe("default");
+
+        wrapper.vm.onStreamFilterChange("production");
+        await flushPromises();
+
+        // streamFilter must remain unchanged — only the watcher syncs it
+        expect(wrapper.vm.streamFilter).toBe("default");
+      });
+
+      it("should NOT call loadServicesCatalog when onStreamFilterChange is called", async () => {
+        mockGetStreams.mockResolvedValueOnce({
+          list: [{ name: "default" }, { name: "production" }],
+        });
+
+        wrapper = mountServicesCatalog();
+        await flushPromises();
+
+        // Clear the onMounted call so only subsequent calls are counted
+        mockFetchQueryDataWithHttpStream.mockClear();
+
+        wrapper.vm.onStreamFilterChange("production");
+        await flushPromises();
+
+        expect(mockFetchQueryDataWithHttpStream).not.toHaveBeenCalled();
+      });
+    });
+
+    describe("global stream watch — syncs streamFilter from searchObj", () => {
+      it("should update streamFilter when searchObj.data.stream.selectedStream.value changes externally", async () => {
+        mockSearchObj.data.stream.selectedStream = {
+          label: "default",
+          value: "default",
+        };
+
+        wrapper = mountServicesCatalog();
+        await flushPromises();
+
+        expect(wrapper.vm.streamFilter).toBe("default");
+
+        // Simulate external global stream change
+        mockSearchObj.data.stream.selectedStream = {
+          label: "production",
+          value: "production",
+        };
+        await flushPromises();
+
         expect(wrapper.vm.streamFilter).toBe("production");
+      });
+
+      it("should call loadServicesCatalog when the global stream changes", async () => {
+        mockSearchObj.data.stream.selectedStream = {
+          label: "default",
+          value: "default",
+        };
+
+        wrapper = mountServicesCatalog();
+        await flushPromises();
+
+        mockFetchQueryDataWithHttpStream.mockClear();
+
+        mockSearchObj.data.stream.selectedStream = {
+          label: "production",
+          value: "production",
+        };
+        await flushPromises();
+
         expect(mockFetchQueryDataWithHttpStream).toHaveBeenCalled();
+      });
+
+      it("should persist the new stream to localStorage when the global stream changes", async () => {
+        mockSearchObj.data.stream.selectedStream = {
+          label: "default",
+          value: "default",
+        };
+
+        wrapper = mountServicesCatalog();
+        await flushPromises();
+
+        localStorage.removeItem("servicesCatalog_streamFilter");
+
+        mockSearchObj.data.stream.selectedStream = {
+          label: "production",
+          value: "production",
+        };
+        await flushPromises();
+
+        expect(localStorage.getItem("servicesCatalog_streamFilter")).toBe("production");
+      });
+
+      it("should NOT call loadServicesCatalog when the global stream value is unchanged", async () => {
+        mockSearchObj.data.stream.selectedStream = {
+          label: "default",
+          value: "default",
+        };
+
+        wrapper = mountServicesCatalog();
+        await flushPromises();
+
+        mockFetchQueryDataWithHttpStream.mockClear();
+
+        // Set to same value — watcher guard `newStream !== streamFilter.value` prevents reload
+        mockSearchObj.data.stream.selectedStream = {
+          label: "default",
+          value: "default",
+        };
+        await flushPromises();
+
+        expect(mockFetchQueryDataWithHttpStream).not.toHaveBeenCalled();
       });
     });
 
@@ -1798,6 +1760,19 @@ describe("ServicesCatalog", () => {
 
         expect(wrapper.vm.streamFilter).toBe("selected-stream");
       });
+
+      it("should ignore a stale localStorage value", async () => {
+        localStorage.setItem("servicesCatalog_streamFilter", "missing");
+        mockSearchObj.data.stream.selectedStream = { label: "", value: "" };
+        mockGetStreams.mockResolvedValueOnce({
+          list: [{ name: "default" }, { name: "staging" }],
+        });
+
+        wrapper = mountServicesCatalog();
+        await flushPromises();
+
+        expect(wrapper.vm.streamFilter).toBe("default");
+      });
     });
 
     describe("loadServicesCatalog uses local streamFilter", () => {
@@ -1833,13 +1808,1580 @@ describe("ServicesCatalog", () => {
         // before calling atob.
         const urlSafeSql = callArgs.queryReq.query.sql;
         const decodedSql = atob(
-          urlSafeSql
-            .replace(/\-/g, "+")
-            .replace(/\_/g, "/")
-            .replace(/\./g, "="),
+          urlSafeSql.replace(/-/g, "+").replace(/_/g, "/").replace(/\./g, "="),
         );
         expect(decodedSql).toContain('FROM "production-stream"');
       });
+
+      it("keeps inferred dependencies with the same name but different identities separate", async () => {
+        mockStreamSchema.mockResolvedValueOnce({
+          data: {
+            schema: [
+              { name: "infer_service_name" },
+              { name: "infer_service_system" },
+              { name: "infer_service_type" },
+            ],
+          },
+        });
+        mockFetchQueryDataWithHttpStream.mockImplementation((_req: any, callbacks: any) => {
+          callbacks.data(null, {
+            type: "search_response_hits",
+            content: {
+              results: {
+                hits: [
+                  {
+                    service_name: "sso",
+                    _infer_service_name: "sso",
+                    _infer_service_type: "database",
+                    _infer_service_system: "mysql",
+                    total_requests: 1,
+                  },
+                  {
+                    service_name: "sso",
+                    _infer_service_name: "sso",
+                    _infer_service_type: "external",
+                    _infer_service_system: "http",
+                    total_requests: 1,
+                  },
+                ],
+              },
+            },
+          });
+          callbacks.complete(null, {});
+        });
+
+        wrapper = mountServicesCatalog();
+        await flushPromises();
+
+        expect(wrapper.vm.services).toHaveLength(2);
+        expect(wrapper.vm.services.map((row: any) => row.id)).toEqual([
+          '["sso","sso","database","mysql"]',
+          '["sso","sso","external","http"]',
+        ]);
+        expect(wrapper.vm.services.map((row: any) => row.infer_service_type)).toEqual([
+          "database",
+          "external",
+        ]);
+
+        wrapper.vm.handleRowClick(wrapper.vm.services[0]);
+        expect(wrapper.vm.selectedServiceNode).toMatchObject({
+          name: "sso",
+          service_type: "database",
+          service_system: "mysql",
+        });
+        wrapper.vm.handleRowClick(wrapper.vm.services[1]);
+        expect(wrapper.vm.selectedServiceNode).toMatchObject({
+          name: "sso",
+          service_type: "external",
+          service_system: "http",
+        });
+
+        const request = mockFetchQueryDataWithHttpStream.mock.calls[0][0];
+        const decodedSql = atob(
+          request.queryReq.query.sql.replace(/-/g, "+").replace(/_/g, "/").replace(/\./g, "="),
+        );
+        const groupBy = decodedSql.split("GROUP BY")[1].split("ORDER BY")[0];
+        expect(groupBy).toContain("NULLIF(infer_service_name, '')");
+        expect(groupBy).toContain("NULLIF(infer_service_system, '')");
+        expect(groupBy).toContain("NULLIF(infer_service_type, '')");
+      });
+    });
+  });
+
+  // -----------------------------------------------------------------------
+  // Entity-type classification & filter
+  // -----------------------------------------------------------------------
+  describe("entity-type classification & filter", () => {
+    // A mixed inventory: instrumented services + inferred datastore/queue/external/rpc.
+    const mixedRows = [
+      { service_name: "backend-pos-web", infer_service_type: undefined },
+      { service_name: "backend-tss-login", infer_service_type: undefined },
+      { service_name: "redis-prod", infer_service_type: "database" },
+      { service_name: "orders-db", infer_service_type: "database" },
+      { service_name: "refund-order", infer_service_type: "queue" },
+      { service_name: "google.com", infer_service_type: "external" },
+      { service_name: "auth-rpc", infer_service_type: "rpc" },
+    ].map((r) => ({
+      status: "healthy",
+      total_requests: 100,
+      error_count: 0,
+      error_rate: 0,
+      avg_duration_ns: 0,
+      max_duration_ns: 0,
+      p50_latency_ns: 0,
+      p95_latency_ns: 0,
+      p99_latency_ns: 0,
+      ...r,
+    }));
+
+    async function mountWithRows(rows: any[]) {
+      const w = mountServicesCatalog();
+      await flushPromises();
+      w.vm.services = rows;
+      // The default fetch mock never fires `complete`, so isLoading stays true
+      // and the toolbar (type filter) stays hidden. Clear it so DOM assertions
+      // on the tabs work; vm-level computed assertions don't need this.
+      w.vm.isLoading = false;
+      await flushPromises();
+      return w;
+    }
+
+    it("defaults the type filter to Services", async () => {
+      wrapper = await mountWithRows(mixedRows);
+      expect(wrapper.vm.typeFilter).toBe("service");
+    });
+
+    it("shows only instrumented services under the default Services tab", async () => {
+      wrapper = await mountWithRows(mixedRows);
+      const names = wrapper.vm.filteredServices.map((s: any) => s.service_name);
+      expect(names.sort()).toEqual(["backend-pos-web", "backend-tss-login"]);
+    });
+
+    it("counts entities per category from infer_service_type", async () => {
+      wrapper = await mountWithRows(mixedRows);
+      expect(wrapper.vm.categoryCounts).toEqual({
+        all: 7,
+        service: 2,
+        datastore: 2,
+        queue: 1,
+        external: 1,
+        rpc: 1,
+      });
+    });
+
+    it("classifies a real service inferred as external back to Service (collision)", async () => {
+      // email/quote emit their own spans (is_real_service=1) but were also
+      // inferred as external because a caller reached them over HTTP.
+      wrapper = await mountWithRows([
+        {
+          service_name: "email",
+          infer_service_type: "external",
+          is_real_service: 1,
+          status: "healthy",
+          total_requests: 1,
+          error_count: 0,
+          error_rate: 0,
+          avg_duration_ns: 0,
+          max_duration_ns: 0,
+          p50_latency_ns: 0,
+          p95_latency_ns: 0,
+          p99_latency_ns: 0,
+        },
+        {
+          // genuine external — no matching real service
+          service_name: "metadata.google.internal.",
+          infer_service_type: "external",
+          is_real_service: 0,
+          status: "healthy",
+          total_requests: 1,
+          error_count: 0,
+          error_rate: 0,
+          avg_duration_ns: 0,
+          max_duration_ns: 0,
+          p50_latency_ns: 0,
+          p95_latency_ns: 0,
+          p99_latency_ns: 0,
+        },
+      ]);
+      // email → Service (collision), metadata → External (genuine).
+      expect(wrapper.vm.categoryCounts.service).toBe(1);
+      expect(wrapper.vm.categoryCounts.external).toBe(1);
+    });
+
+    it("switches the visible rows when the type filter changes", async () => {
+      wrapper = await mountWithRows(mixedRows);
+
+      wrapper.vm.onTypeFilterChange("datastore");
+      await flushPromises();
+      expect(wrapper.vm.filteredServices.map((s: any) => s.service_name).sort()).toEqual([
+        "orders-db",
+        "redis-prod",
+      ]);
+
+      wrapper.vm.onTypeFilterChange("external");
+      await flushPromises();
+      expect(wrapper.vm.filteredServices.map((s: any) => s.service_name)).toEqual(["google.com"]);
+    });
+
+    it("applies the text filter within the active type tab", async () => {
+      wrapper = await mountWithRows(mixedRows);
+      wrapper.vm.onTypeFilterChange("datastore");
+      wrapper.vm.filterText = "redis";
+      await flushPromises();
+      expect(wrapper.vm.filteredServices.map((s: any) => s.service_name)).toEqual(["redis-prod"]);
+    });
+
+    it("hides type tabs with no entities but always keeps Services", async () => {
+      wrapper = await mountWithRows([
+        {
+          service_name: "svc-only",
+          infer_service_type: undefined,
+          status: "healthy",
+          total_requests: 1,
+          error_count: 0,
+          error_rate: 0,
+          avg_duration_ns: 0,
+          max_duration_ns: 0,
+          p50_latency_ns: 0,
+          p95_latency_ns: 0,
+          p99_latency_ns: 0,
+        },
+      ]);
+      // "all" and Services are always present even on a services-only stream.
+      expect(wrapper.vm.visibleTypeFilters).toEqual(["all", "service"]);
+    });
+
+    it("falls back to Services when the active tab disappears", async () => {
+      wrapper = await mountWithRows(mixedRows);
+      wrapper.vm.onTypeFilterChange("queue");
+      await flushPromises();
+      expect(wrapper.vm.typeFilter).toBe("queue");
+
+      // Replace inventory with services only — the Queue tab vanishes.
+      wrapper.vm.services = mixedRows.filter((r) => !r.infer_service_type);
+      await flushPromises();
+      expect(wrapper.vm.typeFilter).toBe("service");
+    });
+
+    it("treats database infer type as the Datastores category", async () => {
+      wrapper = await mountWithRows(mixedRows);
+      wrapper.vm.onTypeFilterChange("datastore");
+      await flushPromises();
+      // 'database' (infer_service_type) → 'datastore' (catalog category)
+      expect(wrapper.vm.filteredServices).toHaveLength(2);
+    });
+
+    it("offers an 'all' tab first, then Services, then present categories", async () => {
+      wrapper = await mountWithRows(mixedRows);
+      expect(wrapper.vm.visibleTypeFilters).toEqual([
+        "all",
+        "service",
+        "datastore",
+        "queue",
+        "external",
+        "rpc",
+      ]);
+    });
+
+    it("shows every entity type mixed under the 'all' tab", async () => {
+      wrapper = await mountWithRows(mixedRows);
+      wrapper.vm.onTypeFilterChange("all");
+      await flushPromises();
+      expect(wrapper.vm.filteredServices).toHaveLength(mixedRows.length);
+    });
+
+    it("applies the text filter across all types under 'all'", async () => {
+      wrapper = await mountWithRows(mixedRows);
+      wrapper.vm.onTypeFilterChange("all");
+      wrapper.vm.filterText = "order"; // matches queue 'refund-order' + db 'orders-db'
+      await flushPromises();
+      expect(wrapper.vm.filteredServices.map((s: any) => s.service_name).sort()).toEqual([
+        "orders-db",
+        "refund-order",
+      ]);
+    });
+
+    describe("status counts scoped to the active type tab", () => {
+      // Two datastores: one degraded, one healthy. One critical service.
+      const statusRows = [
+        {
+          service_name: "svc-crit",
+          infer_service_type: undefined,
+          status: "critical",
+          error_rate: 20,
+        },
+        {
+          service_name: "db-degraded",
+          infer_service_type: "database",
+          status: "degraded",
+          error_rate: 3,
+        },
+        { service_name: "db-ok", infer_service_type: "database", status: "healthy", error_rate: 0 },
+      ].map((r) => ({
+        total_requests: 100,
+        error_count: 0,
+        avg_duration_ns: 0,
+        max_duration_ns: 0,
+        p50_latency_ns: 0,
+        p95_latency_ns: 0,
+        p99_latency_ns: 0,
+        ...r,
+      }));
+
+      it("counts only the active tab's entities (Datastores → 1 Degraded, 0 Critical)", async () => {
+        wrapper = await mountWithRows(statusRows);
+        wrapper.vm.onTypeFilterChange("datastore");
+        await flushPromises();
+        expect(wrapper.vm.statusCounts.degraded).toBe(1);
+        expect(wrapper.vm.statusCounts.critical).toBe(0);
+      });
+
+      it("counts across all entities under the 'all' tab", async () => {
+        wrapper = await mountWithRows(statusRows);
+        wrapper.vm.onTypeFilterChange("all");
+        await flushPromises();
+        expect(wrapper.vm.statusCounts.critical).toBe(1);
+        expect(wrapper.vm.statusCounts.degraded).toBe(1);
+      });
+
+      it("excludes other tabs' entities (Services → 1 Critical, 0 Degraded)", async () => {
+        wrapper = await mountWithRows(statusRows);
+        // default tab is Services
+        expect(wrapper.vm.statusCounts.critical).toBe(1);
+        expect(wrapper.vm.statusCounts.degraded).toBe(0);
+      });
+    });
+
+    describe("unhealthy highlight & bracket count on tabs", () => {
+      // db-degraded + db-ok (datastore), svc-crit (service), queue-ok (queue).
+      const healthRows = [
+        { service_name: "svc-crit", infer_service_type: undefined, status: "critical" },
+        { service_name: "db-degraded", infer_service_type: "database", status: "degraded" },
+        { service_name: "db-ok", infer_service_type: "database", status: "healthy" },
+        { service_name: "queue-ok", infer_service_type: "queue", status: "healthy" },
+      ].map((r) => ({
+        total_requests: 100,
+        error_count: 0,
+        error_rate: 0,
+        avg_duration_ns: 0,
+        max_duration_ns: 0,
+        p50_latency_ns: 0,
+        p95_latency_ns: 0,
+        p99_latency_ns: 0,
+        ...r,
+      }));
+
+      it("reports the worst status per category", async () => {
+        wrapper = await mountWithRows(healthRows);
+        const worst = wrapper.vm.categoryWorstStatus;
+        expect(worst.service).toBe("critical");
+        expect(worst.datastore).toBe("degraded");
+        expect(worst.queue).toBe("healthy");
+        expect(worst.all).toBe("critical"); // worst across everything
+      });
+
+      it("counts unhealthy entities per category for the bracket", async () => {
+        wrapper = await mountWithRows(healthRows);
+        const unhealthy = wrapper.vm.categoryUnhealthyCounts;
+        expect(unhealthy.service).toBe(1); // svc-crit
+        expect(unhealthy.datastore).toBe(1); // db-degraded (db-ok excluded)
+        expect(unhealthy.queue).toBe(0);
+        expect(unhealthy.all).toBe(2); // svc-crit + db-degraded
+      });
+
+      it("conveys a tab's worst status via the badge fill, not a row-text tint", async () => {
+        // The vertical rail (OTabs) owns the active-row tint, so worst-status is
+        // signalled only by the colored unhealthy badge — there is no separate
+        // whole-row text-color class (the old tabStatusClass helper was removed).
+        wrapper = await mountWithRows(healthRows);
+        expect(wrapper.vm.tabStatusClass).toBeUndefined();
+        expect(wrapper.vm.tabStatusColorVar("service")).toContain("critical");
+        expect(wrapper.vm.tabStatusColorVar("datastore")).toContain("degraded");
+      });
+
+      it("exposes a worst-status color var for the count badge fill", async () => {
+        wrapper = await mountWithRows(healthRows);
+        expect(wrapper.vm.tabStatusColorVar("service")).toContain("critical");
+        expect(wrapper.vm.tabStatusColorVar("datastore")).toContain("degraded");
+        expect(wrapper.vm.tabStatusColorVar("queue")).toBe(""); // healthy → no fill
+      });
+
+      it("renders the bracket count only for tabs with unhealthy entities", async () => {
+        wrapper = await mountWithRows(healthRows);
+        expect(
+          wrapper.find('[data-test="services-catalog-type-unhealthy-datastore"]').exists(),
+        ).toBe(true);
+        expect(wrapper.find('[data-test="services-catalog-type-unhealthy-queue"]').exists()).toBe(
+          false,
+        );
+      });
+    });
+  });
+
+  describe("request-scoped RED", () => {
+    const KIND_PRED = "CAST(span_kind AS VARCHAR) IN ('2','5')";
+    const ROOT_ARM = "OR (reference_parent_span_id IS NULL OR reference_parent_span_id = '')";
+    const INFER_ARM =
+      "(NULLIF(infer_service_name, '') IS NOT NULL AND CAST(span_kind AS VARCHAR) IN ('3','4'))";
+
+    function schemaWith(...names: string[]) {
+      return { data: { schema: names.map((name) => ({ name })) } };
+    }
+
+    function decodedSqls(): string[] {
+      return mockFetchQueryDataWithHttpStream.mock.calls.map((call: any[]) =>
+        atob(call[0].queryReq.query.sql.replace(/-/g, "+").replace(/_/g, "/").replace(/\./g, "=")),
+      );
+    }
+
+    function selectItem(sql: string, alias: string): string {
+      const line = sql.split("\n").find((l) => new RegExp(`\\bAS ${alias},?$`).test(l.trim()));
+      if (!line) throw new Error(`no select item aliased ${alias}`);
+      return line;
+    }
+
+    async function loadWithSchema(schema: any): Promise<string> {
+      mockStreamSchema.mockResolvedValueOnce(schema);
+      wrapper = mountServicesCatalog();
+      await flushPromises();
+      const sqls = decodedSqls();
+      expect(sqls).toHaveLength(1);
+      return sqls[0];
+    }
+
+    afterEach(() => {
+      mockSearchObj.organizationIdentifier = "test-org";
+    });
+
+    it("scopes plain-branch requests to server, consumer and root spans without a WHERE", async () => {
+      const sql = await loadWithSchema(schemaWith("reference_parent_span_id"));
+      const requests = selectItem(sql, "total_requests");
+      expect(requests).toContain("COUNT(*) FILTER (WHERE");
+      expect(requests).toContain(KIND_PRED);
+      expect(requests).toContain(`${KIND_PRED} ${ROOT_ARM}`);
+      expect(sql).not.toContain("= '1'");
+      expect(sql.replace(/FILTER \(WHERE/g, "")).not.toContain("WHERE");
+    });
+
+    it("omits the root arm when the schema lacks reference_parent_span_id", async () => {
+      const sql = await loadWithSchema(schemaWith("service_name"));
+      expect(selectItem(sql, "total_requests")).toContain(`(WHERE (${KIND_PRED}))`);
+      expect(sql).not.toContain("reference_parent_span_id");
+    });
+
+    it("omits the root arm when the schema fetch fails", async () => {
+      mockStreamSchema.mockRejectedValueOnce(new Error("schema unavailable"));
+      wrapper = mountServicesCatalog();
+      await flushPromises();
+      const sqls = decodedSqls();
+      expect(sqls).toHaveLength(1);
+      expect(selectItem(sqls[0], "total_requests")).toContain(KIND_PRED);
+      expect(sqls[0]).not.toContain("reference_parent_span_id");
+    });
+
+    it("keeps the CLIENT/PRODUCER infer arm in the infer branch", async () => {
+      const sql = await loadWithSchema(
+        schemaWith("infer_service_name", "reference_parent_span_id"),
+      );
+      const requests = selectItem(sql, "total_requests");
+      expect(requests).toContain(INFER_ARM);
+      expect(requests).toContain(KIND_PRED);
+      expect(requests).toContain(ROOT_ARM);
+      expect(selectItem(sql, "error_count")).toContain(INFER_ARM);
+      expect(sql.split("GROUP BY")[1]).toContain(
+        "COALESCE(NULLIF(infer_service_name, ''), service_name)",
+      );
+      expect(sql.replace(/FILTER \(WHERE/g, "")).not.toContain("WHERE");
+    });
+
+    it("computes errors, avg, max and percentiles over request spans only", async () => {
+      const sql = await loadWithSchema(schemaWith("reference_parent_span_id"));
+      const errors = selectItem(sql, "error_count");
+      expect(errors).toContain("COUNT(*) FILTER (WHERE");
+      expect(errors).toContain(KIND_PRED);
+      expect(errors).toContain("span_status = 'ERROR'");
+      for (const alias of [
+        "avg_duration_ns",
+        "max_duration_ns",
+        "p50_latency_ns",
+        "p95_latency_ns",
+        "p99_latency_ns",
+      ]) {
+        const item = selectItem(sql, alias);
+        expect(item).toContain("CASE WHEN");
+        expect(item).toContain(KIND_PRED);
+        expect(item).toContain(ROOT_ARM);
+        expect(item).toContain("THEN duration END");
+      }
+      expect(selectItem(sql, "avg_duration_ns")).toMatch(/^\s*AVG\(CASE WHEN/);
+      expect(selectItem(sql, "max_duration_ns")).toMatch(/^\s*MAX\(CASE WHEN/);
+    });
+
+    it("still renders a service with zero request spans, at 0 requests and 0% errors", async () => {
+      mockFetchQueryDataWithHttpStream.mockImplementation((_req: any, callbacks: any) => {
+        callbacks.data(null, {
+          type: "search_response_hits",
+          content: {
+            results: {
+              hits: [
+                {
+                  service_name: "nightly-cron",
+                  total_requests: 0,
+                  error_count: 0,
+                  error_rate: 0,
+                  avg_duration_ns: null,
+                  max_duration_ns: null,
+                  p50_latency_ns: null,
+                  p95_latency_ns: null,
+                  p99_latency_ns: null,
+                },
+              ],
+            },
+          },
+        });
+        callbacks.complete(null, {});
+      });
+      const sql = await loadWithSchema(schemaWith("reference_parent_span_id"));
+      expect(selectItem(sql, "error_rate")).toMatch(
+        /^\s*CASE WHEN COUNT\(\*\) FILTER .* = 0 THEN 0/,
+      );
+
+      const row = wrapper.vm.services.find((s: any) => s.service_name === "nightly-cron");
+      expect(row).toMatchObject({
+        total_requests: 0,
+        error_count: 0,
+        error_rate: 0,
+        p99_latency_ns: 0,
+        status: "healthy",
+      });
+      expect(wrapper.find('[data-test="services-catalog-requests-nightly-cron"]').text()).toBe("0");
+    });
+
+    it("selects NULL for inferred system and type columns the stream does not have", async () => {
+      const sql = await loadWithSchema(
+        schemaWith("infer_service_name", "reference_parent_span_id"),
+      );
+      expect(selectItem(sql, "_infer_service_system").trim()).toBe(
+        "NULL AS _infer_service_system,",
+      );
+      expect(selectItem(sql, "_infer_service_type").trim()).toBe("NULL AS _infer_service_type,");
+      expect(sql).not.toContain("NULLIF(infer_service_system");
+      expect(sql).not.toContain("NULLIF(infer_service_type");
+      const groupBy = sql.split("GROUP BY")[1].split("ORDER BY")[0];
+      expect(groupBy.trim().split(",\n")).toEqual([
+        "COALESCE(NULLIF(infer_service_name, ''), service_name)",
+        "  NULLIF(infer_service_name, '')",
+      ]);
+    });
+
+    it("groups by only the inferred column the stream has", async () => {
+      const sql = await loadWithSchema(schemaWith("infer_service_name", "infer_service_type"));
+      expect(selectItem(sql, "_infer_service_system").trim()).toBe(
+        "NULL AS _infer_service_system,",
+      );
+      expect(selectItem(sql, "_infer_service_type")).toContain("NULLIF(infer_service_type, '')");
+      const groupBy = sql.split("GROUP BY")[1].split("ORDER BY")[0];
+      expect(groupBy).toContain("NULLIF(infer_service_type, '')");
+      expect(groupBy).not.toContain("infer_service_system");
+    });
+
+    it("discards a schema fetched for a stream that is no longer selected", async () => {
+      let release!: (value: any) => void;
+      mockStreamSchema.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            release = resolve;
+          }),
+      );
+      wrapper = mountServicesCatalog();
+      await flushPromises();
+      expect(mockFetchQueryDataWithHttpStream).not.toHaveBeenCalled();
+
+      wrapper.vm.streamFilter = "production";
+      await flushPromises();
+      release(schemaWith("infer_service_name", "reference_parent_span_id"));
+      await flushPromises();
+
+      const sqls = decodedSqls();
+      expect(sqls).toHaveLength(1);
+      expect(sqls[0]).toContain('FROM "production"');
+      expect(sqls[0]).not.toContain("infer_service_name");
+      expect(sqls[0]).not.toContain("reference_parent_span_id");
+    });
+
+    it("discards a schema fetched for an organization that is no longer selected", async () => {
+      let release!: (value: any) => void;
+      mockStreamSchema.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            release = resolve;
+          }),
+      );
+      wrapper = mountServicesCatalog();
+      await flushPromises();
+
+      mockSearchObj.organizationIdentifier = "other-org";
+      const reload = wrapper.vm.loadServicesCatalog();
+      await flushPromises();
+      release(schemaWith("infer_service_name", "reference_parent_span_id"));
+      await reload;
+      await flushPromises();
+
+      const sqls = decodedSqls();
+      expect(sqls).toHaveLength(1);
+      expect(sqls[0]).not.toContain("infer_service_name");
+      expect(mockStreamSchema).toHaveBeenLastCalledWith("other-org", "default", "traces");
+    });
+
+    it("stops loading when a superseded schema fetch is discarded and no newer load runs", async () => {
+      let release!: (value: any) => void;
+      mockStreamSchema.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            release = resolve;
+          }),
+      );
+      wrapper = mountServicesCatalog();
+      await flushPromises();
+      expect(wrapper.vm.isSearching).toBe(true);
+
+      mockSearchObj.organizationIdentifier = "other-org";
+      release(schemaWith("reference_parent_span_id"));
+      await flushPromises();
+
+      expect(mockFetchQueryDataWithHttpStream).not.toHaveBeenCalled();
+      expect(wrapper.vm.isLoading).toBe(false);
+      expect(wrapper.vm.isSearching).toBe(false);
+    });
+
+    it("keeps loading when a newer load is still fetching its schema", async () => {
+      const releases: ((value: any) => void)[] = [];
+      const pending = () =>
+        new Promise((resolve) => {
+          releases.push(resolve);
+        });
+      mockStreamSchema.mockImplementationOnce(pending).mockImplementationOnce(pending);
+      wrapper = mountServicesCatalog();
+      await flushPromises();
+
+      wrapper.vm.streamFilter = "production";
+      await flushPromises();
+      releases[0](schemaWith("reference_parent_span_id"));
+      await flushPromises();
+
+      expect(wrapper.vm.isSearching).toBe(true);
+      releases[1](schemaWith("reference_parent_span_id"));
+      await flushPromises();
+      expect(decodedSqls()).toHaveLength(1);
+    });
+
+    function hitsResponse(service: string) {
+      return {
+        type: "search_response_hits",
+        content: { results: { hits: [{ service_name: service, total_requests: 5 }] } },
+      };
+    }
+
+    it("lets only the newer of two same-stream loads search after their schema fetch", async () => {
+      let release!: (value: any) => void;
+      mockStreamSchema.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            release = resolve;
+          }),
+      );
+      const callbacks: any[] = [];
+      mockFetchQueryDataWithHttpStream.mockImplementation((_req: any, cb: any) => {
+        callbacks.push(cb);
+      });
+      wrapper = mountServicesCatalog();
+      await flushPromises();
+      const reload = wrapper.vm.loadServicesCatalog();
+      await flushPromises();
+
+      release(schemaWith("reference_parent_span_id"));
+      await reload;
+      await flushPromises();
+      callbacks
+        .reverse()
+        .forEach((cb, i) => cb.data(null, hitsResponse(i === 0 ? "newer" : "older")));
+      callbacks.forEach((cb) => cb.complete(null, {}));
+      await flushPromises();
+
+      expect(callbacks).toHaveLength(1);
+      expect(wrapper.vm.services.map((s: any) => s.service_name)).toEqual(["newer"]);
+    });
+
+    it("ignores stream callbacks from a superseded load", async () => {
+      const callbacks: any[] = [];
+      mockFetchQueryDataWithHttpStream.mockImplementation((_req: any, cb: any) => {
+        callbacks.push(cb);
+      });
+      wrapper = mountServicesCatalog();
+      await flushPromises();
+      const reload = wrapper.vm.loadServicesCatalog();
+      await flushPromises();
+      expect(callbacks).toHaveLength(2);
+
+      callbacks[0].data(null, hitsResponse("older"));
+      callbacks[0].complete(null, {});
+      callbacks[0].error();
+      await flushPromises();
+      expect(wrapper.vm.isSearching).toBe(true);
+
+      callbacks[1].data(null, hitsResponse("newer"));
+      callbacks[1].complete(null, {});
+      await reload;
+      await flushPromises();
+      expect(wrapper.vm.services.map((s: any) => s.service_name)).toEqual(["newer"]);
+      expect(wrapper.vm.isSearching).toBe(false);
+    });
+
+    it("labels latency tooltips in µs and warns on a P99 above 1 s", async () => {
+      const latencyRow = (name: string, p99: number) => ({
+        id: name,
+        service_name: name,
+        status: "healthy",
+        total_requests: 10,
+        error_count: 0,
+        error_rate: 0,
+        avg_duration_ns: 1000,
+        max_duration_ns: p99,
+        p50_latency_ns: 1000,
+        p95_latency_ns: p99,
+        p99_latency_ns: p99,
+      });
+      wrapper = mountServicesCatalog({
+        stubs: {
+          OTable: {
+            template: `<div><div v-for="row in data" :key="row.id" :data-test="'latency-row-' + row.service_name"><slot name="cell-p99_latency_ns" :row="row" /></div></div>`,
+            props: ["data", "columns", "loading"],
+          },
+          ServiceCatalogBarCell: {
+            template: `<span data-test="latency-cell" :data-tooltip="tooltip" :data-variant="variant" />`,
+            props: ["value", "max", "label", "tooltip", "variant"],
+          },
+        },
+      });
+      await flushPromises();
+      wrapper.vm.services = [latencyRow("slow", 1_500_000), latencyRow("fast", 900_000)];
+      wrapper.vm.isLoading = false;
+      await flushPromises();
+
+      const cell = (name: string) =>
+        wrapper.find(`[data-test="latency-row-${name}"] [data-test="latency-cell"]`);
+      expect(cell("slow").attributes("data-variant")).toBe("warning");
+      expect(cell("fast").attributes("data-variant")).toBe("default");
+      expect(cell("slow").attributes("data-tooltip")).toBe(`${(1_500_000).toLocaleString()} µs`);
+    });
+
+    it("shows a dash instead of latencies, error rate and a Healthy status for zero-traffic rows", async () => {
+      const row = (name: string, requests: number) => ({
+        id: name,
+        service_name: name,
+        status: "healthy",
+        total_requests: requests,
+        error_count: 0,
+        error_rate: 0,
+        avg_duration_ns: requests ? 1000 : 0,
+        max_duration_ns: requests ? 1000 : 0,
+        p50_latency_ns: requests ? 1000 : 0,
+        p95_latency_ns: requests ? 1000 : 0,
+        p99_latency_ns: requests ? 1000 : 0,
+      });
+      const cols = [
+        "status",
+        "error_rate",
+        "p50_latency_ns",
+        "p95_latency_ns",
+        "p99_latency_ns",
+        "avg_duration_ns",
+        "max_duration_ns",
+      ];
+      wrapper = mountServicesCatalog({
+        stubs: {
+          OTable: {
+            template: `<div><div v-for="row in data" :key="row.id"><span v-for="c in cols" :key="c" :data-test="'cell-' + c + '-' + row.service_name"><slot :name="'cell-' + c" :row="row" /></span></div></div>`,
+            props: ["data", "columns", "loading"],
+            setup: () => ({ cols }),
+          },
+          ServiceCatalogBarCell: {
+            template: `<span data-test="latency-cell">{{ label }}</span>`,
+            props: ["value", "max", "label", "tooltip", "variant"],
+          },
+        },
+      });
+      await flushPromises();
+      wrapper.vm.services = [row("idle", 0), row("busy", 10)];
+      wrapper.vm.isLoading = false;
+      await flushPromises();
+
+      for (const c of cols) {
+        expect(wrapper.find(`[data-test="cell-${c}-idle"]`).text()).toBe("—");
+        expect(wrapper.find(`[data-test="cell-${c}-busy"]`).text()).not.toBe("—");
+      }
+      expect(wrapper.find('[data-test="cell-status-busy"]').text()).toBe("Healthy");
+    });
+
+    it("explains the request definition in the Requests header tooltip", async () => {
+      wrapper = mountServicesCatalog();
+      await flushPromises();
+      const requestsColumn = wrapper.vm.tableColumns.find((c: any) => c.id === "total_requests");
+      expect(requestsColumn.meta.headerTooltip).toBe("Server and consumer spans, plus root spans");
+    });
+  });
+
+  describe("RED insights strip", () => {
+    const T = 1_700_000_000_000_000;
+    const FIVE_MIN_US = 300_000_000;
+    const MANAGED_TAGS = ["auto:red-insights", "red:p95"];
+
+    function anomalyRow(overrides: Record<string, any> = {}) {
+      return {
+        _timestamp: T,
+        anomaly_id: "A1",
+        anomaly_name: "RED p95 · default · checkout",
+        stream_name: "default",
+        deviation_percent: 42.5,
+        ...overrides,
+      };
+    }
+
+    function anomaliesSchema(...names: string[]) {
+      return {
+        data: {
+          schema: ["anomaly_name", "is_anomaly", "stream_type", ...names].map((name) => ({ name })),
+        },
+      };
+    }
+
+    function stubSchemas(anomalies: () => Promise<any>) {
+      mockStreamSchema.mockImplementation((_org: string, stream: string) =>
+        stream === "_anomalies" ? anomalies() : Promise.resolve({ data: { schema: [] } }),
+      );
+    }
+
+    function anomalyCalls(): any[] {
+      return mockSearchFn.mock.calls.filter((call: any[]) =>
+        call[0]?.query?.query?.sql?.includes('"_anomalies"'),
+      );
+    }
+
+    async function mountEnabled(): Promise<void> {
+      wrapper = mountServicesCatalog({
+        storeOverrides: {
+          organizationData: {
+            organizationSettings: { red_insights_enabled: true },
+            streams: {},
+          },
+        },
+      });
+      await flushPromises();
+    }
+
+    beforeEach(() => {
+      config.isEnterprise = "true";
+      stubSchemas(() => Promise.resolve(anomaliesSchema("is_absence", "direction")));
+      mockSearchFn.mockResolvedValue({ data: { hits: [anomalyRow()] } });
+      mockAnomalyList.mockResolvedValue({
+        data: [{ anomaly_id: "A1", folder_id: "red-folder", tags: MANAGED_TAGS }],
+      });
+    });
+
+    afterEach(() => {
+      config.isEnterprise = "false";
+      mockStreamSchema.mockReset();
+      mockStreamSchema.mockResolvedValue({ data: { schema: [] } });
+      mockSearchFn.mockReset();
+      mockSearchFn.mockResolvedValue({ data: {} });
+      mockAnomalyList.mockReset();
+      mockAnomalyList.mockResolvedValue({ data: [] });
+      mockSearchObj.data.datetime.type = "relative";
+    });
+
+    const anomaliesSchemaCalls = () =>
+      mockStreamSchema.mock.calls.filter((call: any[]) => call[1] === "_anomalies");
+
+    it("never fetches the _anomalies schema on an OSS build, although the setting is on", async () => {
+      config.isEnterprise = "false";
+      wrapper = mountServicesCatalog();
+      await flushPromises();
+      expect(anomaliesSchemaCalls()).toHaveLength(0);
+      expect(anomalyCalls()).toHaveLength(0);
+      expect(wrapper.find('[data-test="services-catalog-insights"]').exists()).toBe(false);
+    });
+
+    it("does not query _anomalies when the setting is explicitly off", async () => {
+      wrapper = mountServicesCatalog({
+        storeOverrides: {
+          organizationData: {
+            organizationSettings: { red_insights_enabled: false },
+            streams: {},
+          },
+        },
+      });
+      await flushPromises();
+      expect(anomaliesSchemaCalls()).toHaveLength(0);
+      expect(anomalyCalls()).toHaveLength(0);
+      expect(wrapper.find('[data-test="services-catalog-insights"]').exists()).toBe(false);
+    });
+
+    it("makes no anomaly calls and shows no strip when anomaly_detection is license-locked", async () => {
+      wrapper = mountServicesCatalog({
+        storeOverrides: { zoConfig: { features: { anomaly_detection: "locked" } } },
+      });
+      await flushPromises();
+      expect(anomaliesSchemaCalls()).toHaveLength(0);
+      expect(anomalyCalls()).toHaveLength(0);
+      expect(mockAnomalyList).not.toHaveBeenCalled();
+      expect(wrapper.find('[data-test="services-catalog-insights"]').exists()).toBe(false);
+    });
+
+    it("queries managed anomalies over the catalog time range, keeping below-direction rate ones", async () => {
+      mockSearchObj.data.datetime.type = "absolute";
+      await mountEnabled();
+      const calls = anomalyCalls();
+      expect(calls).toHaveLength(1);
+      const { sql, start_time, end_time } = calls[0][0].query.query;
+      expect(sql).toContain("stream_type = 'traces'");
+      expect(sql).toContain("anomaly_name LIKE 'RED %'");
+      expect(sql).toContain("is_anomaly = true");
+      expect(sql).toContain("(is_absence IS NULL OR is_absence = false)");
+      expect(sql).toContain("(anomaly_name LIKE 'RED rate %' OR direction = 'above')");
+      const catalogQuery = mockFetchQueryDataWithHttpStream.mock.calls[0][0].queryReq.query;
+      expect([start_time, end_time]).toEqual([catalogQuery.start_time, catalogQuery.end_time]);
+    });
+
+    it("leaves out filters on columns the _anomalies stream has never written", async () => {
+      stubSchemas(() => Promise.resolve(anomaliesSchema()));
+      await mountEnabled();
+      const { sql } = anomalyCalls()[0][0].query.query;
+      expect(sql).not.toContain("is_absence");
+      expect(sql).not.toContain("direction");
+      expect(sql).toContain("anomaly_name LIKE 'RED rate %'");
+    });
+
+    it("renders each anomaly once with its traces and Charts links", async () => {
+      mockSearchFn.mockResolvedValue({ data: { hits: [anomalyRow(), anomalyRow()] } });
+      await mountEnabled();
+      const strip = wrapper.find('[data-test="services-catalog-insights"]');
+      expect(strip.exists()).toBe(true);
+      const entries = wrapper.findAll('[data-test^="services-catalog-insight-entry-"]');
+      expect(entries).toHaveLength(1);
+      expect(entries[0].text()).toContain("checkout");
+      expect(entries[0].text()).toContain("p95");
+      expect(entries[0].text()).toContain("42.5%");
+
+      await wrapper.find('[data-test="services-catalog-insight-traces-0"]').trigger("click");
+      expect(wrapper.emitted("view-traces")?.[0]?.[0]).toEqual({
+        serviceName: "checkout",
+        stream: "default",
+        mode: "traces",
+        timeRange: { startTime: T, endTime: T + FIVE_MIN_US },
+      });
+
+      await wrapper.find('[data-test="services-catalog-insight-charts-0"]').trigger("click");
+      expect(mockRouterPush).toHaveBeenCalledWith({
+        name: "alertDetail",
+        params: { alert_id: "A1" },
+        query: { org_identifier: "test-org", folder: "red-folder" },
+      });
+    });
+
+    it("links traces on the detector's stream, not the catalog's", async () => {
+      mockSearchFn.mockResolvedValue({
+        data: {
+          hits: [
+            anomalyRow({
+              anomaly_name: "RED rate · team∕edge · api∕v1",
+              stream_name: "team/edge",
+            }),
+          ],
+        },
+      });
+      await mountEnabled();
+      await wrapper.find('[data-test="services-catalog-insight-traces-0"]').trigger("click");
+      expect(wrapper.emitted("view-traces")?.[0]?.[0]).toMatchObject({
+        serviceName: "api/v1",
+        stream: "team/edge",
+      });
+    });
+
+    it("omits the Charts link but keeps the strip when the config list is forbidden", async () => {
+      mockAnomalyList.mockRejectedValue({ response: { status: 403 } });
+      await mountEnabled();
+      expect(wrapper.find('[data-test="services-catalog-insights"]').exists()).toBe(true);
+      expect(wrapper.find('[data-test="services-catalog-insight-traces-0"]').exists()).toBe(true);
+      expect(wrapper.find('[data-test="services-catalog-insight-charts-0"]').exists()).toBe(false);
+    });
+
+    it("is hidden when there are no anomalies", async () => {
+      mockSearchFn.mockResolvedValue({ data: { hits: [] } });
+      await mountEnabled();
+      expect(wrapper.find('[data-test="services-catalog-insights"]').exists()).toBe(false);
+    });
+
+    it("is hidden when the _anomalies search is forbidden", async () => {
+      mockSearchFn.mockRejectedValue({ response: { status: 403 } });
+      await mountEnabled();
+      expect(wrapper.find('[data-test="services-catalog-insights"]').exists()).toBe(false);
+    });
+
+    it("is hidden, without a search, when the _anomalies stream does not exist", async () => {
+      stubSchemas(() => Promise.reject({ response: { status: 404 } }));
+      await mountEnabled();
+      expect(anomalyCalls()).toHaveLength(0);
+      expect(wrapper.find('[data-test="services-catalog-insights"]').exists()).toBe(false);
+    });
+  });
+
+  describe("same-named entities", () => {
+    const metrics = {
+      error_count: 0,
+      error_rate: 0,
+      avg_duration_ns: 0,
+      max_duration_ns: 0,
+      p50_latency_ns: 0,
+      p95_latency_ns: 0,
+      p99_latency_ns: 0,
+    };
+
+    function mockHits(hits: any[]) {
+      mockFetchQueryDataWithHttpStream.mockImplementation((_req: any, callbacks: any) => {
+        callbacks?.data?.(null, {
+          type: "search_response_hits",
+          content: { results: { hits: hits.map((h) => ({ ...metrics, ...h })) } },
+        });
+        callbacks?.complete?.(null, {});
+      });
+    }
+
+    const cellRenderingTable = {
+      template: `
+          <div data-test="services-catalog-table">
+            <div v-for="row in data" :key="row.id">
+              <slot name="cell-service_name" :row="row" />
+            </div>
+          </div>
+        `,
+      props: ["data"],
+    };
+
+    it("drops inferred rows named like an instrumented service instead of listing it again", async () => {
+      mockHits([
+        { service_name: "email-service", _is_real_service: 1, total_requests: 14152 },
+        {
+          service_name: "email-service",
+          _infer_service_name: "email-service",
+          _infer_service_system: "http",
+          _infer_service_type: "external",
+          _is_real_service: 0,
+          total_requests: 14129,
+        },
+        {
+          service_name: "email-service",
+          _infer_service_name: "email-service",
+          _infer_service_type: "rpc",
+          _is_real_service: 0,
+          total_requests: 13937,
+        },
+        {
+          service_name: "google.com",
+          _infer_service_name: "google.com",
+          _infer_service_system: "http",
+          _infer_service_type: "external",
+          _is_real_service: 0,
+          total_requests: 10,
+        },
+      ]);
+      wrapper = mountServicesCatalog();
+      await flushPromises();
+
+      const emailRows = wrapper.vm.services.filter((s: any) => s.service_name === "email-service");
+      expect(emailRows).toHaveLength(1);
+      expect(emailRows[0].total_requests).toBe(14152);
+      expect(wrapper.vm.categoryCounts).toEqual({
+        all: 2,
+        service: 1,
+        datastore: 0,
+        queue: 0,
+        external: 1,
+        rpc: 0,
+      });
+    });
+
+    it("labels same-named dependencies with their system", async () => {
+      mockHits([
+        {
+          service_name: "orders",
+          _infer_service_name: "orders",
+          _infer_service_system: "postgresql",
+          _infer_service_type: "database",
+          total_requests: 14212,
+        },
+        {
+          service_name: "orders",
+          _infer_service_name: "orders",
+          _infer_service_system: "kafka",
+          _infer_service_type: "queue",
+          total_requests: 14165,
+        },
+        {
+          service_name: "orders",
+          _infer_service_name: "orders",
+          _infer_service_system: "mysql",
+          _infer_service_type: "database",
+          total_requests: 14078,
+        },
+      ]);
+      wrapper = mountServicesCatalog({ stubs: { OTable: cellRenderingTable } });
+      await flushPromises();
+
+      wrapper.vm.onTypeFilterChange("datastore");
+      await flushPromises();
+      const labels = wrapper
+        .findAll('[data-test="services-catalog-service-system"]')
+        .map((l) => l.text());
+      expect(labels.sort()).toEqual(["mysql", "postgresql"]);
+
+      wrapper.vm.onTypeFilterChange("all");
+      await flushPromises();
+      expect(
+        wrapper.findAll('[data-test="services-catalog-service-system"]').map((l) => l.text()),
+      ).toHaveLength(3);
+    });
+
+    function mockBatches(batches: any[][]) {
+      mockFetchQueryDataWithHttpStream.mockImplementation((_req: any, callbacks: any) => {
+        for (const hits of batches) {
+          callbacks?.data?.(null, {
+            type: "search_response_hits",
+            content: { results: { hits: hits.map((h) => ({ ...metrics, ...h })) } },
+          });
+        }
+        callbacks?.complete?.(null, {});
+      });
+    }
+
+    const inferredEmailExternal = {
+      service_name: "email-service",
+      _infer_service_name: "email-service",
+      _infer_service_system: "http",
+      _infer_service_type: "external",
+      _is_real_service: 0,
+      total_requests: 14129,
+    };
+
+    it("drops inferred rows that arrive in an earlier batch than the real row", async () => {
+      mockBatches([
+        [
+          inferredEmailExternal,
+          {
+            service_name: "email-service",
+            _infer_service_name: "email-service",
+            _infer_service_type: "rpc",
+            _is_real_service: 0,
+            total_requests: 13937,
+          },
+        ],
+        [{ service_name: "email-service", _is_real_service: 1, total_requests: 14152 }],
+      ]);
+      wrapper = mountServicesCatalog();
+      await flushPromises();
+
+      const emailRows = wrapper.vm.services.filter((s: any) => s.service_name === "email-service");
+      expect(emailRows).toHaveLength(1);
+      expect(emailRows[0].is_real_service).toBe(1);
+    });
+
+    it("does not let a real row from a previous search hide this search's inferred row", async () => {
+      mockHits([{ service_name: "email-service", _is_real_service: 1, total_requests: 14152 }]);
+      wrapper = mountServicesCatalog();
+      await flushPromises();
+
+      mockHits([inferredEmailExternal]);
+      await wrapper.vm.loadServicesCatalog();
+      await flushPromises();
+
+      const inferred = wrapper.vm.services.filter(
+        (s: any) => s.service_name === "email-service" && s.infer_service_name,
+      );
+      expect(inferred).toHaveLength(1);
+      expect(inferred[0].infer_service_type).toBe("external");
+      expect(wrapper.vm.services.some((s: any) => s.is_real_service === 1)).toBe(false);
+    });
+
+    it("keeps a datastore or queue that shares a real service's name", async () => {
+      mockHits([
+        { service_name: "orders", _is_real_service: 1, total_requests: 500 },
+        {
+          service_name: "orders",
+          _infer_service_name: "orders",
+          _infer_service_system: "postgresql",
+          _infer_service_type: "database",
+          _is_real_service: 0,
+          total_requests: 400,
+        },
+        {
+          service_name: "orders",
+          _infer_service_name: "orders",
+          _infer_service_system: "kafka",
+          _infer_service_type: "queue",
+          _is_real_service: 0,
+          total_requests: 300,
+        },
+      ]);
+      wrapper = mountServicesCatalog();
+      await flushPromises();
+
+      expect(wrapper.vm.services).toHaveLength(3);
+      expect(wrapper.vm.categoryCounts).toMatchObject({ service: 1, datastore: 1, queue: 1 });
+    });
+
+    it("shows no system label on an instrumented row", async () => {
+      mockHits([
+        { service_name: "checkout", _is_real_service: 1, total_requests: 500 },
+        {
+          service_name: "orders-db",
+          _infer_service_name: "orders-db",
+          _infer_service_system: "postgresql",
+          _infer_service_type: "database",
+          _is_real_service: 0,
+          total_requests: 400,
+        },
+      ]);
+      const rowTable = {
+        template: `
+            <div data-test="services-catalog-table">
+              <div v-for="row in data" :key="row.id" :data-row="row.service_name">
+                <slot name="cell-service_name" :row="row" />
+              </div>
+            </div>
+          `,
+        props: ["data"],
+      };
+      wrapper = mountServicesCatalog({ stubs: { OTable: rowTable } });
+      await flushPromises();
+      wrapper.vm.onTypeFilterChange("all");
+      await flushPromises();
+
+      const label = '[data-test="services-catalog-service-system"]';
+      const checkout = wrapper.find('[data-row="checkout"]');
+      expect(checkout.exists()).toBe(true);
+      expect(checkout.find(label).exists()).toBe(false);
+      expect(wrapper.find('[data-row="orders-db"]').find(label).text()).toBe("postgresql");
+    });
+
+    const realEmail = { service_name: "email-service", _is_real_service: 1, total_requests: 14152 };
+
+    function hitsResponse(hits: any[]) {
+      return {
+        type: "search_response_hits",
+        content: { results: { hits: hits.map((h) => ({ ...metrics, ...h })) } },
+      };
+    }
+
+    it("keeps the previous search's rows on screen until the new search's first batch", async () => {
+      mockHits([realEmail]);
+      wrapper = mountServicesCatalog();
+      await flushPromises();
+
+      mockFetchQueryDataWithHttpStream.mockImplementation(() => {});
+      await wrapper.vm.loadServicesCatalog();
+      await flushPromises();
+
+      expect(wrapper.vm.services.map((s: any) => s.service_name)).toEqual(["email-service"]);
+    });
+
+    it("clears the previous search's rows when the new search finds nothing", async () => {
+      mockHits([realEmail]);
+      wrapper = mountServicesCatalog();
+      await flushPromises();
+
+      mockFetchQueryDataWithHttpStream.mockImplementation((_req: any, callbacks: any) => {
+        callbacks?.complete?.(null, {});
+      });
+      await wrapper.vm.loadServicesCatalog();
+      await flushPromises();
+
+      expect(wrapper.vm.services).toEqual([]);
+    });
+
+    it("ignores batches from a superseded search", async () => {
+      const calls: any[] = [];
+      mockFetchQueryDataWithHttpStream.mockImplementation((_req: any, callbacks: any) => {
+        calls.push(callbacks);
+      });
+      wrapper = mountServicesCatalog();
+      await flushPromises();
+      await wrapper.vm.loadServicesCatalog();
+      await flushPromises();
+
+      const [superseded, current] = calls.slice(-2);
+      current.data(null, hitsResponse([inferredEmailExternal]));
+      superseded.data(null, hitsResponse([realEmail]));
+      superseded.complete(null, {});
+      current.complete(null, {});
+      await flushPromises();
+
+      const emailRows = wrapper.vm.services.filter((s: any) => s.service_name === "email-service");
+      expect(emailRows).toHaveLength(1);
+      expect(emailRows[0].infer_service_type).toBe("external");
+    });
+
+    it("closes the side panel when its row is dropped as a duplicate", async () => {
+      mockHits([inferredEmailExternal]);
+      wrapper = mountServicesCatalog();
+      await flushPromises();
+      wrapper.vm.handleRowClick(wrapper.vm.services[0]);
+      expect(wrapper.vm.showSidePanel).toBe(true);
+
+      mockHits([realEmail, inferredEmailExternal]);
+      await wrapper.vm.loadServicesCatalog();
+      await flushPromises();
+
+      expect(wrapper.vm.showSidePanel).toBe(false);
+      expect(wrapper.vm.selectedServiceRow).toBeNull();
+    });
+
+    it("keeps the side panel open when a new search still has its row", async () => {
+      mockHits([realEmail]);
+      wrapper = mountServicesCatalog();
+      await flushPromises();
+      wrapper.vm.handleRowClick(wrapper.vm.services[0]);
+
+      await wrapper.vm.loadServicesCatalog();
+      await flushPromises();
+
+      expect(wrapper.vm.showSidePanel).toBe(true);
+      expect(wrapper.vm.selectedServiceRow?.service_name).toBe("email-service");
+    });
+
+    it("keeps the previous rows through a metadata event and replaces them on the first hits", async () => {
+      mockHits([realEmail]);
+      wrapper = mountServicesCatalog();
+      await flushPromises();
+
+      let callbacks: any;
+      mockFetchQueryDataWithHttpStream.mockImplementation((_req: any, cb: any) => {
+        callbacks = cb;
+      });
+      await wrapper.vm.loadServicesCatalog();
+      await flushPromises();
+
+      callbacks.data(null, {
+        type: "search_response_metadata",
+        content: { results: { hits: [], total: 1, took: 3 } },
+      });
+      await flushPromises();
+      expect(wrapper.vm.services.map((s: any) => s.service_name)).toEqual(["email-service"]);
+
+      callbacks.data(null, hitsResponse([inferredEmailExternal]));
+      await flushPromises();
+      expect(wrapper.vm.services).toHaveLength(1);
+      expect(wrapper.vm.services[0].infer_service_type).toBe("external");
+    });
+
+    it("closes the side panel when a batch drops its row and the search then errors", async () => {
+      mockHits([inferredEmailExternal]);
+      wrapper = mountServicesCatalog();
+      await flushPromises();
+      wrapper.vm.handleRowClick(wrapper.vm.services[0]);
+      expect(wrapper.vm.showSidePanel).toBe(true);
+
+      mockFetchQueryDataWithHttpStream.mockImplementation((_req: any, callbacks: any) => {
+        callbacks.data(null, hitsResponse([realEmail]));
+        callbacks.error(null, { type: "error", content: { message: "boom" } });
+      });
+      await wrapper.vm.loadServicesCatalog();
+      await flushPromises();
+
+      expect(wrapper.vm.showSidePanel).toBe(false);
+      expect(wrapper.vm.selectedServiceRow).toBeNull();
+    });
+  });
+
+  describe("search error state", () => {
+    const failSearch = () =>
+      mockFetchQueryDataWithHttpStream.mockImplementation((_req: any, callbacks: any) => {
+        callbacks.error(null, {
+          type: "error",
+          content: { message: "Search field not found: infer_service_system" },
+        });
+      });
+    const errorState = () => wrapper.find('[data-test="services-catalog-error"]');
+    const retry = () => errorState().find('[data-test="o2-empty-state"] button');
+
+    it("shows the load-error state with the server message instead of the empty state", async () => {
+      failSearch();
+      wrapper = mountServicesCatalog();
+      await flushPromises();
+
+      expect(wrapper.find('[data-test="services-catalog-empty"]').exists()).toBe(false);
+      expect(errorState().find('[data-test="o2-empty-state"]').exists()).toBe(true);
+      expect(errorState().text()).toContain("Search field not found: infer_service_system");
+      expect(retry().text()).toContain("Retry");
+    });
+
+    it("retry runs the search again and clears the error once it succeeds", async () => {
+      failSearch();
+      wrapper = mountServicesCatalog();
+      await flushPromises();
+      const calls = mockFetchQueryDataWithHttpStream.mock.calls.length;
+
+      mockFetchQueryDataWithHttpStream.mockImplementation((_req: any, callbacks: any) => {
+        callbacks.complete(null, {});
+      });
+      await retry().trigger("click");
+      await flushPromises();
+
+      expect(mockFetchQueryDataWithHttpStream.mock.calls.length).toBe(calls + 1);
+      expect(errorState().exists()).toBe(false);
+      expect(wrapper.find('[data-test="services-catalog-empty"]').exists()).toBe(true);
+    });
+
+    it("falls back to a generic message when the error has none", async () => {
+      mockFetchQueryDataWithHttpStream.mockImplementation((_req: any, callbacks: any) => {
+        callbacks.error(null, { type: "error", content: {} });
+      });
+      wrapper = mountServicesCatalog();
+      await flushPromises();
+
+      expect(errorState().text()).toContain("Unknown error");
+    });
+
+    it("drops the previous rows and shows the error when a later search fails", async () => {
+      mockFetchQueryDataWithHttpStream.mockImplementation((_req: any, callbacks: any) => {
+        callbacks.data(null, {
+          type: "search_response_hits",
+          content: { results: { hits: [{ service_name: "frontend", total_requests: 3 }] } },
+        });
+        callbacks.complete(null, {});
+      });
+      wrapper = mountServicesCatalog();
+      await flushPromises();
+      expect(wrapper.find('[data-test="services-catalog-row-name-frontend"]').exists()).toBe(true);
+
+      failSearch();
+      await wrapper.vm.loadServicesCatalog();
+      await flushPromises();
+
+      expect(wrapper.find('[data-test="services-catalog-row-name-frontend"]').exists()).toBe(false);
+      expect(errorState().text()).toContain("Search field not found: infer_service_system");
+    });
+  });
+
+  describe("side panel time range", () => {
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    const mockOneService = () => {
+      mockFetchQueryDataWithHttpStream.mockImplementation((_req: any, callbacks: any) => {
+        callbacks?.data?.(null, {
+          type: "search_response_hits",
+          content: {
+            results: {
+              hits: [{ service_name: "email-service", _is_real_service: 1, total_requests: 1 }],
+            },
+          },
+        });
+        callbacks?.complete?.(null, {});
+      });
+    };
+
+    const fifteenMinutesEndingAt = (ms: number) => ({
+      startTime: (ms - 15 * 60 * 1000) * 1000,
+      endTime: ms * 1000,
+    });
+    const panelRange = () =>
+      wrapper.findComponent('[data-test="services-catalog-node-side-panel"]').props("timeRange");
+
+    it("gives the panel the window the rows were loaded with, even after time has passed", async () => {
+      mockOneService();
+      const loadedAt = Date.UTC(2026, 0, 1, 12);
+      vi.setSystemTime(loadedAt);
+      wrapper = mountServicesCatalog();
+      await flushPromises();
+
+      vi.setSystemTime(loadedAt + 10 * 60 * 1000);
+      wrapper.vm.handleRowClick(wrapper.vm.services[0]);
+      await flushPromises();
+
+      expect(panelRange()).toEqual(fifteenMinutesEndingAt(loadedAt));
+    });
+
+    it("moves the open panel with the rows on a refresh", async () => {
+      mockOneService();
+      const loadedAt = Date.UTC(2026, 0, 1, 12);
+      vi.setSystemTime(loadedAt);
+      wrapper = mountServicesCatalog();
+      await flushPromises();
+      wrapper.vm.handleRowClick(wrapper.vm.services[0]);
+      await flushPromises();
+
+      const refreshedAt = loadedAt + 10 * 60 * 1000;
+      vi.setSystemTime(refreshedAt);
+      await wrapper.vm.refresh();
+      await flushPromises();
+
+      expect(panelRange()).toEqual(fifteenMinutesEndingAt(refreshedAt));
+    });
+
+    it("moves the open panel with the rows on a range change", async () => {
+      mockOneService();
+      const loadedAt = Date.UTC(2026, 0, 1, 12);
+      vi.setSystemTime(loadedAt);
+      wrapper = mountServicesCatalog();
+      await flushPromises();
+      wrapper.vm.handleRowClick(wrapper.vm.services[0]);
+      await flushPromises();
+
+      const changedAt = loadedAt + 10 * 60 * 1000;
+      vi.setSystemTime(changedAt);
+      mockSearchObj.data.datetime.relativeTimePeriod = "1h";
+      await flushPromises();
+
+      expect(panelRange()).toEqual({
+        startTime: (changedAt - 60 * 60 * 1000) * 1000,
+        endTime: changedAt * 1000,
+      });
+    });
+
+    it("keeps the last loaded window when a reload fails", async () => {
+      mockOneService();
+      const loadedAt = Date.UTC(2026, 0, 1, 12);
+      vi.setSystemTime(loadedAt);
+      wrapper = mountServicesCatalog();
+      await flushPromises();
+
+      mockFetchQueryDataWithHttpStream.mockImplementationOnce((_req: any, callbacks: any) => {
+        callbacks?.error?.(null, { message: "boom" });
+      });
+      vi.setSystemTime(loadedAt + 10 * 60 * 1000);
+      await wrapper.vm.refresh();
+      await flushPromises();
+
+      expect(wrapper.vm.loadError).toBeTruthy();
+      expect(wrapper.vm.timeRange).toEqual(fifteenMinutesEndingAt(loadedAt));
+    });
+
+    it("reports when the rows last loaded to the toolbar refresh control", async () => {
+      mockOneService();
+      const loadedAt = Date.UTC(2026, 0, 1, 12);
+      vi.setSystemTime(loadedAt);
+      wrapper = mountServicesCatalog();
+      await flushPromises();
+
+      expect(wrapper.vm.lastRunAt).toBe(loadedAt);
+    });
+  });
+
+  describe("View state restore", () => {
+    it("restores filter, sort, page and size", () => {
+      useListViewState("servicesCatalog", {
+        filterText: "pay",
+        currentPage: 2,
+        rowsPerPage: 50,
+        sortBy: "service_name",
+        sortOrder: "asc",
+      });
+      wrapper = mountServicesCatalog();
+      expect(wrapper.vm.filterText).toBe("pay");
+      expect(wrapper.vm.currentPage).toBe(2);
+      expect(wrapper.vm.rowsPerPage).toBe(50);
+      expect(wrapper.vm.sortBy).toBe("service_name");
+      expect(wrapper.vm.sortOrder).toBe("asc");
+    });
+
+    it("saves changes to the view state", async () => {
+      wrapper = mountServicesCatalog();
+      wrapper.vm.filterText = "auth";
+      wrapper.vm.sortBy = "service_name";
+      await wrapper.vm.$nextTick();
+      const saved: any = useListViewState("servicesCatalog", {});
+      expect(saved.filterText).toBe("auth");
+      expect(saved.sortBy).toBe("service_name");
     });
   });
 });

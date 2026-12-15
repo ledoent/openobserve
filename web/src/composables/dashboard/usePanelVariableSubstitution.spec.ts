@@ -1,10 +1,12 @@
-import { describe, it, expect, beforeEach, vi } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { ref } from "vue";
 import { usePanelVariableSubstitution } from "./usePanelVariableSubstitution";
+import { SELECT_ALL_VALUE } from "@/utils/dashboard/constants";
+import { computePercentileWindow } from "@/utils/metrics/metricDefaults";
 
-// Mock utilities that have heavy dependencies (vuex, quasar, services, async parser)
+// Mock utilities that have heavy dependencies (vuex, services, async parser)
 vi.mock("@/utils/query/sqlUtils", () => ({
-  addLabelsToSQlQuery: vi.fn(async (query: string, _vars: any[]) => query),
+  addLabelsToSQlQuery: vi.fn(async (query: string) => query),
   getStreamFromQuery: vi.fn(async () => "test_stream"),
 }));
 
@@ -24,16 +26,16 @@ const makeStore = () => ({
 
 const makeVariablesData = (values: any[] = []) => ref({ values });
 
-const makePanelSchema = (queries: any[] = [{ query: "" }]) =>
-  ref({ queryType: "sql", queries });
+const makePanelSchema = (queries: any[] = [{ query: "" }]) => ref({ queryType: "sql", queries });
 
-const makeChartPanelRef = (offsetWidth = 1000) =>
-  ref({ offsetWidth });
+const makeChartPanelRef = (offsetWidth = 1000) => ref({ offsetWidth });
 
-const makeComposable = (overrides: {
-  variablesValues?: any[];
-  schemaQueries?: any[];
-} = {}) => {
+const makeComposable = (
+  overrides: {
+    variablesValues?: any[];
+    schemaQueries?: any[];
+  } = {},
+) => {
   const variablesData = makeVariablesData(overrides.variablesValues ?? []);
   const panelSchema = makePanelSchema(overrides.schemaQueries ?? [{ query: "" }]);
   const chartPanelRef = makeChartPanelRef();
@@ -126,9 +128,7 @@ describe("areDynamicVariablesStillLoading", () => {
 
   it("returns true when a dynamic_filters variable is loading", () => {
     const inst = makeComposable({
-      variablesValues: [
-        { type: "dynamic_filters", isLoading: true, value: [] },
-      ],
+      variablesValues: [{ type: "dynamic_filters", isLoading: true, value: [] }],
     });
     expect(inst.areDynamicVariablesStillLoading()).toBe(true);
   });
@@ -181,18 +181,14 @@ describe("areDependentVariablesStillLoadingWith", () => {
 describe("isAllRegularVariablesValuesSameWith", () => {
   it("returns true when scalar variable has same value as snapshot", () => {
     const inst = makeComposable();
-    inst.updateCurrentDependentVariablesData([
-      { name: "env", value: "prod", multiSelect: false },
-    ]);
+    inst.updateCurrentDependentVariablesData([{ name: "env", value: "prod", multiSelect: false }]);
     const newData = [{ name: "env", value: "prod", multiSelect: false }];
     expect(inst.isAllRegularVariablesValuesSameWith(newData)).toBe(true);
   });
 
   it("returns false when scalar variable value changes", () => {
     const inst = makeComposable();
-    inst.updateCurrentDependentVariablesData([
-      { name: "env", value: "prod", multiSelect: false },
-    ]);
+    inst.updateCurrentDependentVariablesData([{ name: "env", value: "prod", multiSelect: false }]);
     const newData = [{ name: "env", value: "staging", multiSelect: false }];
     expect(inst.isAllRegularVariablesValuesSameWith(newData)).toBe(false);
   });
@@ -208,9 +204,7 @@ describe("isAllRegularVariablesValuesSameWith", () => {
 
   it("returns false when multiSelect variable values differ", () => {
     const inst = makeComposable();
-    inst.updateCurrentDependentVariablesData([
-      { name: "env", value: ["prod"], multiSelect: true },
-    ]);
+    inst.updateCurrentDependentVariablesData([{ name: "env", value: ["prod"], multiSelect: true }]);
     const newData = [{ name: "env", value: ["prod", "dev"], multiSelect: true }];
     expect(inst.isAllRegularVariablesValuesSameWith(newData)).toBe(false);
   });
@@ -221,27 +215,21 @@ describe("isAllRegularVariablesValuesSameWith", () => {
 describe("isAllDynamicVariablesValuesSameWith", () => {
   it("returns true when dynamic variables are unchanged", () => {
     const inst = makeComposable();
-    inst.updateCurrentDynamicVariablesData([
-      { name: "k", value: "v", operator: "=" },
-    ]);
+    inst.updateCurrentDynamicVariablesData([{ name: "k", value: "v", operator: "=" }]);
     const newData = [{ name: "k", value: "v", operator: "=" }];
     expect(inst.isAllDynamicVariablesValuesSameWith(newData)).toBe(true);
   });
 
   it("returns false when dynamic variable value changes", () => {
     const inst = makeComposable();
-    inst.updateCurrentDynamicVariablesData([
-      { name: "k", value: "v1", operator: "=" },
-    ]);
+    inst.updateCurrentDynamicVariablesData([{ name: "k", value: "v1", operator: "=" }]);
     const newData = [{ name: "k", value: "v2", operator: "=" }];
     expect(inst.isAllDynamicVariablesValuesSameWith(newData)).toBe(false);
   });
 
   it("returns false when operator changes", () => {
     const inst = makeComposable();
-    inst.updateCurrentDynamicVariablesData([
-      { name: "k", value: "v", operator: "=" },
-    ]);
+    inst.updateCurrentDynamicVariablesData([{ name: "k", value: "v", operator: "=" }]);
     const newData = [{ name: "k", value: "v", operator: "!=" }];
     expect(inst.isAllDynamicVariablesValuesSameWith(newData)).toBe(false);
   });
@@ -313,26 +301,57 @@ describe("replaceQueryValue", () => {
 
   it("replaces a scalar variable in the query", () => {
     const inst = makeInstWithVar("env", "prod");
-    const { query } = inst.replaceQueryValue(
-      "SELECT * WHERE env=$env",
-      0,
-      300_000_000,
-      "sql",
-    );
+    const { query } = inst.replaceQueryValue("SELECT * WHERE env=$env", 0, 300_000_000, "sql");
     expect(query).toContain("prod");
     expect(query).not.toContain("$env");
   });
 
   it("replaces a multi-select variable using sql mode (comma-separated quoted values)", () => {
     const inst = makeInstWithVar("env", ["prod", "staging"], true);
+    const { query } = inst.replaceQueryValue("SELECT * WHERE env IN ($env)", 0, 300_000_000, "sql");
+    expect(query).toContain("'prod'");
+    expect(query).toContain("'staging'");
+  });
+
+  // Regression: escaping must apply regardless of the variable's own
+  // escapeSingleQuotes flag (makeInstWithVar sets it to false above) — the
+  // substitution now always doubles an embedded single quote.
+  it("escapes an embedded single quote in a scalar variable even when escapeSingleQuotes is false", () => {
+    const inst = makeInstWithVar("city", "O'Hare");
+    const { query } = inst.replaceQueryValue("SELECT * WHERE city='$city'", 0, 300_000_000, "sql");
+    expect(query).toContain("city='O''Hare'");
+  });
+
+  it("escapes an embedded single quote in each multi-select value", () => {
+    const inst = makeInstWithVar("city", ["O'Hare", "plain"], true);
     const { query } = inst.replaceQueryValue(
-      "SELECT * WHERE env IN ($env)",
+      "SELECT * WHERE city IN ($city)",
       0,
       300_000_000,
       "sql",
     );
-    expect(query).toContain("'prod'");
-    expect(query).toContain("'staging'");
+    expect(query).toContain("'O''Hare'");
+    expect(query).toContain("'plain'");
+  });
+
+  // `=~"$host_name"` is a regex alternation, so a comma join would match nothing —
+  // this is what keeps the host_metrics dashboard working for 2+ selected hosts.
+  it("pipe-joins a multi-select variable for promql regex matching", () => {
+    const inst = makeInstWithVar("host_name", ["web-01", "web-02"], true);
+    const { query } = inst.replaceQueryValue(
+      'system_cpu_time{host_name=~"$host_name"}',
+      0,
+      300_000_000,
+      "promql",
+    );
+    expect(query).toBe('system_cpu_time{host_name=~"web-01|web-02"}');
+  });
+
+  it("pipe-joins the ${var} and :pipe spellings identically for promql", () => {
+    const inst = makeInstWithVar("host_name", ["web-01", "web-02"], true);
+    const run = (q: string) => inst.replaceQueryValue(q, 0, 300_000_000, "promql").query;
+    expect(run('x{h=~"${host_name}"}')).toBe('x{h=~"web-01|web-02"}');
+    expect(run('x{h=~"${host_name:pipe}"}')).toBe('x{h=~"web-01|web-02"}');
   });
 
   it("uses SELECT_ALL_VALUE (*) for null scalar variable value", () => {
@@ -356,12 +375,7 @@ describe("replaceQueryValue", () => {
       store: makeStore(),
       log,
     });
-    const { query } = inst.replaceQueryValue(
-      "SELECT * WHERE env=$env",
-      0,
-      300_000_000,
-      "sql",
-    );
+    const { query } = inst.replaceQueryValue("SELECT * WHERE env=$env", 0, 300_000_000, "sql");
     expect(query).toContain("_o2_all_");
   });
 
@@ -376,6 +390,147 @@ describe("replaceQueryValue", () => {
     expect(query).not.toContain("${region}");
     expect(query).toContain("us-east");
   });
+
+  it("resolves $__range_s and $__range_ms instead of suffixing $__range", () => {
+    const inst = makeComposable();
+    const { query } = inst.replaceQueryValue(
+      "[$__range] [$__range_s] [$__range_ms]",
+      0,
+      900_000_000,
+      "promql",
+    );
+    expect(query).toBe("[15m] [900] [900000]");
+  });
+
+  describe("variables sharing a name prefix", () => {
+    const traceVars = [
+      { name: "traceid", type: "textbox", value: "abc123", escapeSingleQuotes: false },
+      { name: "traceid_sql", type: "textbox", value: "xyz789", escapeSingleQuotes: false },
+    ];
+
+    const makeInst = (values: any[], query: string) =>
+      usePanelVariableSubstitution({
+        panelSchema: makePanelSchema([{ query }]),
+        variablesData: makeVariablesData(values),
+        chartPanelRef: makeChartPanelRef(),
+        store: makeStore(),
+        log,
+      });
+
+    it.each([
+      ["shorter name defined first", traceVars],
+      ["longer name defined first", [...traceVars].reverse()],
+    ])("resolves each name to its own value (%s)", (_, values) => {
+      const q = "WHERE a = '$traceid_sql' AND b = '$traceid' AND c = '${traceid_sql}'";
+      const { query } = makeInst(values, q).replaceQueryValue(q, 0, 300_000_000, "sql");
+      expect(query).toBe("WHERE a = 'xyz789' AND b = 'abc123' AND c = 'xyz789'");
+    });
+
+    it("does not make a panel using only $traceid_sql depend on traceid", () => {
+      const inst = makeInst(traceVars, "WHERE a = '$traceid_sql'");
+      expect(inst.getDependentVariablesData()?.map((v: any) => v.name)).toEqual(["traceid_sql"]);
+      expect(inst.getCurrentDependentVariablesData().map((v: any) => v.name)).toEqual([
+        "traceid_sql",
+      ]);
+    });
+
+    it("reports metadata only for the variable actually used", () => {
+      const q = "WHERE a = '$traceid_sql'";
+      const { metadata } = makeInst(traceVars, q).replaceQueryValue(q, 0, 300_000_000, "sql");
+      expect(metadata.filter((m: any) => m.type === "variable")).toEqual([
+        { type: "variable", name: "traceid_sql", value: "xyz789" },
+      ]);
+    });
+
+    it("still appends a literal suffix when no longer variable name matches", () => {
+      const q = "WHERE svc = '$env-api' AND region = '$env_west'";
+      const inst = makeInst(
+        [{ name: "env", type: "textbox", value: "prod", escapeSingleQuotes: false }],
+        q,
+      );
+      expect(inst.getDependentVariablesData()?.map((v: any) => v.name)).toEqual(["env"]);
+      expect(inst.replaceQueryValue(q, 0, 300_000_000, "sql").query).toBe(
+        "WHERE svc = 'prod-api' AND region = 'prod_west'",
+      );
+    });
+
+    it("does not substitute placeholders found inside a variable value", () => {
+      const q = "WHERE a = '$traceid' AND b = '$traceid_sql'";
+      const values = [
+        { name: "traceid", type: "textbox", value: "$traceid_sql", escapeSingleQuotes: false },
+        { name: "traceid_sql", type: "textbox", value: "xyz789", escapeSingleQuotes: false },
+      ];
+      const { query } = makeInst(values, q).replaceQueryValue(q, 0, 300_000_000, "sql");
+      expect(query).toBe("WHERE a = '$traceid_sql' AND b = 'xyz789'");
+    });
+  });
+});
+
+// ─── date variables ───────────────────────────────────────────────────────────
+
+describe("replaceQueryValue with date variables", () => {
+  const dateVar = (extra: Record<string, unknown> = {}) => ({
+    name: "d",
+    type: "date",
+    value: "2026-03-08",
+    isVariablePartialLoaded: true,
+    ...extra,
+  });
+  const run = (q: string, values: any[]) =>
+    usePanelVariableSubstitution({
+      panelSchema: makePanelSchema([{ query: q }]),
+      variablesData: makeVariablesData(values),
+      chartPanelRef: makeChartPanelRef(),
+      store: makeStore(),
+      log,
+    }).replaceQueryValue(q, 0, 300_000_000, "sql").query;
+
+  it("prints the epoch in microseconds for ${d:epochus}", () => {
+    expect(run("WHERE _timestamp >= ${d:epochus}", [dateVar()])).toBe(
+      "WHERE _timestamp >= 1772928000000000",
+    );
+  });
+
+  it("prints 00:00 UTC of the day for ${d:epoch} and ${d:epochms}", () => {
+    expect(run("WHERE a >= ${d:epoch} AND b >= ${d:epochms}", [dateVar()])).toBe(
+      "WHERE a >= 1772928000 AND b >= 1772928000000",
+    );
+  });
+
+  it("uses the variable's dateFormat for a bare $d", () => {
+    expect(run("WHERE day = '$d'", [dateVar({ dateFormat: "dmy" })])).toBe(
+      "WHERE day = '08/03/2026'",
+    );
+    expect(run("WHERE day = '$d'", [dateVar({ dateFormat: "epoch" })])).toBe(
+      "WHERE day = '1772928000'",
+    );
+  });
+
+  it("lets the placeholder override the variable's dateFormat", () => {
+    expect(run("{{d:mdy}} ${d}", [dateVar({ dateFormat: "dmy" })])).toBe("03/08/2026 08/03/2026");
+  });
+
+  it("formats with the default before a list format, which is a no-op on a scalar", () => {
+    expect(run("${d:csv} ${d:singlequote}", [dateVar({ dateFormat: "dmy" })])).toBe(
+      "08/03/2026 08/03/2026",
+    );
+  });
+
+  it("defaults to iso when the variable has no dateFormat", () => {
+    expect(run("$d", [dateVar()])).toBe("2026-03-08");
+  });
+
+  it("ignores a date format on a non-date variable", () => {
+    expect(run("${t:epochus} ${t:dmy}", [{ ...dateVar({ name: "t", type: "textbox" }) }])).toBe(
+      "2026-03-08 2026-03-08",
+    );
+  });
+
+  it("renders an empty or malformed date value as before", () => {
+    expect(run("[${d:epoch}]", [dateVar({ value: "" })])).toBe("[]");
+    expect(run("[${d:epoch}]", [dateVar({ value: "2026-02-30" })])).toBe("[2026-02-30]");
+    expect(run("[${d:epoch}]", [dateVar({ value: null })])).toBe(`[${SELECT_ALL_VALUE}]`);
+  });
 });
 
 // ─── ifPanelVariablesCompletedLoading ─────────────────────────────────────────
@@ -388,9 +543,7 @@ describe("ifPanelVariablesCompletedLoading", () => {
 
   it("returns false when a dynamic variable is still loading", () => {
     const inst = makeComposable({
-      variablesValues: [
-        { type: "dynamic_filters", isLoading: true, value: [] },
-      ],
+      variablesValues: [{ type: "dynamic_filters", isLoading: true, value: [] }],
     });
     expect(inst.ifPanelVariablesCompletedLoading()).toBe(false);
   });
@@ -423,9 +576,7 @@ describe("ifPanelVariablesCompletedLoading", () => {
 describe("variablesDataUpdated", () => {
   it("returns false when dynamic variables are still loading", () => {
     const inst = makeComposable({
-      variablesValues: [
-        { type: "dynamic_filters", isLoading: true, value: [] },
-      ],
+      variablesValues: [{ type: "dynamic_filters", isLoading: true, value: [] }],
     });
     expect(inst.variablesDataUpdated()).toBe(false);
   });
@@ -465,10 +616,7 @@ describe("variablesDataUpdated", () => {
 describe("applyDynamicVariables", () => {
   it("returns unchanged query when no dynamic_filters variables exist", async () => {
     const inst = makeComposable({ variablesValues: [] });
-    const { query } = await inst.applyDynamicVariables(
-      "SELECT * FROM logs",
-      "sql",
-    );
+    const { query } = await inst.applyDynamicVariables("SELECT * FROM logs", "sql");
     expect(query).toBe("SELECT * FROM logs");
   });
 
@@ -483,10 +631,7 @@ describe("applyDynamicVariables", () => {
         },
       ],
     });
-    const { query } = await inst.applyDynamicVariables(
-      "rate(metric[5m])",
-      "promql",
-    );
+    const { query } = await inst.applyDynamicVariables("rate(metric[5m])", "promql");
     // addLabelToPromQlQuery mock appends {env="prod"}
     expect(query).toContain("env");
   });
@@ -505,12 +650,96 @@ describe("applyDynamicVariables", () => {
         },
       ],
     });
-    const { metadata } = await inst.applyDynamicVariables(
-      "rate(metric[5m])",
-      "promql",
-    );
+    const { metadata } = await inst.applyDynamicVariables("rate(metric[5m])", "promql");
     expect(metadata).toHaveLength(2);
     expect(metadata.map((m: any) => m.name)).toContain("env");
     expect(metadata.map((m: any) => m.name)).toContain("region");
+  });
+});
+
+/**
+ * `$__percentile_interval` is the `quantile_over_time` counterpart to
+ * `$__rate_interval`. It exists because the rate window — sized for rate()'s
+ * two-sample need — left a quantile with so few samples that p90 and p99
+ * interpolated between the same top pair and drew as one line.
+ */
+describe("$__percentile_interval", () => {
+  // 1h in MICROSECONDS: the substitution reads these as µs (see __range_seconds).
+  const HOUR_US = 3_600_000_000;
+  const substitute = (query: string) => {
+    const { replaceQueryValue } = makeComposable();
+    // Returns { query, metadata } — the substituted text is `.query`.
+    return replaceQueryValue(query, 0, HOUR_US, "promql").query as string;
+  };
+
+  it("resolves to at least MIN_PERCENTILE_SAMPLES x the scrape interval", () => {
+    const out = substitute("quantile_over_time(0.99, up[$__percentile_interval])");
+    expect(out).not.toContain("$__percentile_interval");
+
+    const seconds = [...out.matchAll(/(\d+)([hms])/g)].reduce(
+      (acc, m) => acc + Number(m[1]) * { h: 3600, m: 60, s: 1 }[m[2] as "h"],
+      0,
+    );
+    // makeStore declares a 15s scrape, so the floor is 20 x 15s = 300s.
+    expect(seconds).toBeGreaterThanOrEqual(300);
+  });
+
+  it("is wider than $__rate_interval — the whole point of a separate variable", () => {
+    const asSeconds = (out: string) =>
+      [...out.matchAll(/(\d+)([hms])/g)].reduce(
+        (acc, m) => acc + Number(m[1]) * { h: 3600, m: 60, s: 1 }[m[2] as "h"],
+        0,
+      );
+    expect(asSeconds(substitute("up[$__percentile_interval]"))).toBeGreaterThan(
+      asSeconds(substitute("up[$__rate_interval]")),
+    );
+  });
+
+  it("does not collide with $__interval or $__rate_interval in one query", () => {
+    // Naive replaceAll over overlapping names is how this class of bug happens.
+    const out = substitute("a[$__interval] b[$__rate_interval] c[$__percentile_interval]");
+    expect(out).not.toContain("$__");
+    expect(out).not.toContain("percentile");
+  });
+
+  /**
+   * The explorer card executes its own preview and computes a concrete window;
+   * the panel resolves this variable. If the two disagree, clicking a card
+   * re-smooths the metric and the chart visibly changes for no reason — the
+   * exact failure `computeRateWindow`'s doc warns about. The panel initially
+   * shipped without the range/4 cap and gave 5m where the card gave 3m45s.
+   */
+  it("agrees with the card's computePercentileWindow at short ranges", () => {
+    const { replaceQueryValue } = makeComposable();
+    for (const rangeSeconds of [900, 3600, 21600]) {
+      const panel = String(
+        replaceQueryValue("x[$__percentile_interval]", 0, rangeSeconds * 1_000_000, "promql").query,
+      ).replace(/^x\[|\]$/g, "");
+      expect(panel, `range=${rangeSeconds}s`).toBe(computePercentileWindow(rangeSeconds, 120, 15));
+    }
+  });
+
+  it("caps at a quarter of the range, like the card does", () => {
+    const { replaceQueryValue } = makeComposable();
+    // 15m: the uncapped target (20 x 15s = 5m) is a THIRD of the view.
+    const panel = String(
+      replaceQueryValue("x[$__percentile_interval]", 0, 900 * 1_000_000, "promql").query,
+    );
+    expect(panel).toBe("x[3m45s]");
+  });
+
+  it("still emits a parseable duration when the range is not finite", () => {
+    // formatRateInterval(NaN) is "", which would emit the unparseable `x[]`.
+    const { replaceQueryValue } = makeComposable();
+    for (const end of [NaN, undefined as any]) {
+      const out = String(replaceQueryValue("x[$__percentile_interval]", 0, end, "promql").query);
+      expect(out, `end=${end}`).toMatch(/^x\[\d+[dhms]/);
+    }
+  });
+
+  it("supports the ${...} and {{...}} spellings the other fixed variables do", () => {
+    for (const q of ["up[${__percentile_interval}]", "up[{{__percentile_interval}}]"]) {
+      expect(substitute(q)).not.toContain("__percentile_interval");
+    }
   });
 });

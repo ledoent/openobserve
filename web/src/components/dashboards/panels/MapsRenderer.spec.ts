@@ -15,12 +15,14 @@
 
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { mount, VueWrapper } from "@vue/test-utils";
-import { Quasar } from "quasar";
+import * as echarts from "echarts/core";
 import MapsRenderer from "./MapsRenderer.vue";
+import { chartColor } from "@/utils/chartTheme";
 
 // Create mock chart instance
 const mockChart = {
   setOption: vi.fn(),
+  getOption: vi.fn((): any => ({ series: [] })),
   resize: vi.fn(),
   dispose: vi.fn(),
   on: vi.fn(),
@@ -43,8 +45,8 @@ vi.mock("echarts/charts", () => ({
 vi.mock("@/assets/dashboard/maps/map.json", () => ({
   default: {
     type: "FeatureCollection",
-    features: []
-  }
+    features: [],
+  },
 }));
 
 // Mock Vuex
@@ -58,26 +60,35 @@ vi.mock("vuex", () => ({
   }),
 }));
 
+const theme = vi.hoisted(() => ({ isDark: null as any }));
+vi.mock("@/composables/useTheme", async () => {
+  const { ref } = await import("vue");
+  theme.isDark = ref(false);
+  return { default: () => ({ isDark: theme.isDark }) };
+});
+
 // Mock window event listeners with callback tracking
 let windowResizeCallback: Function | null = null;
 
-Object.defineProperty(window, 'addEventListener', {
+Object.defineProperty(window, "addEventListener", {
   writable: true,
   value: vi.fn((event: string, callback: Function) => {
-    if (event === 'resize') {
+    if (event === "resize") {
       windowResizeCallback = callback;
     }
   }),
 });
 
-Object.defineProperty(window, 'removeEventListener', {
+Object.defineProperty(window, "removeEventListener", {
   writable: true,
   value: vi.fn((event: string, callback: Function) => {
-    if (event === 'resize' && callback === windowResizeCallback) {
+    if (event === "resize" && callback === windowResizeCallback) {
       windowResizeCallback = null;
     }
   }),
 });
+
+const registerMapCallsAtImport = vi.mocked(echarts.registerMap).mock.calls.slice();
 
 describe("MapsRenderer", () => {
   let wrapper: VueWrapper<any>;
@@ -85,7 +96,7 @@ describe("MapsRenderer", () => {
   const mockMapData = {
     options: {
       tooltip: {
-        formatter: "{b}: {c}"
+        formatter: "{b}: {c}",
       },
       series: [
         {
@@ -93,25 +104,25 @@ describe("MapsRenderer", () => {
           map: "world",
           data: [
             { name: "United States", value: 100 },
-            { name: "Canada", value: 50 }
-          ]
-        }
-      ]
-    }
+            { name: "Canada", value: 50 },
+          ],
+        },
+      ],
+    },
   };
 
   const createWrapper = (props = {}) => {
     return mount(MapsRenderer, {
       props: {
         data: mockMapData,
-        ...props
+        ...props,
       },
       global: {
-        plugins: [Quasar],
+        plugins: [],
       },
     });
   };
-  
+
   const waitForChartInit = async (wrapper: any) => {
     // Wait for the component's multiple nextTick calls like the component does
     await wrapper.vm.$nextTick();
@@ -137,64 +148,64 @@ describe("MapsRenderer", () => {
     it("should render correctly", async () => {
       wrapper = createWrapper();
       await waitForChartInit(wrapper);
-      
+
       expect(wrapper.exists()).toBe(true);
-      expect(wrapper.find('#chart-map').exists()).toBe(true);
+      expect(wrapper.find("#chart-map").exists()).toBe(true);
     });
 
     it("should have correct component name", async () => {
       wrapper = createWrapper();
       await waitForChartInit(wrapper);
-      
+
       expect(wrapper.vm.$options.name).toBe("MapsRenderer");
     });
 
     it("should accept data prop", async () => {
       wrapper = createWrapper();
       await waitForChartInit(wrapper);
-      
-      expect(wrapper.props('data')).toEqual(mockMapData);
+
+      expect(wrapper.props("data")).toEqual(mockMapData);
     });
 
     it("should handle default data prop", async () => {
       wrapper = mount(MapsRenderer, {
         props: {
-          data: { options: {} }
+          data: { options: {} },
         },
         global: {
-          plugins: [Quasar],
+          plugins: [],
         },
       });
       await wrapper.vm.$nextTick();
-      
-      expect(wrapper.props('data')).toEqual({ options: {} });
+
+      expect(wrapper.props("data")).toEqual({ options: {} });
     });
   });
 
   describe("ECharts Integration", () => {
     it("should initialize ECharts on mount", async () => {
       const echarts = await import("echarts/core");
-      
+
       wrapper = createWrapper();
       await waitForChartInit(wrapper);
-      
+
       expect(echarts.init).toHaveBeenCalled();
-      expect(echarts.registerMap).toHaveBeenCalledWith("world", expect.any(Object));
+      expect(echarts.registerMap).not.toHaveBeenCalled();
     });
 
     it("should set chart options", async () => {
       wrapper = createWrapper();
       await waitForChartInit(wrapper);
-      
+
       expect(mockChart.setOption).toHaveBeenCalled();
     });
 
     it("should dispose chart on unmount", async () => {
       wrapper = createWrapper();
       await waitForChartInit(wrapper);
-      
+
       wrapper.unmount();
-      
+
       expect(mockChart.dispose).toHaveBeenCalled();
     });
   });
@@ -202,35 +213,35 @@ describe("MapsRenderer", () => {
   describe("Data Handling", () => {
     it("should handle empty options", async () => {
       wrapper = createWrapper({
-        data: { options: {} }
+        data: { options: {} },
       });
       await waitForChartInit(wrapper);
-      
+
       expect(wrapper.exists()).toBe(true);
     });
 
     it("should handle null options", async () => {
       wrapper = createWrapper({
-        data: { options: null }
+        data: { options: null },
       });
       await waitForChartInit(wrapper);
-      
+
       expect(wrapper.exists()).toBe(true);
     });
 
     it("should update when data changes", async () => {
       wrapper = createWrapper();
       await waitForChartInit(wrapper);
-      
+
       const newData = {
         options: {
-          series: [{ type: "map", map: "world", data: [{ name: "Test", value: 1 }] }]
-        }
+          series: [{ type: "map", map: "world", data: [{ name: "Test", value: 1 }] }],
+        },
       };
-      
+
       await wrapper.setProps({ data: newData });
-      
-      expect(wrapper.props('data')).toEqual(newData);
+
+      expect(wrapper.props("data")).toEqual(newData);
     });
   });
 
@@ -238,28 +249,28 @@ describe("MapsRenderer", () => {
     it("should add resize event listener", async () => {
       wrapper = createWrapper();
       await waitForChartInit(wrapper);
-      
+
       expect(window.addEventListener).toHaveBeenCalledWith("resize", expect.any(Function));
     });
 
     it("should remove resize event listener on unmount", async () => {
       wrapper = createWrapper();
       await waitForChartInit(wrapper);
-      
+
       expect(windowResizeCallback).not.toBeNull();
       const callbackBeforeUnmount = windowResizeCallback;
-      
+
       wrapper.unmount();
-      
+
       expect(window.removeEventListener).toHaveBeenCalledWith("resize", callbackBeforeUnmount);
     });
 
     it("should handle resize callback", async () => {
       wrapper = createWrapper();
       await waitForChartInit(wrapper);
-      
+
       expect(windowResizeCallback).not.toBeNull();
-      
+
       if (windowResizeCallback) {
         await windowResizeCallback();
         expect(mockChart.resize).toHaveBeenCalled();
@@ -271,17 +282,18 @@ describe("MapsRenderer", () => {
     it("should have chart ref element", async () => {
       wrapper = createWrapper();
       await waitForChartInit(wrapper);
-      
+
       expect(wrapper.vm.chartRef).toBeDefined();
     });
 
     it("should have correct chart container styling", async () => {
       wrapper = createWrapper();
       await waitForChartInit(wrapper);
-      
-      const chartContainer = wrapper.find('#chart-map');
-      expect(chartContainer.attributes('style')).toContain('height: 100%');
-      expect(chartContainer.attributes('style')).toContain('width: 100%');
+
+      const chartContainer = wrapper.find("#chart-map");
+      // Sizing moved from an inline style to Tailwind utilities.
+      expect(chartContainer.classes()).toContain("h-full");
+      expect(chartContainer.classes()).toContain("w-full");
     });
   });
 
@@ -296,18 +308,18 @@ describe("MapsRenderer", () => {
     it("should have correct prop types", async () => {
       wrapper = createWrapper();
       await waitForChartInit(wrapper);
-      
-      expect(typeof wrapper.props('data')).toBe('object');
+
+      expect(typeof wrapper.props("data")).toBe("object");
     });
 
     it("should handle prop updates", async () => {
       wrapper = createWrapper();
       await waitForChartInit(wrapper);
-      
+
       const newData = { options: { series: [] } };
       await wrapper.setProps({ data: newData });
-      
-      expect(wrapper.props('data')).toEqual(newData);
+
+      expect(wrapper.props("data")).toEqual(newData);
     });
   });
 
@@ -315,17 +327,17 @@ describe("MapsRenderer", () => {
     it("should handle multiple nextTick calls", async () => {
       wrapper = createWrapper();
       await waitForChartInit(wrapper);
-      
+
       await wrapper.vm.$nextTick();
       await wrapper.vm.$nextTick();
-      
+
       expect(wrapper.exists()).toBe(true);
     });
 
     it("should cleanup on unmount", async () => {
       wrapper = createWrapper();
       await waitForChartInit(wrapper);
-      
+
       expect(() => wrapper.unmount()).not.toThrow();
     });
 
@@ -335,7 +347,7 @@ describe("MapsRenderer", () => {
         await waitForChartInit(testWrapper);
         testWrapper.unmount();
       }
-      
+
       // Should not throw errors
       expect(true).toBe(true);
     });
@@ -345,7 +357,7 @@ describe("MapsRenderer", () => {
     it("should handle invalid data gracefully", async () => {
       expect(() => {
         wrapper = createWrapper({
-          data: { options: { invalid: "data" } }
+          data: { options: { invalid: "data" } },
         });
       }).not.toThrow();
       await waitForChartInit(wrapper);
@@ -355,14 +367,14 @@ describe("MapsRenderer", () => {
       expect(() => {
         wrapper = mount(MapsRenderer, {
           props: {
-            data: { options: {} } // Use valid default instead of null
+            data: { options: {} }, // Use valid default instead of null
           },
           global: {
-            plugins: [Quasar],
+            plugins: [],
           },
         });
       }).not.toThrow();
-      
+
       if (wrapper) {
         await wrapper.vm.$nextTick();
         expect(wrapper.exists()).toBe(true);
@@ -372,12 +384,12 @@ describe("MapsRenderer", () => {
     it("should handle missing chart reference", async () => {
       wrapper = createWrapper();
       await waitForChartInit(wrapper);
-      
+
       // Simulate missing chart ref
       wrapper.vm.chartRef = null;
-      
+
       await wrapper.vm.$nextTick();
-      
+
       expect(wrapper.exists()).toBe(true);
     });
   });
@@ -385,10 +397,10 @@ describe("MapsRenderer", () => {
   describe("Map Configuration", () => {
     it("should use default map options", async () => {
       wrapper = createWrapper({
-        data: { options: {} }
+        data: { options: {} },
       });
       await waitForChartInit(wrapper);
-      
+
       // Component should render without errors
       expect(wrapper.exists()).toBe(true);
     });
@@ -398,18 +410,20 @@ describe("MapsRenderer", () => {
         options: {
           tooltip: { formatter: "{b}: {c}" },
           visualMap: { min: 0, max: 1000 },
-          series: [{
-            type: "map",
-            map: "world",
-            roam: true,
-            data: [
-              { name: "China", value: 1000 },
-              { name: "India", value: 800 }
-            ]
-          }]
-        }
+          series: [
+            {
+              type: "map",
+              map: "world",
+              roam: true,
+              data: [
+                { name: "China", value: 1000 },
+                { name: "India", value: 800 },
+              ],
+            },
+          ],
+        },
       };
-      
+
       expect(() => {
         wrapper = createWrapper({ data: complexData });
       }).not.toThrow();
@@ -419,10 +433,10 @@ describe("MapsRenderer", () => {
     it("should handle empty series", async () => {
       const emptySeriesData = {
         options: {
-          series: []
-        }
+          series: [],
+        },
       };
-      
+
       expect(() => {
         wrapper = createWrapper({ data: emptySeriesData });
       }).not.toThrow();
@@ -434,18 +448,13 @@ describe("MapsRenderer", () => {
     it("should load world map data", async () => {
       wrapper = createWrapper();
       const mapData = await import("@/assets/dashboard/maps/map.json");
-      
+
       expect(mapData.default).toBeDefined();
       expect(mapData.default.type).toBe("FeatureCollection");
     });
 
-    it("should register map with ECharts", async () => {
-      const echarts = await import("echarts/core");
-      
-      wrapper = createWrapper();
-      await waitForChartInit(wrapper);
-      
-      expect(echarts.registerMap).toHaveBeenCalledWith("world", expect.any(Object));
+    it("registers the world map once at import, not per chart", () => {
+      expect(registerMapCallsAtImport).toEqual([["world", expect.any(Object)]]);
     });
   });
 
@@ -453,17 +462,19 @@ describe("MapsRenderer", () => {
     it("should handle large datasets", async () => {
       const largeData = {
         options: {
-          series: [{
-            type: "map",
-            map: "world",
-            data: Array.from({ length: 100 }, (_, i) => ({
-              name: `Country${i}`,
-              value: Math.random() * 1000
-            }))
-          }]
-        }
+          series: [
+            {
+              type: "map",
+              map: "world",
+              data: Array.from({ length: 100 }, (_, i) => ({
+                name: `Country${i}`,
+                value: Math.random() * 1000,
+              })),
+            },
+          ],
+        },
       };
-      
+
       expect(() => {
         wrapper = createWrapper({ data: largeData });
       }).not.toThrow();
@@ -473,18 +484,109 @@ describe("MapsRenderer", () => {
     it("should handle rapid data updates", async () => {
       wrapper = createWrapper();
       await waitForChartInit(wrapper);
-      
+
       for (let i = 0; i < 5; i++) {
         await wrapper.setProps({
           data: {
             options: {
-              series: [{ type: "map", map: "world", data: [{ name: `Test${i}`, value: i }] }]
-            }
-          }
+              series: [{ type: "map", map: "world", data: [{ name: `Test${i}`, value: i }] }],
+            },
+          },
         });
       }
-      
+
       expect(wrapper.exists()).toBe(true);
+    });
+  });
+
+  describe("Theme", () => {
+    afterEach(() => {
+      theme.isDark.value = false;
+    });
+
+    it("initialises with the current theme and draws the options it was given", async () => {
+      wrapper = createWrapper();
+      await waitForChartInit(wrapper);
+
+      expect(echarts.init).toHaveBeenCalledWith(expect.any(HTMLElement), "light");
+      const [options] = mockChart.setOption.mock.calls.at(-1)!;
+      expect(options.series).toEqual(mockMapData.options.series);
+    });
+
+    it("colours the tooltip of the empty default map from the theme", async () => {
+      wrapper = createWrapper({ data: { options: {} } });
+      await waitForChartInit(wrapper);
+
+      const [options] = mockChart.setOption.mock.calls.at(-1)!;
+      expect(options.series[0].data).toEqual([]);
+      expect(options.tooltip.backgroundColor).toBe(chartColor("--color-tooltip-bg"));
+    });
+
+    it("re-initialises in the new theme and recolours the tooltip when the theme changes", async () => {
+      wrapper = createWrapper();
+      await waitForChartInit(wrapper);
+      vi.clearAllMocks();
+
+      theme.isDark.value = true;
+      await wrapper.vm.$nextTick();
+
+      expect(mockChart.dispose).toHaveBeenCalledTimes(1);
+      expect(echarts.init).toHaveBeenCalledWith(expect.any(HTMLElement), "dark");
+      const [options] = mockChart.setOption.mock.calls.at(-1)!;
+      expect(options.series).toEqual(mockMapData.options.series);
+      expect(options.tooltip.backgroundColor).toBe(chartColor("--color-tooltip-bg"));
+      expect(options.tooltip.textStyle.color).toBe(chartColor("--color-tooltip-text"));
+      expect(options.tooltip.formatter).toBe("{b}: {c}");
+    });
+  });
+
+  describe("Pan and zoom across rebuilds", () => {
+    const roamData = (roam: boolean) => ({
+      options: {
+        tooltip: {},
+        series: [{ type: "map", map: "world", roam, data: [{ name: "Canada", value: 1 }] }],
+      },
+    });
+
+    afterEach(() => {
+      theme.isDark.value = false;
+      mockChart.getOption.mockReturnValue({ series: [] });
+    });
+
+    it("keeps the user's zoom and center when new data arrives", async () => {
+      wrapper = createWrapper({ data: roamData(true) });
+      await waitForChartInit(wrapper);
+      mockChart.getOption.mockReturnValue({ series: [{ zoom: 3, center: [10, 20] }] });
+
+      await wrapper.setProps({ data: roamData(true) });
+      await wrapper.vm.$nextTick();
+
+      const [options] = mockChart.setOption.mock.calls.at(-1)!;
+      expect(options.series[0]).toMatchObject({ zoom: 3, center: [10, 20] });
+    });
+
+    it("keeps the user's zoom and center across a theme switch", async () => {
+      wrapper = createWrapper({ data: roamData(true) });
+      await waitForChartInit(wrapper);
+      mockChart.getOption.mockReturnValue({ series: [{ zoom: 2, center: [1, 2] }] });
+
+      theme.isDark.value = true;
+      await wrapper.vm.$nextTick();
+
+      const [options] = mockChart.setOption.mock.calls.at(-1)!;
+      expect(options.series[0]).toMatchObject({ zoom: 2, center: [1, 2] });
+    });
+
+    it("does not carry a view over when panning is off", async () => {
+      wrapper = createWrapper({ data: roamData(false) });
+      await waitForChartInit(wrapper);
+      mockChart.getOption.mockReturnValue({ series: [{ zoom: 3, center: [10, 20] }] });
+
+      await wrapper.setProps({ data: roamData(false) });
+      await wrapper.vm.$nextTick();
+
+      const [options] = mockChart.setOption.mock.calls.at(-1)!;
+      expect(options.series[0].zoom).toBeUndefined();
     });
   });
 });

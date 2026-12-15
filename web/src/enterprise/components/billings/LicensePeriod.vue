@@ -1,27 +1,49 @@
 <template>
-    <div v-if="showLicenseExpiryWarning && config.isEnterprise == 'true' && config.isCloud === 'false'" class="full-width license-expiry-container q-pa-md gradient-banner">
-        <div class="row" >
-        <div class="col">
-        <span class="o2-license-message">{{ getLicenseExpiryMessage() }}</span>
-        <br />
-        <span class="o2-license-subtitle">Please update your license by contacting your administrator.</span>
-        </div>
-  </div>
+  <OBanner
+    v-if="showBanner"
+    variant="warning"
+    icon="warning"
+    inline-actions
+    data-test="license-period-container"
+  >
+    <div data-test="license-period-message">{{ getLicenseExpiryMessage() }}</div>
+    <div v-if="licenseData && !licenseData.can_update_license" data-test="license-period-ask-admin">
+      {{ t("billing.licenseAskAdminToRenew") }}
     </div>
+
+    <!-- OBanner reads its slots once, so this slot stays and only the button comes and goes -->
+    <template #actions>
+      <OButton
+        v-if="licenseData?.can_update_license"
+        variant="primary"
+        size="sm"
+        data-test="license-period-renew-btn"
+        @click="$emit('renew')"
+      >
+        {{ t("billing.renewLicense") }}
+      </OButton>
+    </template>
+  </OBanner>
 </template>
 
 <script lang="ts">
-import { computed, defineComponent } from 'vue';
-import { useStore } from 'vuex';
-import { useRouter } from 'vue-router';
-import config from '@/aws-exports';
+import { computed, defineComponent } from "vue";
+import { useQuery } from "@tanstack/vue-query";
+import { useStore } from "vuex";
+import { raw, useI18nTyped } from "@/types/i18n";
+import config from "@/aws-exports";
+import OButton from "@/lib/core/Button/OButton.vue";
+import OBanner from "@/lib/feedback/Banner/OBanner.vue";
+import { licenseQuery } from "@/services/license_server.queries";
+import { formatLicenseDay, type LicenseWaiverFields } from "@/utils/licenseWaivers";
 
 export default defineComponent({
-  name: 'LicensePeriod',
-  emits: ['updateLicense'],
-  setup(emits) {
+  name: "LicensePeriod",
+  components: { OBanner, OButton },
+  emits: ["renew"],
+  setup() {
     const store = useStore();
-    const router = useRouter();
+    const { t, locale } = useI18nTyped();
     const showLicenseExpiryWarning = computed(() => {
       if (!store.state.zoConfig.license_expiry) return false;
       const now = Date.now();
@@ -30,75 +52,53 @@ export default defineComponent({
       const daysUntilExpiry = Math.ceil((expiryDate - now) / (1000 * 60 * 60 * 24));
       return daysUntilExpiry < 14;
     });
+    const showBanner = computed(
+      () =>
+        showLicenseExpiryWarning.value &&
+        config.isEnterprise === "true" &&
+        config.isCloud === "false",
+    );
+
+    const license = useQuery(() => ({ ...licenseQuery(), enabled: showBanner.value }));
+    const licenseData = computed(() => license.data.value as LicenseWaiverFields | undefined);
+
+    const getExpiredMessage = () => {
+      const expiredOn = t("billing.licenseExpiredOn", {
+        date: formatLicenseDay(store.state.zoConfig.license_expiry, locale.value),
+      });
+      const decision = licenseData.value?.decision;
+      if (licenseData.value?.evaluated_at === 0 || decision?.limit_today_gb == null) {
+        return expiredOn;
+      }
+      const limitLine = t("billing.licenseExpiredLimit", {
+        limit: decision.limit_today_gb,
+        allowed: decision.allowed_days,
+      });
+      return raw(`${expiredOn} ${limitLine}`);
+    };
 
     const getLicenseExpiryMessage = () => {
-      if (!store.state.zoConfig.license_expiry) return '';
+      if (!store.state.zoConfig.license_expiry) return "";
       const now = Date.now();
       const expiryDate = store.state.zoConfig.license_expiry / 1000;
       const daysUntilExpiry = Math.ceil((expiryDate - now) / (1000 * 60 * 60 * 24));
-      
+
       if (daysUntilExpiry > 1) {
-        return `${daysUntilExpiry} days remaining until your license expires`;
+        return t("settings.licensePage.daysRemaining", { days: daysUntilExpiry });
       } else if (daysUntilExpiry === 1) {
-        return `1 day remaining until your license expires`;
+        return t("billing.oneDayUntilLicenseExpires");
       } else {
-        return 'Your license has expired';
+        return getExpiredMessage();
       }
     };
     return {
+      t,
       getLicenseExpiryMessage,
       showLicenseExpiryWarning,
+      showBanner,
+      licenseData,
       config,
     };
   },
 });
 </script>
-
-
-<style lang="scss" scoped>
-.gradient-banner {
-  background: linear-gradient(
-    to right,
-    transparent 60%,
-    #f7f7ff 70%,
-    #cdf7e4 100%  );
-}
-
-.license-expiry-container {
-  border: 1px solid #D7D7D7;
-  border-radius: 6px;
-}
-
-.o2-license-message {
-  font-size: 18px;
-  font-weight: 600;
-  line-height: 32px;
-}
-
-.o2-license-subtitle {
-  font-size: 16px;
-  font-weight: 400;
-  line-height: 22px;
-}
-
-.compact-table {
-  td, th {
-    padding: 8px 12px !important;
-    line-height: 1.2;
-  }
-}
-
-.body--dark {
-  .gradient-banner {
-    background: linear-gradient(
-      to right,
-      transparent 60%,
-      #24262F 70%,
-      #2C3934 100%  );
-  }
-
-  .license-expiry-container {
-    border: 1px solid #454F5B;
-  }
-}
-</style>

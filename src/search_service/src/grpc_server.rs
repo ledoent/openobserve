@@ -1,0 +1,742 @@
+// Copyright 2026 OpenObserve Inc.
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+use common::meta::grpc::{MetadataMap, set_parent_or_trace_id};
+use config::{
+    meta::{search, stream::StreamType},
+    utils::json,
+};
+use proto::cluster_rpc::{
+    CancelQueryRequest, CancelQueryResponse, DeleteResultRequest, DeleteResultResponse,
+    GetLicenseUsageRequest, GetLicenseUsageResponse, GetResultRequest, GetResultResponse,
+    GetSourcemapFileRequest, GetSourcemapFileResponse, GetTableRequest, GetTableResponse,
+    GetWorkflowInputsRequest, GetWorkflowInputsResponse, QueryStatusRequest, QueryStatusResponse,
+    SearchPartitionRequest, SearchPartitionResponse, SearchRequest, SearchResponse,
+    search_server::Search,
+};
+use tonic::{Request, Response, Status};
+#[cfg(feature = "enterprise")]
+use {
+    config::metrics,
+    o2_enterprise::enterprise::search::{WorkGroup, admission::ledger::NODE_LEDGER},
+    proto::cluster_rpc::{
+        ReleaseQueryRequest, ReleaseQueryResponse, StartQueryRequest, StartQueryResponse,
+        TryAcquireRequest, TryAcquireResponse, UsageResult,
+    },
+    std::str::FromStr,
+};
+
+use crate as SearchService;
+use crate::searcher::Searcher;
+
+#[tonic::async_trait]
+impl Search for Searcher {
+    #[tracing::instrument(name = "grpc:search:search", skip_all)]
+    async fn search(
+        &self,
+        req: Request<SearchRequest>,
+    ) -> Result<Response<SearchResponse>, Status> {
+        let parent_cx = opentelemetry::global::get_text_map_propagator(|prop| {
+            prop.extract(&MetadataMap(req.metadata()))
+        });
+
+        let start = std::time::Instant::now();
+        let req = req.into_inner();
+        set_parent_or_trace_id(&tracing::Span::current(), parent_cx, &req.trace_id);
+        let request = json::from_slice::<search::Request>(&req.request)
+            .map_err(|e| Status::internal(format!("failed to parse search request: {e}")))?;
+        let stream_type = StreamType::from(req.stream_type.as_str());
+        let ret = SearchService::cache::search(
+            &req.trace_id,
+            &req.org_id,
+            stream_type,
+            req.user_id.clone(),
+            &request,
+            "".to_string(),
+            false,
+            None,
+            false,
+        )
+        .await;
+
+        match ret {
+            Ok(mut ret) => {
+                ret.set_took(start.elapsed().as_millis() as usize);
+                let response = json::to_vec(&ret).map_err(|e| {
+                    Status::internal(format!("failed to serialize search response: {e}"))
+                })?;
+                Ok(Response::new(SearchResponse {
+                    trace_id: req.trace_id,
+                    response,
+                }))
+            }
+            Err(e) => Err(Status::internal(format!("search failed: {e}"))),
+        }
+    }
+
+    #[tracing::instrument(name = "grpc:search:search_multi", skip_all)]
+    async fn search_multi(
+        &self,
+        req: Request<SearchRequest>,
+    ) -> Result<Response<SearchResponse>, Status> {
+        let parent_cx = opentelemetry::global::get_text_map_propagator(|prop| {
+            prop.extract(&MetadataMap(req.metadata()))
+        });
+
+        let req = req.into_inner();
+        set_parent_or_trace_id(&tracing::Span::current(), parent_cx, &req.trace_id);
+        let request =
+            json::from_slice::<search::MultiStreamRequest>(&req.request).map_err(|e| {
+                Status::internal(format!("failed to parse multi-stream search request: {e}"))
+            })?;
+        let stream_type = StreamType::from(req.stream_type.as_str());
+        let ret =
+            SearchService::search_multi(&req.trace_id, &req.org_id, stream_type, None, &request)
+                .await;
+
+        match ret {
+            Ok(ret) => {
+                let response = json::to_vec(&ret).map_err(|e| {
+                    Status::internal(format!("failed to serialize search response: {e}"))
+                })?;
+                Ok(Response::new(SearchResponse {
+                    trace_id: req.trace_id,
+                    response,
+                }))
+            }
+            Err(e) => Err(Status::internal(format!("search failed: {e}"))),
+        }
+    }
+
+    async fn search_partition(
+        &self,
+        req: Request<SearchPartitionRequest>,
+    ) -> Result<Response<SearchPartitionResponse>, Status> {
+        let req = req.into_inner();
+        let request =
+            json::from_slice::<search::SearchPartitionRequest>(&req.request).map_err(|e| {
+                Status::internal(format!("failed to parse search partition request: {e}"))
+            })?;
+        let stream_type = StreamType::from(req.stream_type.as_str());
+        let ret = SearchService::search_partition(
+            &req.trace_id,
+            &req.org_id,
+            None,
+            stream_type,
+            &request,
+            req.skip_max_query_range,
+            true, // allow streamings aggs cache for grpc search partition
+        )
+        .await;
+
+        match ret {
+            Ok(ret) => {
+                let response = json::to_vec(&ret).map_err(|e| {
+                    Status::internal(format!(
+                        "failed to serialize search partition response: {e}"
+                    ))
+                })?;
+                Ok(Response::new(SearchPartitionResponse {
+                    trace_id: req.trace_id,
+                    response,
+                }))
+            }
+            Err(e) => Err(Status::internal(format!("search partition failed: {e}"))),
+        }
+    }
+
+    async fn get_table(
+        &self,
+        req: Request<GetTableRequest>,
+    ) -> Result<Response<GetTableResponse>, Status> {
+        let path = req.into_inner().path;
+        if !::search::datafusion::distributed_plan::codec::is_join_result_path(&path) {
+            return Err(Status::invalid_argument("invalid table path"));
+        }
+        let res = infra::storage::get_bytes("", &path)
+            .await
+            .map_err(|e| Status::internal(format!("failed to get table: {e}")))?;
+        Ok(Response::new(GetTableResponse { data: res.to_vec() }))
+    }
+
+    #[cfg(feature = "enterprise")]
+    async fn get_result(
+        &self,
+        req: Request<GetResultRequest>,
+    ) -> Result<Response<GetResultResponse>, Status> {
+        let path = req.into_inner().path;
+        if !crate::search_jobs::is_search_job_result_path(&path) {
+            return Err(Status::invalid_argument("invalid result path"));
+        }
+        let res = infra::storage::get_bytes("", &path)
+            .await
+            .map_err(|e| Status::internal(format!("failed to get result: {e}")))?;
+        Ok(Response::new(GetResultResponse {
+            response: res.to_vec(),
+        }))
+    }
+
+    #[cfg(not(feature = "enterprise"))]
+    async fn get_result(
+        &self,
+        _req: Request<GetResultRequest>,
+    ) -> Result<Response<GetResultResponse>, Status> {
+        Err(Status::unimplemented("Not Supported"))
+    }
+
+    #[cfg(feature = "enterprise")]
+    async fn delete_result(
+        &self,
+        req: Request<DeleteResultRequest>,
+    ) -> Result<Response<DeleteResultResponse>, Status> {
+        let paths = req.into_inner().paths;
+        if paths
+            .iter()
+            .any(|path| !crate::search_jobs::is_search_job_result_path(path))
+        {
+            return Err(Status::invalid_argument("invalid result path"));
+        }
+        let paths = paths
+            .iter()
+            .map(|path| ("", path.as_str()))
+            .collect::<Vec<_>>();
+        let _ = infra::storage::del(paths)
+            .await
+            .map_err(|e| Status::internal(format!("failed to delete result: {e}")))?;
+        Ok(Response::new(DeleteResultResponse {}))
+    }
+
+    #[cfg(not(feature = "enterprise"))]
+    async fn delete_result(
+        &self,
+        _req: Request<DeleteResultRequest>,
+    ) -> Result<Response<DeleteResultResponse>, Status> {
+        Err(Status::unimplemented("Not Supported"))
+    }
+
+    #[cfg(feature = "enterprise")]
+    async fn query_status(
+        &self,
+        _req: Request<QueryStatusRequest>,
+    ) -> Result<Response<QueryStatusResponse>, Status> {
+        let status = self.get_task_status().await;
+        Ok(Response::new(QueryStatusResponse { status }))
+    }
+
+    #[cfg(not(feature = "enterprise"))]
+    async fn query_status(
+        &self,
+        _req: Request<QueryStatusRequest>,
+    ) -> Result<Response<QueryStatusResponse>, Status> {
+        Err(Status::unimplemented("Not Supported"))
+    }
+
+    #[cfg(feature = "enterprise")]
+    async fn cancel_query(
+        &self,
+        req: Request<CancelQueryRequest>,
+    ) -> Result<Response<CancelQueryResponse>, Status> {
+        let req = req.into_inner();
+        let cancelled = self.cancel(&req.org_id, &req.trace_id);
+        if cancelled > 0 {
+            metrics::QUERY_CANCELED_NUMS
+                .with_label_values(&[&req.org_id])
+                .inc_by(cancelled as u64);
+        }
+        Ok(Response::new(CancelQueryResponse {
+            is_success: cancelled > 0,
+        }))
+    }
+
+    #[cfg(not(feature = "enterprise"))]
+    async fn cancel_query(
+        &self,
+        _req: Request<CancelQueryRequest>,
+    ) -> Result<Response<CancelQueryResponse>, Status> {
+        Err(Status::unimplemented("Not Supported"))
+    }
+
+    #[cfg(feature = "enterprise")]
+    async fn cluster_cancel_query(
+        &self,
+        req: Request<CancelQueryRequest>,
+    ) -> Result<Response<CancelQueryResponse>, Status> {
+        use crate as SearchService;
+
+        let req = req.into_inner();
+        let res = SearchService::cancel_query(&req.org_id, &req.trace_id)
+            .await
+            .map_err(|e| {
+                log::error!("failed to cancel query: {e}");
+                Status::internal(format!("failed to cancel query: {e}"))
+            })?;
+        Ok(Response::new(CancelQueryResponse {
+            is_success: res.is_success,
+        }))
+    }
+
+    #[cfg(not(feature = "enterprise"))]
+    async fn cluster_cancel_query(
+        &self,
+        _req: Request<CancelQueryRequest>,
+    ) -> Result<Response<CancelQueryResponse>, Status> {
+        Err(Status::unimplemented("Not Supported"))
+    }
+
+    async fn get_sourcemap_file(
+        &self,
+        req: Request<GetSourcemapFileRequest>,
+    ) -> Result<Response<GetSourcemapFileResponse>, Status> {
+        let req = req.into_inner();
+        log::info!(
+            "got get request for sourcemap file : {}/{} at {}",
+            req.org_id,
+            req.original_name,
+            req.path
+        );
+
+        if !infra::table::source_maps::is_sourcemap_path_for_org(&req.org_id, &req.path) {
+            return Err(Status::invalid_argument("invalid sourcemap path"));
+        }
+        let res = infra::storage::get_bytes("", &req.path)
+            .await
+            .map_err(|e| {
+                Status::internal(format!(
+                    "failed to get sourcemap for {}/{} at path {}: {e}",
+                    req.org_id, req.original_name, req.path
+                ))
+            })?;
+        Ok(Response::new(GetSourcemapFileResponse {
+            file_data: res.to_vec(),
+        }))
+    }
+    async fn get_license_usage_info(
+        &self,
+        _: Request<GetLicenseUsageRequest>,
+    ) -> Result<Response<GetLicenseUsageResponse>, Status> {
+        #[cfg(not(feature = "enterprise"))]
+        let res = GetLicenseUsageResponse {
+            search_allowed: true,
+            ingestion_used: 0.0,
+            ingestion_limit_exceeded_count: 0,
+            last_reporting_successful: true,
+            last_reporting_timestamp: chrono::Utc::now().timestamp_micros(),
+            days_since_last_report: 0,
+            last_usage_response: "".into(),
+            ingestion_history: Vec::new(),
+            license_status_json: String::new(),
+        };
+
+        #[cfg(feature = "enterprise")]
+        let res = {
+            let ingestion_history =
+                o2_enterprise::enterprise::license::get_ingestion_history().await;
+            let ingestion_history = ingestion_history
+                .into_iter()
+                .map(|v| UsageResult {
+                    ts: v.ts,
+                    value: v.value,
+                })
+                .collect();
+            GetLicenseUsageResponse {
+                search_allowed: o2_enterprise::enterprise::license::search_allowed(),
+                ingestion_used: o2_enterprise::enterprise::license::ingestion_used(),
+                ingestion_limit_exceeded_count:
+                    o2_enterprise::enterprise::license::ingestion_limit_exceeded_count() as u32,
+                last_reporting_successful:
+                    o2_enterprise::enterprise::license::last_reporting_successful().await,
+                last_reporting_timestamp:
+                    o2_enterprise::enterprise::license::last_reported_timestamp().await,
+                days_since_last_report: o2_enterprise::enterprise::license::days_since_last_report()
+                    .await as u32,
+                last_usage_response: o2_enterprise::enterprise::license::get_usage_resp_string()
+                    .await,
+                ingestion_history,
+                license_status_json: o2_enterprise::enterprise::license::license_status_json()
+                    .await,
+            }
+        };
+        Ok(Response::new(res))
+    }
+    // --- Slot-based admission RPCs ---
+
+    #[cfg(feature = "enterprise")]
+    async fn try_acquire(
+        &self,
+        req: Request<TryAcquireRequest>,
+    ) -> Result<Response<TryAcquireResponse>, Status> {
+        let r = req.into_inner();
+        let wg = WorkGroup::from_str(&r.work_group).unwrap_or(WorkGroup::Short);
+        match NODE_LEDGER.try_acquire(&r.trace_id, &wg, r.ttl_ms) {
+            Ok(()) => Ok(Response::new(TryAcquireResponse {
+                success: true,
+                reason: String::new(),
+            })),
+            Err(reason) => Ok(Response::new(TryAcquireResponse {
+                success: false,
+                reason,
+            })),
+        }
+    }
+
+    #[cfg(not(feature = "enterprise"))]
+    async fn try_acquire(
+        &self,
+        _req: Request<proto::cluster_rpc::TryAcquireRequest>,
+    ) -> Result<Response<proto::cluster_rpc::TryAcquireResponse>, Status> {
+        Err(Status::unimplemented("Not Supported"))
+    }
+
+    #[cfg(feature = "enterprise")]
+    async fn start_query(
+        &self,
+        req: Request<StartQueryRequest>,
+    ) -> Result<Response<StartQueryResponse>, Status> {
+        let trace_id = req.into_inner().trace_id;
+        match NODE_LEDGER.start(&trace_id) {
+            Ok(()) => Ok(Response::new(StartQueryResponse {
+                success: true,
+                reason: String::new(),
+            })),
+            Err(reason) => Ok(Response::new(StartQueryResponse {
+                success: false,
+                reason,
+            })),
+        }
+    }
+
+    #[cfg(not(feature = "enterprise"))]
+    async fn start_query(
+        &self,
+        _req: Request<proto::cluster_rpc::StartQueryRequest>,
+    ) -> Result<Response<proto::cluster_rpc::StartQueryResponse>, Status> {
+        Err(Status::unimplemented("Not Supported"))
+    }
+
+    #[cfg(feature = "enterprise")]
+    async fn release_query(
+        &self,
+        req: Request<ReleaseQueryRequest>,
+    ) -> Result<Response<ReleaseQueryResponse>, Status> {
+        let trace_id = req.into_inner().trace_id;
+        NODE_LEDGER.release(&trace_id);
+        Ok(Response::new(ReleaseQueryResponse { success: true }))
+    }
+
+    #[cfg(not(feature = "enterprise"))]
+    async fn release_query(
+        &self,
+        _req: Request<proto::cluster_rpc::ReleaseQueryRequest>,
+    ) -> Result<Response<proto::cluster_rpc::ReleaseQueryResponse>, Status> {
+        Err(Status::unimplemented("Not Supported"))
+    }
+
+    #[cfg(feature = "enterprise")]
+    async fn get_workflow_inputs(
+        &self,
+        req: Request<GetWorkflowInputsRequest>,
+    ) -> Result<Response<GetWorkflowInputsResponse>, Status> {
+        let req = req.into_inner();
+
+        let org_id = req.org_id;
+        let w_id = req.workflow_id;
+        let r_id = req.run_id;
+        let is_errors = req.is_error_data;
+
+        log::info!(
+            "got get request for inputs data for {org_id}/{w_id}/{r_id} error data {is_errors}"
+        );
+
+        let data = if is_errors {
+            let err = infra::table::workflows::get_errors_for_run(&org_id, &w_id, &r_id)
+                .await
+                .map_err(|e| {
+                    log::error!("error getting workflow errors for {org_id}/{w_id}/{r_id} : {e}");
+                    Status::internal(format!("error getting workflow error : {e}"))
+                })?;
+            match err {
+                Some(v) => {
+                    if let Some(v) = v.input_data {
+                        v
+                    } else {
+                        log::error!(
+                            "workflow errors input data for {org_id}/{w_id}/{r_id} not present in the cluster"
+                        );
+                        return Err(Status::internal(
+                            "workflow error data not stored".to_string(),
+                        ));
+                    }
+                }
+                None => {
+                    log::error!("workflow errors for {org_id}/{w_id}/{r_id} not found");
+                    return Err(Status::internal("workflow error not found".to_string()));
+                }
+            }
+        } else {
+            let err = infra::table::workflows::get_run_data(&org_id, &w_id, &r_id)
+                .await
+                .map_err(|e| {
+                    log::error!("error getting workflow rn data for {org_id}/{w_id}/{r_id} : {e}");
+                    Status::internal(format!("error getting workflow run data : {e}"))
+                })?;
+            match err {
+                Some(v) => v,
+                None => {
+                    log::error!("workflow run data for {org_id}/{w_id}/{r_id} not found");
+                    return Err(Status::internal("workflow run data not found".to_string()));
+                }
+            }
+        };
+
+        Ok(Response::new(GetWorkflowInputsResponse { data }))
+    }
+
+    #[cfg(not(feature = "enterprise"))]
+    async fn get_workflow_inputs(
+        &self,
+        _req: Request<GetWorkflowInputsRequest>,
+    ) -> Result<Response<GetWorkflowInputsResponse>, Status> {
+        Err(Status::unimplemented("Not Supported"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(not(feature = "enterprise"))]
+    #[tokio::test]
+    async fn test_license_usage_info_sends_no_status_json_in_oss() {
+        let res = Searcher::new()
+            .get_license_usage_info(Request::new(GetLicenseUsageRequest {}))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(res.search_allowed);
+        assert!(res.license_status_json.is_empty());
+    }
+
+    #[cfg(feature = "enterprise")]
+    #[tokio::test]
+    async fn test_license_usage_info_carries_the_license_status() {
+        let res = Searcher::new()
+            .get_license_usage_info(Request::new(GetLicenseUsageRequest {}))
+            .await
+            .unwrap()
+            .into_inner();
+        let status: o2_enterprise::enterprise::license::LicenseStatus =
+            config::utils::json::from_str(&res.license_status_json).unwrap();
+        assert_eq!(
+            status.decision.search_allowed,
+            o2_enterprise::enterprise::license::search_allowed()
+        );
+    }
+
+    #[cfg(feature = "enterprise")]
+    async fn cancel_in(searcher: &Searcher, trace_id: &str, org_id: &str) -> bool {
+        let req = Request::new(CancelQueryRequest {
+            trace_id: trace_id.to_string(),
+            org_id: org_id.to_string(),
+        });
+        searcher
+            .cancel_query(req)
+            .await
+            .unwrap()
+            .into_inner()
+            .is_success
+    }
+
+    #[cfg(feature = "enterprise")]
+    fn leader(searcher: &Searcher, org_id: &str, trace_id: &str) -> crate::QueryRegistration {
+        let info = crate::LeaderInfo {
+            user_id: None,
+            stream_type: "logs",
+            sql: "select 1",
+            start_time: 0,
+            end_time: 0,
+            search_type: None,
+            search_event_context: None,
+        };
+        searcher.register_leader(org_id, trace_id, info)
+    }
+
+    #[cfg(feature = "enterprise")]
+    fn listed(searcher: &Searcher, org_id: &str) -> usize {
+        searcher
+            .query_manager
+            .get_task_status()
+            .iter()
+            .filter(|status| status.org_id.as_deref() == Some(org_id))
+            .count()
+    }
+
+    #[cfg(feature = "enterprise")]
+    #[tokio::test]
+    async fn test_cancel_scoped_to_one_org_keeps_another_orgs_query() {
+        let searcher = Searcher::new();
+        let _query = leader(&searcher, "b", "t1");
+
+        assert!(!cancel_in(&searcher, "t1", "a").await);
+        assert!(!cancel_in(&searcher, "t1", "").await);
+        assert_eq!(listed(&searcher, "b"), 1);
+        assert!(cancel_in(&searcher, "t1", "b").await);
+        assert_eq!(listed(&searcher, "b"), 0);
+        assert!(!cancel_in(&searcher, "t1", "b").await);
+    }
+
+    #[cfg(feature = "enterprise")]
+    #[tokio::test]
+    async fn test_one_trace_id_runs_and_cancels_in_two_orgs_independently() {
+        let searcher = Searcher::new();
+        let _a = leader(&searcher, "a", "t");
+        let _b = leader(&searcher, "b", "t");
+        let _b_sub = leader(&searcher, "b", "t-1");
+
+        assert!(cancel_in(&searcher, "t", "a").await);
+        assert_eq!(listed(&searcher, "a"), 0);
+        assert_eq!(listed(&searcher, "b"), 2);
+
+        let _a = leader(&searcher, "a", "t");
+        assert!(cancel_in(&searcher, "t", "b").await);
+        assert_eq!(listed(&searcher, "b"), 0);
+        assert_eq!(listed(&searcher, "a"), 1);
+    }
+
+    #[cfg(feature = "enterprise")]
+    #[tokio::test]
+    async fn test_concurrent_queries_sharing_a_trace_id_end_independently() {
+        use crate::QueryPhase;
+
+        let searcher = Searcher::new();
+        let first = leader(&searcher, "a", "t");
+        let registration = leader(&searcher, "a", "t");
+        let second = registration.tracker();
+
+        drop(first);
+        assert_eq!(listed(&searcher, "a"), 1);
+        assert!(second.abort_receiver(QueryPhase::Running).is_ok());
+        assert!(cancel_in(&searcher, second.query_id(), "a").await);
+        assert!(second.abort_receiver(QueryPhase::Running).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_get_table_rejects_non_join_paths() {
+        let searcher = Searcher::new();
+        for path in [
+            "files/otherorg/logs/x.parquet",
+            "../x",
+            "join/../files/otherorg/secret.arrow",
+        ] {
+            let req = Request::new(GetTableRequest {
+                path: path.to_string(),
+            });
+            let err = searcher
+                .get_table(req)
+                .await
+                .expect_err(&format!("{path} was accepted"));
+            assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_get_table_accepts_join_result_path() {
+        let searcher = Searcher::new();
+        let path = "join/2026/09/29/0123456789abcdef0123456789abcdef/test.arrow";
+        infra::storage::put("", path, Vec::new().into())
+            .await
+            .unwrap();
+
+        let req = Request::new(GetTableRequest {
+            path: path.to_string(),
+        });
+        let res = searcher.get_table(req).await;
+
+        assert!(res.is_ok(), "join result path was rejected: {res:?}");
+        let _ = infra::storage::del(vec![("", path)]).await;
+    }
+
+    #[tokio::test]
+    async fn test_get_sourcemap_file_rejects_other_org_path() {
+        let searcher = Searcher::new();
+        for path in [
+            "files/otherorg/sourcemaps/secret.map",
+            "files/myorg/sourcemaps/../otherorg/sourcemaps/secret.map",
+        ] {
+            let req = Request::new(GetSourcemapFileRequest {
+                org_id: "myorg".to_string(),
+                original_name: "app.js.map".to_string(),
+                path: path.to_string(),
+            });
+            let err = searcher
+                .get_sourcemap_file(req)
+                .await
+                .expect_err(&format!("{path} was accepted"));
+            assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_get_sourcemap_file_accepts_own_org_path() {
+        let searcher = Searcher::new();
+        let path = "files/myorg/sourcemaps/app.js.map";
+        infra::storage::put("", path, Vec::new().into())
+            .await
+            .unwrap();
+
+        let req = Request::new(GetSourcemapFileRequest {
+            org_id: "myorg".to_string(),
+            original_name: "app.js.map".to_string(),
+            path: path.to_string(),
+        });
+        let res = searcher.get_sourcemap_file(req).await;
+
+        assert!(res.is_ok(), "own org sourcemap path was rejected: {res:?}");
+        let _ = infra::storage::del(vec![("", path)]).await;
+    }
+
+    #[cfg(feature = "enterprise")]
+    #[tokio::test]
+    async fn test_delete_result_rejects_non_result_paths() {
+        let searcher = Searcher::new();
+        let req = Request::new(DeleteResultRequest {
+            paths: vec![
+                "result/2026/09/29/abc123/final.result.json".to_string(),
+                "files/otherorg/secret.result.json".to_string(),
+            ],
+        });
+        let err = searcher
+            .delete_result(req)
+            .await
+            .expect_err("a request mixing a valid and an invalid path was accepted");
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    }
+
+    #[cfg(feature = "enterprise")]
+    #[tokio::test]
+    async fn test_delete_result_accepts_result_paths() {
+        let searcher = Searcher::new();
+        let path = "result/2026/09/29/abc123/final.result.json";
+        infra::storage::put("", path, Vec::new().into())
+            .await
+            .unwrap();
+
+        let req = Request::new(DeleteResultRequest {
+            paths: vec![path.to_string()],
+        });
+        let res = searcher.delete_result(req).await;
+
+        assert!(res.is_ok(), "result path was rejected: {res:?}");
+    }
+}

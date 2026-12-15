@@ -18,38 +18,80 @@
  */
 
 // Types
-export * from './types';
+export * from "./types";
 
 // Template configurations
-export { slackTemplate, slackConfig, slackDestinationType } from './slack';
-export { discordTemplate, discordConfig, discordDestinationType } from './discord';
-export { msteamsTemplate, msteamsConfig, msteamsDestinationType } from './msteams';
-export { pagerdutyTemplate, pagerdutyConfig, pagerdutyDestinationType } from './pagerduty';
-export { servicenowTemplate, servicenowConfig, servicenowDestinationType } from './servicenow';
-export { emailTemplate, emailConfig, emailDestinationType } from './email';
-export { opsgenieTemplate, opsgenieConfig, opsgenieDestinationType } from './opsgenie';
+export { slackTemplate, slackConfig, slackDestinationType, slackAppDestinationTile } from "./slack";
+export { discordTemplate, discordConfig, discordDestinationType } from "./discord";
+export { msteamsTemplate, msteamsConfig, msteamsDestinationType } from "./msteams";
+export { pagerdutyTemplate, pagerdutyConfig, pagerdutyDestinationType } from "./pagerduty";
+export { servicenowTemplate, servicenowConfig, servicenowDestinationType } from "./servicenow";
+export { emailTemplate, emailConfig, emailDestinationType } from "./email";
+export { opsgenieTemplate, opsgenieConfig, opsgenieDestinationType } from "./opsgenie";
+export { jiraTemplate, jiraConfig, jiraDestinationType } from "./jira";
 
-import { slackConfig, slackDestinationType } from './slack';
-import { discordConfig, discordDestinationType } from './discord';
-import { msteamsConfig, msteamsDestinationType } from './msteams';
-import { pagerdutyConfig, pagerdutyDestinationType } from './pagerduty';
-import { servicenowConfig, servicenowDestinationType } from './servicenow';
-import { emailConfig, emailDestinationType } from './email';
-import { opsgenieConfig, opsgenieDestinationType } from './opsgenie';
-import { PrebuiltConfig, PrebuiltType } from './types';
+import { slackAppDestinationTile, slackConfig, slackDestinationType } from "./slack";
+import { discordConfig, discordDestinationType } from "./discord";
+import { msteamsConfig, msteamsDestinationType } from "./msteams";
+import {
+  pagerdutyConfig,
+  pagerdutyDestinationType,
+  PAGERDUTY_EU_EVENTS_URL,
+  PAGERDUTY_US_EVENTS_URL,
+} from "./pagerduty";
+import { servicenowConfig, servicenowDestinationType } from "./servicenow";
+import { emailConfig, emailDestinationType } from "./email";
+import { opsgenieConfig, opsgenieDestinationType } from "./opsgenie";
+import type { I18nKey } from "@/types/i18n";
+import {
+  jiraAuthorization,
+  jiraBaseUrl,
+  jiraConfig,
+  jiraDestinationType,
+  jiraMetadata,
+} from "./jira";
+import { DestinationTile, PrebuiltConfig, PrebuiltType, PrebuiltTypeId } from "./types";
 
 /**
  * All available prebuilt destination types
  */
+// No `as PrebuiltType` casts here — a cast would silence the I18nText check on
+// `description` and let untranslated copy through.
 export const PREBUILT_DESTINATION_TYPES: PrebuiltType[] = [
-  slackDestinationType as PrebuiltType,
-  discordDestinationType as PrebuiltType,
-  msteamsDestinationType as PrebuiltType,
-  emailDestinationType as PrebuiltType,
-  pagerdutyDestinationType as PrebuiltType,
-  opsgenieDestinationType as PrebuiltType,
-  servicenowDestinationType as PrebuiltType
+  slackDestinationType,
+  discordDestinationType,
+  msteamsDestinationType,
+  emailDestinationType,
+  pagerdutyDestinationType,
+  opsgenieDestinationType,
+  servicenowDestinationType,
+  jiraDestinationType,
 ];
+
+const SHORT_KEYS: Record<PrebuiltTypeId, I18nKey> = {
+  slack: "slackApp.destination.postOnly",
+  discord: "alert_destinations.prebuilt.chatPostsShort",
+  msteams: "alert_destinations.prebuilt.chatPostsShort",
+  email: "alert_destinations.prebuilt.emailShort",
+  pagerduty: "alert_destinations.prebuilt.pageOnCallShort",
+  opsgenie: "alert_destinations.prebuilt.pageOnCallShort",
+  servicenow: "alert_destinations.prebuilt.servicenowShort",
+  jira: "alert_destinations.prebuilt.jiraShort",
+};
+
+/** Unavailable Slack apps remain discoverable beside the selectable webhook. */
+export function destinationTypeTiles(slackApp: boolean): DestinationTile[] {
+  const prebuilt: DestinationTile[] = PREBUILT_DESTINATION_TYPES.map((type) => ({
+    id: type.id,
+    name: type.name,
+    descriptionKey: type.descriptionKey,
+    shortKey: type.shortKey ?? SHORT_KEYS[type.id],
+    icon: type.icon,
+    image: type.image,
+  }));
+  const webhook = prebuilt.find((tile) => tile.id === "slack");
+  return webhook ? [{ ...slackAppDestinationTile, disabled: !slackApp }, ...prebuilt] : prebuilt;
+}
 
 /**
  * Configuration mapping for all prebuilt destination types
@@ -61,7 +103,8 @@ export const PREBUILT_CONFIGS: Record<string, PrebuiltConfig> = {
   pagerduty: pagerdutyConfig,
   servicenow: servicenowConfig,
   email: emailConfig,
-  opsgenie: opsgenieConfig
+  opsgenie: opsgenieConfig,
+  jira: jiraConfig,
 };
 
 /**
@@ -79,14 +122,25 @@ export function isPrebuiltType(type: string): boolean {
 }
 
 /**
+ * Prebuilt type the server treats a destination as (`src/core/src/alerts/destinations.rs`), never guessed from its URL.
+ */
+export function detectPrebuiltType(destination: any): PrebuiltTypeId | null {
+  if (destination.type === "email") {
+    return destination.template?.startsWith("prebuilt_") ? "email" : null;
+  }
+  const type = destination.destination_type_name;
+  return type && isPrebuiltType(type) ? (type as PrebuiltTypeId) : null;
+}
+
+/**
  * Get all prebuilt destination types grouped by category
  */
 export function getPrebuiltTypesByCategory() {
   const categories = {
-    messaging: PREBUILT_DESTINATION_TYPES.filter(t => t.category === 'messaging'),
-    incident: PREBUILT_DESTINATION_TYPES.filter(t => t.category === 'incident'),
-    email: PREBUILT_DESTINATION_TYPES.filter(t => t.category === 'email'),
-    custom: []
+    messaging: PREBUILT_DESTINATION_TYPES.filter((t) => t.category === "messaging"),
+    incident: PREBUILT_DESTINATION_TYPES.filter((t) => t.category === "incident"),
+    email: PREBUILT_DESTINATION_TYPES.filter((t) => t.category === "email"),
+    custom: [],
   };
   return categories;
 }
@@ -95,19 +149,7 @@ export function getPrebuiltTypesByCategory() {
  * Get popular prebuilt destination types (for prioritized display)
  */
 export function getPopularPrebuiltTypes(): PrebuiltType[] {
-  return PREBUILT_DESTINATION_TYPES.filter(t => t.popular);
-}
-
-/**
- * Detect if a URL matches a prebuilt destination pattern
- */
-export function detectPrebuiltTypeFromUrl(url: string): string | null {
-  for (const [type, config] of Object.entries(PREBUILT_CONFIGS)) {
-    if (config.urlValidator(url)) {
-      return type;
-    }
-  }
-  return null;
+  return PREBUILT_DESTINATION_TYPES.filter((t) => t.popular);
 }
 
 /**
@@ -115,34 +157,39 @@ export function detectPrebuiltTypeFromUrl(url: string): string | null {
  */
 export function generateDestinationUrl(type: string, credentials: Record<string, any>): string {
   if (!credentials) {
-    console.error('generateDestinationUrl: credentials is null or undefined');
-    return '';
+    console.error("generateDestinationUrl: credentials is null or undefined");
+    return "";
   }
 
   switch (type) {
-    case 'slack':
-    case 'discord':
-    case 'msteams':
-      return credentials.webhookUrl || '';
-    case 'servicenow':
-      return credentials.instanceUrl || '';
-    case 'pagerduty':
-      return 'https://events.pagerduty.com/v2/enqueue';
-    case 'opsgenie':
+    case "slack":
+    case "discord":
+    case "msteams":
+      return credentials.webhookUrl || "";
+    case "servicenow":
+      return credentials.instanceUrl || "";
+    case "jira":
+      return jiraBaseUrl(credentials.url);
+    case "pagerduty":
+      return credentials.euRegion ? PAGERDUTY_EU_EVENTS_URL : PAGERDUTY_US_EVENTS_URL;
+    case "opsgenie":
       return credentials.euRegion
-        ? 'https://api.eu.opsgenie.com/v2/alerts'
-        : 'https://api.opsgenie.com/v2/alerts';
-    case 'email':
-      return ''; // Email doesn't use URL
+        ? "https://api.eu.opsgenie.com/v2/alerts"
+        : "https://api.opsgenie.com/v2/alerts";
+    case "email":
+      return ""; // Email doesn't use URL
     default:
-      return '';
+      return "";
   }
 }
 
 /**
  * Generate headers for prebuilt destination based on credentials
  */
-export function generateDestinationHeaders(type: string, credentials: Record<string, any>): Record<string, string> {
+export function generateDestinationHeaders(
+  type: string,
+  credentials: Record<string, any>,
+): Record<string, string> {
   const config = getPrebuiltConfig(type);
   if (!config) return {};
 
@@ -150,16 +197,23 @@ export function generateDestinationHeaders(type: string, credentials: Record<str
 
   // Add dynamic headers based on credentials
   switch (type) {
-    case 'pagerduty':
-      // PagerDuty uses X-Routing-Key header for integration key
-      if (credentials.integrationKey) {
-        headers['X-Routing-Key'] = credentials.integrationKey;
+    case "pagerduty":
+      // PagerDuty Events API v2 reads the integration key from the request body
+      // (`routing_key`), NOT from any header. The key is carried in destination
+      // metadata (see generatePrebuiltMetadata) so the server can substitute it
+      // into the template body at send time.
+      break;
+    case "opsgenie":
+      if (credentials.apiKey) {
+        headers["Authorization"] = `GenieKey ${credentials.apiKey}`;
       }
       break;
-    case 'opsgenie':
-      headers['Authorization'] = `GenieKey ${credentials.apiKey}`;
+    case "jira":
+      if (String(credentials.token ?? "").trim()) {
+        headers["Authorization"] = jiraAuthorization(credentials);
+      }
       break;
-    case 'servicenow':
+    case "servicenow":
       // Note: Basic auth credentials are passed separately to backend for secure handling
       // Backend will encode credentials and add Authorization header
       // DO NOT encode credentials on frontend for security reasons
@@ -167,4 +221,38 @@ export function generateDestinationHeaders(type: string, credentials: Record<str
   }
 
   return headers;
+}
+
+/**
+ * Generate destination metadata (bare template variables) for a prebuilt type.
+ *
+ * These keys are substituted into the template body server-side by the alert
+ * engine's endpoint-metadata substitution (each `{key}` in the template body is
+ * replaced by the matching metadata value at send time). Use this for values
+ * that must appear inside the request body — e.g. PagerDuty's `routing_key`,
+ * which the Events API v2 requires in the payload rather than a header.
+ */
+export function generatePrebuiltMetadata(
+  type: string,
+  credentials: Record<string, any>,
+): Record<string, string> {
+  const metadata: Record<string, string> = {};
+
+  switch (type) {
+    case "pagerduty":
+      // routing_key = PagerDuty integration key (required in the body).
+      if (credentials.integrationKey) {
+        metadata["routing_key"] = credentials.integrationKey;
+      }
+      if (credentials.severity) {
+        metadata["severity"] = credentials.severity;
+      }
+      // PagerDuty requires a non-empty `source` in the payload.
+      metadata["source"] = "openobserve";
+      break;
+    case "jira":
+      return jiraMetadata(credentials);
+  }
+
+  return metadata;
 }

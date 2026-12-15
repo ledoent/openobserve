@@ -15,7 +15,8 @@
 
 use std::sync::LazyLock as Lazy;
 
-use chrono::{DateTime, Datelike, Duration, NaiveDateTime, TimeZone, Utc};
+use chrono::{DateTime, Datelike, Duration, NaiveDateTime, Offset, TimeZone, Utc};
+use chrono_tz::Tz;
 
 use crate::utils::json;
 
@@ -26,6 +27,12 @@ pub static BASE_TIME: Lazy<DateTime<Utc>> =
 
 pub static DAY_MICRO_SECS: i64 = 24 * 3600 * 1_000_000;
 pub static HOUR_MICRO_SECS: i64 = 3600 * 1_000_000;
+pub static SECOND_MICRO_SECS: i64 = 1_000_000;
+
+pub enum HourFormat {
+    Zero,
+    Real,
+}
 
 // check format: 1s, 1m, 1h, 1d, 1w, 1y, 1h10m30s
 static TIME_UNITS: [(char, u64); 7] = [
@@ -66,37 +73,53 @@ pub fn second_micros(n: i64) -> i64 {
         .unwrap()
 }
 
+/// The `YYYYMM` of a microsecond timestamp, UTC. One encoding, or a period compares against
+/// something that was written with another.
 #[inline(always)]
-pub fn get_ymdh_from_micros(n: i64) -> String {
+pub fn month_of(micros: i64) -> i32 {
+    let at = DateTime::from_timestamp_micros(micros).unwrap_or_default();
+    at.year() * 100 + at.month() as i32
+}
+
+#[inline(always)]
+pub fn get_ymdh_from_micros(n: i64, hour_format: HourFormat) -> String {
     let n = if n > 0 {
         n
     } else {
         Utc::now().timestamp_micros()
     };
     let t = Utc.timestamp_nanos(n * 1000);
-    t.format("%Y/%m/%d/%H").to_string()
+    match hour_format {
+        HourFormat::Zero => t.format("%Y/%m/%d/00").to_string(),
+        HourFormat::Real => t.format("%Y/%m/%d/%H").to_string(),
+    }
 }
 
 #[inline(always)]
 pub fn parse_i64_to_timestamp_micros(v: i64) -> i64 {
+    // Only seconds far below the epoch overflow; they saturate rather than wrap.
+    try_parse_i64_to_timestamp_micros(v).unwrap_or(i64::MIN)
+}
+
+/// [`parse_i64_to_timestamp_micros`], or `None` when scaling to microseconds overflows.
+#[inline(always)]
+pub fn try_parse_i64_to_timestamp_micros(v: i64) -> Option<i64> {
     if v == 0 {
-        return Utc::now().timestamp_micros();
+        return Some(Utc::now().timestamp_micros());
     }
-    let mut duration = v;
-    if duration > BASE_TIME.timestamp_nanos_opt().unwrap_or_default() {
+    if v > BASE_TIME.timestamp_nanos_opt().unwrap_or_default() {
         // nanoseconds
-        duration /= 1000;
-    } else if duration > BASE_TIME.timestamp_micros() {
+        Some(v / 1000)
+    } else if v > BASE_TIME.timestamp_micros() {
         // microseconds
-        // noop
-    } else if duration > BASE_TIME.timestamp_millis() {
+        Some(v)
+    } else if v > BASE_TIME.timestamp_millis() {
         // milliseconds
-        duration *= 1000;
+        v.checked_mul(1000)
     } else {
         // seconds
-        duration *= 1_000_000;
+        v.checked_mul(1_000_000)
     }
-    duration
 }
 
 #[inline(always)]
@@ -127,11 +150,14 @@ pub fn parse_str_to_time(s: &str) -> Result<DateTime<Utc>, anyhow::Error> {
             NaiveDateTime::parse_from_str(s, fmt)?.and_utc()
         } else if s.contains('.') {
             // Handle formats with decimal seconds: "2025-05-14T01:15:25.047"
+            let fraction = s.split('.').next_back().unwrap_or("");
+            // the zone is part of this text, so "12Z" and "12345Z" are as long as 3 and 6 digits
+            let zone_less = fraction.bytes().all(|b| b.is_ascii_digit());
             // First check if it has milliseconds (3 decimal places)
-            if s.split('.').next_back().unwrap_or("").len() == 3 {
+            if zone_less && fraction.len() == 3 {
                 let fmt = "%Y-%m-%dT%H:%M:%S%.3f";
                 NaiveDateTime::parse_from_str(s, fmt)?.and_utc()
-            } else if s.split('.').next_back().unwrap_or("").len() == 6 {
+            } else if zone_less && fraction.len() == 6 {
                 // Handle microseconds (6 decimal places)
                 let fmt = "%Y-%m-%dT%H:%M:%S%.6f";
                 NaiveDateTime::parse_from_str(s, fmt)?.and_utc()
@@ -155,24 +181,65 @@ pub fn parse_str_to_time(s: &str) -> Result<DateTime<Utc>, anyhow::Error> {
 // return timestamp and is_valid micros value
 #[inline(always)]
 pub fn parse_timestamp_micro_from_value(v: &json::Value) -> Result<(i64, bool), anyhow::Error> {
-    let (ts, is_i64) = match v {
-        json::Value::String(s) => (parse_str_to_timestamp_micros(s)?, false),
+    match v {
+        json::Value::String(s) => parse_timestamp_micro_from_str(s),
         json::Value::Number(n) => {
-            if n.is_i64() {
-                (n.as_i64().unwrap(), true)
-            } else if n.is_u64() {
-                (n.as_u64().unwrap() as i64, true)
+            if let Some(n) = n.as_i64() {
+                Ok(parse_timestamp_micro_from_integer(n))
+            } else if let Some(n) = n.as_u64() {
+                Ok(parse_timestamp_micro_from_integer(n as i64))
             } else if n.is_f64() {
-                (n.as_f64().unwrap() as i64, false)
+                Ok((
+                    parse_i64_to_timestamp_micros(n.as_f64().unwrap() as i64),
+                    false,
+                ))
             } else {
-                return Err(anyhow::anyhow!("Invalid time format [timestamp]"));
+                Err(anyhow::anyhow!("Invalid time format [timestamp]"))
             }
         }
-        _ => return Err(anyhow::anyhow!("Invalid time format [type]")),
-    };
+        _ => Err(anyhow::anyhow!("Invalid time format [type]")),
+    }
+}
+
+/// `parse_timestamp_micro_from_value` for a JSON string.
+pub fn parse_timestamp_micro_from_str(s: &str) -> Result<(i64, bool), anyhow::Error> {
+    Ok((
+        parse_i64_to_timestamp_micros(parse_str_to_timestamp_micros(s)?),
+        false,
+    ))
+}
+
+/// `parse_timestamp_micro_from_value` for a JSON integer.
+pub fn parse_timestamp_micro_from_integer(ts: i64) -> (i64, bool) {
     let new_ts = parse_i64_to_timestamp_micros(ts);
-    let is_valid = is_i64 && new_ts == ts;
-    Ok((new_ts, is_valid))
+    (new_ts, ts > 0 && new_ts == ts)
+}
+
+/// The shortest anomaly detection schedule; a stored row below it runs at this cadence.
+pub const MIN_ANOMALY_SCHEDULE_SECONDS: i64 = 60;
+
+/// Parse "90s" / "30m" / "1h" / "1d" into seconds — §4.5's one grammar with the UI form.
+pub fn parse_interval(interval: &str) -> Result<i64, anyhow::Error> {
+    let (value, unit_seconds) = if let Some(stripped) = interval.strip_suffix('s') {
+        (stripped, 1)
+    } else if let Some(stripped) = interval.strip_suffix('m') {
+        (stripped, 60)
+    } else if let Some(stripped) = interval.strip_suffix('h') {
+        (stripped, 3600)
+    } else if let Some(stripped) = interval.strip_suffix('d') {
+        (stripped, 86400)
+    } else {
+        anyhow::bail!("Invalid interval format. Use a number plus 's', 'm', 'h' or 'd'");
+    };
+    let value: i64 = value.parse().map_err(|_| {
+        anyhow::anyhow!(
+            "Invalid interval format ('{interval}'). Use a number plus 's', 'm', 'h' or 'd'"
+        )
+    })?;
+    // A positive wrap lands on a plausible schedule that clears every downstream guard.
+    value
+        .checked_mul(unit_seconds)
+        .ok_or_else(|| anyhow::anyhow!("interval '{interval}' is out of range"))
 }
 
 pub fn parse_milliseconds(s: &str) -> Result<u64, anyhow::Error> {
@@ -225,34 +292,71 @@ pub fn parse_milliseconds(s: &str) -> Result<u64, anyhow::Error> {
     Ok(total)
 }
 
-pub fn parse_timezone_to_offset(offset: &str) -> i64 {
+/// Parses a fixed timezone offset into seconds east of UTC; `None` on unsupported input.
+pub fn parse_timezone_to_offset_opt(offset: &str) -> Option<i64> {
     // let offset = "+08:00"; // or "-07:00" or "UTC"
-    let sign: i64;
-    let time: &str;
-
-    if let Some(stripped) = offset.strip_prefix('+') {
-        sign = 1;
-        time = stripped;
+    let (sign, time): (i64, &str) = if let Some(stripped) = offset.strip_prefix('+') {
+        (1, stripped)
     } else if let Some(stripped) = offset.strip_prefix('-') {
-        sign = -1;
-        time = stripped;
+        (-1, stripped)
     } else if offset.eq_ignore_ascii_case("cst") {
-        sign = 1;
-        time = "+08:00";
+        (1, "08:00")
     } else if offset.eq_ignore_ascii_case("utc") || offset.is_empty() {
-        sign = 0;
-        time = "00:00";
+        (0, "00:00")
     } else {
-        panic!("Invalid time zone offset");
+        return None;
+    };
+
+    // convert time (HH:MM) to seconds
+    let mut seconds: i64 = 0;
+    for part in time.split(':') {
+        let val = part.parse::<i64>().ok()?;
+        seconds = seconds.checked_mul(60)?.checked_add(val.checked_mul(60)?)?;
     }
 
-    // convert time to seconds
-    let seconds: i64 = time
-        .split(':')
-        .map(|val| val.parse::<i64>().unwrap())
-        .fold(0, |acc, val| acc * 60 + val * 60);
+    sign.checked_mul(seconds)
+}
 
-    sign * seconds
+/// Resolve a timezone string into seconds east of UTC, evaluated at `reference_micros`.
+///
+/// Accepts everything [`parse_timezone_to_offset_opt`] does (fixed offsets like
+/// `"+08:00"`, plus `"UTC"`, `"CST"`, empty) **and** IANA zone names like
+/// `"America/Los_Angeles"`. For a named zone the offset in effect at `reference_micros`
+/// is returned, so DST is resolved for that instant — a query range that straddles a
+/// DST transition resolves to this single offset. Returns `None` for input that is
+/// neither a known fixed offset nor a valid IANA name.
+pub fn parse_timezone_to_offset_at(timezone: &str, reference_micros: i64) -> Option<i64> {
+    // fast path: fixed offset / "UTC" / "CST" / ""
+    if let Some(offset) = parse_timezone_to_offset_opt(timezone) {
+        return Some(offset);
+    }
+    // IANA named zone, resolved at the reference instant
+    let tz: Tz = timezone.parse().ok()?;
+    let reference = DateTime::<Utc>::from_timestamp_micros(reference_micros)
+        .unwrap_or_else(|| DateTime::<Utc>::from_timestamp_micros(0).unwrap());
+    let offset = tz.offset_from_utc_datetime(&reference.naive_utc());
+    Some(offset.fix().local_minus_utc() as i64)
+}
+
+/// Microseconds since the epoch of 00:00 UTC on `date` (`YYYY-MM-DD`); `None` unless it is a real
+/// calendar date.
+pub fn start_of_date_micros(date: &str) -> Option<i64> {
+    let bytes = date.as_bytes();
+    let shaped = bytes.len() == 10
+        && bytes.iter().enumerate().all(|(i, b)| {
+            if i == 4 || i == 7 {
+                *b == b'-'
+            } else {
+                b.is_ascii_digit()
+            }
+        });
+    if !shaped {
+        return None;
+    }
+    let midnight = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d")
+        .ok()?
+        .and_hms_opt(0, 0, 0)?;
+    Some(midnight.and_utc().timestamp_micros())
 }
 
 #[inline(always)]
@@ -316,8 +420,28 @@ pub fn parse_interval_to_minutes(s: &str) -> i64 {
     }
 }
 
+/// Rejects a range `file_list` would refuse, so a handler can answer 400 before searching.
+pub fn validate_time_range(start_time: i64, end_time: i64) -> Result<(), &'static str> {
+    if start_time <= 0 || end_time <= 0 {
+        return Err("start_time and end_time must be positive microsecond timestamps");
+    }
+    if start_time >= end_time {
+        return Err("start_time must be before end_time");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn test_month_of_reads_the_utc_month() {
+        assert_eq!(month_of(1_788_800_853_300_917), 202609);
+        assert_eq!(month_of(0), 197001);
+        // A month boundary is the one place an off-by-one lands on the wrong grant.
+        assert_eq!(month_of(1_767_225_599_000_000), 202512);
+        assert_eq!(month_of(1_767_225_600_000_000), 202601);
+    }
+
     use super::*;
 
     #[test]
@@ -356,6 +480,27 @@ mod tests {
         );
         assert!(test_fn("2021-01-01T00:00:00.123Z").is_ok_and(|v| v == 1609459200123000));
         assert!(test_fn("2021-01-01T00:00:00.123456789").is_err());
+    }
+
+    #[test]
+    fn test_parse_str_to_time_rfc3339_fraction_lengths() {
+        let v_exp_arr = [
+            ("2021-01-01T00:00:00.1Z", 1609459200100000),
+            ("2021-01-01T00:00:00.12Z", 1609459200120000),
+            ("2021-01-01T00:00:00.123Z", 1609459200123000),
+            ("2021-01-01T00:00:00.1234Z", 1609459200123400),
+            ("2021-01-01T00:00:00.12345Z", 1609459200123450),
+            ("2021-01-01T00:00:00.123456Z", 1609459200123456),
+            ("2021-01-01T00:00:00.1234567Z", 1609459200123456),
+            ("2021-01-01T00:00:00.12345678Z", 1609459200123456),
+            ("2021-01-01T00:00:00.123456789Z", 1609459200123456),
+            ("2021-01-01T00:00:00.12+08:00", 1609430400120000),
+            ("2021-01-01T00:00:00.12345-08:00", 1609488000123450),
+        ];
+        for (input, v_exp) in v_exp_arr {
+            let got = parse_str_to_time(input).map(|v| v.timestamp_micros()).ok();
+            assert_eq!(got, Some(v_exp), "{input}");
+        }
     }
 
     #[test]
@@ -445,12 +590,47 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_timezone_to_offset() {
-        assert_eq!(parse_timezone_to_offset(""), 0);
-        assert_eq!(parse_timezone_to_offset("UTC"), 0);
-        assert_eq!(parse_timezone_to_offset("CST"), 28800);
-        assert_eq!(parse_timezone_to_offset("+08:00"), 28800);
-        assert_eq!(parse_timezone_to_offset("-08:00"), -28800);
+    fn test_parse_timezone_to_offset_opt() {
+        assert_eq!(parse_timezone_to_offset_opt(""), Some(0));
+        assert_eq!(parse_timezone_to_offset_opt("UTC"), Some(0));
+        assert_eq!(parse_timezone_to_offset_opt("CST"), Some(28800));
+        assert_eq!(parse_timezone_to_offset_opt("+08:00"), Some(28800));
+        assert_eq!(parse_timezone_to_offset_opt("-08:00"), Some(-28800));
+        // fractional offsets (e.g. IST +05:30, Nepal +05:45)
+        assert_eq!(parse_timezone_to_offset_opt("+05:30"), Some(19800));
+        assert_eq!(parse_timezone_to_offset_opt("-05:45"), Some(-20700));
+        // invalid / unsupported input returns None instead of panicking
+        assert_eq!(parse_timezone_to_offset_opt("America/New_York"), None);
+        assert_eq!(parse_timezone_to_offset_opt("+ab:cd"), None);
+        assert_eq!(parse_timezone_to_offset_opt("+1:1:1:1:1:1:1:1:1:1:1"), None);
+        assert_eq!(parse_timezone_to_offset_opt("-9223372036854775807:0"), None);
+    }
+
+    #[test]
+    fn test_parse_timezone_to_offset_at() {
+        let winter = 1_704_067_200_000_000; // 2024-01-01T00:00:00Z
+        let summer = 1_719_792_000_000_000; // 2024-07-01T00:00:00Z
+        // fixed offsets still work (reference ignored)
+        assert_eq!(parse_timezone_to_offset_at("+08:00", winter), Some(28800));
+        assert_eq!(parse_timezone_to_offset_at("UTC", winter), Some(0));
+        assert_eq!(parse_timezone_to_offset_at("", winter), Some(0));
+        // IANA zone without DST -> constant offset
+        assert_eq!(
+            parse_timezone_to_offset_at("Asia/Shanghai", winter),
+            Some(8 * 3600)
+        );
+        // IANA zone with DST: America/Los_Angeles is PST (-8h) in winter, PDT (-7h) in summer
+        assert_eq!(
+            parse_timezone_to_offset_at("America/Los_Angeles", winter),
+            Some(-8 * 3600)
+        );
+        assert_eq!(
+            parse_timezone_to_offset_at("America/Los_Angeles", summer),
+            Some(-7 * 3600)
+        );
+        // invalid input -> None (no panic)
+        assert_eq!(parse_timezone_to_offset_at("Not/AZone", winter), None);
+        assert_eq!(parse_timezone_to_offset_at("garbage", winter), None);
     }
 
     #[test]
@@ -466,11 +646,26 @@ mod tests {
 
     #[test]
     fn test_get_ymdhms_from_micros() {
-        assert_eq!(get_ymdh_from_micros(1609459200000000), "2021/01/01/00");
-        assert_eq!(get_ymdh_from_micros(1744077663427000), "2025/04/08/02");
+        assert_eq!(
+            get_ymdh_from_micros(1609459200000000, HourFormat::Real),
+            "2021/01/01/00"
+        );
+        assert_eq!(
+            get_ymdh_from_micros(1744077663427000, HourFormat::Real),
+            "2025/04/08/02"
+        );
+
+        assert_eq!(
+            get_ymdh_from_micros(1609459200000000, HourFormat::Zero),
+            "2021/01/01/00"
+        );
+        assert_eq!(
+            get_ymdh_from_micros(1744077663427000, HourFormat::Zero),
+            "2025/04/08/00"
+        );
 
         // Test with input 0 (uses current time, so we can't test the exact value)
-        let result = get_ymdh_from_micros(0);
+        let result = get_ymdh_from_micros(0, HourFormat::Real);
         assert!(!result.is_empty());
     }
 
@@ -559,6 +754,14 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_i64_to_timestamp_micros_overflow_is_checked() {
+        assert_eq!(try_parse_i64_to_timestamp_micros(-10_000_000_000_000), None);
+        assert_eq!(try_parse_i64_to_timestamp_micros(-1), Some(-1_000_000));
+        assert_eq!(parse_i64_to_timestamp_micros(-10_000_000_000_000), i64::MIN);
+        assert_eq!(parse_i64_to_timestamp_micros(i64::MIN), i64::MIN);
+    }
+
+    #[test]
     fn test_parse_milliseconds_edge_cases() {
         assert_eq!(parse_milliseconds("1ms").unwrap(), 1);
         assert_eq!(parse_milliseconds("100ms").unwrap(), 100);
@@ -620,8 +823,26 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "Invalid time zone offset")]
-    fn test_parse_timezone_to_offset_invalid_panics() {
-        parse_timezone_to_offset("America/New_York");
+    fn test_validate_time_range_rejects_what_file_list_refuses() {
+        let positive = Err("start_time and end_time must be positive microsecond timestamps");
+        let ordered = Err("start_time must be before end_time");
+        assert_eq!(validate_time_range(0, 10), positive);
+        assert_eq!(validate_time_range(-1, 10), positive);
+        assert_eq!(validate_time_range(1, 0), positive);
+        assert_eq!(validate_time_range(1, -5), positive);
+        assert_eq!(validate_time_range(10, 10), ordered);
+        assert_eq!(validate_time_range(11, 10), ordered);
+        assert_eq!(validate_time_range(1, 2), Ok(()));
+    }
+
+    #[test]
+    fn test_start_of_date_micros() {
+        let s = |date: &str| start_of_date_micros(date).map(|us| us / 1_000_000);
+        assert_eq!(s("2026-01-31"), Some(1_769_817_600));
+        assert_eq!(s("2026-07-01"), Some(1_782_864_000));
+        assert_eq!(s("1969-12-31"), Some(-86_400));
+        for bad in ["2026-02-30", "2026-1-05", "2026/01/05", "", "+2026-01-05"] {
+            assert_eq!(s(bad), None, "{bad}");
+        }
     }
 }

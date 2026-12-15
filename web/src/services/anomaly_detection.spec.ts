@@ -16,6 +16,9 @@
 import { describe, expect, it, beforeEach, vi } from "vitest";
 import anomaly_detection from "@/services/anomaly_detection";
 import http from "@/services/http";
+import analytics from "@/services/product_analytics";
+
+vi.mock("@/services/product_analytics", () => ({ default: { track: vi.fn() } }));
 
 vi.mock("@/services/http", () => ({
   default: vi.fn(() => ({
@@ -50,9 +53,7 @@ describe("anomaly_detection service", () => {
 
       await anomaly_detection.list(org_identifier);
 
-      expect(mockHttpInstance.get).toHaveBeenCalledWith(
-        `/api/${org_identifier}/anomaly_detection`
-      );
+      expect(mockHttpInstance.get).toHaveBeenCalledWith(`/api/${org_identifier}/anomaly_detection`);
     });
 
     it("should make GET request with a different org identifier", async () => {
@@ -69,9 +70,7 @@ describe("anomaly_detection service", () => {
 
       await anomaly_detection.list(org_identifier);
 
-      expect(mockHttpInstance.get).toHaveBeenCalledWith(
-        `/api/${org_identifier}/anomaly_detection`
-      );
+      expect(mockHttpInstance.get).toHaveBeenCalledWith(`/api/${org_identifier}/anomaly_detection`);
     });
   });
 
@@ -87,7 +86,7 @@ describe("anomaly_detection service", () => {
       await anomaly_detection.get(org_identifier, anomaly_id);
 
       expect(mockHttpInstance.get).toHaveBeenCalledWith(
-        `/api/v2/${org_identifier}/alerts/${anomaly_id}`
+        `/api/v2/${org_identifier}/alerts/${anomaly_id}`,
       );
     });
 
@@ -102,7 +101,7 @@ describe("anomaly_detection service", () => {
       await anomaly_detection.get(org_identifier, anomaly_id);
 
       expect(mockHttpInstance.get).toHaveBeenCalledWith(
-        `/api/v2/${org_identifier}/alerts/${anomaly_id}`
+        `/api/v2/${org_identifier}/alerts/${anomaly_id}`,
       );
     });
   });
@@ -121,10 +120,7 @@ describe("anomaly_detection service", () => {
 
       await anomaly_detection.create(org_identifier, data);
 
-      expect(mockHttpInstance.post).toHaveBeenCalledWith(
-        `/api/v2/${org_identifier}/alerts`,
-        data
-      );
+      expect(mockHttpInstance.post).toHaveBeenCalledWith(`/api/v2/${org_identifier}/alerts`, data);
     });
 
     it("should make POST request with minimal payload", async () => {
@@ -135,9 +131,36 @@ describe("anomaly_detection service", () => {
 
       await anomaly_detection.create(org_identifier, data);
 
+      expect(mockHttpInstance.post).toHaveBeenCalledWith(`/api/v2/${org_identifier}/alerts`, data);
+    });
+
+    // The folder must travel as ?folder=: it is what the permission gate
+    // authorizes, and a body-only copy lands the config in the default folder.
+    it("should send the folder as a query param when one is given", async () => {
+      const org_identifier = "org123";
+      const data = { name: "cpu-anomaly" };
+
+      mockHttpInstance.post.mockResolvedValue({ data: { id: "id" } });
+
+      await anomaly_detection.create(org_identifier, data, "payments");
+
       expect(mockHttpInstance.post).toHaveBeenCalledWith(
-        `/api/v2/${org_identifier}/alerts`,
-        data
+        `/api/v2/${org_identifier}/alerts?folder=payments`,
+        data,
+      );
+    });
+
+    it("should encode folder names that need escaping", async () => {
+      const org_identifier = "org123";
+      const data = { name: "cpu-anomaly" };
+
+      mockHttpInstance.post.mockResolvedValue({ data: { id: "id" } });
+
+      await anomaly_detection.create(org_identifier, data, "my folder&x");
+
+      expect(mockHttpInstance.post).toHaveBeenCalledWith(
+        `/api/v2/${org_identifier}/alerts?folder=my%20folder%26x`,
+        data,
       );
     });
   });
@@ -158,7 +181,7 @@ describe("anomaly_detection service", () => {
 
       expect(mockHttpInstance.put).toHaveBeenCalledWith(
         `/api/v2/${org_identifier}/alerts/${anomaly_id}`,
-        data
+        data,
       );
     });
 
@@ -173,7 +196,7 @@ describe("anomaly_detection service", () => {
 
       expect(mockHttpInstance.put).toHaveBeenCalledWith(
         `/api/v2/${org_identifier}/alerts/${anomaly_id}`,
-        data
+        data,
       );
     });
   });
@@ -188,7 +211,7 @@ describe("anomaly_detection service", () => {
       await anomaly_detection.delete(org_identifier, anomaly_id);
 
       expect(mockHttpInstance.delete).toHaveBeenCalledWith(
-        `/api/v2/${org_identifier}/alerts/${anomaly_id}`
+        `/api/v2/${org_identifier}/alerts/${anomaly_id}`,
       );
     });
 
@@ -201,7 +224,7 @@ describe("anomaly_detection service", () => {
       await anomaly_detection.delete(org_identifier, anomaly_id);
 
       expect(mockHttpInstance.delete).toHaveBeenCalledWith(
-        `/api/v2/${org_identifier}/alerts/${anomaly_id}`
+        `/api/v2/${org_identifier}/alerts/${anomaly_id}`,
       );
     });
   });
@@ -218,7 +241,7 @@ describe("anomaly_detection service", () => {
 
       expect(mockHttpInstance.put).toHaveBeenCalledWith(
         `/api/v2/${org_identifier}/alerts/${anomaly_id}`,
-        { alert_type: "anomaly_detection", anomaly_config: { enabled } }
+        { alert_type: "anomaly_detection", anomaly_config: { enabled } },
       );
     });
 
@@ -233,7 +256,7 @@ describe("anomaly_detection service", () => {
 
       expect(mockHttpInstance.put).toHaveBeenCalledWith(
         `/api/v2/${org_identifier}/alerts/${anomaly_id}`,
-        { alert_type: "anomaly_detection", anomaly_config: { enabled: false } }
+        { alert_type: "anomaly_detection", anomaly_config: { enabled: false } },
       );
     });
   });
@@ -249,7 +272,7 @@ describe("anomaly_detection service", () => {
 
       expect(mockHttpInstance.post).toHaveBeenCalledWith(
         `/api/${org_identifier}/anomaly_detection/${anomaly_id}/train`,
-        {}
+        {},
       );
     });
 
@@ -263,7 +286,7 @@ describe("anomaly_detection service", () => {
 
       expect(mockHttpInstance.post).toHaveBeenCalledWith(
         `/api/${org_identifier}/anomaly_detection/${anomaly_id}/train`,
-        {}
+        {},
       );
     });
   });
@@ -278,7 +301,7 @@ describe("anomaly_detection service", () => {
       await anomaly_detection.cancelTraining(org_identifier, anomaly_id);
 
       expect(mockHttpInstance.delete).toHaveBeenCalledWith(
-        `/api/${org_identifier}/anomaly_detection/${anomaly_id}/train`
+        `/api/${org_identifier}/anomaly_detection/${anomaly_id}/train`,
       );
     });
 
@@ -291,7 +314,7 @@ describe("anomaly_detection service", () => {
       await anomaly_detection.cancelTraining(org_identifier, anomaly_id);
 
       expect(mockHttpInstance.delete).toHaveBeenCalledWith(
-        `/api/${org_identifier}/anomaly_detection/${anomaly_id}/train`
+        `/api/${org_identifier}/anomaly_detection/${anomaly_id}/train`,
       );
     });
   });
@@ -307,7 +330,7 @@ describe("anomaly_detection service", () => {
 
       expect(mockHttpInstance.post).toHaveBeenCalledWith(
         `/api/${org_identifier}/anomaly_detection/${anomaly_id}/detect`,
-        {}
+        {},
       );
     });
 
@@ -321,7 +344,7 @@ describe("anomaly_detection service", () => {
 
       expect(mockHttpInstance.post).toHaveBeenCalledWith(
         `/api/${org_identifier}/anomaly_detection/${anomaly_id}/detect`,
-        {}
+        {},
       );
     });
   });
@@ -336,7 +359,7 @@ describe("anomaly_detection service", () => {
       await anomaly_detection.getHistory(org_identifier, anomaly_id);
 
       expect(mockHttpInstance.get).toHaveBeenCalledWith(
-        `/api/${org_identifier}/anomaly_detection/${anomaly_id}/history?limit=100`
+        `/api/${org_identifier}/anomaly_detection/${anomaly_id}/history?limit=100`,
       );
     });
 
@@ -350,7 +373,7 @@ describe("anomaly_detection service", () => {
       await anomaly_detection.getHistory(org_identifier, anomaly_id, limit);
 
       expect(mockHttpInstance.get).toHaveBeenCalledWith(
-        `/api/${org_identifier}/anomaly_detection/${anomaly_id}/history?limit=${limit}`
+        `/api/${org_identifier}/anomaly_detection/${anomaly_id}/history?limit=${limit}`,
       );
     });
 
@@ -364,7 +387,7 @@ describe("anomaly_detection service", () => {
       await anomaly_detection.getHistory(org_identifier, anomaly_id, limit);
 
       expect(mockHttpInstance.get).toHaveBeenCalledWith(
-        `/api/${org_identifier}/anomaly_detection/${anomaly_id}/history?limit=1`
+        `/api/${org_identifier}/anomaly_detection/${anomaly_id}/history?limit=1`,
       );
     });
 
@@ -378,7 +401,7 @@ describe("anomaly_detection service", () => {
       await anomaly_detection.getHistory(org_identifier, anomaly_id, limit);
 
       expect(mockHttpInstance.get).toHaveBeenCalledWith(
-        `/api/${org_identifier}/anomaly_detection/${anomaly_id}/history?limit=500`
+        `/api/${org_identifier}/anomaly_detection/${anomaly_id}/history?limit=500`,
       );
     });
   });
@@ -395,18 +418,16 @@ describe("anomaly_detection service", () => {
       const error = new Error("Not found");
       mockHttpInstance.get.mockRejectedValue(error);
 
-      await expect(
-        anomaly_detection.get("org123", "missing-id")
-      ).rejects.toThrow("Not found");
+      await expect(anomaly_detection.get("org123", "missing-id")).rejects.toThrow("Not found");
     });
 
     it("should propagate errors from create", async () => {
       const error = new Error("Validation error");
       mockHttpInstance.post.mockRejectedValue(error);
 
-      await expect(
-        anomaly_detection.create("org123", { name: "bad-detector" })
-      ).rejects.toThrow("Validation error");
+      await expect(anomaly_detection.create("org123", { name: "bad-detector" })).rejects.toThrow(
+        "Validation error",
+      );
     });
 
     it("should propagate errors from update", async () => {
@@ -414,7 +435,7 @@ describe("anomaly_detection service", () => {
       mockHttpInstance.put.mockRejectedValue(error);
 
       await expect(
-        anomaly_detection.update("org123", "detector-id", { name: "updated" })
+        anomaly_detection.update("org123", "detector-id", { name: "updated" }),
       ).rejects.toThrow("Conflict");
     });
 
@@ -422,45 +443,93 @@ describe("anomaly_detection service", () => {
       const error = new Error("Forbidden");
       mockHttpInstance.delete.mockRejectedValue(error);
 
-      await expect(
-        anomaly_detection.delete("org123", "detector-id")
-      ).rejects.toThrow("Forbidden");
+      await expect(anomaly_detection.delete("org123", "detector-id")).rejects.toThrow("Forbidden");
     });
 
     it("should propagate errors from triggerTraining", async () => {
       const error = new Error("Training already in progress");
       mockHttpInstance.post.mockRejectedValue(error);
 
-      await expect(
-        anomaly_detection.triggerTraining("org123", "detector-id")
-      ).rejects.toThrow("Training already in progress");
+      await expect(anomaly_detection.triggerTraining("org123", "detector-id")).rejects.toThrow(
+        "Training already in progress",
+      );
     });
 
     it("should propagate errors from cancelTraining", async () => {
       const error = new Error("No training in progress");
       mockHttpInstance.delete.mockRejectedValue(error);
 
-      await expect(
-        anomaly_detection.cancelTraining("org123", "detector-id")
-      ).rejects.toThrow("No training in progress");
+      await expect(anomaly_detection.cancelTraining("org123", "detector-id")).rejects.toThrow(
+        "No training in progress",
+      );
     });
 
     it("should propagate errors from triggerDetection", async () => {
       const error = new Error("Detection failed");
       mockHttpInstance.post.mockRejectedValue(error);
 
-      await expect(
-        anomaly_detection.triggerDetection("org123", "detector-id")
-      ).rejects.toThrow("Detection failed");
+      await expect(anomaly_detection.triggerDetection("org123", "detector-id")).rejects.toThrow(
+        "Detection failed",
+      );
     });
 
     it("should propagate errors from getHistory", async () => {
       const error = new Error("Server error");
       mockHttpInstance.get.mockRejectedValue(error);
 
-      await expect(
-        anomaly_detection.getHistory("org123", "detector-id")
-      ).rejects.toThrow("Server error");
+      await expect(anomaly_detection.getHistory("org123", "detector-id")).rejects.toThrow(
+        "Server error",
+      );
+    });
+  });
+
+  describe("product analytics", () => {
+    it("tracks alert_created from create once the request resolves and returns the response", async () => {
+      const response = { data: { code: 200 } };
+      mockHttpInstance.post.mockResolvedValue(response);
+
+      await expect(anomaly_detection.create("org123", { name: "a" }, "f1")).resolves.toBe(response);
+
+      expect(analytics.track).toHaveBeenCalledTimes(1);
+      expect(analytics.track).toHaveBeenCalledWith("alert_created");
+    });
+
+    it("does not track alert_created from create when the request rejects", async () => {
+      mockHttpInstance.post.mockRejectedValue(new Error("boom"));
+
+      await expect(anomaly_detection.create("org123", { name: "a" }, "f1")).rejects.toThrow("boom");
+
+      expect(analytics.track).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("product analytics: anomaly lifecycle", () => {
+    const cases: Array<[string, string, () => Promise<unknown>, unknown[]]> = [
+      ["update", "put", () => anomaly_detection.update("org1", "a1", {}), ["alert_updated"]],
+      [
+        "triggerTraining",
+        "post",
+        () => anomaly_detection.triggerTraining("org1", "a1"),
+        ["anomaly_detection_training_started"],
+      ],
+    ];
+
+    it.each(cases)("%s tracks once the request resolves", async (_label, verb, call, args) => {
+      const response = { data: { successful: ["a", "b"], unsuccessful: [], success: true } };
+      mockHttpInstance[verb].mockResolvedValue(response);
+
+      await expect(call()).resolves.toBe(response);
+
+      expect(analytics.track).toHaveBeenCalledTimes(1);
+      expect(analytics.track).toHaveBeenCalledWith(...args);
+    });
+
+    it.each(cases)("%s does not track when the request rejects", async (_label, verb, call) => {
+      mockHttpInstance[verb].mockRejectedValue(new Error("boom"));
+
+      await expect(call()).rejects.toThrow("boom");
+
+      expect(analytics.track).not.toHaveBeenCalled();
     });
   });
 });

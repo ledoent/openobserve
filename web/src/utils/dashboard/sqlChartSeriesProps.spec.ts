@@ -36,37 +36,51 @@ describe("sqlChartSeriesProps - getPropsByChartTypeForSeries", () => {
     });
 
     it("uses smooth interpolation by default (null)", () => {
-      const result = getPropsByChartTypeForSeries(makeSchema("line", { line_interpolation: null })) as any;
+      const result = getPropsByChartTypeForSeries(
+        makeSchema("line", { line_interpolation: null }),
+      ) as any;
       expect(result.smooth).toBe(true);
     });
 
     it("uses smooth interpolation when config is 'smooth'", () => {
-      const result = getPropsByChartTypeForSeries(makeSchema("line", { line_interpolation: "smooth" })) as any;
+      const result = getPropsByChartTypeForSeries(
+        makeSchema("line", { line_interpolation: "smooth" }),
+      ) as any;
       expect(result.smooth).toBe(true);
     });
 
     it("does not use smooth for step-start", () => {
-      const result = getPropsByChartTypeForSeries(makeSchema("line", { line_interpolation: "step-start" })) as any;
+      const result = getPropsByChartTypeForSeries(
+        makeSchema("line", { line_interpolation: "step-start" }),
+      ) as any;
       expect(result.smooth).toBe(false);
     });
 
     it("returns step for step-start", () => {
-      const result = getPropsByChartTypeForSeries(makeSchema("line", { line_interpolation: "step-start" })) as any;
+      const result = getPropsByChartTypeForSeries(
+        makeSchema("line", { line_interpolation: "step-start" }),
+      ) as any;
       expect(result.step).toBe("start");
     });
 
     it("returns step for step-end", () => {
-      const result = getPropsByChartTypeForSeries(makeSchema("line", { line_interpolation: "step-end" })) as any;
+      const result = getPropsByChartTypeForSeries(
+        makeSchema("line", { line_interpolation: "step-end" }),
+      ) as any;
       expect(result.step).toBe("end");
     });
 
     it("returns step for step-middle", () => {
-      const result = getPropsByChartTypeForSeries(makeSchema("line", { line_interpolation: "step-middle" })) as any;
+      const result = getPropsByChartTypeForSeries(
+        makeSchema("line", { line_interpolation: "step-middle" }),
+      ) as any;
       expect(result.step).toBe("middle");
     });
 
     it("returns false for step when not step interpolation", () => {
-      const result = getPropsByChartTypeForSeries(makeSchema("line", { line_interpolation: "smooth" })) as any;
+      const result = getPropsByChartTypeForSeries(
+        makeSchema("line", { line_interpolation: "smooth" }),
+      ) as any;
       expect(result.step).toBe(false);
     });
 
@@ -104,6 +118,26 @@ describe("sqlChartSeriesProps - getPropsByChartTypeForSeries", () => {
     it("has symbolSize 5", () => {
       const result = getPropsByChartTypeForSeries(makeSchema("scatter")) as any;
       expect(result.symbolSize).toBe(5);
+    });
+
+    it("leaves the item opacity to the chart when symbol_opacity is unset", () => {
+      const result = getPropsByChartTypeForSeries(makeSchema("scatter")) as any;
+      expect(result.itemStyle).toBeUndefined();
+    });
+
+    it("reads symbol_size and symbol_opacity from the config", () => {
+      const result = getPropsByChartTypeForSeries(
+        makeSchema("scatter", { symbol_size: 12, symbol_opacity: 40 }),
+      ) as any;
+      expect(result.symbolSize).toBe(12);
+      expect(result.itemStyle).toEqual({ opacity: 0.4 });
+    });
+
+    it("keeps an opacity of 0 instead of falling back", () => {
+      const result = getPropsByChartTypeForSeries(
+        makeSchema("scatter", { symbol_opacity: 0 }),
+      ) as any;
+      expect(result.itemStyle).toEqual({ opacity: 0 });
     });
   });
 
@@ -163,7 +197,9 @@ describe("sqlChartSeriesProps - getPropsByChartTypeForSeries", () => {
     });
 
     it("handles step interpolation", () => {
-      const result = getPropsByChartTypeForSeries(makeSchema("area", { line_interpolation: "step-start" })) as any;
+      const result = getPropsByChartTypeForSeries(
+        makeSchema("area", { line_interpolation: "step-start" }),
+      ) as any;
       expect(result.step).toBe("start");
     });
   });
@@ -256,8 +292,19 @@ describe("sqlChartSeriesProps - getPropsByChartTypeForSeries", () => {
 
   describe("all chart types return valid objects", () => {
     const types = [
-      "bar", "line", "scatter", "pie", "donut", "h-bar",
-      "area", "stacked", "heatmap", "area-stacked", "metric", "h-stacked", "gauge",
+      "bar",
+      "line",
+      "scatter",
+      "pie",
+      "donut",
+      "h-bar",
+      "area",
+      "stacked",
+      "heatmap",
+      "area-stacked",
+      "metric",
+      "h-stacked",
+      "gauge",
     ];
 
     types.forEach((type) => {

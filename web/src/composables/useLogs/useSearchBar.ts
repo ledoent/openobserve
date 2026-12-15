@@ -13,67 +13,94 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-import { useQuasar } from "quasar";
+import { ref } from "vue";
+import { savedViewsQuery } from "@/services/saved_views.queries";
+import { viewTypeOf } from "@/services/saved_views";
+import { queryClient } from "@/composables/query/queryClient";
+import { buildFunctionArgs } from "@/utils/query/sqlCompletion";
 import { useStore } from "vuex";
-import { useRouter } from "vue-router";
+import type { TranslateFn } from "@/types/i18n";
 
 import { searchState } from "@/composables/useLogs/searchState";
 import useStreams from "@/composables/useStreams";
-import savedviewsService from "@/services/saved_views";
 import searchService from "@/services/search";
 
 import { arraysMatch } from "@/utils/zincutils";
 
 import { logsUtils } from "@/composables/useLogs/logsUtils";
+import type { ExtendedParsedSQLResult } from "@/composables/useLogs/logsUtils";
 
-import useActions from "@/composables/useActions";
 import useFunctions from "@/composables/useFunctions";
 import useNotifications from "@/composables/useNotifications";
 import useSearchWebSocket from "@/composables/useSearchWebSocket";
 import useSearchStream from "@/composables/useLogs/useSearchStream";
 import useStreamFields from "@/composables/useLogs/useStreamFields";
 import { quoteSqlIdentifierIfNeeded } from "@/utils/query/sqlIdentifiers";
+import { isCrossLinkingEnabledForStream } from "@/utils/crossLinking";
+import { raw } from "@/types/i18n";
+import { useLogsAutoRun } from "@/composables/useLogs/logsAutoRun";
+import { pruneFreeTextScan } from "@/utils/logs/freeTextScan";
+import {
+  closeDrawerForQuery,
+  keepsDetailOnRefresh,
+  resetRowSelection,
+  withQueryOrigin,
+} from "@/composables/useLogs/logsRowNav";
+import { noteGridQuery } from "@/composables/useLogs/useLogPermalink";
+import { getCachedSemanticGroups, loadSemanticGroups } from "@/utils/semanticGroupsCache";
 import config from "@/aws-exports";
+import { featureState, streamTypeFeature } from "@/utils/featureGate";
 
-export const useSearchBar = () => {
-  const { getStream, isStreamExists, isStreamFetched } = useStreams();
+let selectionToken = 0;
 
-  let { searchObj, searchObjDebug, notificationMsg } = searchState();
+export const bumpSelectionToken = (): number => ++selectionToken;
+
+export const currentSelectionToken = (): number => selectionToken;
+
+// From a stream pick until its run starts, so the results area shows its skeleton, not the "run a query" state.
+export const streamSwitchPending = ref(false);
+
+export interface StreamChangeOptions {
+  origin?: "editor" | "selector";
+}
+
+export interface QueryDataOptions {
+  generationId?: number;
+  reuseSchema?: boolean;
+  origin?: string;
+}
+
+export const useSearchBar = (t: TranslateFn) => {
+  const { getStream, isStreamExists, isStreamFetched } = useStreams(t);
+
+  let { searchObj, searchObjDebug, notificationMsg, clearFieldValues } = searchState();
 
   const store = useStore();
-  const router = useRouter();
-  const $q = useQuasar();
 
   const { fnParsedSQL, extractTimestamps } = logsUtils();
 
-  const { getDataThroughStream, buildSearch } = useSearchStream();
+  const { getDataThroughStream, buildSearch } = useSearchStream(t);
 
   const { getAllFunctions } = useFunctions();
-  const { getAllActions } = useActions();
   const { showErrorNotification } = useNotifications();
 
   const { cancelSearchQueryBasedOnRequestId } = useSearchWebSocket();
 
   const { extractFields } = useStreamFields();
 
+  useLogsAutoRun();
+
   const getFunctions = async () => {
     try {
-      if (store.state.organizationData.functions.length == 0) {
-        await getAllFunctions();
-      }
+      await getAllFunctions();
 
       store.state.organizationData.functions.map((data: any) => {
-        const args: any = [];
-        for (let i = 0; i < parseInt(data.num_args); i++) {
-          args.push("'${1:value}'");
-        }
-
         const itemObj: {
           name: any;
           args: string;
         } = {
           name: data.name,
-          args: "(" + args.join(",") + ")",
+          args: buildFunctionArgs(data.num_args),
         };
         searchObj.data.transforms.push({
           name: data.name,
@@ -85,53 +112,48 @@ export const useSearchBar = () => {
       });
       return;
     } catch (e) {
-      showErrorNotification("Error while fetching functions");
+      if ((e as { response?: { status?: number } })?.response?.status === 403) return;
+      showErrorNotification(t("toastMessages.useLogs.errorWhileFetchingFunctions"));
     }
   };
 
-  const getActions = async () => {
-    try {
-      searchObj.data.actions = [];
-
-      if (store.state.organizationData.actions.length == 0) {
-        await getAllActions();
-      }
-
-      store.state.organizationData.actions.forEach((data: any) => {
-        if (data.execution_details_type === "service") {
-          searchObj.data.actions.push({
-            name: data.name,
-            id: data.id,
-          });
-        }
-      });
-      return;
-    } catch (e) {
-      showErrorNotification("Error while fetching actions");
-    }
-  };
-
-  const getSavedViews = async () => {
+  // `force` for the reloads that follow a create/update/delete; a plain call on
+  // Logs entry is a cache hit.
+  /** Resolves with the org's complete saved-views list, or undefined when the fetch failed. */
+  const getSavedViews = async (force = false): Promise<any[] | undefined> => {
     try {
       searchObj.loadingSavedView = true;
-      const favoriteViews: any = [];
-      savedviewsService
-        .get(store.state.selectedOrganization.identifier)
-        .then((res) => {
+      const org = store.state.selectedOrganization.identifier;
+      return await (
+        force
+          ? queryClient
+              .invalidateQueries({
+                queryKey: savedViewsQuery(org).queryKey,
+                exact: true,
+                refetchType: "none",
+              })
+              .then(() => queryClient.fetchQuery(savedViewsQuery(org)))
+          : queryClient.fetchQuery(savedViewsQuery(org))
+      )
+        .then((views: any[]) => {
           searchObj.loadingSavedView = false;
-          searchObj.data.savedViews = res.data.views;
+          searchObj.data.savedViews = views.filter((v) => viewTypeOf(v) === "logs");
+          return views;
         })
         .catch((err) => {
           searchObj.loadingSavedView = false;
           console.log(err);
+          return undefined;
         });
     } catch (e: any) {
       searchObj.loadingSavedView = false;
       console.log("Error while getting saved views", e);
+      return undefined;
     }
   };
 
   const getRegionInfo = () => {
+    if (featureState(store.state.zoConfig?.features, "super_cluster") === "locked") return;
     searchService.get_regions().then((res) => {
       const clusterData = [];
       let regionObj: any = {};
@@ -156,6 +178,7 @@ export const useSearchBar = () => {
       const parsedSQL = fnParsedSQL();
 
       if (
+        !parsedSQL ||
         !Object.hasOwn(parsedSQL, "from") ||
         parsedSQL?.from == null ||
         parsedSQL?.from?.length == 0
@@ -178,9 +201,7 @@ export const useSearchBar = () => {
           const extractTablesFromNode = (node: any, depth: number = 0) => {
             if (!node || depth > MAX_RECURSION_DEPTH) {
               if (depth > MAX_RECURSION_DEPTH) {
-                console.warn(
-                  "Maximum recursion depth reached while parsing SQL query",
-                );
+                console.warn("Maximum recursion depth reached while parsing SQL query");
               }
               return;
             }
@@ -234,7 +255,7 @@ export const useSearchBar = () => {
             return stream.table;
           }),
         );
-        let nextTable = parsedSQL._next;
+        let nextTable: ExtendedParsedSQLResult | null | undefined = parsedSQL._next;
         //this will handle the union queries
         while (nextTable) {
           // Map through each "from" array in the _next object, as it can contain multiple tables
@@ -266,10 +287,7 @@ export const useSearchBar = () => {
       }
 
       if (
-        !arraysMatch(
-          searchObj.data.stream.selectedStream,
-          newSelectedStreams,
-        ) &&
+        !arraysMatch(searchObj.data.stream.selectedStream, newSelectedStreams) &&
         isStreamFetched(searchObj.data.stream.streamType) &&
         isStreamExists(
           newSelectedStreams[newSelectedStreams.length - 1],
@@ -277,7 +295,7 @@ export const useSearchBar = () => {
         )
       ) {
         searchObj.data.stream.selectedStream = newSelectedStreams;
-        onStreamChange(value);
+        onStreamChange(value, { origin: "editor" });
       }
     } catch (error) {
       console.error("Error in setSelectedStreams:", {
@@ -289,15 +307,30 @@ export const useSearchBar = () => {
     }
   };
 
-  const onStreamChange = async (queryStr: string) => {
+  const onStreamChange = async (queryStr: string, options: StreamChangeOptions = {}) => {
+    const token = bumpSelectionToken();
+    const autoRun = useLogsAutoRun();
+    const editorOrigin = options.origin === "editor";
+    const legacyAutoRun = !store.state.zoConfig.query_on_stream_selection;
+    const stale = () => token !== selectionToken;
+    streamSwitchPending.value = !editorOrigin;
     try {
       searchObj.loadingStream = true;
-      searchObj.loading = true;
+      searchObj.loading = false;
+      searchObj.loadingProgressPercentage = 0;
 
-      await cancelQuery();
+      autoRun.engine.cancelGeneration(null, { cause: "reset" });
+      if (!editorOrigin) autoRun.engine.clearEditorDirty();
 
-      // Reset query results
+      autoRun.invalidateExecuted("stream");
       searchObj.data.queryResults = { hits: [] };
+      // Autocomplete reads these values with the new stream's context, so the old stream's must go with its results.
+      clearFieldValues();
+      searchObj.data.freeTextBlocked = null;
+      pruneFreeTextScan(searchObj);
+      // Cleared with the results, else the previous stream's "no events found"
+      // flashes before the new fields land.
+      searchObj.meta.searchApplied = false;
 
       // Build UNION query once
       const streams = searchObj.data.stream.selectedStream;
@@ -313,6 +346,16 @@ export const useSearchBar = () => {
       );
 
       const streamDataResults = await Promise.all(streamDataPromises);
+      if (stale()) return;
+      const listed = searchObj.data.streamResults?.list ?? [];
+      streams.forEach((stream: string, i: number) => {
+        const entry = listed.find((item: any) => item.name === stream);
+        const data = streamDataResults[i];
+        if (!entry || !data?.schema) return;
+        entry.schema = data.schema;
+        entry.settings = data.settings;
+        entry.removedSchemaFields = data.removedSchemaFields;
+      });
 
       // TODO : We can optimize filter + flatMap using a single reducer function
       // Collect all schema fields
@@ -331,15 +374,11 @@ export const useSearchBar = () => {
       }
 
       // Update selected fields if needed
-      const streamFieldNames = new Set(
-        allStreamFields.map((item) => item.name),
-      );
-      if (searchObj.data.stream.selectedFields.length > 0) {
-        searchObj.data.stream.selectedFields =
-          searchObj.data.stream.selectedFields.filter((fieldName: string) =>
-            streamFieldNames.has(fieldName),
-          );
-      }
+      const streamFieldNames = new Set(allStreamFields.map((item) => item.name));
+      // Clear carried-over display columns; the post-search fill-rate check
+      // then picks a fresh default FTS column for the new stream.
+      searchObj.data.stream.selectedFields = [];
+      searchObj.meta.isFtsDefaultColumn = false;
 
       // Update interesting fields list
       searchObj.data.stream.interestingFieldList =
@@ -349,8 +388,7 @@ export const useSearchBar = () => {
 
       // Replace field list in query
       const fieldList =
-        searchObj.meta.quickMode &&
-        searchObj.data.stream.interestingFieldList.length > 0
+        searchObj.meta.quickMode && searchObj.data.stream.interestingFieldList.length > 0
           ? searchObj.data.stream.interestingFieldList
               .map((field: string) => quoteSqlIdentifierIfNeeded(field))
               .join(",")
@@ -362,16 +400,15 @@ export const useSearchBar = () => {
       searchObj.data.editorValue = finalQuery;
       searchObj.data.query = finalQuery;
       searchObj.data.tempFunctionContent = "";
-      searchObj.meta.searchApplied = false;
 
       // Update histogram visibility
       if (streams.length > 1 && searchObj.meta.sqlMode == true) {
         searchObj.meta.showHistogram = false;
       }
 
-      if (!store.state.zoConfig.query_on_stream_selection) {
+      if (legacyAutoRun) {
         searchObj.meta.refreshHistogram = true;
-        await handleQueryData();
+        handleQueryData();
       } else {
         // Reset states when query on selection is disabled
         searchObj.data.sortedQueryResults = [];
@@ -381,7 +418,8 @@ export const useSearchBar = () => {
           breakdownField: null,
           breakdownSeries: null,
           chartParams: {
-            title: "",
+            title: raw(""),
+            titleParts: null,
             unparsed_x_data: [],
             timezone: "",
           },
@@ -389,22 +427,22 @@ export const useSearchBar = () => {
           errorMsg: "",
           errorDetail: "",
         };
-        await extractFields();
-        // In live mode, auto-run the query after fields are loaded
-        if (
-          store.state.zoConfig.auto_query_enabled &&
-          searchObj.meta.liveMode
-        ) {
-          searchObj.meta.refreshHistogram = true;
-          await handleQueryData();
-        } else {
-          searchObj.loading = false;
-        }
+        // The schemas were fetched just above; fetching them again would hold the run back by a round trip.
+        await extractFields({
+          reuseLoadedSchema: streamDataResults.every((data: any) => !!data?.schema),
+        });
+        if (stale()) return;
+        searchObj.loading = false;
+        if (!editorOrigin) autoRun.request("stream");
       }
     } catch (e: any) {
       console.info("Error while getting stream data:", e);
     } finally {
-      searchObj.loadingStream = false;
+      if (!stale()) searchObj.loadingStream = false;
+      // Queued after the auto-run's zero-delay timer, so the run has started before the skeleton goes.
+      setTimeout(() => {
+        if (!stale()) streamSwitchPending.value = false;
+      }, 0);
     }
   };
 
@@ -413,14 +451,41 @@ export const useSearchBar = () => {
       searchObj.data.tempFunctionLoading = false;
       searchObj.data.tempFunctionName = "";
       searchObj.data.tempFunctionContent = "";
-      searchObj.loading = true;
-      await getQueryData();
+      useLogsAutoRun().engine.requestRun("explicit");
     } catch (e: any) {
       console.log("Error while loading logs data");
     }
   };
 
-  const getQueryData = async (isPagination = false) => {
+  const getQueryData = (isPagination = false, options: QueryDataOptions = {}) => {
+    // Every run funnels here, so a locked signal never loads data whichever trigger started it.
+    const signal = streamTypeFeature(searchObj.data.stream.streamType);
+    if (signal && featureState(store.state.zoConfig?.features, signal) === "locked") {
+      searchObj.loading = false;
+      return undefined;
+    }
+    noteGridQuery(options.origin, options.generationId);
+    const run = () => withQueryOrigin(options.origin, () => runQueryData(isPagination, options));
+    const groupsLoad = isPagination ? null : pendingFilterSemanticGroups();
+    // The origin only covers runQueryData's synchronous part, so the wait happens before it, never inside it.
+    if (!groupsLoad) return run();
+    return groupsLoad.then(() => {
+      const superseded =
+        options.generationId !== undefined &&
+        !useLogsAutoRun().engine.isCurrent(options.generationId);
+      return superseded ? undefined : run();
+    });
+  };
+
+  // Filters are mapped across streams through semantic groups, and extractFields no longer waits for them.
+  const pendingFilterSemanticGroups = (): Promise<unknown> | null => {
+    if (config.isEnterprise !== "true" && config.isCloud !== "true") return null;
+    if (!searchObj.data.query?.trim()) return null;
+    const org = store.state.selectedOrganization.identifier;
+    return getCachedSemanticGroups(org) ? null : loadSemanticGroups(org);
+  };
+
+  const runQueryData = async (isPagination: boolean, options: QueryDataOptions) => {
     try {
       //remove any data that has been cached
       if (Object.keys(searchObj.data.originalDataCache).length > 0) {
@@ -438,7 +503,11 @@ export const useSearchBar = () => {
 
       // searchObj.data.histogram.chartParams.title = "";
       searchObjDebug["queryDataStartTime"] = performance.now();
-      searchObj.meta.showDetailTab = false;
+      // The old index points at a different record once new hits land; the rematch restores it.
+      if (keepsDetailOnRefresh(searchObj))
+        searchObj.meta.resultGrid.navigation.currentRowIndex = null;
+      else if (!isPagination) resetRowSelection(searchObj);
+      closeDrawerForQuery(searchObj, isPagination);
       searchObj.meta.searchApplied = true;
       searchObj.data.functionError = "";
       if (
@@ -460,14 +529,15 @@ export const useSearchBar = () => {
 
       // Fire result_schema with cross_linking=true in parallel (for cross-linking feature)
       // Use buildSearch(true) to get the actual query (works for both sqlMode and non-sqlMode)
-      if (store.state.zoConfig?.enable_cross_linking) {
+      const crossLinkStreamType = searchObj.data.stream.streamType || "logs";
+      if (isCrossLinkingEnabledForStream(store.state.zoConfig, crossLinkStreamType)) {
         const searchPayload = buildSearch(true);
         const crossLinkQuery = searchPayload?.query?.sql;
         // Store the built query so resolveCrossLinkUrl can use it (searchObj.data.query is empty in non-SQL mode)
         searchObj.data.crossLinkQuery = crossLinkQuery || "";
         if (crossLinkQuery) {
           const orgId = store.state.selectedOrganization.identifier;
-          const pageType = searchObj.data.stream.streamType || "logs";
+          const pageType = crossLinkStreamType;
           const sqlQueries: string[] = Array.isArray(crossLinkQuery)
             ? crossLinkQuery
             : [crossLinkQuery];
@@ -505,9 +575,7 @@ export const useSearchBar = () => {
               };
               for (const res of responses) {
                 if (!res?.data?.cross_links) continue;
-                mergedLinks.stream_links.push(
-                  ...res.data.cross_links.stream_links,
-                );
+                mergedLinks.stream_links.push(...res.data.cross_links.stream_links);
                 // org_links are common across all streams, take from first response
                 if (mergedLinks.org_links.length === 0) {
                   mergedLinks.org_links = res.data.cross_links.org_links;
@@ -525,7 +593,9 @@ export const useSearchBar = () => {
       }
 
       // Use the appropriate method to fetch data
-      getDataThroughStream(isPagination);
+      getDataThroughStream(isPagination, options.generationId, {
+        reuseSchema: !!options.reuseSchema,
+      });
 
       // searchObjDebug["buildSearchStartTime"] = performance.now();
       // const queryReq: any = buildSearch();
@@ -556,7 +626,6 @@ export const useSearchBar = () => {
       //     searchObj.meta.refreshHistogram = true;
       //   }
 
-      //   // update query with function or action
       //   addTransformToQuery(queryReq);
 
       //   // in case of relative time, set start_time and end_time to query
@@ -596,8 +665,6 @@ export const useSearchBar = () => {
 
       //   delete searchObj.data.histogramQuery.query.quick_mode;
       //   delete searchObj.data.histogramQuery.query.from;
-      //   if (searchObj.data.histogramQuery.query.action_id)
-      //     delete searchObj.data.histogramQuery.query.action_id;
 
       //   delete searchObj.data.histogramQuery.aggs;
       //   searchObj.data.customDownloadQueryObj = JSON.parse(
@@ -861,76 +928,18 @@ export const useSearchBar = () => {
       // );
       searchObj.loading = false;
       showErrorNotification(
-        notificationMsg.value || "Error occurred during the search operation.",
+        raw(
+          notificationMsg.value || t("toastMessages.useLogs.errorOccurredDuringTheSearchOperation"),
+        ),
       );
       notificationMsg.value = "";
     }
   };
 
   const cancelQuery = async (): Promise<boolean> => {
-    return new Promise((resolve, reject) => {
-      try {
-        // only call cancel query api if it is enterprise
-        // otherwise resolve and return immediately
-        if (config.isEnterprise !== "true") {
-          resolve(true);
-          return;
-        }
-
-        const tracesIds = [...searchObj.data.searchRequestTraceIds];
-
-        if (!searchObj.data.searchRequestTraceIds.length) {
-          searchObj.data.isOperationCancelled = false;
-          resolve(true);
-          return;
-        }
-
-        searchObj.data.isOperationCancelled = true;
-
-        searchService
-          .delete_running_queries(
-            store.state.selectedOrganization.identifier,
-            searchObj.data.searchRequestTraceIds,
-          )
-          .then((res) => {
-            const isCancelled = res.data.some((item: any) => item.is_success);
-            if (isCancelled) {
-              searchObj.data.isOperationCancelled = false;
-              $q.notify({
-                message: "Running query cancelled successfully",
-                color: "positive",
-                position: "bottom",
-                timeout: 4000,
-              });
-            }
-          })
-          .catch((error: any) => {
-            $q.notify({
-              message:
-                error.response?.data?.message ||
-                "Failed to cancel running query",
-              color: "negative",
-              position: "bottom",
-              timeout: 1500,
-            });
-          })
-          .finally(() => {
-            searchObj.data.searchRequestTraceIds =
-              searchObj.data.searchRequestTraceIds.filter(
-                (id: string) => !tracesIds.includes(id),
-              );
-            resolve(true);
-          });
-      } catch (error) {
-        $q.notify({
-          message: "Failed to cancel running query",
-          color: "negative",
-          position: "bottom",
-          timeout: 1500,
-        });
-        resolve(true);
-      }
-    });
+    useLogsAutoRun().engine.cancelGeneration(null, { cause: "user" });
+    searchObj.data.isOperationCancelled = false;
+    return true;
   };
 
   const sendCancelSearchMessage = (searchRequests: any[]) => {
@@ -951,7 +960,7 @@ export const useSearchBar = () => {
       });
     } catch (error: any) {
       console.error("Failed to cancel WebSocket searches:", error);
-      showErrorNotification("Failed to cancel search operations");
+      showErrorNotification(t("toastMessages.useLogs.failedToCancelSearchOperations"));
     }
   };
 
@@ -978,7 +987,6 @@ export const useSearchBar = () => {
   //       queryReq.query.size = 0;
   //       delete queryReq.query.from;
   //       delete queryReq.query.quick_mode;
-  //       if (queryReq.query.action_id) delete queryReq.query.action_id;
   //       if (queryReq.query.hasOwnProperty("streaming_output"))
   //         delete queryReq.query.streaming_output;
   //       if (queryReq.query.hasOwnProperty("streaming_id"))
@@ -1372,7 +1380,6 @@ export const useSearchBar = () => {
 
   return {
     getFunctions,
-    getActions,
     getSavedViews,
     getRegionInfo,
     setSelectedStreams,

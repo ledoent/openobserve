@@ -13,20 +13,24 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-import { formatUnitValue, getUnitValue } from "../../convertDataIntoUnitValue";
-import { getSeriesColor } from "../../colorPalette";
+import { createDistinctSeriesColor, getSeriesColor } from "../../colorPalette";
+import { createSeriesOverrideLookup } from "../../seriesOverrides";
+import { chartColor } from "@/utils/chartTheme";
 import {
   getChartDimensions,
   applyPieDonutChartAlignment,
   applyPieDonutCenterAdjustment,
   calculatePieChartContainer,
+  pieLegendPercentDecimals,
+  piePercentPrecision,
 } from "../../legendConfiguration";
 import { type SQLContext } from "../shared/types";
+import { escapeHtml } from "@/utils/html";
 
 /**
  * Applies chart-specific options for: pie AND donut
  *
- * Mutates `ctx.options` in place, exactly as the original switch cases did.
+ * Mutates `ctx.options` in place.
  */
 export function applyPieDonutChart(ctx: SQLContext): void {
   const {
@@ -42,6 +46,20 @@ export function applyPieDonutChart(ctx: SQLContext): void {
     getAxisDataFromKey,
     getPieChartRadius,
   } = ctx;
+  const seriesOverrides = createSeriesOverrideLookup(panelSchema?.config);
+  const percentDecimals = piePercentPrecision(panelSchema?.config);
+  // A slice with its own decimals gets its exact share from applySeriesOverrides, not ECharts' rounding.
+  const sliceLabel = (params: { name: string; percent?: number }): string => {
+    const overrideDecimals = seriesOverrides.get(params.name)?.decimals;
+    const decimals =
+      overrideDecimals === undefined ? percentDecimals : pieLegendPercentDecimals(overrideDecimals);
+    return `${Number(params.percent ?? 0).toFixed(decimals)}%`;
+  };
+  const distinctColor = createDistinctSeriesColor(
+    (options?.xAxis?.[0]?.data ?? []).map(String),
+    panelSchema?.config?.color,
+    store.state.theme,
+  );
 
   if (panelSchema.type === "pie") {
     // Add more padding for pie chart
@@ -55,11 +73,10 @@ export function applyPieDonutChart(ctx: SQLContext): void {
     options.tooltip = {
       trigger: "item",
       textStyle: {
-        color: store.state.theme === "dark" ? "#fff" : "#000",
+        color: chartColor("--color-tooltip-text"),
         fontSize: 12,
       },
-      backgroundColor:
-        store.state.theme === "dark" ? "rgba(0,0,0,1)" : "rgba(255,255,255,1)",
+      backgroundColor: chartColor("--color-tooltip-bg"),
       formatter: function (name: any) {
         try {
           // show tooltip for hovered panel only for other we only need axis so just return empty string
@@ -69,13 +86,8 @@ export function applyPieDonutChart(ctx: SQLContext): void {
             hoveredSeriesState?.value?.panelId != panelSchema.id
           )
             return "";
-          return `${name?.marker} ${name?.name} : <b>${formatUnitValue(
-            getUnitValue(
-              name?.value,
-              panelSchema.config?.unit,
-              panelSchema.config?.unit_custom,
-              panelSchema.config?.decimals,
-            ),
+          return `${name?.marker} ${escapeHtml(seriesOverrides.displayName(name?.name))} : <b>${escapeHtml(
+            seriesOverrides.formatValue(name?.value, name?.name),
           )}</b>`;
         } catch (error) {
           return "";
@@ -94,6 +106,7 @@ export function applyPieDonutChart(ctx: SQLContext): void {
             ? null
             : (params: any) => {
                 return (
+                  distinctColor(String(params.name)) ??
                   getSeriesColor(
                     panelSchema?.config?.color,
                     params.name,
@@ -102,17 +115,24 @@ export function applyPieDonutChart(ctx: SQLContext): void {
                     chartMax,
                     store.state.theme,
                     panelSchema?.config?.color?.colorBySeries,
-                  ) ?? null
+                    panelSchema?.config,
+                  ) ??
+                  null
                 );
               },
         },
         label: {
           show: true,
-          formatter: "{d}%", // {b} represents name, {c} represents value {d} represents percent
+          formatter: sliceLabel,
           position: "inside", // You can adjust the position of the labels
           fontSize: 10,
+          // ECharts haloes inside labels in the slice colour, which glares where a label spills onto a dark panel.
+          textBorderColor: "transparent",
         },
-        percentPrecision: panelSchema.config?.decimals ?? 2,
+        // Fixed decimals widen the labels, so colliding ones and slivers are hidden as on a PromQL pie.
+        labelLayout: { hideOverlap: true },
+        minShowLabelAngle: 3,
+        percentPrecision: percentDecimals,
       };
       return seriesObj;
     });
@@ -160,10 +180,7 @@ export function applyPieDonutChart(ctx: SQLContext): void {
             case "left": {
               // Position chart to the left within ONLY the chart area
               const leftPositionInChartArea = chartAreaWidth * 0.25; // 25% into chart area
-              centerX = Math.max(
-                minSafeXInChartArea,
-                (leftPositionInChartArea / chartWidth) * 100,
-              );
+              centerX = Math.max(minSafeXInChartArea, (leftPositionInChartArea / chartWidth) * 100);
               break;
             }
             case "center":
@@ -182,12 +199,7 @@ export function applyPieDonutChart(ctx: SQLContext): void {
           options.series[0].center = ["50%", "50%"];
         }
       } else {
-        applyPieDonutCenterAdjustment(
-          panelSchema,
-          options,
-          chartWidth,
-          chartHeight,
-        );
+        applyPieDonutCenterAdjustment(panelSchema, options, chartWidth, chartHeight);
       }
     }
 
@@ -206,11 +218,10 @@ export function applyPieDonutChart(ctx: SQLContext): void {
     options.tooltip = {
       trigger: "item",
       textStyle: {
-        color: store.state.theme === "dark" ? "#fff" : "#000",
+        color: chartColor("--color-tooltip-text"),
         fontSize: 12,
       },
-      backgroundColor:
-        store.state.theme === "dark" ? "rgba(0,0,0,1)" : "rgba(255,255,255,1)",
+      backgroundColor: chartColor("--color-tooltip-bg"),
       formatter: function (name: any) {
         try {
           // show tooltip for hovered panel only for other we only need axis so just return empty string
@@ -220,14 +231,9 @@ export function applyPieDonutChart(ctx: SQLContext): void {
             hoveredSeriesState?.value?.panelId != panelSchema.id
           )
             return "";
-          return `${name?.marker} ${name?.name} : <b>${formatUnitValue(
-            getUnitValue(
-              name?.value,
-              panelSchema.config?.unit,
-              panelSchema.config?.unit_custom,
-              panelSchema.config?.decimals,
-            ),
-          )}<b/>`;
+          return `${name?.marker} ${escapeHtml(seriesOverrides.displayName(name?.name))} : <b>${escapeHtml(
+            seriesOverrides.formatValue(name?.value, name?.name),
+          )}</b>`;
         } catch (error) {
           return "";
         }
@@ -245,6 +251,7 @@ export function applyPieDonutChart(ctx: SQLContext): void {
             ? null
             : (params: any) => {
                 return (
+                  distinctColor(String(params.name)) ??
                   getSeriesColor(
                     panelSchema?.config?.color,
                     params.name,
@@ -253,17 +260,24 @@ export function applyPieDonutChart(ctx: SQLContext): void {
                     chartMax,
                     store.state.theme,
                     panelSchema?.config?.color?.colorBySeries,
-                  ) ?? null
+                    panelSchema?.config,
+                  ) ??
+                  null
                 );
               },
         },
         label: {
           show: true,
-          formatter: "{d}%", // {b} represents name, {c} represents value {d} represents percent
+          formatter: sliceLabel,
           position: "inside", // You can adjust the position of the labels
           fontSize: 10,
+          // ECharts haloes inside labels in the slice colour, which glares where a label spills onto a dark panel.
+          textBorderColor: "transparent",
         },
-        percentPrecision: panelSchema.config?.decimals ?? 2,
+        // Fixed decimals widen the labels, so colliding ones and slivers are hidden as on a PromQL pie.
+        labelLayout: { hideOverlap: true },
+        minShowLabelAngle: 3,
+        percentPrecision: percentDecimals,
       };
       return seriesObj;
     });
@@ -281,12 +295,7 @@ export function applyPieDonutChart(ctx: SQLContext): void {
       options.series[0].radius = [`${innterRadius}%`, `${outerRadius}%`];
 
       // Apply chart alignment and center positioning using centralized function
-      applyPieDonutChartAlignment(
-        panelSchema,
-        options,
-        chartWidth,
-        chartHeight,
-      );
+      applyPieDonutChartAlignment(panelSchema, options, chartWidth, chartHeight);
     }
 
     options.xAxis = [];

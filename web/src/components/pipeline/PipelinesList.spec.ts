@@ -14,41 +14,66 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 import { mount, flushPromises } from "@vue/test-utils";
-import {
-  describe,
-  expect,
-  it,
-  beforeEach,
-  afterEach,
-  vi,
-  type MockedFunction,
-} from "vitest";
-import { installQuasar } from "@/test/unit/helpers/install-quasar-plugin";
+import { describe, expect, it, beforeEach, afterEach, vi, type MockedFunction } from "vitest";
+import { resetListViewState, useListViewState } from "@/composables/useListViewState";
 import PipelinesList from "@/components/pipeline/PipelinesList.vue";
+import ConfirmDialog from "@/components/ConfirmDialog.vue";
 import i18n from "@/locales";
-import { Dialog, Notify } from "quasar";
-import { nextTick } from "vue";
+import { nextTick, reactive } from "vue";
 import pipelineService from "@/services/pipelines";
+import jstransform from "@/services/jstransform";
+import { queryClient } from "@/composables/query/queryClient";
+import { toast } from "@/lib/feedback/Toast/useToast";
 import { createStore } from "vuex";
+import {
+  readEditorDraft,
+  writeEditorDraft,
+  type EditorDraftScope,
+} from "@/utils/drafts/editorDraftStore";
 
 // Mock services
-vi.mock("@/services/pipelines", () => ({
-  default: {
-    getPipelines: vi.fn(),
-    toggleState: vi.fn(),
-    bulkToggleState: vi.fn(),
-    createPipeline: vi.fn(),
-    deletePipeline: vi.fn(),
-  },
-}));
+const mockDownloadFile = vi.fn();
+vi.mock("@/utils/dom", async (importOriginal) => {
+  const actual = (await importOriginal()) as Record<string, unknown>;
+  return { ...actual, downloadFile: (...args: any[]) => mockDownloadFile(...args) };
+});
 
-// Mock router
+vi.mock("@/services/pipelines", async (importOriginal) => {
+  const { overlayServiceMock } = await import("@/test/unit/helpers/mockService");
+  return overlayServiceMock(await importOriginal(), {
+    default: {
+      getPipelines: vi.fn(),
+      toggleState: vi.fn(),
+      bulkToggleState: vi.fn(),
+      bulkDelete: vi.fn(),
+      createPipeline: vi.fn(),
+      deletePipeline: vi.fn(),
+    },
+  });
+});
+
+vi.mock("@/services/jstransform", async (importOriginal) => {
+  const { overlayServiceMock } = await import("@/test/unit/helpers/mockService");
+  return overlayServiceMock(await importOriginal(), {
+    default: {
+      list: vi.fn(),
+    },
+  });
+});
+
+vi.mock("@/lib/feedback/Toast/useToast", async (importOriginal) => {
+  const actual: any = await importOriginal();
+  // Callers hold on to the dismiss handle and call it, so hand one back.
+  return { ...actual, toast: vi.fn(() => vi.fn()) };
+});
+
+// Mock router — currentRoute.value is reactive() so the component's route-name watch fires on mutation, matching vue-router's real currentRoute.
 const mockRouter = {
   currentRoute: {
-    value: {
+    value: reactive({
       name: "pipelines",
       query: {},
-    },
+    }),
   },
   push: vi.fn(),
 };
@@ -70,6 +95,12 @@ vi.mock("@/plugins/pipelines/useDnD", () => ({
 vi.mock("@vue-flow/core", () => ({
   MarkerType: { ArrowClosed: "arrowclosed" },
   VueFlow: { name: "VueFlow", template: "<div />" },
+  Handle: { name: "Handle", template: "<div />" },
+  Position: { Top: "top", Bottom: "bottom", Left: "left", Right: "right" },
+  BaseEdge: { name: "BaseEdge", template: "<path />" },
+  getBezierPath: () => ["M0 0", 0, 0],
+  useVueFlow: () => ({}),
+  Panel: { name: "Panel", template: "<div><slot /></div>" },
 }));
 
 // Mock URL and document anchor element for export tests
@@ -86,7 +117,77 @@ document.createElement = (tag: string) => {
   return originalCreateElement(tag);
 };
 
-installQuasar({ plugins: [Dialog, Notify] });
+// Stubs for migrated ODialog (Pipeline Error Dialog) and ODrawer (Create Pipeline Drawer)
+// These replace the old dialog usages and allow us to assert prop forwarding
+// and drive button clicks via emits instead of relying on component internals.
+const ODialogStub = {
+  name: "ODialog",
+  props: [
+    "open",
+    "size",
+    "title",
+    "subTitle",
+    "persistent",
+    "showClose",
+    "width",
+    "primaryButtonLabel",
+    "secondaryButtonLabel",
+    "neutralButtonLabel",
+    "primaryButtonVariant",
+    "secondaryButtonVariant",
+    "neutralButtonVariant",
+    "primaryButtonDisabled",
+    "secondaryButtonDisabled",
+    "neutralButtonDisabled",
+    "primaryButtonLoading",
+    "secondaryButtonLoading",
+    "neutralButtonLoading",
+  ],
+  emits: ["update:open", "click:primary", "click:secondary", "click:neutral"],
+  template: `
+    <div
+      data-test="o-dialog-stub"
+      :data-open="String(open)"
+      :data-size="size"
+      :data-title="title"
+      :data-sub-title="subTitle"
+      :data-primary-label="primaryButtonLabel"
+    >
+      <slot name="header-left" />
+      <slot />
+      <button
+        data-test="o-dialog-stub-primary"
+        @click="$emit('click:primary')"
+      >{{ primaryButtonLabel }}</button>
+    </div>
+  `,
+};
+
+const ODrawerStub = {
+  name: "ODrawer",
+  props: [
+    "open",
+    "size",
+    "title",
+    "subTitle",
+    "persistent",
+    "showClose",
+    "width",
+    "primaryButtonLabel",
+    "secondaryButtonLabel",
+    "neutralButtonLabel",
+  ],
+  emits: ["update:open", "click:primary", "click:secondary", "click:neutral"],
+  template: `
+    <div
+      data-test="o-drawer-stub"
+      :data-open="String(open)"
+      :data-size="size"
+    >
+      <slot />
+    </div>
+  `,
+};
 
 describe("PipelinesList", () => {
   let wrapper: any = null;
@@ -135,7 +236,7 @@ describe("PipelinesList", () => {
 
   const mockPipelines = [mockRealtimePipeline, mockScheduledPipeline];
 
-  function createWrapper() {
+  function createWrapper(extraStubs: Record<string, any> = {}) {
     return mount(PipelinesList, {
       shallow: true,
       global: {
@@ -144,11 +245,17 @@ describe("PipelinesList", () => {
           $router: mockRouter,
           $route: mockRouter.currentRoute.value,
         },
+        stubs: {
+          ODialog: ODialogStub,
+          ODrawer: ODrawerStub,
+          ...extraStubs,
+        },
       },
     });
   }
 
   beforeEach(async () => {
+    resetListViewState();
     store = createStore({
       state: {
         theme: "light",
@@ -156,17 +263,15 @@ describe("PipelinesList", () => {
       },
     });
 
+    // Reset in case a previous test navigated away (route-name watcher tests below).
+    mockRouter.currentRoute.value.name = "pipelines";
     vi.clearAllMocks();
 
     (pipelineService.getPipelines as MockedFunction<any>).mockResolvedValue({
       data: { list: mockPipelines },
     });
-    (pipelineService.createPipeline as MockedFunction<any>).mockResolvedValue(
-      {}
-    );
-    (pipelineService.deletePipeline as MockedFunction<any>).mockResolvedValue(
-      {}
-    );
+    (pipelineService.createPipeline as MockedFunction<any>).mockResolvedValue({});
+    (pipelineService.deletePipeline as MockedFunction<any>).mockResolvedValue({});
     (pipelineService.toggleState as MockedFunction<any>).mockResolvedValue({});
 
     wrapper = createWrapper();
@@ -183,215 +288,26 @@ describe("PipelinesList", () => {
   });
 
   // ─────────────────────────────────────────────────────────────────────────────
-  describe("Component Mount and Initialization", () => {
-    it("mounts the PipelinesList component", () => {
-      expect(wrapper.exists()).toBeTruthy();
-      expect(wrapper.vm).toBeTruthy();
-    });
-
-    it("has correct component name", () => {
-      expect(
-        wrapper.vm.$options.__name || wrapper.vm.$options.name
-      ).toBe("PipelinesList");
-    });
-
-    it("initializes filterQuery as empty string", () => {
-      expect(wrapper.vm.filterQuery).toBe("");
-    });
-
-    it("initializes showCreatePipeline as false", () => {
-      expect(wrapper.vm.showCreatePipeline).toBe(false);
-    });
-
-    it("initializes activeTab as 'all'", () => {
-      expect(wrapper.vm.activeTab).toBe("all");
-    });
-
-    it("initializes selectedPipelines as empty array", () => {
-      expect(wrapper.vm.selectedPipelines).toEqual([]);
-    });
-
-    it("initializes shouldStartfromNow as true", () => {
-      expect(wrapper.vm.shouldStartfromNow).toBe(true);
-    });
-
-    it("initializes pagination with rowsPerPage 20", () => {
-      expect(wrapper.vm.pagination.rowsPerPage).toBe(20);
-    });
-
-    it("initializes selectedPerPage as 20", () => {
-      expect(wrapper.vm.selectedPerPage).toBe(20);
-    });
-
-    it("initializes maxRecordToReturn as 100", () => {
-      expect(wrapper.vm.maxRecordToReturn).toBe(100);
-    });
-
-    it("initializes errorDialog as hidden with no data", () => {
-      expect(wrapper.vm.errorDialog.show).toBe(false);
-      expect(wrapper.vm.errorDialog.data).toBeNull();
-    });
-
-    it("initializes backfillDialog as hidden", () => {
-      expect(wrapper.vm.backfillDialog.show).toBe(false);
-    });
-  });
-
   // ─────────────────────────────────────────────────────────────────────────────
-  describe("Tabs Configuration", () => {
-    it("has exactly 3 tabs", () => {
-      expect(wrapper.vm.tabs).toHaveLength(3);
-    });
-
-    it("first tab is 'all'", () => {
-      expect(wrapper.vm.tabs[0].value).toBe("all");
-    });
-
-    it("second tab is 'scheduled'", () => {
-      expect(wrapper.vm.tabs[1].value).toBe("scheduled");
-    });
-
-    it("third tab is 'realtime'", () => {
-      expect(wrapper.vm.tabs[2].value).toBe("realtime");
-    });
-  });
-
-  // ─────────────────────────────────────────────────────────────────────────────
-  describe("Pagination Configuration", () => {
-    it("has 5 perPageOptions entries", () => {
-      expect(wrapper.vm.perPageOptions).toHaveLength(5);
-    });
-
-    it("perPageOptions start at 20", () => {
-      expect(wrapper.vm.perPageOptions[0].value).toBe(20);
-    });
-
-    it("perPageOptions end at 500", () => {
-      expect(wrapper.vm.perPageOptions[4].value).toBe(500);
-    });
-
-    it("changePagination updates selectedPerPage and pagination", async () => {
-      const mockQTable = { setPagination: vi.fn() };
-      wrapper.vm.qTableRef = mockQTable;
-
-      await wrapper.vm.changePagination({ label: "50", value: 50 });
-
-      expect(wrapper.vm.selectedPerPage).toBe(50);
-      expect(wrapper.vm.pagination.rowsPerPage).toBe(50);
-    });
-  });
-
-  // ─────────────────────────────────────────────────────────────────────────────
-  describe("Computed Properties", () => {
-    it("currentRouteName returns 'pipelines'", () => {
-      expect(wrapper.vm.currentRouteName).toBe("pipelines");
-    });
-  });
-
-  // ─────────────────────────────────────────────────────────────────────────────
-  describe("filterData method", () => {
-    it("filters rows by name (case-insensitive)", () => {
-      const rows = [
-        { name: "Test Pipeline" },
-        { name: "Another Pipeline" },
-        { name: "Different Name" },
-      ];
-      const result = wrapper.vm.filterData(rows, "test");
-      expect(result).toHaveLength(1);
-      expect(result[0].name).toBe("Test Pipeline");
-    });
-
-    it("is case-insensitive", () => {
-      const rows = [{ name: "TEST Pipeline" }, { name: "test pipeline" }];
-      const result = wrapper.vm.filterData(rows, "TeSt");
-      expect(result).toHaveLength(2);
-    });
-
-    it("returns empty array when no matches", () => {
-      const rows = [{ name: "Pipeline One" }, { name: "Pipeline Two" }];
-      expect(wrapper.vm.filterData(rows, "xyz")).toHaveLength(0);
-    });
-  });
-
   // ─────────────────────────────────────────────────────────────────────────────
   describe("getColumnsForActiveTab method", () => {
     it("returns columns with 'actions' for 'all' tab", () => {
       const cols = wrapper.vm.getColumnsForActiveTab("all");
+
       expect(Array.isArray(cols)).toBe(true);
-      expect(cols.some((c: any) => c.name === "actions")).toBe(true);
+      expect(cols.some((c: any) => c.id === "actions")).toBe(true);
     });
 
     it("returns 'stream_name' column for 'realtime' tab", () => {
       const cols = wrapper.vm.getColumnsForActiveTab("realtime");
-      expect(cols.some((c: any) => c.name === "stream_name")).toBe(true);
+
+      expect(cols.some((c: any) => c.id === "stream_name")).toBe(true);
     });
 
     it("returns 'frequency' column for 'scheduled' tab", () => {
       const cols = wrapper.vm.getColumnsForActiveTab("scheduled");
-      expect(cols.some((c: any) => c.name === "frequency")).toBe(true);
-    });
 
-    it("returns 'period' column for 'scheduled' tab", () => {
-      const cols = wrapper.vm.getColumnsForActiveTab("scheduled");
-      expect(cols.some((c: any) => c.name === "period")).toBe(true);
-    });
-
-    it("'all' tab includes 'type' column", () => {
-      const cols = wrapper.vm.getColumnsForActiveTab("all");
-      expect(cols.some((c: any) => c.name === "type")).toBe(true);
-    });
-  });
-
-  // ─────────────────────────────────────────────────────────────────────────────
-  describe("filterColumns method", () => {
-    it("returns all columns for 'all' tab", () => {
-      wrapper.vm.activeTab = "all";
-      wrapper.vm.columns = [{ name: "#" }, { name: "name" }];
-      const result = wrapper.vm.filterColumns();
-      expect(result).toEqual(wrapper.vm.columns);
-    });
-
-    it("returns all columns for 'realtime' tab", () => {
-      wrapper.vm.activeTab = "realtime";
-      wrapper.vm.columns = [{ name: "#" }, { name: "name" }];
-      const result = wrapper.vm.filterColumns();
-      expect(result).toEqual(wrapper.vm.columns);
-    });
-
-    it("slices off first column for 'scheduled' tab", () => {
-      wrapper.vm.activeTab = "scheduled";
-      wrapper.vm.columns = [{ name: "#" }, { name: "name" }];
-      const result = wrapper.vm.filterColumns();
-      expect(result).toHaveLength(1);
-      expect(result[0].name).toBe("name");
-    });
-  });
-
-  // ─────────────────────────────────────────────────────────────────────────────
-  describe("Row Expansion Management", () => {
-    it("expands a scheduled pipeline row", () => {
-      const props = {
-        row: { pipeline_id: "test-id", source: { source_type: "scheduled" } },
-      };
-      wrapper.vm.triggerExpand(props);
-      expect(wrapper.vm.expandedRow).toBe("test-id");
-    });
-
-    it("collapses an already-expanded row when clicked again", () => {
-      const props = {
-        row: { pipeline_id: "test-id", source: { source_type: "scheduled" } },
-      };
-      wrapper.vm.expandedRow = "test-id";
-      wrapper.vm.triggerExpand(props);
-      expect(wrapper.vm.expandedRow).toBeNull();
-    });
-
-    it("does not expand a realtime pipeline row", () => {
-      const props = {
-        row: { pipeline_id: "test-id", source: { source_type: "realtime" } },
-      };
-      wrapper.vm.triggerExpand(props);
-      expect(wrapper.vm.expandedRow).toBeNull();
+      expect(cols.some((c: any) => c.id === "frequency")).toBe(true);
     });
   });
 
@@ -399,120 +315,59 @@ describe("PipelinesList", () => {
   describe("Dialog Management", () => {
     it("openDeleteDialog shows confirm dialog with pipeline data", () => {
       wrapper.vm.openDeleteDialog(mockRealtimePipeline);
+
       expect(wrapper.vm.confirmDialogMeta.show).toBe(true);
-      expect(wrapper.vm.confirmDialogMeta.data).toStrictEqual(
-        mockRealtimePipeline
+      expect(wrapper.vm.confirmDialogMeta.data).toStrictEqual(mockRealtimePipeline);
+      expect(wrapper.vm.confirmDialogMeta.messageKeypath).toBe("pipeline.deletePipelineConfirm");
+      expect(wrapper.vm.confirmDialogMeta.messageName).toBe(mockRealtimePipeline.name);
+      expect(wrapper.vm.confirmDialogMeta.okVariant).toBe("destructive");
+    });
+
+    it("names the pipeline in bold with a destructive OK in the real ConfirmDialog", async () => {
+      const w = createWrapper({ ConfirmDialog, "i18n-t": false });
+      await flushPromises();
+      w.vm.openDeleteDialog(mockRealtimePipeline);
+      await nextTick();
+
+      const confirm = w.findComponent(ConfirmDialog);
+      const name = confirm.find('[data-test="confirm-dialog-name"]');
+      expect(name.text()).toBe(mockRealtimePipeline.name);
+      expect(name.classes()).toContain("font-semibold");
+      expect(confirm.text()).toContain(
+        `Are you sure you want to delete the ${mockRealtimePipeline.name} pipeline?`,
       );
-    });
-
-    it("resetConfirmDialog hides dialog and clears state", () => {
-      wrapper.vm.confirmDialogMeta.show = true;
-      wrapper.vm.confirmDialogMeta.title = "Test";
-      wrapper.vm.confirmDialogMeta.data = { test: true };
-
-      wrapper.vm.resetConfirmDialog();
-
-      expect(wrapper.vm.confirmDialogMeta.show).toBe(false);
-      expect(wrapper.vm.confirmDialogMeta.title).toBe("");
-      expect(wrapper.vm.confirmDialogMeta.data).toBeNull();
-    });
-
-    it("showErrorDialog opens error dialog with pipeline data", () => {
-      const pipelineWithError = {
-        ...mockRealtimePipeline,
-        last_error: {
-          last_error_timestamp: 1700000000000,
-          error_summary: "Node failed",
-          node_errors: {},
-        },
-      };
-      wrapper.vm.showErrorDialog(pipelineWithError);
-      expect(wrapper.vm.errorDialog.show).toBe(true);
-      expect(wrapper.vm.errorDialog.data).toStrictEqual(pipelineWithError);
-    });
-
-    it("closeErrorDialog hides error dialog", () => {
-      wrapper.vm.errorDialog.show = true;
-      wrapper.vm.closeErrorDialog();
-      expect(wrapper.vm.errorDialog.show).toBe(false);
+      const dialog = confirm.findComponent(ODialogStub);
+      expect(dialog.props("primaryButtonVariant")).toBe("destructive");
+      expect(dialog.props("primaryButtonLabel")).toBe(i18n.global.t("confirmDialog.ok"));
+      w.unmount();
     });
   });
 
   // ─────────────────────────────────────────────────────────────────────────────
   describe("Pipeline Toggle State", () => {
     it("togglePipeline calls togglePipelineState directly for enabled pipeline", () => {
-      (pipelineService.toggleState as MockedFunction<any>).mockResolvedValue(
-        {}
-      );
+      (pipelineService.toggleState as MockedFunction<any>).mockResolvedValue({});
       const row = { pipeline_id: "test", enabled: true, type: "realtime" };
-      wrapper.vm.togglePipeline(row);
-      expect(pipelineService.toggleState).toHaveBeenCalledWith(
-        "test-org",
-        "test",
-        false,
-        true
-      );
-    });
 
-    it("togglePipeline calls togglePipelineState directly for realtime pipeline regardless of enabled state", () => {
-      (pipelineService.toggleState as MockedFunction<any>).mockResolvedValue(
-        {}
-      );
-      const row = { pipeline_id: "rt1", enabled: false, type: "realtime" };
       wrapper.vm.togglePipeline(row);
-      expect(pipelineService.toggleState).toHaveBeenCalled();
+
+      expect(pipelineService.toggleState).toHaveBeenCalledWith("test-org", "test", false, true);
     });
 
     it("togglePipeline shows resume dialog for disabled scheduled pipeline", async () => {
       const row = { enabled: false, type: "scheduled" };
+
       await wrapper.vm.togglePipeline(row);
+
       expect(wrapper.vm.resumePipelineDialogMeta.show).toBe(true);
       expect(wrapper.vm.resumePipelineDialogMeta.data).toStrictEqual(row);
-    });
-
-    it("togglePipelineState calls pipelineService.toggleState with correct args", async () => {
-      (pipelineService.toggleState as MockedFunction<any>).mockResolvedValue(
-        {}
-      );
-      const row = { pipeline_id: "test", enabled: true };
-      await wrapper.vm.togglePipelineState(row, true);
-      expect(pipelineService.toggleState).toHaveBeenCalledWith(
-        "test-org",
-        "test",
-        false,
-        true
-      );
-    });
-
-    it("togglePipelineState handles non-403 errors with notification", async () => {
-      const error = {
-        response: { status: 400, data: { message: "Toggle Error" } },
-      };
-      (pipelineService.toggleState as MockedFunction<any>).mockRejectedValue(
-        error
-      );
-      const row = { pipeline_id: "test", enabled: true };
-      await wrapper.vm.togglePipelineState(row, true);
-      expect(pipelineService.toggleState).toHaveBeenCalled();
-    });
-
-    it("togglePipelineState silently ignores 403 errors", async () => {
-      const error = { response: { status: 403 } };
-      (pipelineService.toggleState as MockedFunction<any>).mockRejectedValue(
-        error
-      );
-      const row = { pipeline_id: "test", enabled: true };
-      await wrapper.vm.togglePipelineState(row, true);
-      expect(pipelineService.toggleState).toHaveBeenCalled();
     });
   });
 
   // ─────────────────────────────────────────────────────────────────────────────
   describe("Resume Pipeline Dialog", () => {
     it("handleResumePipeline calls toggleState and closes dialog", () => {
-      (pipelineService.toggleState as MockedFunction<any>).mockResolvedValue(
-        {}
-      );
+      (pipelineService.toggleState as MockedFunction<any>).mockResolvedValue({});
       wrapper.vm.resumePipelineDialogMeta.data = mockScheduledPipeline;
       wrapper.vm.shouldStartfromNow = false;
 
@@ -523,14 +378,8 @@ describe("PipelinesList", () => {
         "test-org",
         mockScheduledPipeline.pipeline_id,
         true,
-        false
+        false,
       );
-    });
-
-    it("handleCancelResumePipeline closes the resume dialog", () => {
-      wrapper.vm.resumePipelineDialogMeta.show = true;
-      wrapper.vm.handleCancelResumePipeline();
-      expect(wrapper.vm.resumePipelineDialogMeta.show).toBe(false);
     });
   });
 
@@ -558,27 +407,13 @@ describe("PipelinesList", () => {
 
     it("savePipeline calls createPipeline with org_identifier", () => {
       const data = { name: "New Pipeline" };
+
       wrapper.vm.savePipeline(data);
+
       expect(pipelineService.createPipeline).toHaveBeenCalledWith({
         ...data,
         org_identifier: "test-org",
       });
-    });
-
-    it("savePipeline sets showCreatePipeline to false", () => {
-      wrapper.vm.savePipeline({ name: "New Pipeline" });
-      expect(wrapper.vm.showCreatePipeline).toBe(false);
-    });
-
-    it("savePipeline handles API errors gracefully", async () => {
-      const error = {
-        response: { status: 400, data: { message: "Error" } },
-      };
-      (pipelineService.createPipeline as MockedFunction<any>).mockRejectedValue(
-        error
-      );
-      await wrapper.vm.savePipeline({ name: "New Pipeline" });
-      expect(pipelineService.createPipeline).toHaveBeenCalled();
     });
 
     it("deletePipeline calls pipelineService.deletePipeline with correct args", () => {
@@ -592,81 +427,142 @@ describe("PipelinesList", () => {
         org_id: "test-org",
       });
     });
-
-    it("deletePipeline resets confirm dialog immediately", () => {
-      wrapper.vm.confirmDialogMeta.data = mockRealtimePipeline;
-      wrapper.vm.confirmDialogMeta.show = true;
-      wrapper.vm.confirmDialogMeta.title = "Delete Pipeline";
-
-      wrapper.vm.deletePipeline();
-
-      expect(wrapper.vm.confirmDialogMeta.show).toBe(false);
-      expect(wrapper.vm.confirmDialogMeta.title).toBe("");
-      expect(wrapper.vm.confirmDialogMeta.data).toBeNull();
-    });
-
-    it("deletePipeline handles API errors gracefully", async () => {
-      const error = {
-        response: { status: 400, data: { message: "Delete Error" } },
-      };
-      (pipelineService.deletePipeline as MockedFunction<any>).mockRejectedValue(
-        error
-      );
-      wrapper.vm.confirmDialogMeta.data = mockRealtimePipeline;
-      await wrapper.vm.deletePipeline();
-      expect(pipelineService.deletePipeline).toHaveBeenCalled();
-    });
   });
 
-  // ─────────────────────────────────────────────────────────────────────────────
-  describe("Navigation Methods", () => {
-    it("routeToAddPipeline navigates to createPipeline with org_identifier", () => {
-      wrapper.vm.routeToAddPipeline();
-      expect(mockRouter.push).toHaveBeenCalledWith({
-        name: "createPipeline",
-        query: { org_identifier: "test-org" },
-      });
-    });
-
-    it("routeToImportPipeline navigates to importPipeline with org_identifier", () => {
-      wrapper.vm.routeToImportPipeline();
-      expect(mockRouter.push).toHaveBeenCalledWith({
-        name: "importPipeline",
-        query: { org_identifier: "test-org" },
-      });
-    });
-
-    it("goToPipelineHistory navigates to pipelineHistory", () => {
-      wrapper.vm.goToPipelineHistory();
-      expect(mockRouter.push).toHaveBeenCalledWith(
-        expect.objectContaining({ name: "pipelineHistory" })
-      );
-    });
-
-    it("goToBackfillJobs navigates to backfillJobs", () => {
-      wrapper.vm.goToBackfillJobs();
-      expect(mockRouter.push).toHaveBeenCalledWith(
-        expect.objectContaining({ name: "pipelineBackfill" })
-      );
-    });
-  });
+  // Navigation actions (Add / Import / History / Backfill) live in the Functions
+  // shell header now, not in PipelinesList — their tests moved with them.
 
   // ─────────────────────────────────────────────────────────────────────────────
   describe("Export Methods", () => {
-    it("exportPipeline triggers a download for a single pipeline", () => {
-      wrapper.vm.exportPipeline(mockRealtimePipeline);
-      expect(global.URL.createObjectURL).toHaveBeenCalled();
-      expect(global.URL.revokeObjectURL).toHaveBeenCalled();
+    it("exportPipeline triggers a download for a single pipeline", async () => {
+      await wrapper.vm.exportPipeline(mockRealtimePipeline);
+
+      expect(mockDownloadFile).toHaveBeenCalledTimes(1);
+      const [name, body, mime] = mockDownloadFile.mock.calls[0];
+      expect(name).toBe(`${mockRealtimePipeline.name}.json`);
+      expect(mime).toBe("application/json");
+      expect(JSON.parse(body).name).toBe(mockRealtimePipeline.name);
     });
 
-    it("exportBulkPipelines downloads all selected pipelines and clears selection", () => {
-      wrapper.vm.selectedPipelines = [
-        mockRealtimePipeline,
-        mockScheduledPipeline,
+    it("exportBulkPipelines downloads all selected pipelines and clears selection", async () => {
+      // Populate filteredPipelines so the computed selectedPipelines can resolve them
+      wrapper.vm.filteredPipelines = [mockRealtimePipeline, mockScheduledPipeline];
+      // Set selection by IDs (the read-only computed derives values from this)
+      wrapper.vm.selectedPipelineIds = [
+        mockRealtimePipeline.pipeline_id,
+        mockScheduledPipeline.pipeline_id,
       ];
-      wrapper.vm.exportBulkPipelines();
-      expect(global.URL.createObjectURL).toHaveBeenCalled();
-      expect(wrapper.vm.selectedPipelines).toEqual([]);
+
+      await wrapper.vm.exportBulkPipelines();
+
+      expect(mockDownloadFile).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(mockDownloadFile.mock.calls[0][1])).toHaveLength(2);
+      expect(wrapper.vm.selectedPipelineIds).toEqual([]);
+    });
+  });
+
+  // ─────────────────────────────────────────────────────────────────────────────
+  describe("Export Methods — bundled functions", () => {
+    const parseNginx = {
+      name: "parse_nginx",
+      function: ".a = 1",
+      params: "row",
+      transType: 0,
+      // Both are dropped on the way out: `streams` is a deprecated association
+      // whose names mean nothing in another org, `numArgs` is derived.
+      streams: [{ stream: "x", stream_type: "logs" }],
+      numArgs: 1,
+    };
+
+    // Two nodes on one function, so the dedupe has something to do.
+    const fnPipeline = {
+      ...mockRealtimePipeline,
+      pipeline_id: "pipeline3",
+      name: "fn-pipeline",
+      nodes: [
+        { id: "n1", io_type: "input", data: { node_type: "stream", name: "s" } },
+        { id: "n2", io_type: "default", data: { node_type: "function", name: "parse_nginx" } },
+        { id: "n3", io_type: "default", data: { node_type: "function", name: "parse_nginx" } },
+      ],
+    };
+
+    // The component hands the file text to downloadFile, which is mocked.
+    const exportedFile = () => JSON.parse(String(mockDownloadFile.mock.calls.at(-1)?.[1]));
+
+    beforeEach(() => {
+      mockDownloadFile.mockClear();
+      // fetchQuery caches, and these tests hand it different lists.
+      queryClient.clear();
+      (jstransform.list as MockedFunction<any>).mockResolvedValue({
+        data: { list: [parseNginx] },
+      });
+    });
+
+    it("bundles the functions a single exported pipeline calls", async () => {
+      await wrapper.vm.exportPipeline(fnPipeline);
+
+      expect(exportedFile().functions).toEqual([
+        { name: "parse_nginx", function: ".a = 1", params: "row", transType: 0 },
+      ]);
+    });
+
+    it("leaves a pipeline that calls no function unchanged", async () => {
+      await wrapper.vm.exportPipeline(mockRealtimePipeline);
+
+      expect(exportedFile()).not.toHaveProperty("functions");
+      // Nothing to bundle, so the list is never read.
+      expect(jstransform.list).not.toHaveBeenCalled();
+    });
+
+    it("bulk export stays an array, each pipeline carrying its own functions", async () => {
+      wrapper.unmount();
+      (pipelineService.getPipelines as MockedFunction<any>).mockResolvedValue({
+        data: { list: [fnPipeline, mockScheduledPipeline] },
+      });
+      wrapper = createWrapper();
+      await nextTick();
+      await flushPromises();
+
+      wrapper.vm.selectedPipelineIds = [fnPipeline.pipeline_id, mockScheduledPipeline.pipeline_id];
+      await nextTick();
+
+      await wrapper.vm.exportBulkPipelines();
+
+      const file = exportedFile();
+      expect(Array.isArray(file)).toBe(true);
+      expect(file[0].functions).toHaveLength(1);
+      expect(file[1]).not.toHaveProperty("functions");
+    });
+
+    it("leaves out a function it cannot read and names it in a warning", async () => {
+      // Enterprise RBAC filters the list per user, so a node can call a function
+      // this user cannot read.
+      (jstransform.list as MockedFunction<any>).mockResolvedValue({ data: { list: [] } });
+
+      await wrapper.vm.exportPipeline(fnPipeline);
+
+      expect(exportedFile()).not.toHaveProperty("functions");
+      expect(toast).toHaveBeenCalledWith(
+        expect.objectContaining({
+          variant: "warning",
+          message: expect.stringContaining("parse_nginx"),
+        }),
+      );
+    });
+
+    it("still exports the pipeline when the function read fails", async () => {
+      (jstransform.list as MockedFunction<any>).mockRejectedValue(new Error("boom"));
+
+      await wrapper.vm.exportPipeline(fnPipeline);
+
+      expect(exportedFile().name).toBe("fn-pipeline");
+      expect(mockDownloadFile).toHaveBeenCalledTimes(1);
+    });
+
+    it("does not touch the cached row it exported", async () => {
+      await wrapper.vm.exportPipeline(fnPipeline);
+
+      expect(fnPipeline).not.toHaveProperty("functions");
     });
   });
 
@@ -688,7 +584,7 @@ describe("PipelinesList", () => {
         data: { list: [rt] },
       });
 
-      await wrapper.vm.getPipelines();
+      await wrapper.vm.getPipelines(true);
 
       if (wrapper.vm.pipelines.length > 0) {
         const p = wrapper.vm.pipelines[0];
@@ -720,7 +616,7 @@ describe("PipelinesList", () => {
         data: { list: [sch] },
       });
 
-      await wrapper.vm.getPipelines();
+      await wrapper.vm.getPipelines(true);
 
       if (wrapper.vm.pipelines.length > 0) {
         const p = wrapper.vm.pipelines[0];
@@ -753,7 +649,7 @@ describe("PipelinesList", () => {
         data: { list: [sch] },
       });
 
-      await wrapper.vm.getPipelines();
+      await wrapper.vm.getPipelines(true);
 
       if (wrapper.vm.pipelines.length > 0) {
         const p = wrapper.vm.pipelines[0];
@@ -761,23 +657,13 @@ describe("PipelinesList", () => {
       }
     });
 
-    it("handles empty pipeline list", async () => {
-      (pipelineService.getPipelines as MockedFunction<any>).mockResolvedValue({
-        data: { list: [] },
-      });
-      await wrapper.vm.getPipelines();
-      expect(wrapper.vm.pipelines).toHaveLength(0);
-    });
-
     it("handles getPipelines API error by logging to console.error", async () => {
-      const consoleSpy = vi
-        .spyOn(console, "error")
-        .mockImplementation(() => {});
+      const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
       (pipelineService.getPipelines as MockedFunction<any>).mockRejectedValue(
-        new Error("API Error")
+        new Error("API Error"),
       );
 
-      await wrapper.vm.getPipelines();
+      await wrapper.vm.getPipelines(true);
 
       expect(consoleSpy).toHaveBeenCalledWith(expect.any(Error));
       consoleSpy.mockRestore();
@@ -790,15 +676,11 @@ describe("PipelinesList", () => {
       wrapper.vm.pipelines = mockPipelines;
     });
 
-    it("'all' tab shows all pipelines", async () => {
-      wrapper.vm.activeTab = "all";
-      await wrapper.vm.updateActiveTab();
-      expect(wrapper.vm.resultTotal).toBe(2);
-    });
-
     it("'realtime' tab filters to realtime pipelines only", async () => {
       wrapper.vm.activeTab = "realtime";
+
       await wrapper.vm.updateActiveTab();
+
       wrapper.vm.filteredPipelines.forEach((p: any) => {
         expect(p.source.source_type).toBe("realtime");
       });
@@ -806,94 +688,281 @@ describe("PipelinesList", () => {
 
     it("'scheduled' tab filters to scheduled pipelines only", async () => {
       wrapper.vm.activeTab = "scheduled";
+
       await wrapper.vm.updateActiveTab();
+
       wrapper.vm.filteredPipelines.forEach((p: any) => {
         expect(p.source.source_type).toBe("scheduled");
       });
-    });
-
-    it("'all' tab updates columns via getColumnsForActiveTab", async () => {
-      wrapper.vm.activeTab = "all";
-      await wrapper.vm.updateActiveTab();
-      expect(
-        wrapper.vm.columns.some((c: any) => c.name === "actions")
-      ).toBe(true);
     });
   });
 
   // ─────────────────────────────────────────────────────────────────────────────
   describe("Bulk Operations", () => {
     it("bulkTogglePipelines calls togglePipelineState for each selected pipeline (pause)", async () => {
-      (pipelineService.bulkToggleState as MockedFunction<any>).mockResolvedValue(
-        {}
-      );
-      wrapper.vm.selectedPipelines = [
+      (pipelineService.bulkToggleState as MockedFunction<any>).mockResolvedValue({});
+      // Populate filteredPipelines so selectedPipelines computed can resolve them
+      wrapper.vm.filteredPipelines = [
         { ...mockRealtimePipeline, enabled: true },
         { ...mockScheduledPipeline, enabled: true },
       ];
+      // Select both pipelines by ID
+      wrapper.vm.selectedPipelineIds = [
+        mockRealtimePipeline.pipeline_id,
+        mockScheduledPipeline.pipeline_id,
+      ];
+
       await wrapper.vm.bulkTogglePipelines("pause");
+
       expect(pipelineService.bulkToggleState).toHaveBeenCalledTimes(1);
     });
 
-    it("openBulkDeleteDialog sets confirmDialogMeta for bulk delete", () => {
-      wrapper.vm.selectedPipelines = [mockRealtimePipeline];
+    it("openBulkDeleteDialog drops a named message left by a dismissed single delete", () => {
+      wrapper.vm.openDeleteDialog(mockRealtimePipeline);
+      wrapper.vm.filteredPipelines = [mockRealtimePipeline];
+      wrapper.vm.selectedPipelineIds = [mockRealtimePipeline.pipeline_id];
+
       wrapper.vm.openBulkDeleteDialog();
-      expect(wrapper.vm.confirmDialogMeta.show).toBe(true);
+
+      expect(wrapper.vm.confirmDialogMeta.messageKeypath).toBeUndefined();
+      expect(wrapper.vm.confirmDialogMeta.okVariant).toBe("destructive");
     });
   });
 
   // ─────────────────────────────────────────────────────────────────────────────
-  describe("Backfill Dialog", () => {
-    it("openBackfillDialog opens dialog with pipeline details", () => {
-      const pipeline = {
-        ...mockScheduledPipeline,
-        source: {
-          ...mockScheduledPipeline.source,
-          trigger_condition: {
-            frequency_type: "minutes",
-            frequency: 30,
-            period: 5,
+  // ─────────────────────────────────────────────────────────────────────────────
+  describe("ODrawer (Create Pipeline) Migration", () => {
+    it("updates showCreatePipeline when ODrawer emits update:open", async () => {
+      wrapper.vm.showCreatePipeline = true;
+      await nextTick();
+      const drawer = wrapper.findComponent(ODrawerStub);
+
+      await drawer.vm.$emit("update:open", false);
+      await nextTick();
+
+      expect(wrapper.vm.showCreatePipeline).toBe(false);
+    });
+  });
+
+  // ─────────────────────────────────────────────────────────────────────────────
+  describe("ODialog (Pipeline Error) Migration", () => {
+    const pipelineWithError = {
+      pipeline_id: "err-1",
+      name: "Errored Pipeline",
+      last_error: {
+        last_error_timestamp: 1700000000000,
+        error_summary: "Node failed",
+        node_errors: {},
+      },
+    };
+
+    it("closes the error dialog when ODialog emits click:primary", async () => {
+      wrapper.vm.showErrorDialog(pipelineWithError);
+      await nextTick();
+      const dialog = wrapper.findComponent(ODialogStub);
+
+      await dialog.vm.$emit("click:primary");
+      await nextTick();
+
+      expect(wrapper.vm.errorDialog.show).toBe(false);
+      expect(wrapper.vm.errorDialog.data).toBeNull();
+    });
+
+    it("closes the error dialog when ODialog emits update:open=false", async () => {
+      wrapper.vm.showErrorDialog(pipelineWithError);
+      await nextTick();
+      const dialog = wrapper.findComponent(ODialogStub);
+
+      await dialog.vm.$emit("update:open", false);
+      await nextTick();
+
+      expect(wrapper.vm.errorDialog.show).toBe(false);
+    });
+
+    it("does not clear errorDialog state when ODialog emits update:open=true", async () => {
+      wrapper.vm.showErrorDialog(pipelineWithError);
+      await nextTick();
+      const dialog = wrapper.findComponent(ODialogStub);
+
+      await dialog.vm.$emit("update:open", true);
+      await nextTick();
+
+      // truthy `v` should NOT trigger closeErrorDialog()
+      expect(wrapper.vm.errorDialog.data).toStrictEqual(pipelineWithError);
+    });
+  });
+
+  // ─────────────────────────────────────────────────────────────────────────────
+  // ─────────────────────────────────────────────────────────────────────────────
+  describe("Page restoration across route navigation (OTable pagination-reset fix)", () => {
+    it("reasserts the restored page after returning from the pipeline editor route", async () => {
+      vi.useFakeTimers();
+      wrapper.vm.currentPage = 3;
+
+      // OTable is destroyed (v-if) while the editor is open; simulate leaving and returning.
+      mockRouter.currentRoute.value.name = "pipelineEditor";
+      await nextTick();
+
+      mockRouter.currentRoute.value.name = "pipelines";
+      // Drain the whole re-fetch (OTable's `v-if` remount plus every re-render its props trigger, each of which re-binds the plain template ref) without flushPromises()/setImmediate, which fake timers would stall.
+      await nextTick();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      await nextTick();
+      await nextTick();
+
+      // Only now, once nothing will re-render and re-bind the ref again, plant the fake — restorePageIndex() reads oTableRef.value lazily when its timer fires, so this still lands in time.
+      const restorePage = vi.fn();
+      wrapper.vm.oTableRef = { restorePage };
+
+      vi.runAllTimers();
+
+      expect(restorePage).toHaveBeenCalledWith(3);
+      vi.useRealTimers();
+    });
+
+    it("does not reassert the page on an unrelated route-name change (e.g. re-entering pipelines from itself)", async () => {
+      wrapper.vm.currentPage = 3;
+      const restorePage = vi.fn();
+      wrapper.vm.oTableRef = { restorePage };
+
+      // Same name twice: the watcher's guard (`newName === oldName`) must skip it.
+      mockRouter.currentRoute.value.name = "pipelines";
+      await flushPromises();
+
+      expect(restorePage).not.toHaveBeenCalled();
+    });
+
+    it("resets currentPage to 1 when the user explicitly switches tabs", () => {
+      wrapper.vm.currentPage = 5;
+
+      wrapper.vm.onTabChange("scheduled");
+
+      expect(wrapper.vm.currentPage).toBe(1);
+      expect(wrapper.vm.activeTab).toBe("scheduled");
+    });
+  });
+
+  describe("view state restore", () => {
+    it("restores search, tab, state facet, size and sort", () => {
+      resetListViewState();
+      useListViewState("pipelines", {
+        filterQuery: "etl",
+        tab: "scheduled",
+        stateFilter: "paused",
+        pageSize: 50,
+        sortBy: "name",
+        sortOrder: "desc",
+      });
+      const restored = createWrapper();
+      const vm = restored.vm as any;
+      expect(vm.filterQuery).toBe("etl");
+      expect(vm.activeTab).toBe("scheduled");
+      expect(vm.stateFilter).toBe("paused");
+      expect(vm.pageSize).toBe(50);
+      expect(vm.sortBy).toBe("name");
+      expect(vm.sortOrder).toBe("desc");
+      restored.unmount();
+    });
+
+    it("saves changes to the view state", async () => {
+      wrapper.vm.filterQuery = "abc";
+      wrapper.vm.pageSize = 100;
+      await nextTick();
+      const saved: any = useListViewState("pipelines", {});
+      expect(saved.filterQuery).toBe("abc");
+      expect(saved.pageSize).toBe(100);
+    });
+  });
+
+  describe("Editor drafts", () => {
+    const draftScope = (entityId: string, userEmail = "me@x.io"): EditorDraftScope => ({
+      kind: "pipeline",
+      org: "test-org",
+      entityId,
+      userEmail,
+    });
+    const seed = (scope: EditorDraftScope) => writeEditorDraft(scope, { data: {} });
+
+    const mountRows = async () => {
+      store.state.userInfo = { email: "me@x.io" };
+      const rows = mount(PipelinesList, {
+        global: {
+          plugins: [i18n, store],
+          stubs: {
+            ODialog: ODialogStub,
+            ODrawer: ODrawerStub,
+            PipelineView: true,
+            StreamSelection: true,
+            ResumePipelineDialog: true,
+            CreateBackfillJobDialog: true,
           },
         },
-      };
-      wrapper.vm.openBackfillDialog(pipeline);
-      expect(wrapper.vm.backfillDialog.show).toBe(true);
-      expect(wrapper.vm.backfillDialog.pipelineId).toBe(
-        mockScheduledPipeline.pipeline_id
-      );
-    });
-  });
-
-  // ─────────────────────────────────────────────────────────────────────────────
-  describe("Method Exposure", () => {
-    it("exposes all required methods", () => {
-      const required = [
-        "togglePipeline",
-        "togglePipelineState",
-        "triggerExpand",
-        "getColumnsForActiveTab",
-        "getPipelines",
-        "editPipeline",
-        "openDeleteDialog",
-        "savePipeline",
-        "deletePipeline",
-        "resetConfirmDialog",
-        "filterData",
-        "routeToAddPipeline",
-        "exportPipeline",
-        "routeToImportPipeline",
-        "exportBulkPipelines",
-        "handleResumePipeline",
-        "handleCancelResumePipeline",
-        "updateActiveTab",
-        "changePagination",
-        "filterColumns",
-        "showErrorDialog",
-        "closeErrorDialog",
-      ];
-      required.forEach((m) => {
-        expect(typeof wrapper.vm[m]).toBe("function");
       });
+      // OTable holds its skeleton for MIN_SKELETON_MS before rows render.
+      await vi.waitFor(() =>
+        expect(rows.find('[data-test="pipeline-list-name-cell-Test Pipeline 1"]').exists()).toBe(
+          true,
+        ),
+      );
+      return rows;
+    };
+
+    beforeEach(() => localStorage.clear());
+
+    it("dots the rows that have this user's draft", async () => {
+      seed(draftScope("pipeline1"));
+      seed(draftScope("pipeline2", "other@x.io"));
+      const rows = await mountRows();
+
+      const dot = rows.get('[data-test="pipeline-list-Test Pipeline 1-draft-dot"]');
+      expect(dot.attributes("aria-label")).toMatch(/^Unsaved draft · /);
+      expect(rows.find('[data-test="pipeline-list-Test Pipeline 2-draft-dot"]').exists()).toBe(
+        false,
+      );
+      rows.unmount();
+    });
+
+    it("drops every user's draft of a deleted pipeline", async () => {
+      seed(draftScope("pipeline1"));
+      seed(draftScope("pipeline1", "other@x.io"));
+      seed(draftScope("pipeline2"));
+      wrapper.vm.confirmDialogMeta.data = mockRealtimePipeline;
+      await wrapper.vm.deletePipeline();
+      await flushPromises();
+
+      expect(readEditorDraft(draftScope("pipeline1"))).toBeNull();
+      expect(readEditorDraft(draftScope("pipeline1", "other@x.io"))).toBeNull();
+      expect(readEditorDraft(draftScope("pipeline2"))).not.toBeNull();
+    });
+
+    it("keeps the draft when the delete fails", async () => {
+      vi.mocked(pipelineService.deletePipeline).mockRejectedValue({
+        response: { status: 500, data: {} },
+      });
+      seed(draftScope("pipeline1"));
+      wrapper.vm.confirmDialogMeta.data = mockRealtimePipeline;
+      await wrapper.vm.deletePipeline();
+      await flushPromises();
+
+      expect(readEditorDraft(draftScope("pipeline1"))).not.toBeNull();
+    });
+
+    it("drops drafts only of the pipelines a bulk delete removed", async () => {
+      vi.mocked(pipelineService.bulkDelete).mockResolvedValue({
+        data: { successful: ["pipeline1"], unsuccessful: ["pipeline2"] },
+      });
+      seed(draftScope("pipeline1"));
+      seed(draftScope("pipeline2"));
+      wrapper.vm.selectedPipelineIds = ["pipeline1", "pipeline2"];
+      await nextTick();
+      await wrapper.vm.bulkDeletePipelines();
+      await flushPromises();
+
+      expect(readEditorDraft(draftScope("pipeline1"))).toBeNull();
+      expect(readEditorDraft(draftScope("pipeline2"))).not.toBeNull();
     });
   });
 });

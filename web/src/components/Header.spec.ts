@@ -1,4 +1,4 @@
-// Copyright 2026 OpenObserve Inc.
+﻿// Copyright 2026 OpenObserve Inc.
 //
 // This program is free software: you can redistribute it and/or modify
 // it under the terms of the GNU Affero General Public License as published by
@@ -13,17 +13,29 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-import { describe, expect, it, beforeEach, vi } from "vitest";
+import { afterEach, describe, expect, it, beforeEach, vi } from "vitest";
 import { mount, shallowMount } from "@vue/test-utils";
-import { installQuasar } from "@/test/unit/helpers/install-quasar-plugin";
-import { Notify } from "quasar";
+import { computed, nextTick } from "vue";
 import i18n from "@/locales";
+import OLockBadge from "@/lib/core/Badge/OLockBadge.vue";
 import Header from "@/components/Header.vue";
 import * as cookies from "@/utils/cookies";
+import { chartColor } from "@/utils/chartTheme";
+
+const breakpoint = vi.hoisted(() => ({ lgUp: true }));
+vi.mock("@/composables/useBreakpoint", () => ({
+  default: () => ({
+    isMobile: computed(() => false),
+    isTablet: computed(() => !breakpoint.lgUp),
+    isDesktop: computed(() => breakpoint.lgUp),
+    mdUp: computed(() => true),
+    lgUp: computed(() => breakpoint.lgUp),
+  }),
+}));
 
 // Mock the cookies module
 vi.mock("@/utils/cookies", () => ({
-  getLanguage: vi.fn(() => "en-gb"),
+  getLanguage: vi.fn(() => "en-us"),
   setLanguage: vi.fn(),
   getSidebarStatus: vi.fn(),
   setSidebarStatus: vi.fn(),
@@ -34,10 +46,6 @@ vi.mock("@/utils/cookies", () => ({
   removeToken: vi.fn(),
 }));
 
-installQuasar({
-  plugins: [Notify],
-});
-
 describe("Header Component", () => {
   let wrapper: any;
   let mockStore: any;
@@ -47,19 +55,21 @@ describe("Header Component", () => {
   let defaultProps: any;
   let defaultGlobalConfig: any;
 
-  const createWrapper = (options: {
-    mountType?: 'shallow' | 'mount';
-    storeOverrides?: any;
-    configOverrides?: any;
-    propsOverrides?: any;
-    stubsOverrides?: any;
-  } = {}) => {
+  const createWrapper = (
+    options: {
+      mountType?: "shallow" | "mount";
+      storeOverrides?: any;
+      configOverrides?: any;
+      propsOverrides?: any;
+      stubsOverrides?: any;
+    } = {},
+  ) => {
     const {
-      mountType = 'shallow',
+      mountType = "shallow",
       storeOverrides = {},
       configOverrides = {},
       propsOverrides = {},
-      stubsOverrides = {}
+      stubsOverrides = {},
     } = options;
 
     const store = {
@@ -88,13 +98,17 @@ describe("Header Component", () => {
 
     const globalConfig = {
       plugins: defaultGlobalConfig.plugins,
+      // Header renders useTheme(), whose useStore() resolves via vuex's `store`
+      // injection key — the store prop alone does not satisfy it. Provide the
+      // same per-test store so storeOverrides still drive theme-dependent logic.
+      provide: { store },
       stubs: {
         ...defaultGlobalConfig.stubs,
         ...stubsOverrides,
       },
     };
 
-    if (mountType === 'mount') {
+    if (mountType === "mount") {
       return mount(Header, {
         global: globalConfig,
         props,
@@ -135,6 +149,7 @@ describe("Header Component", () => {
     mockRouter = {
       replace: vi.fn(),
       push: vi.fn(),
+      hasRoute: vi.fn(() => true),
     };
 
     mockConfig = {
@@ -156,18 +171,19 @@ describe("Header Component", () => {
       slackIcon: {},
       zoBackendUrl: "http://localhost:5080",
       langList: [
-        { code: "en-gb", label: "English", icon: "flag-icon flag-icon-gb" },
-        { code: "fr", label: "Français", icon: "flag-icon flag-icon-fr" },
+        { code: "en-us", label: "English" },
+        { code: "fr", label: "Français" },
       ],
-      selectedLanguage: { code: "en-gb", label: "English" },
+      selectedLanguage: { code: "en-us", label: "English" },
       selectedOrg: { identifier: "test-org", label: "Test Organization" },
       userClickedOrg: { identifier: "test-org", label: "Test Organization" },
-      filteredOrganizations: [
+      // Header.vue migration replaced filteredOrganizations/searchQuery/rowsPerPage
+      // with a single 'organizations' prop; the search/pagination state moved
+      // inside the component once it switched to OSelect.
+      organizations: [
         { identifier: "test-org", label: "Test Organization" },
         { identifier: "another-org", label: "Another Organization" },
       ],
-      searchQuery: "",
-      rowsPerPage: 10,
       isHovered: false,
       getBtnLogo: "mock-logo.svg",
     };
@@ -176,16 +192,6 @@ describe("Header Component", () => {
       plugins: [i18n],
       stubs: {
         ThemeSwitcher: true,
-        QBtn: true,
-        QIcon: true,
-        QToolbarTitle: true,
-        QMenu: true,
-        QList: true,
-        QItem: true,
-        QItemSection: true,
-        QSeparator: true,
-        QTooltip: true,
-        QMarkupTable: true,
       },
     };
 
@@ -195,16 +201,14 @@ describe("Header Component", () => {
   describe("Logo Rendering", () => {
     it("should display OpenObserve logo by default", async () => {
       const logoWrapper = createWrapper({
-        mountType: 'mount',
-        stubsOverrides: {
-          QToolbar: false,
-        },
+        mountType: "mount",
+        stubsOverrides: {},
       });
 
       await logoWrapper.vm.$nextTick();
 
       // Verify the OpenObserve logo is rendered
-      const openobserveLogo = logoWrapper.find('.openobserve-logo');
+      const openobserveLogo = logoWrapper.find('[data-test="header-openobserve-logo"]');
       expect(openobserveLogo.exists()).toBe(true);
 
       logoWrapper.unmount();
@@ -212,7 +216,7 @@ describe("Header Component", () => {
 
     it("should display custom logo text when configured in enterprise mode", async () => {
       const customWrapper = createWrapper({
-        mountType: 'mount',
+        mountType: "mount",
         storeOverrides: {
           state: {
             zoConfig: {
@@ -223,10 +227,7 @@ describe("Header Component", () => {
         configOverrides: {
           isEnterprise: "true",
         },
-        stubsOverrides: {
-          // Don't stub QToolbar so content renders
-          QToolbar: false,
-        },
+        stubsOverrides: {},
       });
 
       // Wait for component to render
@@ -250,33 +251,31 @@ describe("Header Component", () => {
 
     it("should use dark theme logo when theme is dark", async () => {
       const darkWrapper = createWrapper({
-        mountType: 'mount',
+        mountType: "mount",
         storeOverrides: {
           state: {
             theme: "dark",
           },
         },
-        stubsOverrides: {
-          QToolbar: false,
-        },
+        stubsOverrides: {},
       });
 
       await darkWrapper.vm.$nextTick();
 
       // Verify the logo exists and check that dark theme is applied
-      const openobserveLogo = darkWrapper.find('.openobserve-logo');
+      const openobserveLogo = darkWrapper.find('[data-test="header-openobserve-logo"]');
       expect(openobserveLogo.exists()).toBe(true);
 
       // The logo src should contain 'dark' in the path
-      const logoSrc = openobserveLogo.attributes('src');
-      expect(logoSrc).toContain('dark');
+      const logoSrc = openobserveLogo.attributes("src");
+      expect(logoSrc).toContain("dark");
 
       darkWrapper.unmount();
     });
 
     it("should not display OpenObserve logo when custom_hide_self_logo is true", async () => {
       const customWrapper = createWrapper({
-        mountType: 'mount',
+        mountType: "mount",
         storeOverrides: {
           state: {
             zoConfig: {
@@ -288,15 +287,13 @@ describe("Header Component", () => {
         configOverrides: {
           isEnterprise: "true",
         },
-        stubsOverrides: {
-          QToolbar: false,
-        },
+        stubsOverrides: {},
       });
 
       await customWrapper.vm.$nextTick();
 
       // Check that the OpenObserve logo is NOT in the HTML
-      const openobserveLogo = customWrapper.find('.openobserve-logo');
+      const openobserveLogo = customWrapper.find('[data-test="header-openobserve-logo"]');
       expect(openobserveLogo.exists()).toBe(false);
 
       // Verify the custom logo text IS displayed
@@ -308,7 +305,7 @@ describe("Header Component", () => {
 
     it("should display OpenObserve logo when custom_hide_self_logo is false", async () => {
       const customWrapper = createWrapper({
-        mountType: 'mount',
+        mountType: "mount",
         storeOverrides: {
           state: {
             zoConfig: {
@@ -320,15 +317,13 @@ describe("Header Component", () => {
         configOverrides: {
           isEnterprise: "true",
         },
-        stubsOverrides: {
-          QToolbar: false,
-        },
+        stubsOverrides: {},
       });
 
       await customWrapper.vm.$nextTick();
 
       // Check that the OpenObserve logo IS in the HTML
-      const openobserveLogo = customWrapper.find('.openobserve-logo');
+      const openobserveLogo = customWrapper.find('[data-test="header-openobserve-logo"]');
       expect(openobserveLogo.exists()).toBe(true);
 
       // Verify the custom logo text is also displayed
@@ -342,7 +337,7 @@ describe("Header Component", () => {
   describe("Quota Warning", () => {
     it("should display quota threshold message when present", async () => {
       const quotaWrapper = createWrapper({
-        mountType: 'mount',
+        mountType: "mount",
         storeOverrides: {
           state: {
             organizationData: {
@@ -350,9 +345,7 @@ describe("Header Component", () => {
             },
           },
         },
-        stubsOverrides: {
-          QToolbar: false,
-        },
+        stubsOverrides: {},
       });
 
       await quotaWrapper.vm.$nextTick();
@@ -372,7 +365,7 @@ describe("Header Component", () => {
   describe("Ingestion Quota Icon", () => {
     it("should display ingestion quota icon when quota >= 85%", async () => {
       const quotaWrapper = createWrapper({
-        mountType: 'mount',
+        mountType: "mount",
         storeOverrides: {
           state: {
             zoConfig: {
@@ -383,9 +376,7 @@ describe("Header Component", () => {
         configOverrides: {
           isEnterprise: "true",
         },
-        stubsOverrides: {
-          QToolbar: false,
-        },
+        stubsOverrides: {},
       });
 
       await quotaWrapper.vm.$nextTick();
@@ -397,7 +388,7 @@ describe("Header Component", () => {
       quotaWrapper.unmount();
     });
 
-    it("should return orange color when quota is 85-94%", () => {
+    it("should return warning token color when quota is 85-94%", () => {
       const quotaWrapper = createWrapper({
         storeOverrides: {
           state: {
@@ -408,10 +399,10 @@ describe("Header Component", () => {
         },
       });
 
-      expect(quotaWrapper.vm.ingestionQuotaColor).toBe("orange");
+      expect(quotaWrapper.vm.ingestionQuotaColor).toBe(chartColor("--color-status-warning-text"));
     });
 
-    it("should return red color when quota is >= 95%", () => {
+    it("should return negative token color when quota is >= 95%", () => {
       const quotaWrapper = createWrapper({
         storeOverrides: {
           state: {
@@ -422,12 +413,12 @@ describe("Header Component", () => {
         },
       });
 
-      expect(quotaWrapper.vm.ingestionQuotaColor).toBe("red");
+      expect(quotaWrapper.vm.ingestionQuotaColor).toBe(chartColor("--color-status-negative"));
     });
 
     it("should not display quota icon when quota < 85%", async () => {
       const quotaWrapper = createWrapper({
-        mountType: 'mount',
+        mountType: "mount",
         storeOverrides: {
           state: {
             zoConfig: {
@@ -438,9 +429,7 @@ describe("Header Component", () => {
         configOverrides: {
           isEnterprise: "true",
         },
-        stubsOverrides: {
-          QToolbar: false,
-        },
+        stubsOverrides: {},
       });
 
       await quotaWrapper.vm.$nextTick();
@@ -454,9 +443,37 @@ describe("Header Component", () => {
   });
 
   describe("AI Chat Button", () => {
+    it("holds the AI button's place until the config says whether it shows", async () => {
+      const aiWrapper = createWrapper({
+        mountType: "mount",
+        storeOverrides: { state: { zoConfig: { version: "" } } },
+        configOverrides: { isEnterprise: "true" },
+        stubsOverrides: {},
+      });
+      await aiWrapper.vm.$nextTick();
+
+      expect(aiWrapper.find('[data-test="header-ai-slot-placeholder"]').exists()).toBe(true);
+      expect(aiWrapper.find('[data-test="menu-link-ai-item"]').exists()).toBe(false);
+      aiWrapper.unmount();
+    });
+
+    it("drops the held place once the config has loaded", async () => {
+      const aiWrapper = createWrapper({
+        mountType: "mount",
+        storeOverrides: { state: { zoConfig: { version: "v1", ai_enabled: true } } },
+        configOverrides: { isEnterprise: "true" },
+        stubsOverrides: {},
+      });
+      await aiWrapper.vm.$nextTick();
+
+      expect(aiWrapper.find('[data-test="header-ai-slot-placeholder"]').exists()).toBe(false);
+      expect(aiWrapper.find('[data-test="menu-link-ai-item"]').exists()).toBe(true);
+      aiWrapper.unmount();
+    });
+
     it("should display AI chat button in enterprise mode with ai_enabled", async () => {
       const aiWrapper = createWrapper({
-        mountType: 'mount',
+        mountType: "mount",
         storeOverrides: {
           state: {
             zoConfig: {
@@ -467,9 +484,7 @@ describe("Header Component", () => {
         configOverrides: {
           isEnterprise: "true",
         },
-        stubsOverrides: {
-          QToolbar: false,
-        },
+        stubsOverrides: {},
       });
 
       await aiWrapper.vm.$nextTick();
@@ -481,9 +496,9 @@ describe("Header Component", () => {
       aiWrapper.unmount();
     });
 
-    it("should not display AI button if not enterprise", async () => {
+    it("should show the AI button locked (not hidden) if not enterprise", async () => {
       const aiWrapper = createWrapper({
-        mountType: 'mount',
+        mountType: "mount",
         storeOverrides: {
           state: {
             zoConfig: {
@@ -494,23 +509,41 @@ describe("Header Component", () => {
         configOverrides: {
           isEnterprise: "false",
         },
-        stubsOverrides: {
-          QToolbar: false,
-        },
+        stubsOverrides: {},
       });
 
       await aiWrapper.vm.$nextTick();
 
-      // Verify AI button is NOT rendered
+      // Visible and clickable — upsell, not a hidden or disabled feature.
       const aiButton = aiWrapper.find('[data-test="menu-link-ai-item"]');
-      expect(aiButton.exists()).toBe(false);
+      expect(aiButton.exists()).toBe(true);
+      expect(aiButton.attributes("disabled")).toBeUndefined();
 
+      aiWrapper.unmount();
+    });
+
+    it("keeps the AI logo with a lock badge and under a locked license", async () => {
+      const aiWrapper = createWrapper({
+        mountType: "mount",
+        storeOverrides: {
+          state: { zoConfig: { ai_enabled: true, features: { ai_assistant: "locked" } } },
+        },
+        configOverrides: { isEnterprise: "true" },
+        stubsOverrides: {},
+      });
+      await aiWrapper.vm.$nextTick();
+
+      const aiButton = aiWrapper.find('[data-test="menu-link-ai-locked"]');
+      expect(aiButton.exists()).toBe(true);
+      expect(aiButton.find("img").exists()).toBe(true);
+      expect(aiButton.findComponent(OLockBadge).exists()).toBe(true);
+      expect(aiButton.attributes("aria-label")).toContain("Locked: needs");
       aiWrapper.unmount();
     });
 
     it("should not display AI button if ai_enabled is false", async () => {
       const aiWrapper = createWrapper({
-        mountType: 'mount',
+        mountType: "mount",
         storeOverrides: {
           state: {
             zoConfig: {
@@ -521,9 +554,7 @@ describe("Header Component", () => {
         configOverrides: {
           isEnterprise: "true",
         },
-        stubsOverrides: {
-          QToolbar: false,
-        },
+        stubsOverrides: {},
       });
 
       await aiWrapper.vm.$nextTick();
@@ -537,7 +568,7 @@ describe("Header Component", () => {
 
     it("should apply active class when AI chat is enabled", async () => {
       const aiWrapper = createWrapper({
-        mountType: 'mount',
+        mountType: "mount",
         storeOverrides: {
           state: {
             zoConfig: {
@@ -549,9 +580,7 @@ describe("Header Component", () => {
         configOverrides: {
           isEnterprise: "true",
         },
-        stubsOverrides: {
-          QToolbar: false,
-        },
+        stubsOverrides: {},
       });
 
       await aiWrapper.vm.$nextTick();
@@ -559,14 +588,14 @@ describe("Header Component", () => {
       // Verify AI button has active class
       const aiButton = aiWrapper.find('[data-test="menu-link-ai-item"]');
       expect(aiButton.exists()).toBe(true);
-      expect(aiButton.classes()).toContain('ai-btn-active');
+      expect(aiButton.classes()).toContain("ai-btn-active");
 
       aiWrapper.unmount();
     });
 
     it("should not have active class when AI chat is disabled", async () => {
       const aiWrapper = createWrapper({
-        mountType: 'mount',
+        mountType: "mount",
         storeOverrides: {
           state: {
             zoConfig: {
@@ -578,9 +607,7 @@ describe("Header Component", () => {
         configOverrides: {
           isEnterprise: "true",
         },
-        stubsOverrides: {
-          QToolbar: false,
-        },
+        stubsOverrides: {},
       });
 
       await aiWrapper.vm.$nextTick();
@@ -588,14 +615,14 @@ describe("Header Component", () => {
       // Verify AI button does NOT have active class
       const aiButton = aiWrapper.find('[data-test="menu-link-ai-item"]');
       expect(aiButton.exists()).toBe(true);
-      expect(aiButton.classes()).not.toContain('ai-btn-active');
+      expect(aiButton.classes()).not.toContain("ai-btn-active");
 
       aiWrapper.unmount();
     });
 
     it("should emit toggleAIChat when AI button is clicked", async () => {
       const aiWrapper = createWrapper({
-        mountType: 'mount',
+        mountType: "mount",
         storeOverrides: {
           state: {
             zoConfig: {
@@ -606,9 +633,7 @@ describe("Header Component", () => {
         configOverrides: {
           isEnterprise: "true",
         },
-        stubsOverrides: {
-          QToolbar: false,
-        },
+        stubsOverrides: {},
       });
 
       await aiWrapper.vm.$nextTick();
@@ -617,18 +642,18 @@ describe("Header Component", () => {
       const aiButton = aiWrapper.find('[data-test="menu-link-ai-item"]');
       expect(aiButton.exists()).toBe(true);
 
-      await aiButton.trigger('click');
+      await aiButton.trigger("click");
 
       // Verify toggleAIChat event was emitted
-      expect(aiWrapper.emitted('toggleAIChat')).toBeTruthy();
-      expect(aiWrapper.emitted('toggleAIChat')).toHaveLength(1);
+      expect(aiWrapper.emitted("toggleAIChat")).toBeTruthy();
+      expect(aiWrapper.emitted("toggleAIChat")).toHaveLength(1);
 
       aiWrapper.unmount();
     });
 
     it("should emit update:isHovered true on mouse enter", async () => {
       const aiWrapper = createWrapper({
-        mountType: 'mount',
+        mountType: "mount",
         storeOverrides: {
           state: {
             zoConfig: {
@@ -639,9 +664,7 @@ describe("Header Component", () => {
         configOverrides: {
           isEnterprise: "true",
         },
-        stubsOverrides: {
-          QToolbar: false,
-        },
+        stubsOverrides: {},
       });
 
       await aiWrapper.vm.$nextTick();
@@ -650,18 +673,18 @@ describe("Header Component", () => {
       const aiButton = aiWrapper.find('[data-test="menu-link-ai-item"]');
       expect(aiButton.exists()).toBe(true);
 
-      await aiButton.trigger('mouseenter');
+      await aiButton.trigger("mouseenter");
 
       // Verify update:isHovered event was emitted with true
-      expect(aiWrapper.emitted('update:isHovered')).toBeTruthy();
-      expect(aiWrapper.emitted('update:isHovered')[0]).toEqual([true]);
+      expect(aiWrapper.emitted("update:isHovered")).toBeTruthy();
+      expect(aiWrapper.emitted("update:isHovered")[0]).toEqual([true]);
 
       aiWrapper.unmount();
     });
 
     it("should emit update:isHovered false on mouse leave", async () => {
       const aiWrapper = createWrapper({
-        mountType: 'mount',
+        mountType: "mount",
         storeOverrides: {
           state: {
             zoConfig: {
@@ -672,9 +695,7 @@ describe("Header Component", () => {
         configOverrides: {
           isEnterprise: "true",
         },
-        stubsOverrides: {
-          QToolbar: false,
-        },
+        stubsOverrides: {},
       });
 
       await aiWrapper.vm.$nextTick();
@@ -683,11 +704,11 @@ describe("Header Component", () => {
       const aiButton = aiWrapper.find('[data-test="menu-link-ai-item"]');
       expect(aiButton.exists()).toBe(true);
 
-      await aiButton.trigger('mouseleave');
+      await aiButton.trigger("mouseleave");
 
       // Verify update:isHovered event was emitted with false
-      expect(aiWrapper.emitted('update:isHovered')).toBeTruthy();
-      expect(aiWrapper.emitted('update:isHovered')[0]).toEqual([false]);
+      expect(aiWrapper.emitted("update:isHovered")).toBeTruthy();
+      expect(aiWrapper.emitted("update:isHovered")[0]).toEqual([false]);
 
       aiWrapper.unmount();
     });
@@ -711,7 +732,7 @@ describe("Header Component", () => {
       });
 
       // Verify the getBtnLogo prop is passed correctly
-      expect(aiWrapper.props('getBtnLogo')).toBe(customLogoPath);
+      expect(aiWrapper.props("getBtnLogo")).toBe(customLogoPath);
     });
   });
 
@@ -722,6 +743,9 @@ describe("Header Component", () => {
     });
 
     it("should emit update:searchQuery when search input changes", async () => {
+      // After the OSelect migration, search/filter state is internal to the
+      // component. The test is reduced to verifying the manual emit pathway
+      // still works for backward-compat consumers that listen on the event.
       await wrapper.vm.$emit("update:searchQuery", "test");
 
       expect(wrapper.emitted("update:searchQuery")).toBeTruthy();
@@ -731,6 +755,11 @@ describe("Header Component", () => {
     it("should emit updateOrganization when organization is selected", async () => {
       const newOrg = { identifier: "new-org", label: "New Organization" };
 
+      // handleOrgSelection takes the org object directly (matching the
+      // OTable row-click contract used by the org dropdown).
+      await wrapper.setProps({
+        organizations: [{ identifier: "test-org", label: "Test Organization" }, newOrg],
+      });
       await wrapper.vm.handleOrgSelection(newOrg);
 
       expect(wrapper.emitted("update:selectedOrg")).toBeTruthy();
@@ -739,33 +768,31 @@ describe("Header Component", () => {
     });
 
     it("should filter organizations based on search query", () => {
-      const filteredOrgs = [
-        { identifier: "test-org", label: "Test Organization" },
-      ];
+      // The 'organizations' prop now drives the OSelect options directly;
+      // filtering happens inside the OSelect popup, not via props.
+      const orgs = [{ identifier: "test-org", label: "Test Organization" }];
 
       wrapper = shallowMount(Header, {
-        global: { plugins: [i18n] },
+        global: { plugins: [i18n], provide: { store: mockStore } },
         props: {
           ...wrapper.props(),
-          filteredOrganizations: filteredOrgs,
-          searchQuery: "test",
+          organizations: orgs,
         },
       });
 
-      expect(wrapper.props("filteredOrganizations")).toHaveLength(1);
+      expect(wrapper.props("organizations")).toHaveLength(1);
     });
 
     it("should display empty state when no organizations match search", () => {
       wrapper = shallowMount(Header, {
-        global: { plugins: [i18n] },
+        global: { plugins: [i18n], provide: { store: mockStore } },
         props: {
           ...wrapper.props(),
-          filteredOrganizations: [],
-          searchQuery: "nonexistent",
+          organizations: [],
         },
       });
 
-      expect(wrapper.props("filteredOrganizations")).toHaveLength(0);
+      expect(wrapper.props("organizations")).toHaveLength(0);
     });
   });
 
@@ -776,10 +803,23 @@ describe("Header Component", () => {
       expect(wrapper.emitted("goToHome")).toBeTruthy();
     });
 
-    it("should emit toggleAIChat when toggleAIChat is called", () => {
+    it("should emit toggleAIChat when toggleAIChat is called on an entitled build", () => {
+      const aiWrapper = createWrapper({
+        configOverrides: { isEnterprise: "true" },
+      });
+
+      aiWrapper.vm.toggleAIChat();
+
+      expect(aiWrapper.emitted("toggleAIChat")).toBeTruthy();
+    });
+
+    it("should NOT emit toggleAIChat when called on a build that doesn't unlock AI (defense in depth)", () => {
+      // Default wrapper is OSS (isEnterprise: "false") — the guard inside
+      // toggleAIChat must block this even if some other path called it
+      // directly, bypassing the button's own `disabled`.
       wrapper.vm.toggleAIChat();
 
-      expect(wrapper.emitted("toggleAIChat")).toBeTruthy();
+      expect(wrapper.emitted("toggleAIChat")).toBeFalsy();
     });
 
     it("should emit openSlack when openSlack is called", () => {
@@ -837,7 +877,7 @@ describe("Header Component", () => {
       mockConfig.isEnterprise = "false";
 
       wrapper = shallowMount(Header, {
-        global: { plugins: [i18n] },
+        global: { plugins: [i18n], provide: { store: mockStore } },
         props: {
           ...wrapper.props(),
           config: mockConfig,
@@ -854,7 +894,7 @@ describe("Header Component", () => {
       mockConfig.isCloud = "true";
 
       wrapper = shallowMount(Header, {
-        global: { plugins: [i18n] },
+        global: { plugins: [i18n], provide: { store: mockStore } },
         props: {
           ...wrapper.props(),
           config: mockConfig,
@@ -868,7 +908,7 @@ describe("Header Component", () => {
       mockStore.state.zoConfig.custom_hide_menus = "openapi,settings";
 
       wrapper = shallowMount(Header, {
-        global: { plugins: [i18n] },
+        global: { plugins: [i18n], provide: { store: mockStore } },
         props: {
           ...wrapper.props(),
           store: mockStore,
@@ -886,41 +926,63 @@ describe("Header Component", () => {
       expect(wrapper.props("user").email).toBe("john@test.com");
     });
 
-    it("should apply header-user-tooltip class to profile button tooltip", () => {
+    it("should attach an OTooltip to the profile button", () => {
+      // (no class needed — OTooltip styles itself via Tailwind tokens).
+      // The test now verifies the OTooltip is co-located with the profile btn.
       const tooltipWrapper = createWrapper({
         mountType: "mount",
-        stubsOverrides: {
-          QToolbar: false,
-          QBtn: false,
-        },
+        stubsOverrides: {},
       });
 
-      const profileBtn = tooltipWrapper.find(
-        '[data-test="header-my-account-profile-icon"]',
-      );
-      const profileBtnHtml = profileBtn.html();
-
-      expect(profileBtnHtml).toContain("header-user-tooltip");
+      const profileBtn = tooltipWrapper.find('[data-test="header-my-account-profile-icon"]');
+      expect(profileBtn.exists()).toBe(true);
+      // OTooltip lives as a sibling/descendant of the button; verify present.
+      const tooltip = tooltipWrapper.findComponent({ name: "OTooltip" });
+      expect(tooltip.exists()).toBe(true);
 
       tooltipWrapper.unmount();
     });
 
     it("should display language selection menu", () => {
       expect(wrapper.props("langList")).toHaveLength(2);
-      expect(wrapper.props("langList")[0].code).toBe("en-gb");
+      expect(wrapper.props("langList")[0].code).toBe("en-us");
+    });
+
+    it("positions the language submenu with logical RTL-safe utilities", async () => {
+      const languageWrapper = createWrapper({
+        stubsOverrides: {
+          ODropdown: {
+            template: '<div><slot name="trigger" /><slot /></div>',
+          },
+        },
+      });
+
+      languageWrapper.vm.showLanguageSubmenu = true;
+      await languageWrapper.vm.$nextTick();
+
+      const submenu = languageWrapper.find('[data-test="language-dropdown-item"]');
+      expect(submenu.exists()).toBe(true);
+      expect(submenu.classes()).toContain("end-full");
+      expect(submenu.classes()).toContain("me-1");
+      expect(submenu.classes()).not.toContain("right-full");
+      expect(submenu.classes()).toContain("max-lg:static");
+      expect(submenu.classes()).not.toContain("max-md:static");
+      expect(submenu.findAll('[data-test^="language-dropdown-item-"]')).toHaveLength(2);
+
+      languageWrapper.unmount();
     });
 
     it("should have access to current language from cookies", () => {
-      // Verify that getLanguage can be called (it's mocked to return "en-gb")
+      // Verify that getLanguage can be called (it's mocked to return "en-us")
       const currentLang = cookies.getLanguage();
-      expect(currentLang).toBe("en-gb");
+      expect(currentLang).toBe("en-us");
 
       // Verify the selected language prop matches the cookie language
-      expect(wrapper.props("selectedLanguage").code).toBe("en-gb");
+      expect(wrapper.props("selectedLanguage").code).toBe("en-us");
     });
 
     it("should emit changeLanguage event with correct language data", () => {
-      const newLang = { code: "fr", label: "Français", icon: "flag-icon flag-icon-fr" };
+      const newLang = { code: "fr", label: "Français" };
       wrapper.vm.changeLanguage(newLang);
 
       // Verify the event was emitted with the correct language object
@@ -929,8 +991,8 @@ describe("Header Component", () => {
 
       // Verify the emitted object has all required properties
       const emittedLang = wrapper.emitted("changeLanguage")[0][0];
-      expect(emittedLang).toHaveProperty('code');
-      expect(emittedLang).toHaveProperty('label');
+      expect(emittedLang).toHaveProperty("code");
+      expect(emittedLang).toHaveProperty("label");
       expect(emittedLang.code).toBe("fr");
       expect(emittedLang.label).toBe("Français");
 
@@ -940,9 +1002,9 @@ describe("Header Component", () => {
 
     it("should emit changeLanguage for each language in langList", () => {
       const languages = [
-        { code: "en-gb", label: "English", icon: "flag-icon flag-icon-gb" },
-        { code: "fr", label: "Français", icon: "flag-icon flag-icon-fr" },
-        { code: "de", label: "Deutsch", icon: "flag-icon flag-icon-de" },
+        { code: "en-us", label: "English" },
+        { code: "fr", label: "Français" },
+        { code: "de", label: "Deutsch" },
       ];
 
       const langWrapper = createWrapper({
@@ -965,7 +1027,7 @@ describe("Header Component", () => {
       // Clear previous mock calls
       vi.clearAllMocks();
 
-      const frenchLang = { code: "fr", label: "Français", icon: "flag-icon flag-icon-fr" };
+      const frenchLang = { code: "fr", label: "Français" };
 
       // User changes language in Header component
       wrapper.vm.changeLanguage(frenchLang);
@@ -995,7 +1057,7 @@ describe("Header Component", () => {
       // Clear previous mock calls
       vi.clearAllMocks();
 
-      const germanLang = { code: "de", label: "Deutsch", icon: "flag-icon flag-icon-de" };
+      const germanLang = { code: "de", label: "Deutsch" };
 
       // User changes language
       wrapper.vm.changeLanguage(germanLang);
@@ -1020,45 +1082,41 @@ describe("Header Component", () => {
   describe("Theme Management", () => {
     it("should render with light theme logo", async () => {
       const lightWrapper = createWrapper({
-        mountType: 'mount',
-        stubsOverrides: {
-          QToolbar: false,
-        },
+        mountType: "mount",
+        stubsOverrides: {},
       });
 
       await lightWrapper.vm.$nextTick();
 
       // Verify light theme logo is used
-      const logo = lightWrapper.find('.openobserve-logo');
+      const logo = lightWrapper.find('[data-test="header-openobserve-logo"]');
       expect(logo.exists()).toBe(true);
 
-      const logoSrc = logo.attributes('src');
-      expect(logoSrc).toContain('light');
+      const logoSrc = logo.attributes("src");
+      expect(logoSrc).toContain("light");
 
       lightWrapper.unmount();
     });
 
     it("should render with dark theme logo", async () => {
       const darkWrapper = createWrapper({
-        mountType: 'mount',
+        mountType: "mount",
         storeOverrides: {
           state: {
             theme: "dark",
           },
         },
-        stubsOverrides: {
-          QToolbar: false,
-        },
+        stubsOverrides: {},
       });
 
       await darkWrapper.vm.$nextTick();
 
       // Verify dark theme logo is used
-      const logo = darkWrapper.find('.openobserve-logo');
+      const logo = darkWrapper.find('[data-test="header-openobserve-logo"]');
       expect(logo.exists()).toBe(true);
 
-      const logoSrc = logo.attributes('src');
-      expect(logoSrc).toContain('dark');
+      const logoSrc = logo.attributes("src");
+      expect(logoSrc).toContain("dark");
 
       darkWrapper.unmount();
     });
@@ -1082,8 +1140,72 @@ describe("Header Component", () => {
     });
   });
 
+  describe("Linked accounts (AC-1.4 Header part)", () => {
+    const menuOpen = {
+      ODropdown: { template: '<div><slot name="trigger" /><slot /></div>' },
+      LinkedAccountsDialog: {
+        name: "LinkedAccountsDialog",
+        props: ["open"],
+        template: '<div data-test-stub="linked-accounts-dialog" :data-open="open" />',
+      },
+    };
+    const linkedItem = '[data-test="menu-link-linked-accounts-item"]';
+
+    it.each([
+      ["enterprise", { isEnterprise: "true", isCloud: "false" }],
+      ["Cloud", { isEnterprise: "true", isCloud: "true" }],
+    ])("shows Linked accounts on %s when the org has Slack enabled", (_label, edition) => {
+      const w = createWrapper({
+        configOverrides: edition,
+        storeOverrides: { state: { zoConfig: { slack_enabled: true } } },
+        stubsOverrides: menuOpen,
+      });
+      expect(w.find(linkedItem).exists()).toBe(true);
+      expect(w.find('[data-test-stub="linked-accounts-dialog"]').exists()).toBe(true);
+    });
+
+    it.each([
+      ["Cloud with Slack disabled", { isEnterprise: "true", isCloud: "true" }, false],
+      [
+        "enterprise without the Slack fields",
+        { isEnterprise: "true", isCloud: "false" },
+        undefined,
+      ],
+      ["OSS even when the config says enabled", { isEnterprise: "false", isCloud: "false" }, true],
+    ])("hides Linked accounts on %s", (_label, edition, enabled) => {
+      const w = createWrapper({
+        configOverrides: edition,
+        storeOverrides: { state: { zoConfig: { slack_enabled: enabled } } },
+        stubsOverrides: menuOpen,
+      });
+      expect(w.find(linkedItem).exists()).toBe(false);
+      expect(w.find('[data-test-stub="linked-accounts-dialog"]').exists()).toBe(false);
+    });
+
+    it("opens the Linked accounts dialog from the user menu", async () => {
+      const w = createWrapper({
+        configOverrides: { isEnterprise: "true", isCloud: "false" },
+        storeOverrides: { state: { zoConfig: { slack_enabled: true } } },
+        stubsOverrides: menuOpen,
+      });
+      const item = w
+        .findAllComponents({ name: "ODropdownItem" })
+        .find((c: any) => c.attributes("data-test") === "menu-link-linked-accounts-item");
+      expect(w.find('[data-test-stub="linked-accounts-dialog"]').attributes("data-open")).toBe(
+        "false",
+      );
+      item!.vm.$emit("select");
+      await nextTick();
+      expect(w.find('[data-test-stub="linked-accounts-dialog"]').attributes("data-open")).toBe(
+        "true",
+      );
+    });
+  });
+
   describe("Props Validation", () => {
     it("should accept all required props", () => {
+      // Migration: filteredOrganizations/searchQuery/rowsPerPage merged into
+      // a single 'organizations' prop (OSelect owns search/pagination state).
       expect(wrapper.props("store")).toBeDefined();
       expect(wrapper.props("router")).toBeDefined();
       expect(wrapper.props("config")).toBeDefined();
@@ -1092,9 +1214,7 @@ describe("Header Component", () => {
       expect(wrapper.props("langList")).toHaveLength(2);
       expect(wrapper.props("selectedLanguage")).toBeDefined();
       expect(wrapper.props("selectedOrg")).toBeDefined();
-      expect(wrapper.props("filteredOrganizations")).toHaveLength(2);
-      expect(wrapper.props("searchQuery")).toBe("");
-      expect(wrapper.props("rowsPerPage")).toBe(10);
+      expect(wrapper.props("organizations")).toHaveLength(2);
       expect(wrapper.props("isHovered")).toBe(false);
       expect(wrapper.props("getBtnLogo")).toBe("mock-logo.svg");
     });
@@ -1107,7 +1227,7 @@ describe("Header Component", () => {
       };
 
       wrapper = shallowMount(Header, {
-        global: { plugins: [i18n] },
+        global: { plugins: [i18n], provide: { store: mockStore } },
         props: {
           ...wrapper.props(),
           user: userWithoutName,
@@ -1119,65 +1239,63 @@ describe("Header Component", () => {
 
     it("should not show organization dropdown when organization list is empty", () => {
       const wrapper = createWrapper({
-        mountType: 'mount',
+        mountType: "mount",
         propsOverrides: {
-          filteredOrganizations: [],
+          organizations: [],
         },
         stubsOverrides: {
-          QSelect: false
-        }
+          // the OSelect stub off so we can probe its options.
+          OSelect: false,
+        },
       });
 
-      // Verify the organization selector doesn't show options when list is empty
-      const orgSelect = wrapper.findComponent({ name: 'QSelect' });
+      // Verify the organization selector doesn't show options when list is empty.
+      const orgSelect = wrapper.findComponent({ name: "OSelect" });
       if (orgSelect.exists()) {
-        expect(orgSelect.props('options')).toHaveLength(0);
+        expect(orgSelect.props("options")).toHaveLength(0);
       }
     });
 
     it("should render default OpenObserve logo when both custom logos are null", () => {
       const wrapper = createWrapper({
-        mountType: 'mount',
+        mountType: "mount",
         storeOverrides: {
           state: {
             zoConfig: {
               custom_logo_img: null,
               custom_logo_dark_img: null,
-              custom_logo_text: ""
-            }
-          }
+              custom_logo_text: "",
+            },
+          },
         },
-        stubsOverrides: {
-          QToolbar: false,
-          QToolbarTitle: false
-        }
+        stubsOverrides: {},
       });
 
       const html = wrapper.html();
       // Verify no custom logo images are rendered
-      expect(html).not.toContain('data:image; base64,');
+      expect(html).not.toContain("data:image; base64,");
 
       // Verify default OpenObserve logo is rendered instead
-      expect(html).toContain('openobserve-logo');
-      const imgs = wrapper.findAll('img');
+      expect(html).toContain("openobserve-logo");
+      const imgs = wrapper.findAll('[data-test="header-openobserve-logo"]');
       expect(imgs.length).toBeGreaterThan(0);
-      expect(imgs[0].attributes('src')).toContain('openobserve');
+      expect(imgs[0].attributes("src")).toContain("openobserve");
     });
 
     it("should display red warning icon when quota is exactly 95%", () => {
       const wrapper = createWrapper({
-        mountType: 'shallow',
+        mountType: "shallow",
         storeOverrides: {
           state: {
             zoConfig: {
               ingestion_quota_used: 95.0,
-            }
-          }
-        }
+            },
+          },
+        },
       });
 
-      // Verify the computed property returns red color
-      expect(wrapper.vm.ingestionQuotaColor).toBe("red");
+      // Verify the computed property returns the negative token color
+      expect(wrapper.vm.ingestionQuotaColor).toBe(chartColor("--color-status-negative"));
 
       // Verify the computed percentage
       expect(wrapper.vm.ingestionQuotaPercentage).toBe(95.0);
@@ -1188,23 +1306,23 @@ describe("Header Component", () => {
       const orgWithLongName = { identifier: "long", label: longName };
 
       const wrapper = createWrapper({
-        mountType: 'shallow',
+        mountType: "shallow",
         propsOverrides: {
           selectedOrg: orgWithLongName,
-        }
+        },
       });
 
       // Verify the component accepts and stores the long organization name
-      expect(wrapper.props('selectedOrg')).toEqual(orgWithLongName);
-      expect(wrapper.props('selectedOrg').label).toBe(longName);
-      expect(wrapper.props('selectedOrg').label.length).toBe(100);
+      expect(wrapper.props("selectedOrg")).toEqual(orgWithLongName);
+      expect(wrapper.props("selectedOrg").label).toBe(longName);
+      expect(wrapper.props("selectedOrg").label.length).toBe(100);
     });
   });
 
   describe("Conditional Rendering Logic", () => {
     it("should show custom logo section only in enterprise mode with custom logo", async () => {
       const customWrapper = createWrapper({
-        mountType: 'mount',
+        mountType: "mount",
         storeOverrides: {
           state: {
             zoConfig: {
@@ -1215,9 +1333,7 @@ describe("Header Component", () => {
         configOverrides: {
           isEnterprise: "true",
         },
-        stubsOverrides: {
-          QToolbar: false,
-        },
+        stubsOverrides: {},
       });
 
       await customWrapper.vm.$nextTick();
@@ -1233,7 +1349,7 @@ describe("Header Component", () => {
       const selectedOrg = { identifier: "test-org", label: "Test Organization" };
 
       wrapper = shallowMount(Header, {
-        global: { plugins: [i18n] },
+        global: { plugins: [i18n], provide: { store: mockStore } },
         props: {
           ...wrapper.props(),
           userClickedOrg: selectedOrg,
@@ -1242,8 +1358,254 @@ describe("Header Component", () => {
       });
 
       expect(wrapper.props("userClickedOrg").identifier).toBe(
-        wrapper.props("selectedOrg").identifier
+        wrapper.props("selectedOrg").identifier,
       );
+    });
+  });
+
+  describe("accessible names (AC-9)", () => {
+    it("gives every header icon button an aria-label equal to its tooltip text", () => {
+      const named = createWrapper({
+        mountType: "mount",
+        configOverrides: { isEnterprise: "true" },
+        storeOverrides: { state: { zoConfig: { ai_enabled: true } } },
+      });
+
+      const tooltipByHost = new Map<string, string>();
+      for (const tooltip of named.findAllComponents({ name: "OTooltip" })) {
+        const host = (tooltip.vm.$el as Node).parentElement?.closest("[data-test]");
+        if (host)
+          tooltipByHost.set(host.getAttribute("data-test") as string, tooltip.props("content"));
+      }
+
+      const buttons = [
+        "menu-link-ai-item",
+        "menu-link-slack-item",
+        "menu-link-help-item",
+        "header-my-account-profile-icon",
+      ];
+      for (const id of buttons) {
+        const btn = named.find(`[data-test="${id}"]`);
+        expect(btn.exists(), id).toBe(true);
+        expect(tooltipByHost.get(id), id).toBeTruthy();
+        expect(btn.attributes("aria-label"), id).toBe(tooltipByHost.get(id));
+      }
+      expect(tooltipByHost.get("header-my-account-profile-icon")).toBe("John Doe");
+
+      named.unmount();
+    });
+  });
+
+  describe("language row keyboard (AC-10)", () => {
+    const DropdownItemStub = {
+      emits: ["select"],
+      template:
+        '<div role="menuitem" tabindex="-1" @click="$emit(\'select\', $event)"><slot name="icon-left" /><slot /></div>',
+    };
+
+    const mountLanguage = (dir: "ltr" | "rtl" = "ltr") => {
+      document.documentElement.dir = dir;
+      const store = mockStore;
+      return mount(Header, {
+        attachTo: document.body,
+        props: { ...defaultProps, store },
+        global: {
+          plugins: [i18n],
+          provide: { store },
+          stubs: {
+            ThemeSwitcher: true,
+            OrganizationSelector: true,
+            EnterpriseUpgradeDialog: true,
+            ODropdown: { template: '<div><slot name="trigger" /><slot /></div>' },
+            ODropdownItem: DropdownItemStub,
+          },
+        },
+      });
+    };
+
+    const row = (w: any) => w.find('[data-test="header-language-submenu-trigger"]');
+    const list = (w: any) => w.find('[data-test="language-dropdown-item"]');
+    const option = (w: any, code: string) => w.find(`[data-test="language-dropdown-item-${code}"]`);
+    const activeTest = () => (document.activeElement as HTMLElement | null)?.dataset.test;
+
+    const openByKey = async (w: any, key: string) => {
+      await row(w).trigger("keydown", { key });
+      await nextTick();
+    };
+
+    let w: any;
+
+    beforeEach(() => {
+      breakpoint.lgUp = true;
+    });
+
+    afterEach(() => {
+      w?.unmount();
+      w = null;
+      document.documentElement.dir = "ltr";
+    });
+
+    it("gives only the Language row a keyboard focus ring, so other dropdowns keep their look", () => {
+      w = mountLanguage();
+      expect(row(w).classes()).toEqual(
+        expect.arrayContaining([
+          "focus-visible:ring-2",
+          "focus-visible:ring-inset",
+          "focus-visible:ring-focus-ring-accent",
+        ]),
+      );
+    });
+
+    it("exposes haspopup and an expanded state that follows the list", async () => {
+      w = mountLanguage();
+      expect(row(w).attributes("aria-haspopup")).toBe("menu");
+      expect(row(w).attributes("aria-expanded")).toBe("false");
+      expect(list(w).exists()).toBe(false);
+
+      await row(w).trigger("click");
+      await nextTick();
+      expect(row(w).attributes("aria-expanded")).toBe("true");
+      expect(list(w).exists()).toBe(true);
+    });
+
+    it("select opens the list, keeps the menu open and focuses the selected language", async () => {
+      w = mountLanguage();
+      const event = new MouseEvent("click", { bubbles: true, cancelable: true });
+      row(w).element.dispatchEvent(event);
+      await nextTick();
+      await nextTick();
+
+      expect(event.defaultPrevented).toBe(true);
+      expect(list(w).exists()).toBe(true);
+      expect(activeTest()).toBe("language-dropdown-item-en-us");
+    });
+
+    it.each([
+      ["ltr", "ArrowLeft"],
+      ["ltr", "ArrowRight"],
+      ["rtl", "ArrowLeft"],
+      ["rtl", "ArrowRight"],
+    ] as const)("%s: %s on the row opens the list and stops before the menu", async (dir, key) => {
+      w = mountLanguage(dir);
+      const seenByMenu = vi.fn();
+      w.element.addEventListener("keydown", seenByMenu);
+
+      await openByKey(w, key);
+      await nextTick();
+
+      expect(list(w).exists()).toBe(true);
+      expect(activeTest()).toBe("language-dropdown-item-en-us");
+      expect(seenByMenu).not.toHaveBeenCalled();
+    });
+
+    it("Up and Down stay inside the list", async () => {
+      w = mountLanguage();
+      await openByKey(w, "ArrowRight");
+      await nextTick();
+      expect(activeTest()).toBe("language-dropdown-item-en-us");
+
+      await option(w, "en-us").trigger("keydown", { key: "ArrowDown" });
+      expect(activeTest()).toBe("language-dropdown-item-fr");
+      await option(w, "fr").trigger("keydown", { key: "ArrowDown" });
+      expect(activeTest()).toBe("language-dropdown-item-en-us");
+      await option(w, "en-us").trigger("keydown", { key: "ArrowUp" });
+      expect(activeTest()).toBe("language-dropdown-item-fr");
+      expect(list(w).exists()).toBe(true);
+    });
+
+    it("Enter on an option emits changeLanguage", async () => {
+      w = mountLanguage();
+      await openByKey(w, "ArrowRight");
+      await option(w, "fr").trigger("click");
+
+      expect(w.emitted("changeLanguage")?.[0]).toEqual([{ code: "fr", label: "Français" }]);
+    });
+
+    it("Escape closes the list and refocuses the row without reaching the menu", async () => {
+      w = mountLanguage();
+      await openByKey(w, "ArrowRight");
+      await nextTick();
+      const seenByMenu = vi.fn();
+      w.element.addEventListener("keydown", seenByMenu);
+
+      await option(w, "en-us").trigger("keydown", { key: "Escape" });
+      await nextTick();
+
+      expect(list(w).exists()).toBe(false);
+      expect(row(w).attributes("aria-expanded")).toBe("false");
+      expect(activeTest()).toBe("header-language-submenu-trigger");
+      expect(seenByMenu).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["ltr", "ArrowRight", "ArrowLeft"],
+      ["rtl", "ArrowLeft", "ArrowRight"],
+    ] as const)(
+      "%s: the arrow away (%s) closes at lg and up; %s does nothing",
+      async (dir, away, toward) => {
+        w = mountLanguage(dir);
+        await openByKey(w, "ArrowRight");
+        await nextTick();
+
+        await option(w, "en-us").trigger("keydown", { key: toward });
+        expect(list(w).exists()).toBe(true);
+        expect(activeTest()).toBe("language-dropdown-item-en-us");
+
+        await option(w, "en-us").trigger("keydown", { key: away });
+        await nextTick();
+        expect(list(w).exists()).toBe(false);
+        expect(activeTest()).toBe("header-language-submenu-trigger");
+      },
+    );
+
+    it("the arrow away does nothing below lg, where the list sits under its row", async () => {
+      breakpoint.lgUp = false;
+      w = mountLanguage();
+      await openByKey(w, "ArrowRight");
+      await nextTick();
+
+      await option(w, "en-us").trigger("keydown", { key: "ArrowRight" });
+      await nextTick();
+      expect(list(w).exists()).toBe(true);
+      expect(activeTest()).toBe("language-dropdown-item-en-us");
+    });
+  });
+
+  describe("My on-call item (U1, removed)", () => {
+    const mountMenu = () => {
+      const store = {
+        ...mockStore,
+        state: {
+          ...mockStore.state,
+          zoConfig: { ...mockStore.state.zoConfig, oncall_enabled: true },
+        },
+      };
+      const router = { ...mockRouter, hasRoute: vi.fn(() => true) };
+      return mount(Header, {
+        props: { ...defaultProps, store, router },
+        global: {
+          plugins: [i18n],
+          provide: { store },
+          stubs: {
+            ThemeSwitcher: true,
+            OrganizationSelector: true,
+            EnterpriseUpgradeDialog: true,
+            ODropdown: { template: '<div><slot name="trigger" /><slot /></div>' },
+            ODropdownItem: {
+              emits: ["select"],
+              template:
+                '<div role="menuitem" @click="$emit(\'select\', $event)"><slot name="icon-left" /><slot /></div>',
+            },
+          },
+        },
+      });
+    };
+
+    it("is gone from the profile menu even with on-call on and its route present", () => {
+      const w = mountMenu();
+      expect(w.find('[data-test="header-my-oncall"]').exists()).toBe(false);
+      expect(w.text()).not.toContain("My on-call");
+      w.unmount();
     });
   });
 

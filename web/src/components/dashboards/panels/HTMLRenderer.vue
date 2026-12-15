@@ -15,26 +15,44 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 -->
 
 <template>
-  <div class="scroll" style="width: 100%; height: 100%; overflow: auto">
+  <div class="scroll h-full w-full overflow-auto" data-test="html-renderer-scroll-container">
     <div
-      :class="[
-        'tw:prose tw:prose-sm tw:max-w-none',
-        store.state?.theme === 'dark' && 'tw:prose-invert',
-      ]"
-      v-html="sanitizedContent"
+      ref="contentRef"
+      class="min-h-full shrink-0"
+      :id="scopeId"
+      :class="['prose prose-sm max-w-none px-2 py-1', isDark && 'prose-invert']"
       data-test="html-renderer"
     ></div>
+    <Teleport v-for="embed in refusedEmbeds" :key="embed.key" :to="embed.slot">
+      <OBanner
+        variant="info"
+        dense
+        icon="block"
+        :content="t('dashboard.htmlPanelEmbedBlocked')"
+        data-test="html-renderer-blocked-embed"
+      />
+    </Teleport>
   </div>
 </template>
 
 <script lang="ts">
-import { defineComponent, computed } from "vue";
-import { useStore } from "vuex";
-import { processVariableContent } from "@/utils/dashboard/variables/variablesUtils";
-import DOMPurify from "dompurify";
+import { defineComponent, computed, onMounted, ref, shallowRef, watch } from "vue";
+import { useTheme } from "@/composables/useTheme";
+import { useI18nTyped } from "@/types/i18n";
+import OBanner from "@/lib/feedback/Banner/OBanner.vue";
+import {
+  escapeHtmlValue,
+  processVariableContent,
+} from "@/utils/dashboard/variables/variablesUtils";
+import { sanitizeHtmlPanel } from "@/utils/dashboard/htmlPanelSanitizer";
+
+// fallback scope suffix for panels rendered without a panelId
+let htmlPanelSeq = 0;
+let refusedEmbedSeq = 0;
 
 export default defineComponent({
   name: "HTMLRenderer",
+  components: { OBanner },
   props: {
     htmlContent: {
       type: String,
@@ -54,26 +72,15 @@ export default defineComponent({
     },
   },
   setup(props): any {
-    const store = useStore();
+    const { isDark } = useTheme();
+    const { t } = useI18nTyped();
+    const contentRef = ref<HTMLElement | null>(null);
+    const refusedEmbeds = shallowRef<{ key: number; slot: HTMLElement }[]>([]);
 
-    DOMPurify.addHook("afterSanitizeAttributes", (node) => {
-      if (node.nodeName === "IFRAME") {
-        // Remove srcdoc to prevent inline HTML/script injection
-        node.removeAttribute("srcdoc");
-
-        // Only allow https:// sources to block javascript: and data: URIs
-        const src = node.getAttribute("src") || "";
-        if (src && !src.startsWith("https://")) {
-          node.removeAttribute("src");
-        }
-
-        // Sandbox restricts iframe capabilities. Key blocked capability:
-        // - top-navigation: prevents iframe from redirecting the parent page
-        node.setAttribute(
-          "sandbox",
-          "allow-scripts allow-same-origin",
-        );
-      }
+    const instanceSeq = ++htmlPanelSeq;
+    const scopeId = computed(() => {
+      const raw = props.panelId ? String(props.panelId) : `i${instanceSeq}`;
+      return `o2-html-panel-${raw.replace(/[^a-zA-Z0-9_-]/g, "")}`;
     });
 
     const processedContent = computed(() => {
@@ -81,21 +88,33 @@ export default defineComponent({
         tabId: props.tabId,
         panelId: props.panelId,
       };
-      return processVariableContent(props.htmlContent, props.variablesData, context);
+      // No allLabel: html panels keep the raw sentinel so hand-built var-x=_o2_all_ links round-trip.
+      return processVariableContent(props.htmlContent, props.variablesData, context, {
+        escapeValue: escapeHtmlValue,
+      });
     });
 
-    const sanitizedContent = computed(() =>
-      DOMPurify.sanitize(processedContent.value, {
-        ADD_TAGS: ["iframe"],
-        ADD_ATTR: ["allow", "allowfullscreen", "frameborder", "loading", "csp"],
-      })
-    );
+    // re-serializing through v-html would let CSSOM-decoded text re-parse as markup
+    const renderContent = () => {
+      const slots: { key: number; slot: HTMLElement }[] = [];
+      contentRef.value?.replaceChildren(
+        sanitizeHtmlPanel(processedContent.value ?? "", `#${scopeId.value}`, (slot) =>
+          slots.push({ key: ++refusedEmbedSeq, slot }),
+        ),
+      );
+      refusedEmbeds.value = slots;
+    };
+
+    onMounted(renderContent);
+    watch([processedContent, scopeId], renderContent, { flush: "post" });
 
     return {
-      DOMPurify,
-      store,
+      t,
+      contentRef,
+      refusedEmbeds,
+      isDark,
+      scopeId,
       processedContent,
-      sanitizedContent,
     };
   },
 });

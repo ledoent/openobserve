@@ -17,43 +17,46 @@ import { describe, expect, it, vi, beforeEach } from "vitest";
 import { convertPanelData } from "./convertPanelData";
 
 vi.mock("./convertPromQLData", () => ({
-  convertPromQLData: vi.fn().mockResolvedValue({ series: [], xAxis: [] })
+  convertPromQLData: vi.fn().mockResolvedValue({ series: [], xAxis: [] }),
 }));
 
 vi.mock("./convertSQLData", () => ({
   convertMultiSQLData: vi.fn().mockResolvedValue({ series: [], xAxis: [] }),
-  convertSQLData: vi.fn().mockResolvedValue({ series: [], xAxis: [] })
+  convertSQLData: vi.fn().mockResolvedValue({ series: [], xAxis: [] }),
 }));
 
 vi.mock("./convertTableData", () => ({
-  convertTableData: vi.fn().mockReturnValue({ columns: [], rows: [] })
+  convertTableData: vi.fn().mockReturnValue({ columns: [], rows: [] }),
 }));
 
 vi.mock("./convertPivotTableData", () => ({
-  convertPivotTableData: vi.fn().mockReturnValue({ columns: [], rows: [], pivoted: true })
+  convertPivotTableData: vi.fn().mockReturnValue({ columns: [], rows: [], pivoted: true }),
 }));
 
 vi.mock("./convertGeoMapData", () => ({
-  convertGeoMapData: vi.fn().mockReturnValue({ geoData: [] })
+  convertGeoMapData: vi.fn().mockReturnValue({ geoData: [] }),
 }));
 
 vi.mock("./convertMapsData", () => ({
-  convertMapsData: vi.fn().mockReturnValue({ mapData: [] })
+  convertMapsData: vi.fn().mockReturnValue({ mapData: [] }),
 }));
 
 vi.mock("./convertSankeyData", () => ({
-  convertSankeyData: vi.fn().mockReturnValue({ nodes: [], links: [] })
+  convertSankeyData: vi.fn().mockReturnValue({ nodes: [], links: [] }),
 }));
 
 vi.mock("./convertCustomChartData", () => ({
-  runJavaScriptCode: vi.fn().mockResolvedValue({ customData: [] })
+  runJavaScriptCode: vi.fn().mockResolvedValue({ customData: [] }),
+  validateUserCode: vi.fn().mockReturnValue(null),
 }));
 
 describe("convertPanelData", () => {
   const mockStore = {
-    state: { selectedOrganization: { identifier: "test-org" } }
+    state: { selectedOrganization: { identifier: "test-org" } },
   };
-  const mockChartPanelRef = { value: { getBoundingClientRect: () => ({ width: 800, height: 400 }) } };
+  const mockChartPanelRef = {
+    value: { getBoundingClientRect: () => ({ width: 800, height: 400 }) },
+  };
   const mockHoveredSeriesState = { value: null };
   const mockResultMetaData = {};
   const mockMetadata = {};
@@ -75,17 +78,27 @@ describe("convertPanelData", () => {
 
   describe("Chart Types", () => {
     const chartTypes = [
-      "area", "area-stacked", "bar", "h-bar", "stacked",
-      "heatmap", "h-stacked", "line", "pie", "donut",
-      "scatter", "metric", "gauge"
+      "area",
+      "area-stacked",
+      "bar",
+      "h-bar",
+      "stacked",
+      "heatmap",
+      "h-stacked",
+      "line",
+      "pie",
+      "donut",
+      "scatter",
+      "metric",
+      "gauge",
     ];
 
-    chartTypes.forEach(type => {
+    chartTypes.forEach((type) => {
       it(`should handle ${type} chart type with SQL query`, async () => {
         const panelSchema = {
           type,
           queryType: "sql",
-          queries: [{ query: "SELECT * FROM test", fields: mockQueryFields }]
+          queries: [{ query: "SELECT * FROM test", fields: mockQueryFields }],
         };
 
         const result = await convertPanelData(
@@ -97,19 +110,19 @@ describe("convertPanelData", () => {
           mockResultMetaData,
           mockMetadata,
           mockChartPanelStyle,
-          mockAnnotations
+          mockAnnotations,
         );
 
         expect(result.chartType).toBe(type);
-        expect(result).toHaveProperty('series');
-        expect(result).toHaveProperty('xAxis');
+        expect(result).toHaveProperty("series");
+        expect(result).toHaveProperty("xAxis");
       });
 
       it(`should handle ${type} chart type with PromQL query`, async () => {
         const panelSchema = {
           type,
           queryType: "promql",
-          queries: [{ query: "up", fields: mockQueryFields }]
+          queries: [{ query: "up", fields: mockQueryFields }],
         };
 
         const { convertPromQLData } = await import("./convertPromQLData");
@@ -122,7 +135,7 @@ describe("convertPanelData", () => {
           mockResultMetaData,
           mockMetadata,
           mockChartPanelStyle,
-          mockAnnotations
+          mockAnnotations,
         );
 
         expect(convertPromQLData).toHaveBeenCalledWith(
@@ -145,7 +158,7 @@ describe("convertPanelData", () => {
     it("should handle table chart type", async () => {
       const panelSchema = {
         type: "table",
-        queries: [{ query: "SELECT * FROM test" }]
+        queries: [{ query: "SELECT * FROM test" }],
       };
 
       const { convertTableData } = await import("./convertTableData");
@@ -158,13 +171,13 @@ describe("convertPanelData", () => {
         mockResultMetaData,
         mockMetadata,
         mockChartPanelStyle,
-        mockAnnotations
+        mockAnnotations,
       );
 
       expect(convertTableData).toHaveBeenCalledWith(panelSchema, mockData, mockStore);
       expect(result.chartType).toBe("table");
-      expect(result).toHaveProperty('columns');
-      expect(result).toHaveProperty('rows');
+      expect(result).toHaveProperty("columns");
+      expect(result).toHaveProperty("rows");
     });
   });
 
@@ -172,7 +185,7 @@ describe("convertPanelData", () => {
     it("should handle geomap chart type", async () => {
       const panelSchema = {
         type: "geomap",
-        queries: [{ query: "SELECT lat, lon FROM locations" }]
+        queries: [{ query: "SELECT lat, lon FROM locations" }],
       };
 
       const { convertGeoMapData } = await import("./convertGeoMapData");
@@ -185,12 +198,12 @@ describe("convertPanelData", () => {
         mockResultMetaData,
         mockMetadata,
         mockChartPanelStyle,
-        mockAnnotations
+        mockAnnotations,
       );
 
       expect(convertGeoMapData).toHaveBeenCalledWith(panelSchema, mockData);
       expect(result.chartType).toBe("geomap");
-      expect(result).toHaveProperty('geoData');
+      expect(result).toHaveProperty("geoData");
     });
   });
 
@@ -198,7 +211,7 @@ describe("convertPanelData", () => {
     it("should handle maps chart type", async () => {
       const panelSchema = {
         type: "maps",
-        queries: [{ query: "SELECT region, value FROM data" }]
+        queries: [{ query: "SELECT region, value FROM data" }],
       };
 
       const { convertMapsData } = await import("./convertMapsData");
@@ -211,12 +224,12 @@ describe("convertPanelData", () => {
         mockResultMetaData,
         mockMetadata,
         mockChartPanelStyle,
-        mockAnnotations
+        mockAnnotations,
       );
 
       expect(convertMapsData).toHaveBeenCalledWith(panelSchema, mockData);
       expect(result.chartType).toBe("maps");
-      expect(result).toHaveProperty('mapData');
+      expect(result).toHaveProperty("mapData");
     });
   });
 
@@ -224,7 +237,7 @@ describe("convertPanelData", () => {
     it("should handle sankey chart type", async () => {
       const panelSchema = {
         type: "sankey",
-        queries: [{ query: "SELECT source, target, value FROM flows" }]
+        queries: [{ query: "SELECT source, target, value FROM flows" }],
       };
 
       const { convertSankeyData } = await import("./convertSankeyData");
@@ -237,13 +250,13 @@ describe("convertPanelData", () => {
         mockResultMetaData,
         mockMetadata,
         mockChartPanelStyle,
-        mockAnnotations
+        mockAnnotations,
       );
 
       expect(convertSankeyData).toHaveBeenCalledWith(panelSchema, mockData);
       expect(result.chartType).toBe("sankey");
-      expect(result).toHaveProperty('nodes');
-      expect(result).toHaveProperty('links');
+      expect(result).toHaveProperty("nodes");
+      expect(result).toHaveProperty("links");
     });
   });
 
@@ -251,7 +264,7 @@ describe("convertPanelData", () => {
     it("should handle custom chart type with data", async () => {
       const panelSchema = {
         type: "custom_chart",
-        queries: [{ query: "SELECT * FROM test" }]
+        queries: [{ query: "SELECT * FROM test" }],
       };
 
       const { runJavaScriptCode } = await import("./convertCustomChartData");
@@ -264,40 +277,69 @@ describe("convertPanelData", () => {
         mockResultMetaData,
         mockMetadata,
         mockChartPanelStyle,
-        mockAnnotations
+        mockAnnotations,
       );
 
-      expect(runJavaScriptCode).toHaveBeenCalledWith(panelSchema, mockData);
+      expect(runJavaScriptCode).toHaveBeenCalledWith(panelSchema, mockData, undefined);
       expect(result.chartType).toBe("custom_chart");
-      expect(result).toHaveProperty('customData');
+      expect(result).toHaveProperty("customData");
+    });
+
+    it("passes the chart context through to the sandbox", async () => {
+      const panelSchema = { type: "custom_chart", queries: [{ query: "SELECT * FROM test" }] };
+      const context = {
+        variables: { service: "api" },
+        timeRange: { start: 1, end: 2 },
+        timezone: "UTC",
+        theme: "light" as const,
+      };
+
+      const { runJavaScriptCode } = await import("./convertCustomChartData");
+      await convertPanelData(
+        panelSchema,
+        mockData,
+        mockStore,
+        mockChartPanelRef,
+        mockHoveredSeriesState,
+        mockResultMetaData,
+        mockMetadata,
+        mockChartPanelStyle,
+        mockAnnotations,
+        false,
+        undefined,
+        context,
+      );
+
+      expect(runJavaScriptCode).toHaveBeenCalledWith(panelSchema, mockData, context);
     });
 
     it("should handle custom chart type with no data", async () => {
       const panelSchema = {
         type: "custom_chart",
-        queries: [{ query: "" }]
+        queries: [{ query: "" }],
       };
       const emptyData = [];
 
-      await expect(
-        convertPanelData(
-          panelSchema,
-          emptyData,
-          mockStore,
-          mockChartPanelRef,
-          mockHoveredSeriesState,
-          mockResultMetaData,
-          mockMetadata,
-          mockChartPanelStyle,
-          mockAnnotations
-        )
-      ).rejects.toThrow("No data found");
+      const result = await convertPanelData(
+        panelSchema,
+        emptyData,
+        mockStore,
+        mockChartPanelRef,
+        mockHoveredSeriesState,
+        mockResultMetaData,
+        mockMetadata,
+        mockChartPanelStyle,
+        mockAnnotations,
+      );
+
+      // No rows is an empty state, not an error; the renderer shows "No Data"
+      expect(result).toEqual({});
     });
 
     it("should handle custom chart type with invalid JavaScript result", async () => {
       const panelSchema = {
         type: "custom_chart",
-        queries: [{ query: "SELECT * FROM test" }]
+        queries: [{ query: "SELECT * FROM test" }],
       };
 
       const { runJavaScriptCode } = await import("./convertCustomChartData");
@@ -312,7 +354,7 @@ describe("convertPanelData", () => {
         mockResultMetaData,
         mockMetadata,
         mockChartPanelStyle,
-        mockAnnotations
+        mockAnnotations,
       );
 
       expect(result.chartType).toBe("custom_chart");
@@ -322,7 +364,7 @@ describe("convertPanelData", () => {
     it("should handle custom chart with empty data array but has query", async () => {
       const panelSchema = {
         type: "custom_chart",
-        queries: [{ query: "SELECT * FROM test" }]
+        queries: [{ query: "SELECT * FROM test" }],
       };
       const emptyData = [];
 
@@ -335,7 +377,7 @@ describe("convertPanelData", () => {
         mockResultMetaData,
         mockMetadata,
         mockChartPanelStyle,
-        mockAnnotations
+        mockAnnotations,
       );
 
       // Falls through to default case
@@ -345,7 +387,7 @@ describe("convertPanelData", () => {
     it("should handle custom chart with data array but empty first element", async () => {
       const panelSchema = {
         type: "custom_chart",
-        queries: [{ query: "SELECT * FROM test" }]
+        queries: [{ query: "SELECT * FROM test" }],
       };
       const dataWithEmptyFirstElement = [[]];
 
@@ -358,7 +400,7 @@ describe("convertPanelData", () => {
         mockResultMetaData,
         mockMetadata,
         mockChartPanelStyle,
-        mockAnnotations
+        mockAnnotations,
       );
 
       // Falls through to default case
@@ -368,28 +410,7 @@ describe("convertPanelData", () => {
     it("should handle custom chart with whitespace-only query", async () => {
       const panelSchema = {
         type: "custom_chart",
-        queries: [{ query: "   " }]
-      };
-      const emptyData = [];
-
-      await expect(
-        convertPanelData(
-          panelSchema,
-          emptyData,
-          mockStore,
-          mockChartPanelRef,
-          mockHoveredSeriesState,
-          mockResultMetaData,
-          mockMetadata,
-          mockChartPanelStyle,
-          mockAnnotations
-        )
-      ).rejects.toThrow("No data found");
-    });
-
-    it("should handle custom chart with missing queries", async () => {
-      const panelSchema = {
-        type: "custom_chart"
+        queries: [{ query: "   " }],
       };
       const emptyData = [];
 
@@ -402,7 +423,29 @@ describe("convertPanelData", () => {
         mockResultMetaData,
         mockMetadata,
         mockChartPanelStyle,
-        mockAnnotations
+        mockAnnotations,
+      );
+
+      // No rows is an empty state, not an error; the renderer shows "No Data"
+      expect(result).toEqual({});
+    });
+
+    it("should handle custom chart with missing queries", async () => {
+      const panelSchema = {
+        type: "custom_chart",
+      };
+      const emptyData = [];
+
+      const result = await convertPanelData(
+        panelSchema,
+        emptyData,
+        mockStore,
+        mockChartPanelRef,
+        mockHoveredSeriesState,
+        mockResultMetaData,
+        mockMetadata,
+        mockChartPanelStyle,
+        mockAnnotations,
       );
 
       // Falls through to default case
@@ -412,7 +455,7 @@ describe("convertPanelData", () => {
     it("should handle custom chart with empty queries array", async () => {
       const panelSchema = {
         type: "custom_chart",
-        queries: []
+        queries: [],
       };
       const emptyData = [];
 
@@ -425,7 +468,7 @@ describe("convertPanelData", () => {
         mockResultMetaData,
         mockMetadata,
         mockChartPanelStyle,
-        mockAnnotations
+        mockAnnotations,
       );
 
       // Falls through to default case
@@ -435,7 +478,7 @@ describe("convertPanelData", () => {
     it("should handle custom chart with string result from JavaScript", async () => {
       const panelSchema = {
         type: "custom_chart",
-        queries: [{ query: "SELECT * FROM test" }]
+        queries: [{ query: "SELECT * FROM test" }],
       };
 
       const { runJavaScriptCode } = await import("./convertCustomChartData");
@@ -450,7 +493,7 @@ describe("convertPanelData", () => {
         mockResultMetaData,
         mockMetadata,
         mockChartPanelStyle,
-        mockAnnotations
+        mockAnnotations,
       );
 
       expect(result.chartType).toBe("custom_chart");
@@ -460,7 +503,7 @@ describe("convertPanelData", () => {
     it("should handle custom chart with number result from JavaScript", async () => {
       const panelSchema = {
         type: "custom_chart",
-        queries: [{ query: "SELECT * FROM test" }]
+        queries: [{ query: "SELECT * FROM test" }],
       };
 
       const { runJavaScriptCode } = await import("./convertCustomChartData");
@@ -475,7 +518,7 @@ describe("convertPanelData", () => {
         mockResultMetaData,
         mockMetadata,
         mockChartPanelStyle,
-        mockAnnotations
+        mockAnnotations,
       );
 
       expect(result.chartType).toBe("custom_chart");
@@ -485,7 +528,7 @@ describe("convertPanelData", () => {
     it("should handle custom chart with boolean result from JavaScript", async () => {
       const panelSchema = {
         type: "custom_chart",
-        queries: [{ query: "SELECT * FROM test" }]
+        queries: [{ query: "SELECT * FROM test" }],
       };
 
       const { runJavaScriptCode } = await import("./convertCustomChartData");
@@ -500,7 +543,7 @@ describe("convertPanelData", () => {
         mockResultMetaData,
         mockMetadata,
         mockChartPanelStyle,
-        mockAnnotations
+        mockAnnotations,
       );
 
       expect(result.chartType).toBe("custom_chart");
@@ -512,77 +555,7 @@ describe("convertPanelData", () => {
     it("should return empty object for unknown chart type", async () => {
       const panelSchema = {
         type: "unknown_type",
-        queries: [{ query: "SELECT * FROM test" }]
-      };
-
-      const result = await convertPanelData(
-        panelSchema,
-        mockData,
-        mockStore,
-        mockChartPanelRef,
-        mockHoveredSeriesState,
-        mockResultMetaData,
-        mockMetadata,
-        mockChartPanelStyle,
-        mockAnnotations
-      );
-
-      expect(result).toEqual({});
-    });
-  });
-
-  describe("Error Handling", () => {
-    it("should handle SQL conversion errors gracefully", async () => {
-      const panelSchema = {
-        type: "bar",
-        queryType: "sql",
-        queries: [{ query: "INVALID SQL", fields: mockQueryFields }]
-      };
-
-      const { convertMultiSQLData } = await import("./convertSQLData");
-      vi.mocked(convertMultiSQLData).mockRejectedValueOnce(new Error("SQL Error"));
-
-      const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
-
-      const result = await convertPanelData(
-        panelSchema,
-        mockData,
-        mockStore,
-        mockChartPanelRef,
-        mockHoveredSeriesState,
-        mockResultMetaData,
-        mockMetadata,
-        mockChartPanelStyle,
-        mockAnnotations
-      );
-
-      expect(consoleSpy).toHaveBeenCalled();
-      expect(result).toEqual({});
-      
-      consoleSpy.mockRestore();
-    });
-
-    it("should handle missing panel schema", async () => {
-      const result = await convertPanelData(
-        { type: 'unknown' },
-        mockData,
-        mockStore,
-        mockChartPanelRef,
-        mockHoveredSeriesState,
-        mockResultMetaData,
-        mockMetadata,
-        mockChartPanelStyle,
-        mockAnnotations
-      );
-
-      expect(result).toEqual({});
-    });
-
-    it("should handle loading state", async () => {
-      const panelSchema = {
-        type: "line",
-        queryType: "sql",
-        queries: [{ query: "SELECT * FROM test", fields: mockQueryFields }]
+        queries: [{ query: "SELECT * FROM test" }],
       };
 
       const result = await convertPanelData(
@@ -595,7 +568,157 @@ describe("convertPanelData", () => {
         mockMetadata,
         mockChartPanelStyle,
         mockAnnotations,
-        true
+      );
+
+      expect(result).toEqual({});
+    });
+  });
+
+  describe("Required fields validation", () => {
+    const emptyFields = { x: [], y: [], breakdown: [] };
+
+    it("should not throw for custom-query panels with empty x/y fields (logs Timechart)", async () => {
+      // The logs Timechart drives a customQuery panel whose x/y fields are
+      // populated asynchronously — they are legitimately empty during and
+      // after extraction early-exits. Rendering must not be blocked.
+      const panelSchema = {
+        type: "line",
+        queryType: "sql",
+        queries: [
+          {
+            query:
+              "SELECT histogram(_timestamp) AS zo_sql_key, count(*) AS zo_sql_num FROM test GROUP BY zo_sql_key",
+            customQuery: true,
+            fields: emptyFields,
+          },
+        ],
+      };
+
+      const result = await convertPanelData(
+        panelSchema,
+        mockData,
+        mockStore,
+        mockChartPanelRef,
+        mockHoveredSeriesState,
+        mockResultMetaData,
+        mockMetadata,
+        mockChartPanelStyle,
+        mockAnnotations,
+      );
+
+      expect(result.chartType).toBe("line");
+    });
+
+    it("should throw for builder-mode panels with empty x/y fields", async () => {
+      const panelSchema = {
+        type: "line",
+        queryType: "sql",
+        queries: [{ query: "", customQuery: false, fields: emptyFields }],
+      };
+
+      await expect(
+        convertPanelData(
+          panelSchema,
+          mockData,
+          mockStore,
+          mockChartPanelRef,
+          mockHoveredSeriesState,
+          mockResultMetaData,
+          mockMetadata,
+          mockChartPanelStyle,
+          mockAnnotations,
+        ),
+      ).rejects.toThrow("Please select required fields to render the chart");
+    });
+
+    it("should not throw for promql panels with empty x/y fields", async () => {
+      const panelSchema = {
+        type: "line",
+        queryType: "promql",
+        queries: [{ query: "up", fields: emptyFields }],
+      };
+
+      const result = await convertPanelData(
+        panelSchema,
+        mockData,
+        mockStore,
+        mockChartPanelRef,
+        mockHoveredSeriesState,
+        mockResultMetaData,
+        mockMetadata,
+        mockChartPanelStyle,
+        mockAnnotations,
+      );
+
+      expect(result.chartType).toBe("line");
+    });
+  });
+
+  describe("Error Handling", () => {
+    it("should handle SQL conversion errors gracefully", async () => {
+      const panelSchema = {
+        type: "bar",
+        queryType: "sql",
+        queries: [{ query: "INVALID SQL", fields: mockQueryFields }],
+      };
+
+      const { convertMultiSQLData } = await import("./convertSQLData");
+      vi.mocked(convertMultiSQLData).mockRejectedValueOnce(new Error("SQL Error"));
+
+      const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+      const result = await convertPanelData(
+        panelSchema,
+        mockData,
+        mockStore,
+        mockChartPanelRef,
+        mockHoveredSeriesState,
+        mockResultMetaData,
+        mockMetadata,
+        mockChartPanelStyle,
+        mockAnnotations,
+      );
+
+      expect(consoleSpy).toHaveBeenCalled();
+      expect(result).toEqual({});
+
+      consoleSpy.mockRestore();
+    });
+
+    it("should handle missing panel schema", async () => {
+      const result = await convertPanelData(
+        { type: "unknown" },
+        mockData,
+        mockStore,
+        mockChartPanelRef,
+        mockHoveredSeriesState,
+        mockResultMetaData,
+        mockMetadata,
+        mockChartPanelStyle,
+        mockAnnotations,
+      );
+
+      expect(result).toEqual({});
+    });
+
+    it("should handle loading state", async () => {
+      const panelSchema = {
+        type: "line",
+        queryType: "sql",
+        queries: [{ query: "SELECT * FROM test", fields: mockQueryFields }],
+      };
+
+      const result = await convertPanelData(
+        panelSchema,
+        mockData,
+        mockStore,
+        mockChartPanelRef,
+        mockHoveredSeriesState,
+        mockResultMetaData,
+        mockMetadata,
+        mockChartPanelStyle,
+        mockAnnotations,
+        true,
       );
 
       expect(result.chartType).toBe("line");
@@ -607,7 +730,7 @@ describe("convertPanelData", () => {
       const panelSchema = {
         type: "area",
         queryType: "sql",
-        queries: [{ query: "SELECT time, value FROM metrics", fields: mockQueryFields }]
+        queries: [{ query: "SELECT time, value FROM metrics", fields: mockQueryFields }],
       };
 
       const { convertMultiSQLData } = await import("./convertSQLData");
@@ -621,7 +744,7 @@ describe("convertPanelData", () => {
         mockResultMetaData,
         mockMetadata,
         mockChartPanelStyle,
-        mockAnnotations
+        mockAnnotations,
       );
 
       expect(convertMultiSQLData).toHaveBeenCalledWith(
@@ -635,6 +758,7 @@ describe("convertPanelData", () => {
         mockChartPanelStyle,
         mockAnnotations,
         false,
+        undefined,
       );
     });
 
@@ -642,13 +766,13 @@ describe("convertPanelData", () => {
       const sqlPanelSchema = {
         type: "line",
         queryType: "sql",
-        queries: [{ query: "SELECT * FROM test", fields: mockQueryFields }]
+        queries: [{ query: "SELECT * FROM test", fields: mockQueryFields }],
       };
 
       const promqlPanelSchema = {
         type: "line",
         queryType: "promql",
-        queries: [{ query: "up", fields: mockQueryFields }]
+        queries: [{ query: "up", fields: mockQueryFields }],
       };
 
       const { convertMultiSQLData } = await import("./convertSQLData");
@@ -663,7 +787,7 @@ describe("convertPanelData", () => {
         mockResultMetaData,
         mockMetadata,
         mockChartPanelStyle,
-        mockAnnotations
+        mockAnnotations,
       );
 
       await convertPanelData(
@@ -675,7 +799,7 @@ describe("convertPanelData", () => {
         mockResultMetaData,
         mockMetadata,
         mockChartPanelStyle,
-        mockAnnotations
+        mockAnnotations,
       );
 
       expect(convertMultiSQLData).toHaveBeenCalled();
@@ -687,7 +811,7 @@ describe("convertPanelData", () => {
     it("should handle panel schema with null type", async () => {
       const panelSchema = {
         type: null,
-        queries: [{ query: "SELECT * FROM test" }]
+        queries: [{ query: "SELECT * FROM test" }],
       };
 
       const result = await convertPanelData(
@@ -699,7 +823,7 @@ describe("convertPanelData", () => {
         mockResultMetaData,
         mockMetadata,
         mockChartPanelStyle,
-        mockAnnotations
+        mockAnnotations,
       );
 
       expect(result).toEqual({});
@@ -707,7 +831,7 @@ describe("convertPanelData", () => {
 
     it("should handle panel schema with undefined type", async () => {
       const panelSchema = {
-        queries: [{ query: "SELECT * FROM test" }]
+        queries: [{ query: "SELECT * FROM test" }],
       };
 
       const result = await convertPanelData(
@@ -719,7 +843,7 @@ describe("convertPanelData", () => {
         mockResultMetaData,
         mockMetadata,
         mockChartPanelStyle,
-        mockAnnotations
+        mockAnnotations,
       );
 
       expect(result).toEqual({});
@@ -737,7 +861,7 @@ describe("convertPanelData", () => {
         mockResultMetaData,
         mockMetadata,
         mockChartPanelStyle,
-        mockAnnotations
+        mockAnnotations,
       );
 
       expect(result).toEqual({});
@@ -754,15 +878,15 @@ describe("convertPanelData", () => {
           mockResultMetaData,
           mockMetadata,
           mockChartPanelStyle,
-          mockAnnotations
-        )
+          mockAnnotations,
+        ),
       ).rejects.toThrow("Cannot read properties of null (reading 'type')");
     });
 
     it("should handle SQL charts without queryType specified", async () => {
       const panelSchema = {
         type: "line",
-        queries: [{ query: "SELECT * FROM test", fields: mockQueryFields }]
+        queries: [{ query: "SELECT * FROM test", fields: mockQueryFields }],
       };
 
       const { convertMultiSQLData } = await import("./convertSQLData");
@@ -775,7 +899,7 @@ describe("convertPanelData", () => {
         mockResultMetaData,
         mockMetadata,
         mockChartPanelStyle,
-        mockAnnotations
+        mockAnnotations,
       );
 
       expect(convertMultiSQLData).toHaveBeenCalled();
@@ -787,7 +911,7 @@ describe("convertPanelData", () => {
         type: "gauge",
         queryType: "promql",
         fields: { stream_type: "metrics" },
-        queries: [{ query: "up", fields: mockQueryFields }]
+        queries: [{ query: "up", fields: mockQueryFields }],
       };
 
       const { convertPromQLData } = await import("./convertPromQLData");
@@ -800,7 +924,7 @@ describe("convertPanelData", () => {
         mockResultMetaData,
         mockMetadata,
         mockChartPanelStyle,
-        mockAnnotations
+        mockAnnotations,
       );
 
       expect(convertPromQLData).toHaveBeenCalled();
@@ -810,7 +934,7 @@ describe("convertPanelData", () => {
     it("should handle custom chart with undefined result from JavaScript", async () => {
       const panelSchema = {
         type: "custom_chart",
-        queries: [{ query: "SELECT * FROM test" }]
+        queries: [{ query: "SELECT * FROM test" }],
       };
 
       const { runJavaScriptCode } = await import("./convertCustomChartData");
@@ -825,7 +949,7 @@ describe("convertPanelData", () => {
         mockResultMetaData,
         mockMetadata,
         mockChartPanelStyle,
-        mockAnnotations
+        mockAnnotations,
       );
 
       expect(result.chartType).toBe("custom_chart");
@@ -835,7 +959,7 @@ describe("convertPanelData", () => {
     it("should handle custom chart with array result from JavaScript", async () => {
       const panelSchema = {
         type: "custom_chart",
-        queries: [{ query: "SELECT * FROM test" }]
+        queries: [{ query: "SELECT * FROM test" }],
       };
 
       const arrayResult = [1, 2, 3];
@@ -851,7 +975,7 @@ describe("convertPanelData", () => {
         mockResultMetaData,
         mockMetadata,
         mockChartPanelStyle,
-        mockAnnotations
+        mockAnnotations,
       );
 
       expect(result.chartType).toBe("custom_chart");
@@ -862,7 +986,7 @@ describe("convertPanelData", () => {
       const panelSchema = {
         type: "Area",
         queryType: "sql",
-        queries: [{ query: "SELECT * FROM test" }]
+        queries: [{ query: "SELECT * FROM test" }],
       };
 
       const result = await convertPanelData(
@@ -874,7 +998,7 @@ describe("convertPanelData", () => {
         mockResultMetaData,
         mockMetadata,
         mockChartPanelStyle,
-        mockAnnotations
+        mockAnnotations,
       );
 
       // Should fall to default case since "Area" != "area"
@@ -885,7 +1009,7 @@ describe("convertPanelData", () => {
       const panelSchema = {
         type: "area",
         queryType: "sql",
-        queries: [{ query: "SELECT * FROM test", fields: mockQueryFields }]
+        queries: [{ query: "SELECT * FROM test", fields: mockQueryFields }],
       };
 
       const { convertMultiSQLData } = await import("./convertSQLData");
@@ -900,7 +1024,7 @@ describe("convertPanelData", () => {
         mockMetadata,
         mockChartPanelStyle,
         mockAnnotations,
-        true
+        true,
       );
 
       expect(convertMultiSQLData).toHaveBeenCalledWith(
@@ -914,6 +1038,7 @@ describe("convertPanelData", () => {
         mockChartPanelStyle,
         mockAnnotations,
         true,
+        undefined,
       );
     });
 
@@ -921,7 +1046,7 @@ describe("convertPanelData", () => {
       const panelSchema = {
         type: "line",
         queryType: "promql",
-        queries: [{ query: "up", fields: mockQueryFields }]
+        queries: [{ query: "up", fields: mockQueryFields }],
       };
 
       const metaData = { value: [{ step: 15 }] };
@@ -937,7 +1062,7 @@ describe("convertPanelData", () => {
         mockMetadata,
         mockChartPanelStyle,
         mockAnnotations,
-        true
+        true,
       );
 
       expect(convertPromQLData).toHaveBeenCalledWith(
@@ -957,7 +1082,7 @@ describe("convertPanelData", () => {
       const panelSchema = {
         type: "bar",
         queryType: "sql",
-        queries: [{ query: "SELECT * FROM test", fields: mockQueryFields }]
+        queries: [{ query: "SELECT * FROM test", fields: mockQueryFields }],
       };
 
       const { convertMultiSQLData } = await import("./convertSQLData");
@@ -986,13 +1111,14 @@ describe("convertPanelData", () => {
         expect.anything(),
         expect.anything(),
         false,
+        undefined,
       );
     });
 
     it("should handle all parameters with null/undefined values", async () => {
       const panelSchema = {
         type: "table",
-        queries: [{ query: "SELECT * FROM test" }]
+        queries: [{ query: "SELECT * FROM test" }],
       };
 
       const result = await convertPanelData(
@@ -1004,7 +1130,7 @@ describe("convertPanelData", () => {
         null,
         null,
         null,
-        null
+        null,
       );
 
       expect(result.chartType).toBe("table");
@@ -1016,7 +1142,7 @@ describe("convertPanelData", () => {
       const panelSchema = {
         type: "table",
         queryType: "promql",
-        queries: [{ query: "up" }]
+        queries: [{ query: "up" }],
       };
 
       const { convertPromQLData } = await import("./convertPromQLData");
@@ -1029,7 +1155,7 @@ describe("convertPanelData", () => {
         mockResultMetaData,
         mockMetadata,
         mockChartPanelStyle,
-        mockAnnotations
+        mockAnnotations,
       );
 
       expect(convertPromQLData).toHaveBeenCalled();
@@ -1042,7 +1168,7 @@ describe("convertPanelData", () => {
       const panelSchema = {
         type: "geomap",
         queryType: "promql",
-        queries: [{ query: "up" }]
+        queries: [{ query: "up" }],
       };
 
       const { convertPromQLData } = await import("./convertPromQLData");
@@ -1055,7 +1181,7 @@ describe("convertPanelData", () => {
         mockResultMetaData,
         mockMetadata,
         mockChartPanelStyle,
-        mockAnnotations
+        mockAnnotations,
       );
 
       expect(convertPromQLData).toHaveBeenCalled();
@@ -1068,7 +1194,7 @@ describe("convertPanelData", () => {
       const panelSchema = {
         type: "maps",
         queryType: "promql",
-        queries: [{ query: "up" }]
+        queries: [{ query: "up" }],
       };
 
       const { convertPromQLData } = await import("./convertPromQLData");
@@ -1081,7 +1207,7 @@ describe("convertPanelData", () => {
         mockResultMetaData,
         mockMetadata,
         mockChartPanelStyle,
-        mockAnnotations
+        mockAnnotations,
       );
 
       expect(convertPromQLData).toHaveBeenCalled();
@@ -1093,14 +1219,16 @@ describe("convertPanelData", () => {
     it("should use convertPivotTableData when x, y, and breakdown fields present", async () => {
       const panelSchema = {
         type: "table",
-        queries: [{
-          query: "SELECT * FROM test",
-          fields: {
-            x: [{ column: "date" }],
-            y: [{ column: "count" }],
-            breakdown: [{ column: "region" }],
-          }
-        }]
+        queries: [
+          {
+            query: "SELECT * FROM test",
+            fields: {
+              x: [{ column: "date" }],
+              y: [{ column: "count" }],
+              breakdown: [{ column: "region" }],
+            },
+          },
+        ],
       };
 
       const { convertPivotTableData } = await import("./convertPivotTableData");
@@ -1113,7 +1241,7 @@ describe("convertPanelData", () => {
         mockResultMetaData,
         mockMetadata,
         mockChartPanelStyle,
-        mockAnnotations
+        mockAnnotations,
       );
 
       expect(convertPivotTableData).toHaveBeenCalledWith(panelSchema, mockData, mockStore);
@@ -1123,14 +1251,16 @@ describe("convertPanelData", () => {
     it("should use convertTableData when breakdown is empty (not pivot)", async () => {
       const panelSchema = {
         type: "table",
-        queries: [{
-          query: "SELECT * FROM test",
-          fields: {
-            x: [{ column: "date" }],
-            y: [{ column: "count" }],
-            breakdown: [],
-          }
-        }]
+        queries: [
+          {
+            query: "SELECT * FROM test",
+            fields: {
+              x: [{ column: "date" }],
+              y: [{ column: "count" }],
+              breakdown: [],
+            },
+          },
+        ],
       };
 
       const { convertTableData } = await import("./convertTableData");
@@ -1143,7 +1273,7 @@ describe("convertPanelData", () => {
         mockResultMetaData,
         mockMetadata,
         mockChartPanelStyle,
-        mockAnnotations
+        mockAnnotations,
       );
 
       expect(convertTableData).toHaveBeenCalled();
@@ -1153,7 +1283,7 @@ describe("convertPanelData", () => {
     it("should use convertTableData when fields are missing", async () => {
       const panelSchema = {
         type: "table",
-        queries: [{ query: "SELECT * FROM test" }]
+        queries: [{ query: "SELECT * FROM test" }],
       };
 
       const { convertTableData } = await import("./convertTableData");
@@ -1166,7 +1296,7 @@ describe("convertPanelData", () => {
         mockResultMetaData,
         mockMetadata,
         mockChartPanelStyle,
-        mockAnnotations
+        mockAnnotations,
       );
 
       expect(convertTableData).toHaveBeenCalled();
@@ -1179,7 +1309,7 @@ describe("convertPanelData", () => {
       const panelSchema = {
         type: "custom_chart",
         queryType: "promql",
-        queries: [{ query: "up" }]
+        queries: [{ query: "up" }],
       };
       const promqlData = [{ result: [{ metric: {}, values: [[1, "1"]] }] }];
 
@@ -1193,10 +1323,10 @@ describe("convertPanelData", () => {
         mockResultMetaData,
         mockMetadata,
         mockChartPanelStyle,
-        mockAnnotations
+        mockAnnotations,
       );
 
-      expect(runJavaScriptCode).toHaveBeenCalledWith(panelSchema, promqlData);
+      expect(runJavaScriptCode).toHaveBeenCalledWith(panelSchema, promqlData, undefined);
       expect(result.chartType).toBe("custom_chart");
     });
   });

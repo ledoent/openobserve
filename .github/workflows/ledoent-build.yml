@@ -10,9 +10,10 @@ name: ledoent build (review image)
 # Runs on ubicloud-standard-8 (native amd64, 8 vCPU / 32 GB) — ubuntu-latest
 # (16 GB) could not link the final openobserve binary.
 #
-# Consumed by ledoent/infra deployments/openobserve/values-ledoweb.yaml for
-# the observe-review.ledoweb.com side-by-side review deployment. Prod is
-# untouched.
+# The tag is <upstream release>-ledo-<shortsha>, e.g. v1.2.0-ledo-1a2b3c4d.
+# The release is read from the `upstream vX.Y.Z` base line in repos.yaml, so
+# the base is named in one place. Prod pins a tag in ledoent/infra
+# deployments/openobserve/values-ledoweb-prod.yaml; nothing deploys from here.
 
 on:
   push:
@@ -25,7 +26,7 @@ on:
         type: string
         default: build/deploy
       tag:
-        description: 'Image tag (default: v0.70.0-mobile-<shortsha>)'
+        description: 'Image tag (default: <upstream release>-ledo-<shortsha>)'
         required: false
         type: string
 
@@ -48,17 +49,29 @@ jobs:
           fetch-depth: 1
 
       - id: meta
+        env:
+          TAG_INPUT: ${{ inputs.tag }}
         run: |
-          if [ -n "${{ inputs.tag }}" ]; then
-            echo "tag=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
-          else
-            echo "tag=v0.70.0-mobile-$(git rev-parse --short=8 HEAD)" >> "$GITHUB_OUTPUT"
+          if [ -n "$TAG_INPUT" ]; then
+            echo "tag=$TAG_INPUT" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
+          base=$(awk '$1 == "-" && $2 == "upstream" && $3 ~ /^v[0-9]/ { print $3; exit }' repos.yaml)
+          if [ -z "$base" ]; then
+            echo "::error::repos.yaml names no 'upstream vX.Y.Z' base to tag the image with"
+            exit 1
+          fi
+          echo "tag=${base}-ledo-$(git rev-parse --short=8 HEAD)" >> "$GITHUB_OUTPUT"
+
+      # The channel comes from the checked-out release's rust-toolchain.toml, so
+      # moving the base to a new upstream release moves the toolchain with it.
+      - id: toolchain
+        run: echo "channel=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: nightly-2025-11-11
+          toolchain: ${{ steps.toolchain.outputs.channel }}
           targets: x86_64-unknown-linux-gnu
 
       - uses: Swatinem/rust-cache@v2
@@ -74,7 +87,9 @@ jobs:
           node-version: 22
 
       - name: Build frontend
-        run: cd web && npm ci && NODE_OPTIONS="--max-old-space-size=8192" npm run build
+        # `npm install`, as upstream's release Dockerfiles do: v1.2.0's lock file
+        # is out of step with package.json, so `npm ci` refuses it.
+        run: cd web && npm install --no-audit --no-fund && NODE_OPTIONS="--max-old-space-size=8192" npm run build
 
       - name: Build binary
         run: |

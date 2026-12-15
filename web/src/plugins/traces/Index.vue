@@ -16,271 +16,286 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 <!-- eslint-disable vue/attribute-hyphenation -->
 <template>
-  <q-page
-    class="tracePage tw:h-[calc(100vh-var(--navbar-height))] tw:min-h-[calc(100vh - var(--navbar-height))]! tw:max-h-[calc(100vh - var(--navbar-height))]! tw:overflow-hidden!"
+  <div
+    class="rounded-default tracePage flex h-full max-h-full! min-h-full! flex-col overflow-hidden!"
     id="tracePage"
     style="min-height: auto"
   >
-    <div id="tracesSecondLevel" class="full-height">
-      <q-splitter
-        class="traces-horizontal-splitter full-height"
-        v-model="splitterModel"
-        :disable="
+    <FirstDataPanel
+      v-if="firstDataArrival"
+      signal="traces"
+      variant="full"
+      :arrived="firstDataArrival"
+      class="mx-2.5 mt-2.5 shrink-0"
+      @dismiss="firstDataArrival = null"
+    />
+    <div id="tracesSecondLevel" class="h-full min-h-0 flex-1">
+      <OSplitter
+        :class="[
+          'traces-horizontal-splitter h-full',
           activeTab === 'service-graph' || activeTab === 'services-catalog'
-        "
-        horizontal
+            ? 'hide-splitter-separator'
+            : '',
+        ]"
+        v-model="splitterModel"
+        :disable="activeTab === 'service-graph' || activeTab === 'services-catalog'"
+        :horizontal="true"
+        unit="px"
+        :limits="[85, 400]"
+        :separatorStyle="{
+          height: '0.5625rem',
+          marginTop: '-0.3125rem',
+          marginBottom: '-0.3125rem',
+          zIndex: '10',
+        }"
         :before-class="
           activeTab === 'service-graph' || activeTab === 'services-catalog'
-            ? 'tw:max-h-[3.54rem]!'
-            : ''
+            ? 'z-auto overflow-visible max-h-[3.125rem]! max-md:h-auto! max-md:max-h-none!'
+            : 'z-auto overflow-visible'
         "
         @update:model-value="onSplitterUpdate"
       >
         <template v-slot:before>
-          <div
-            class="tw:w-full tw:h-full tw:px-[0.625rem] tw:pb-[0.625rem] q-pt-xs"
-          >
+          <!-- px-1 (4px): the search bar's own 6px internal inset (toolbar p-1.5)
+               + 4px = 10px, aligning the bar with the 10px field-list & results
+               panels below (matches the Logs page). -->
+          <div class="h-full w-full">
             <!-- Search Bar with Tab Toggle - Always visible to show tabs -->
-            <search-bar
+            <SearchBar
               data-test="logs-search-bar"
               ref="searchBarRef"
               :fieldValues="fieldValues"
               :isLoading="searchObj.loading"
               :activeTab="activeTab"
-              class="card-container"
-              @searchdata="searchData"
+              class="bg-card-glass-bg"
+              @searchdata="searchData()"
               @onChangeTimezone="refreshTimezone"
               @update:activeTab="activeTab = $event"
               @error-only-toggled="onErrorOnlyToggled"
               @filters-reset="onFiltersReset"
               @cancel-query="cancelSearch"
               @update:searchMode="onSearchModeChange"
-              @service-graph-refresh="serviceGraphRef?.loadServiceGraph()"
-              @services-catalog-refresh="
-                servicesCatalogRef?.loadServicesCatalog()
-              "
+              @apply-saved-view="onApplySavedView"
+              @recent-restore="onRecentRestore"
+              :refresh-loading="activeHealthView?.loading ?? false"
+              :refresh-last-run-at="activeHealthView?.lastRunAt ?? null"
+              @service-graph-refresh="serviceGraphRef?.refresh()"
+              @services-catalog-refresh="servicesCatalogRef?.refresh()"
+              @drill-down="searchResultRef?.openComparison()"
             />
           </div>
         </template>
         <template v-slot:after>
-          <!-- Service Graph Tab Content -->
-          <div
-            v-if="
-              activeTab === 'service-graph' && config.isEnterprise == 'true'
-            "
-            class="tw:px-[0.625rem] tw:pb-[0.625rem] tw:h-full tw:overflow-hidden"
-          >
-            <service-graph
-              ref="serviceGraphRef"
-              class="tw:h-full"
-              @view-traces="handleServiceGraphViewTraces"
-            />
-          </div>
-
-          <!-- Services Catalog Tab Content -->
-          <div
-            v-if="activeTab === 'services-catalog'"
-            class="tw:px-[0.625rem] tw:pb-[0.625rem] tw:h-full tw:overflow-hidden"
-          >
-            <services-catalog
-              ref="servicesCatalogRef"
-              class="tw:h-full"
-              @view-traces="handleServicesCatalogViewTraces"
-            />
-          </div>
-
-          <!-- Search Tab Content -->
-          <div
-            v-if="activeTab === 'search'"
-            id="tracesThirdLevel"
-            class="traces-search-result-container relative-position tw:h-full"
-          >
-            <!-- Note: Splitter max-height to be dynamically calculated with JS -->
-            <q-splitter
-              v-model="searchObj.config.splitterModel"
-              :limits="searchObj.config.splitterLimit"
-              style="width: 100%"
-              @update:model-value="onSplitterUpdate"
-              class="tw:h-full"
+          <div class="h-full overflow-hidden">
+            <!-- Service Graph Tab Content -->
+            <div
+              v-if="activeTab === 'service-graph' && config.isEnterprise == 'true'"
+              class="h-full overflow-hidden"
             >
-              <template #before>
-                <div class="tw:h-full tw:pl-[0.625rem] tw:pb-[0.625rem]">
-                  <index-list
-                    v-show="searchObj.meta.showFields"
-                    ref="indexListRef"
-                    :field-list="searchObj.data.stream.selectedStreamFields"
-                    :active-include-field-values="activeIncludeFilterValues"
-                    :active-exclude-field-values="activeExcludeFilterValues"
-                    data-test="traces-search-index-list"
-                    class="card-container tw:h-full"
-                    :key="searchObj.data.stream.streamLists"
-                    @update:changeStream="onChangeStream"
-                    @update:selectedFields="updateFieldVisibility"
-                  />
-                </div>
-              </template>
-              <template #separator>
-                <q-btn
-                  data-test="logs-search-field-list-collapse-btn"
-                  :icon="
-                    searchObj.meta.showFields ? 'chevron_left' : 'chevron_right'
-                  "
-                  :title="
-                    searchObj.meta.showFields
-                      ? t('traces.collapseFields')
-                      : t('traces.openFields')
-                  "
-                  :class="
-                    searchObj.meta.showFields
-                      ? 'splitter-icon-collapse'
-                      : 'splitter-icon-expand'
-                  "
-                  color="primary"
-                  size="sm"
-                  dense
-                  round
-                  @click="collapseFieldList"
-                />
-              </template>
-              <template #after>
-                <div class="tw:h-full tw:pr-[0.625rem] tw:pb-[0.625rem]">
-                  <div
-                    v-if="
-                      searchObj.data.errorMsg !== '' &&
-                      parseInt(searchObj.data.errorCode) !== 0 &&
-                      searchObj.loading == false
-                    "
-                    class="card-container tw:h-full"
-                  >
-                    <div class="text-center tw:pt-[2rem]">
-                      <!-- Actual error case -->
-                      <div
-                        data-test="traces-search-error-message"
-                        class="tw:text-[1.3rem] q-pt-lg"
-                      >
-                        {{ t("traces.errorRetrievingTraces") }}
-                        <q-btn
-                          v-if="
-                            searchObj.data.errorDetail ||
-                            searchObj?.data?.errorMsg
-                          "
-                          @click="toggleErrorDetails"
-                          size="sm"
-                          class="o2-secondary-button q-ml-sm"
-                          data-test="traces-search-error-details-btn"
-                          >{{ t("search.histogramErrorBtnLabel") }}</q-btn
-                        >
-                      </div>
-                      <!-- Collapsible error detail — shown below results when toggled -->
-                      <div class="text-center">
-                        <div class="tw:my-none tw:text-[1rem]! tw:px-[2rem]!">
-                          <span v-if="disableMoreErrorDetails">
-                            <SanitizedHtmlRenderer
-                              data-test="traces-search-detail-error-message"
-                              :htmlContent="searchObj?.data?.errorMsg"
-                              class="tw:pt-[1rem]"
-                            />
-                            <div
-                              v-if="searchObj?.data?.errorDetail"
-                              class="error-display__message tw:pt-[1rem]! tw:text-[var(--o2-text-2)]!"
-                            >
-                              {{ searchObj.data.errorDetail }}
-                            </div>
-                          </span>
-                        </div>
-                      </div>
-                      <!-- FTS not configured -->
-                      <div
-                        data-test="traces-search-error-20003"
-                        v-if="parseInt(searchObj.data.errorCode) == 20003"
-                      >
-                        <q-btn
-                          no-caps
-                          unelevated
-                          size="sm"
-                          bg-secondary
-                          class="no-border bg-secondary text-white"
-                          :to="
-                            '/streams?dialog=' +
-                            searchObj.data.stream.selectedStream.label
-                          "
-                          >Click here</q-btn
-                        >
-                        {{ t("traces.configureFullTextSearch") }}
-                      </div>
-                      <q-item-label>{{
-                        searchObj.data.additionalErrorMsg
-                      }}</q-item-label>
-                    </div>
-                  </div>
-                  <div
-                    v-else-if="
-                      searchObj.data.errorMsg !== '' &&
-                      parseInt(searchObj.data.errorCode) == 0 &&
-                      !searchObj.loading
-                    "
-                    data-test="traces-search-error-text"
-                    class="text-center tw:py-[40px] tw:text-[20px] card-container tw:h-full"
-                  >
-                    <SanitizedHtmlRenderer
-                      data-test="traces-search-detail-error-message"
-                      :htmlContent="searchObj?.data?.errorMsg"
-                      class="tw:pt-[1rem]"
+              <ServiceGraph
+                ref="serviceGraphRef"
+                class="h-full"
+                @view-traces="handleServiceGraphViewTraces"
+                @request:stream-change="onChildStreamChangeRequest"
+                @jump-to-stream-data="onJumpToPanelStreamData"
+              />
+            </div>
+
+            <!-- Services Catalog Tab Content -->
+            <div v-if="activeTab === 'services-catalog'" class="h-full overflow-hidden">
+              <ServicesCatalog
+                ref="servicesCatalogRef"
+                class="h-full"
+                @view-traces="handleServicesCatalogViewTraces"
+                @request:stream-change="onChildStreamChangeRequest"
+                @jump-to-stream-data="onJumpToPanelStreamData"
+              />
+            </div>
+
+            <!-- Search Tab Content -->
+            <div
+              v-if="activeTab === 'search'"
+              id="tracesThirdLevel"
+              class="traces-search-result-container relative-position relative h-full"
+            >
+              <!-- Drill down teleports into this; it covers the results so their scroll and brush state survive. -->
+              <div id="traces-drill-down-page" class="absolute inset-0 z-20 hidden has-[>*]:flex" />
+              <!-- Note: Splitter max-height to be dynamically calculated with JS -->
+              <OSplitter
+                v-model="searchObj.config.splitterModel"
+                :limits="isMobile ? [0, 0] : searchObj.config.splitterLimit"
+                separatorClass="w-px"
+                @update:model-value="onSplitterUpdate"
+                class="h-full w-full"
+              >
+                <template #before>
+                  <div class="border-border-default bg-surface-panel h-full border-e">
+                    <IndexList
+                      v-show="searchObj.meta.showFields && !isMobile"
+                      ref="indexListRef"
+                      :field-list="searchObj.data.stream.selectedStreamFields"
+                      :active-include-field-values="activeIncludeFilterValues"
+                      :active-exclude-field-values="activeExcludeFilterValues"
+                      data-test="traces-search-index-list"
+                      class="h-full"
+                      :key="searchObj.data.stream.streamLists"
+                      @update:changeStream="onChangeStream"
+                      @update:selectedFields="updateFieldVisibility"
                     />
                   </div>
-                  <div
-                    v-else-if="!isStreamSelected"
-                    class="card-container tw:h-full"
-                  >
-                    <div
-                      data-test="logs-search-no-stream-selected-text"
-                      class="text-center tw:mx-[10%] tw:py-[40px] tw:mt-0 tw:text-[20px]"
+                </template>
+                <template #after>
+                  <div class="h-full pb-2.5">
+                    <!-- No trace streams in org yet -->
+                    <FirstDataPanel
+                      v-if="
+                        !searchObj.loadingStream &&
+                        searchObj.data.stream.streamLists.length === 0 &&
+                        !searchObj.loading
+                      "
+                      v-slot="{ layout, statusLine }"
+                      signal="traces"
+                      variant="full"
+                      status-in-slot
+                      @detected="onFirstDataDetected"
                     >
-                      <q-icon name="info" color="primary" size="md" />
-                      {{ t("search.noStreamSelectedMessage") }}
+                      <TracesNoDataState
+                        :ai-enabled="isAiEnabled"
+                        :alternatives-only="layout === 'panel'"
+                        data-test="traces-no-streams-in-org-text"
+                        @ask-ai="onAskAiSetupTracing"
+                      >
+                        <template v-if="layout === 'status'" #status>
+                          <component :is="statusLine" />
+                        </template>
+                      </TracesNoDataState>
+                    </FirstDataPanel>
+                    <!-- Stable loading state while streams load / auto-run fires,
+                       so the empties don't flash in between. -->
+                    <div
+                      v-else-if="searchObj.loadingStream"
+                      class="bg-card-glass-bg text-text-secondary flex h-full flex-col items-center justify-center gap-2"
+                      data-test="traces-search-loading"
+                    >
+                      <OSpinner size="lg" />
+                      <span class="text-sm">{{ t("traces.fetchingTraces") }}</span>
+                    </div>
+                    <div
+                      v-else-if="searchObj.data.errorMsg !== '' && !searchObj.loading"
+                      data-test="traces-search-error-message"
+                      class="bg-card-glass-bg h-full"
+                    >
+                      <QueryErrorState
+                        :error-code="tracesErrorCode"
+                        :error-msg="searchObj.data.errorMsg"
+                        :error-detail="searchObj.data.errorDetail"
+                        :ai-enabled="isAiEnabled"
+                        :resource-name="searchObj.data.stream.selectedStream.value"
+                        size="hero"
+                        @ask-ai="onAskAiTracing"
+                        @configure-resource="onConfigureTracesStream"
+                      />
+                    </div>
+                    <div v-else-if="!isStreamSelected" class="max-lg:h-full">
+                      <TracesNoStreamState
+                        :org-id="store.state.selectedOrganization?.identifier"
+                        data-test="traces-no-stream-selected-text"
+                        @select-stream="onSelectTracesStream"
+                        @pick-stream="onPickTracesStream"
+                      />
+                    </div>
+                    <div
+                      v-else-if="
+                        isStreamSelected &&
+                        !searchObj.searchApplied &&
+                        !searchObj.data.queryResults?.hits?.length
+                      "
+                    >
+                      <OEmptyState
+                        preset="no-query-applied"
+                        size="hero"
+                        data-test="traces-search-not-started-text"
+                        @action="() => searchData()"
+                      />
+                    </div>
+                    <div v-else data-test="logs-search-search-result" class="h-full!">
+                      <SearchResult
+                        ref="searchResultRef"
+                        :show-error-only="showErrorOnly"
+                        :ai-enabled="isAiEnabled"
+                        :stream-doc-time-range="streamDocTimeRange"
+                        :query-window-us="queryWindowUs"
+                        @update:datetime="setHistogramDate"
+                        @update:scroll="getMoreData"
+                        @update:sort="runQueryOnSort"
+                        @shareLink="(range: any) => copyTracesUrl(t, range)"
+                        @metrics:editor-filter-set="onMetricsEditorFilterSet"
+                        @metrics:editor-filter-run="onMetricsEditorFilterRun"
+                        @run-query="searchData()"
+                        @remove-filter="onRemoveTracesFilter"
+                        @jump-to-stream-data="onJumpToTracesStreamData"
+                        @error-only-toggled="onErrorOnlyToggled"
+                        @ask-ai="onAskAiTracing"
+                        @send-to-ai-chat="sendToAiChat"
+                        @open-mobile-fields="mobileFieldsOpen = true"
+                      />
                     </div>
                   </div>
-                  <div
-                    data-test="traces-search-not-started-text"
-                    v-else-if="
-                      isStreamSelected &&
-                      !searchObj.searchApplied &&
-                      !searchObj.data.queryResults?.hits?.length
-                    "
-                    class="text-center tw:py-[40px] tw:text-[20px] card-container tw:h-full"
-                  >
-                    <q-icon name="info" color="primary" size="md" />
-                    {{ t("search.applySearch") }}
-                  </div>
-                  <div
-                    v-else
-                    data-test="logs-search-search-result"
-                    class="tw:h-full!"
-                  >
-                    <search-result
-                      ref="searchResultRef"
-                      @update:datetime="setHistogramDate"
-                      @update:scroll="getMoreData"
-                      @update:sort="runQueryOnSort"
-                      @shareLink="copyTracesUrl"
-                      @metrics:filters-updated="onMetricsFiltersUpdated"
-                      @run-query="searchData"
-                    />
-                  </div>
-                </div>
-              </template>
-            </q-splitter>
+                </template>
+              </OSplitter>
+            </div>
           </div>
         </template>
-      </q-splitter>
+      </OSplitter>
     </div>
-  </q-page>
+
+    <ODrawer
+      v-if="isMobile"
+      v-model:open="mobileFieldsOpen"
+      side="left"
+      size="sm"
+      bleed
+      seamless
+      anchor="#tracesThirdLevel"
+      data-test="traces-mobile-fields-drawer"
+    >
+      <div class="flex h-full flex-col overflow-hidden pt-2.5">
+        <IndexList
+          ref="mobileIndexListRef"
+          :field-list="searchObj.data.stream.selectedStreamFields"
+          :active-include-field-values="activeIncludeFilterValues"
+          :active-exclude-field-values="activeExcludeFilterValues"
+          data-test="traces-search-index-list-mobile"
+          class="h-full"
+          :key="searchObj.data.stream.streamLists"
+          @update:changeStream="onChangeStream"
+          @update:selectedFields="updateFieldVisibility"
+        />
+      </div>
+    </ODrawer>
+
+    <ODialog
+      v-model:open="streamChangeDialog.show"
+      :title="t('traces.index.changeStreamTitle')"
+      size="sm"
+      :primary-button-label="t('traces.index.switchStream')"
+      :secondary-button-label="t('traces.index.cancel')"
+      @click:primary="applyStreamChange(streamChangeDialog.pendingStream)"
+      @click:secondary="streamChangeDialog.show = false"
+    >
+      <p>{{ t("traces.index.changeStreamMessage") }}</p>
+    </ODialog>
+    <div class="sr-only" aria-live="polite" aria-atomic="true" data-test="traces-row-nav-live">
+      {{ tracesRowNavAnnouncement }}
+    </div>
+  </div>
 </template>
 
 <script lang="ts" setup>
 // @ts-nocheck
+import { unescapeSqlLiteral } from "@/utils/query/sqlFilterBuilder";
+import { buildFunctionArgs } from "@/utils/query/sqlCompletion";
 import {
-  defineComponent,
   ref,
   onDeactivated,
   onActivated,
@@ -290,76 +305,130 @@ import {
   defineAsyncComponent,
   watch,
 } from "vue";
-import { useQuasar, date, copyToClipboard } from "quasar";
 import { useStore } from "vuex";
-import { useI18n } from "vue-i18n";
+import { raw, useI18nTyped } from "@/types/i18n";
 import { useRouter } from "vue-router";
 
 import useTraces from "@/composables/useTraces";
-import {
-  contextRegistry,
-  createTracesContextProvider,
-} from "@/composables/contextProviders";
+import { contextRegistry, createTracesContextProvider } from "@/composables/contextProviders";
 
 import TransformService from "@/services/jstransform";
 import {
   b64EncodeUnicode,
-  verifyOrganizationStatus,
   b64DecodeUnicode,
-  formatTimeWithSuffix,
-  timestampToTimezoneDate,
-  escapeSingleQuotes,
   getUUID,
   generateTraceContext,
 } from "@/utils/zincutils";
+import { buildViewTracesFilter, normalizeViewTracesPayload } from "./viewTracesHandoff";
+import {
+  tracesQueryNotRun,
+  tracesRunIsStaged,
+  tracesSearchRunSignature,
+} from "./tracesSearchBar.utils";
+import { chartColor } from "@/utils/chartTheme";
 import useHttpStreaming from "@/composables/useStreamingSearch";
-import segment from "@/services/segment_analytics";
+import analytics from "@/services/product_analytics";
 import config from "@/aws-exports";
 import { logsErrorMessage } from "@/utils/common";
+import { rangesFromServerError } from "@/utils/query/sqlDiagnostics";
 import useNotifications from "@/composables/useNotifications";
 import { getConsumableRelativeTime } from "@/utils/date";
-import { cloneDeep, debounce } from "lodash-es";
+import { describePeriod } from "@/utils/dashboard/calendarPeriods";
+import { cloneDeep } from "lodash-es";
 import { computed } from "vue";
 import useStreams from "@/composables/useStreams";
-import { parseDurationWhereClause } from "@/composables/useDurationPercentiles";
-import { parseSpanKindWhereClause } from "@/utils/traces/constants";
+import { applyFieldGrouping, buildSemanticIndex, type FieldObj } from "@/utils/fieldCategories";
+import {
+  useServiceCorrelation,
+  type KeyFieldsConfig,
+  type FieldGroupingConfig,
+} from "@/composables/useServiceCorrelation";
+import { resolveTracesFilter } from "@/utils/traces/resolveTracesFilter";
+import {
+  isRequiredCondition,
+  mergeFilterTerm,
+  removeRequiredCondition,
+} from "@/utils/traces/filterUtils";
 import { logsUtils } from "@/composables/useLogs/logsUtils";
 import { useTracesTableColumns } from "./composables/useTracesTableColumns";
-import type { TraceSearchMode } from "@/ts/interfaces/traces/trace.types";
+import { tracesRowNavAnnouncement } from "./composables/tracesRowNav";
+import { resolveTraceSearchMode, type TraceSearchMode } from "@/ts/interfaces/traces/trace.types";
+import { isRangeSelectionCurrent } from "@/plugins/traces/metrics/latencyHeatmap";
 import { isLLMTrace } from "@/utils/llmUtils";
+import ODialog from "@/lib/overlay/Dialog/ODialog.vue";
+import ODrawer from "@/lib/overlay/Drawer/ODrawer.vue";
+import useBreakpoint from "@/composables/useBreakpoint";
+import OSplitter from "@/lib/core/Splitter/OSplitter.vue";
+import OEmptyState from "@/lib/core/EmptyState/OEmptyState.vue";
+import OSpinner from "@/lib/feedback/Spinner/OSpinner.vue";
+import QueryErrorState from "@/components/common/QueryErrorState.vue";
+import TracesNoDataState from "@/plugins/traces/TracesNoDataState.vue";
+import FirstDataPanel from "@/components/ingestion/FirstDataPanel.vue";
+import type { FirstEventResult } from "@/composables/firstEvent/useFirstEventWatch";
+import TracesNoStreamState from "@/plugins/traces/TracesNoStreamState.vue";
 import { saveTracesStream, restoreTracesStream } from "@/utils/streamPersist";
+import { resolveTraceStream } from "@/utils/traces/streamSelection";
 import { useCorrelationFilters } from "@/composables/useCorrelationDefaultSlug";
+import { toast } from "@/lib/feedback/Toast/useToast";
+import { useShortcuts } from "@/lib/vue-shortcut-manager";
+import { recordPageLoad, recordPageRequest, type PageLoadReason } from "@/utils/pageCrossing";
+import { isInputFocused } from "@/utils/keyboardShortcuts";
+import { useRecentSearches } from "@/composables/queryHistory/useRecentSearches";
+import {
+  runResultFromError,
+  toRunError,
+  type RestoreTime,
+} from "@/utils/queryHistory/recentSearches";
+import { buildTracesRecord, tracesRestore } from "@/utils/queryHistory/traces";
+import { openRecentOnItsPage, takeRecentLanding } from "@/utils/queryHistory/routes";
+import type { HistoryTime, QueryHistoryEntry } from "@/services/query_history";
+
+interface TracesSavedView {
+  version?: number;
+  stream: { label: string; value: string };
+  editorValue: string;
+  datetime: { type: string; relativeTimePeriod: string; startTime: number; endTime: number };
+  searchMode: "spans" | "traces";
+  sortBy: string;
+  sortOrder: string;
+  selectedFields?: string[];
+}
+
+defineOptions({ name: "AppTraces" });
 
 const SearchBar = defineAsyncComponent(() => import("./SearchBar.vue"));
 const IndexList = defineAsyncComponent(() => import("./IndexList.vue"));
 const SearchResult = defineAsyncComponent(() => import("./SearchResult.vue"));
-const SanitizedHtmlRenderer = defineAsyncComponent(
-  () => import("@/components/SanitizedHtmlRenderer.vue"),
-);
 const ServiceGraph = defineAsyncComponent(() => import("./ServiceGraph.vue"));
-const ServicesCatalog = defineAsyncComponent(
-  () => import("./ServicesCatalog.vue"),
-);
+const ServicesCatalog = defineAsyncComponent(() => import("./ServicesCatalog.vue"));
+
+const supportedTraceSearchMode = (value: unknown): TraceSearchMode =>
+  resolveTraceSearchMode(value, config.isEnterprise === "true");
 
 const store = useStore();
+const { record: recordRecent } = useRecentSearches();
 const activeTab = computed(() => {
   if (searchObj.meta.searchMode === "service-graph") return "service-graph";
-  if (searchObj.meta.searchMode === "services-catalog")
-    return "services-catalog";
+  if (searchObj.meta.searchMode === "services-catalog") return "services-catalog";
   return "search";
 });
 const router = useRouter();
-const $q = useQuasar();
-const { t } = useI18n();
+const { t } = useI18nTyped();
+// Bubbles AI-chat requests up to MainLayout, which opens the O2AIChat panel.
+const emit = defineEmits(["sendToAiChat"]);
 const {
   searchObj,
   resetSearchObj,
   getUrlQueryParams,
+  applyUrlListState,
+  syncUrlViewState,
   copyTracesUrl,
   formatTracesMetaData,
   setServiceColors,
   loadLocalLogFilterField,
   updatedLocalLogFilterField,
+  loadTracesParser,
+  tracesParser,
 } = useTraces();
 const { fnParsedSQL } = logsUtils();
 
@@ -376,24 +445,68 @@ const correlationFilters = useCorrelationFilters({
 });
 correlationFilters.watchQuery();
 
-let refreshIntervalID = 0;
-const searchResultRef = ref(null);
+const searchResultRef = ref<any>(null);
 const searchBarRef = ref(null);
 const serviceGraphRef = ref<any>(null);
 const servicesCatalogRef = ref<any>(null);
-const splitterModel = ref(15);
-let parser: any;
+// The toolbar's one refresh button shows whichever of these two tabs is open.
+const activeHealthView = computed(() =>
+  activeTab.value === "service-graph"
+    ? serviceGraphRef.value
+    : activeTab.value === "services-catalog"
+      ? servicesCatalogRef.value
+      : null,
+);
+const splitterModel = ref(90);
 const fieldValues = ref({});
+
+const { isMobile, isTablet } = useBreakpoint();
+const mobileFieldsOpen = ref(false);
+watch(
+  isMobile,
+  (mobile, wasMobile) => {
+    if (mobile) {
+      searchObj.config.splitterModel = 0;
+      splitterModel.value = 150;
+    } else if (wasMobile) {
+      if (searchObj.config.splitterModel === 0 && searchObj.meta.showFields) {
+        searchObj.config.splitterModel = searchObj.config.lastSplitterPosition || 20;
+      }
+      splitterModel.value = 90;
+    }
+  },
+  { immediate: true },
+);
+// md–lg: the desktop 20% pane is ~140px, too narrow for the stream picker.
+let preTabletSplitter: number | null = null;
+watch(
+  isTablet,
+  (tablet, wasTablet) => {
+    if (tablet && searchObj.config.splitterModel > 0 && searchObj.config.splitterModel < 30) {
+      preTabletSplitter = searchObj.config.splitterModel;
+      searchObj.config.splitterModel = 30;
+    } else if (wasTablet && !tablet && !isMobile.value && preTabletSplitter !== null) {
+      // Back on a laptop: undo the floor unless the reader dragged the pane since.
+      if (searchObj.config.splitterModel === 30) {
+        searchObj.config.splitterModel = preTabletSplitter;
+      }
+      preTabletSplitter = null;
+    }
+  },
+  { immediate: true },
+);
 const { showErrorNotification } = useNotifications();
-const disableMoreErrorDetails = ref(false);
-const toggleErrorDetails = () => {
-  disableMoreErrorDetails.value = !disableMoreErrorDetails.value;
+const indexListRef = ref<{ refreshOpenFieldValues?: () => void } | null>(null);
+const mobileIndexListRef = ref<{ refreshOpenFieldValues?: () => void } | null>(null);
+// Only once the new stream's fields and query are final, or open fields fetch from a half-applied state.
+const refreshOpenFieldValues = () => {
+  indexListRef.value?.refreshOpenFieldValues?.();
+  mobileIndexListRef.value?.refreshOpenFieldValues?.();
 };
-const indexListRef = ref(null);
-const { getStreams, getStream } = useStreams();
+const { getStreams, getStream } = useStreams(t);
+const { loadSemanticGroups, loadKeyFields, loadFieldGrouping } = useServiceCorrelation();
 const chartRedrawTimeout = ref(null);
-const { fetchQueryDataWithHttpStream, cancelStreamQueryBasedOnRequestId } =
-  useHttpStreaming();
+const { fetchQueryDataWithHttpStream, cancelStreamQueryBasedOnRequestId } = useHttpStreaming();
 // AI copilot context provider for traces page
 const setupContextProvider = () => {
   const provider = createTracesContextProvider(searchObj, store);
@@ -411,52 +524,34 @@ const { buildColumns } = useTracesTableColumns();
 let currentSearchTraceId: string | null = null;
 // Track the count query stream so it can be cancelled independently
 let currentCountTraceId: string | null = null;
+// Bumped when the page leaves, so a load still awaiting the parser or stream list drops its results.
+let pageGeneration = 0;
+let pageLoaded = false;
+// A landing claimed by a load the page left mid-way, replayed by the next load.
+let pendingLanding: { run: boolean } | null = null;
 // The processed WHERE clause from the last buildSearch() call — used for the count query
 let builtWhereClause = "";
-/**
- * Tracks per-request streaming partition state.
- * Each backend partition emits a search_response_metadata event; each chunk
- * within that partition emits a search_response_hits event.
- * We decide replace vs append using the same pattern as useSearchResponseHandler.
- */
-const tracesPartitionMap: Record<
-  string,
-  { partition: number; chunks: Record<number, number> }
-> = {};
+// Paging must keep page 1's filter, so later editor edits never mix into it.
+let submittedFilter = "";
+// A link's page applies to the first search after it is read; any later Run starts at page 1.
+let pendingUrlPage: number | null = null;
+let stopUrlSync = syncUrlViewState();
+// A page's stream can open with an empty batch, so only an actual write may end the replace phase.
+const tracesRequestState: Record<string, { hasWritten: boolean }> = {};
 
-const selectedStreamName = computed(
-  () => searchObj.data.stream.selectedStream.value,
-);
+const selectedStreamName = computed(() => searchObj.data.stream.selectedStream.value);
 
 const isLLMSpanPresent = ref(false);
-
-const importSqlParser = async () => {
-  const useSqlParser: any = await import("@/composables/useParser");
-  const { sqlParser }: any = useSqlParser.default();
-  parser = await sqlParser();
-};
 
 function getQueryTransform() {
   try {
     searchObj.data.stream.functions = [];
-    TransformService.list(
-      1,
-      100000,
-      "name",
-      false,
-      "",
-      store.state.selectedOrganization.identifier,
-    )
+    TransformService.list(1, 100000, "name", false, "", store.state.selectedOrganization.identifier)
       .then((res) => {
         res.data.list.map((data: any) => {
-          let args: any = [];
-          for (let i = 0; i < parseInt(data.num_args); i++) {
-            args.push("'${1:value}'");
-          }
-
           let itemObj = {
             name: data.name,
-            args: "(" + args.join(",") + ")",
+            args: buildFunctionArgs(data.num_args),
           };
           if (!data.stream_name) {
             searchObj.data.stream.functions.push(itemObj);
@@ -468,14 +563,16 @@ function getQueryTransform() {
     return;
   } catch (e) {
     searchObj.loading = false;
-    showErrorNotification("Error while getting functions");
+    showErrorNotification(t("traces.index.errorGettingFunctions"));
   }
 }
 
 async function getStreamList() {
+  const generation = pageGeneration;
   try {
     return getStreams("traces", false)
       .then(async (res) => {
+        if (generation !== pageGeneration) return;
         searchObj.data.streamResults = res;
 
         if (res.list.length > 0) {
@@ -500,36 +597,32 @@ async function getStreamList() {
         }
 
         await extractFields();
-        const queryBeforeRestore = searchObj.data.editorValue;
+        if (generation !== pageGeneration) return;
         correlationFilters.restore();
-        const filterWasRestored =
-          !queryBeforeRestore && !!searchObj.data.editorValue;
 
-        if (
-          searchObj.data.editorValue &&
-          searchObj.data.stream.selectedStreamFields.length
-        )
+        // Restore filter chips from the editor value. The single mount search is
+        // owned by loadPageData() (after getStreamList resolves), so we do NOT
+        // trigger a search here.
+        if (searchObj.data.editorValue && searchObj.data.stream.selectedStreamFields.length)
           nextTick(() => {
             restoreFilters(searchObj.data.editorValue);
-            if (filterWasRestored) searchData();
           });
       })
       .catch((e) => {
+        if (generation !== pageGeneration) return;
         searchObj.loadingStream = false;
-        $q.notify({
-          type: "negative",
-          message:
-            "Error while pulling index for selected organization" + e.message,
-          timeout: 2000,
+        toast({
+          variant: "error",
+          message: t("traces.index.errorPullingIndex", { message: e.message }),
         });
       })
       .finally(() => {
-        searchObj.loadingStream = false;
+        if (generation === pageGeneration) searchObj.loadingStream = false;
       });
   } catch (e) {
     searchObj.loadingStream = false;
     console.error("Error while getting streams", e);
-    showErrorNotification("Error while getting streams");
+    showErrorNotification(t("traces.index.errorGettingStreams"));
   }
 }
 
@@ -537,136 +630,38 @@ function loadStreamLists() {
   try {
     const queryParams = router.currentRoute.value.query;
     const previouslySelectedStream = searchObj.data.stream.selectedStream.value;
-    const persistedStream =
-      store.state.zoConfig?.auto_query_enabled && !queryParams.stream
-        ? restoreTracesStream(store.state.selectedOrganization.identifier)
-        : "";
-    searchObj.data.stream.streamLists = [];
-    if (searchObj.data.streamResults.list.length > 0) {
-      let selectedStreamItemObj = {};
-      let foundPriorityMatch = false;
-      searchObj.data.streamResults.list.map((item: any) => {
-        let itemObj = {
-          label: item.name,
-          value: item.name,
-        };
-        searchObj.data.stream.streamLists.push(itemObj);
+    const persistedStream = restoreTracesStream(store.state.selectedOrganization.identifier);
+    const streams = searchObj.data.streamResults.list;
+    searchObj.data.stream.streamLists = streams.map((item: any) => ({
+      label: item.name,
+      value: item.name,
+    }));
 
-        if (queryParams.stream === item.name) {
-          selectedStreamItemObj = itemObj;
-          foundPriorityMatch = true;
-        } else if (
-          !foundPriorityMatch &&
-          !queryParams.stream &&
-          previouslySelectedStream === item.name
-        ) {
-          selectedStreamItemObj = itemObj;
-          foundPriorityMatch = true;
-        } else if (
-          !foundPriorityMatch &&
-          !queryParams.stream &&
-          !previouslySelectedStream &&
-          persistedStream === item.name
-        ) {
-          selectedStreamItemObj = itemObj;
-          foundPriorityMatch = true;
-        }
-      });
+    const selectedStream = resolveTraceStream(streams, [
+      typeof queryParams.stream === "string" ? queryParams.stream : "",
+      previouslySelectedStream,
+      persistedStream,
+    ]);
 
-      if (selectedStreamItemObj.label != undefined) {
-        searchObj.data.stream.selectedStream = selectedStreamItemObj;
-      } else {
-        searchObj.data.stream.selectedStream = {
-          label: "",
-          value: "",
-        };
-        searchObj.loading = false;
-        searchObj.data.queryResults = {};
-        searchObj.data.sortedQueryResults = [];
-        searchObj.data.stream.selectedStreamFields = [];
-        searchObj.data.histogram = {
-          layout: {},
-          data: [],
-        };
-      }
+    if (selectedStream) {
+      searchObj.data.stream.selectedStream = {
+        label: selectedStream,
+        value: selectedStream,
+      };
     } else {
+      searchObj.data.stream.selectedStream = { label: "", value: "" };
       searchObj.loading = false;
+      searchObj.data.queryResults = {};
+      searchObj.data.sortedQueryResults = [];
+      searchObj.data.stream.selectedStreamFields = [];
+      searchObj.data.histogram = {
+        layout: {},
+        data: [],
+      };
     }
   } catch (e) {
     searchObj.loading = false;
-    showErrorNotification("Error while loading streams");
-  }
-}
-
-function getConsumableDateTime() {
-  try {
-    if (searchObj.data.datetime.tab == "relative") {
-      let period = "";
-      let periodValue = 0;
-      // quasar does not support arithmetic on weeks. convert to days.
-
-      if (
-        searchObj.data.datetime.relative.period.label.toLowerCase() == "weeks"
-      ) {
-        period = "days";
-        periodValue = searchObj.data.datetime.relative.value * 7;
-      } else {
-        period = searchObj.data.datetime.relative.period.label.toLowerCase();
-        periodValue = searchObj.data.datetime.relative.value;
-      }
-      const subtractObject = '{"' + period + '":' + periodValue + "}";
-
-      let endTimeStamp = new Date();
-      if (searchObj.data.resultGrid.currentPage > 0) {
-        endTimeStamp = searchObj.data.resultGrid.currentDateTime;
-      } else {
-        searchObj.data.resultGrid.currentDateTime = endTimeStamp;
-      }
-
-      const startTimeStamp = date.subtractFromDate(
-        endTimeStamp,
-        JSON.parse(subtractObject),
-      );
-
-      return {
-        start_time: startTimeStamp,
-        end_time: endTimeStamp,
-      };
-    } else {
-      let start, end;
-      if (
-        searchObj.data.datetime.absolute.date.from == "" &&
-        searchObj.data.datetime.absolute.startTime == ""
-      ) {
-        start = new Date();
-      } else {
-        start = new Date(
-          searchObj.data.datetime.absolute.date.from +
-            " " +
-            searchObj.data.datetime.absolute.startTime,
-        );
-      }
-      if (
-        searchObj.data.datetime.absolute.date.to == "" &&
-        searchObj.data.datetime.absolute.endTime == ""
-      ) {
-        end = new Date();
-      } else {
-        end = new Date(
-          searchObj.data.datetime.absolute.date.to +
-            " " +
-            searchObj.data.datetime.absolute.endTime,
-        );
-      }
-      const rVal = {
-        start_time: start,
-        end_time: end,
-      };
-      return rVal;
-    }
-  } catch (e) {
-    searchObj.loading = false;
-    console.error("Error while getting consumable date time");
+    showErrorNotification(t("traces.index.errorLoadingStreams"));
   }
 }
 
@@ -683,49 +678,54 @@ const getDefaultRequest = () => {
   };
 };
 
-function buildSearch() {
+function resolveSearchWindow(reuseLastWindow: boolean) {
+  const lastQuery = searchObj.data.queryPayload?.query;
+  const datetime = searchObj.data.datetime;
+  // An unsearched box or brush moves the picker with the editor, so a sort takes that window, never the old one.
+  const pickerMoved =
+    datetime.startTime !== lastQuery?.start_time || datetime.endTime !== lastQuery?.end_time;
+  if (reuseLastWindow && !pickerMoved && lastQuery?.start_time && lastQuery?.end_time) {
+    return { startTime: lastQuery.start_time, endTime: lastQuery.end_time };
+  }
+  if (datetime.type !== "relative") return cloneDeep(datetime);
+
+  const timestamps: any = getConsumableRelativeTime(datetime.relativeTimePeriod);
+  // The charts and side panels read datetime start/end, so they must match the window this request uses.
+  if (
+    timestamps?.startTime &&
+    timestamps?.endTime &&
+    timestamps.startTime != "Invalid Date" &&
+    timestamps.endTime != "Invalid Date"
+  ) {
+    datetime.startTime = timestamps.startTime;
+    datetime.endTime = timestamps.endTime;
+  }
+  return timestamps;
+}
+
+function buildSearch(reuseLastWindow = false) {
   try {
     let query = searchObj.data.editorValue.trim();
     var req = getDefaultRequest();
-    req.query.from =
-      searchObj.data.resultGrid.currentPage *
-      searchObj.meta.resultGrid.rowsPerPage;
+    req.query.from = searchObj.data.resultGrid.currentPage * searchObj.meta.resultGrid.rowsPerPage;
     req.query.size = parseInt(searchObj.meta.resultGrid.rowsPerPage, 10);
 
-    let timestamps: any =
-      searchObj.data.datetime.type === "relative"
-        ? getConsumableRelativeTime(searchObj.data.datetime.relativeTimePeriod)
-        : cloneDeep(searchObj.data.datetime);
+    const timestamps: any = resolveSearchWindow(reuseLastWindow);
 
     req.query.start_time = timestamps.startTime;
     req.query.end_time = timestamps.endTime;
 
-    let parseQuery = query.split("|");
-    let queryFunctions = "";
-    let whereClause = "";
-
-    if (parseQuery.length > 1) {
-      queryFunctions = "," + parseQuery[0].trim();
-      whereClause = parseQuery[1].trim();
-    } else {
-      whereClause = parseQuery[0].trim();
-    }
+    // The whole query IS the where clause. Do not split on "|": the legacy
+    // "function | where" syntax is gone, and the split is quote-unaware, so a pipe
+    // inside a term such as match_all('text | error') would push half the term into
+    // the [QUERY_FUNCTIONS] slot before FROM and leave a broken where clause.
+    const queryFunctions = "";
+    let whereClause = query.trim();
 
     if (whereClause.trim() != "") {
-      // Convert human-readable duration suffixes (e.g. '1.50ms') to raw µs.
-      const durationParseResult = parseDurationWhereClause(
+      whereClause = resolveTracesFilter(
         whereClause,
-        parser,
-        searchObj.data.stream.selectedStream.value,
-      );
-      if (typeof durationParseResult === "string") {
-        whereClause = durationParseResult;
-      }
-
-      // Convert span_kind display labels (e.g. 'Server') to numeric OTEL keys (e.g. '2').
-      whereClause = parseSpanKindWhereClause(
-        whereClause,
-        parser,
+        tracesParser.value,
         searchObj.data.stream.selectedStream.value,
       );
 
@@ -741,10 +741,7 @@ function buildSearch() {
         .replace(/> =(?=(?:[^"']*"[^"']*"')*[^"']*$)/g, " >=");
 
       builtWhereClause = whereClause;
-      req.query.sql = req.query.sql.replace(
-        "[WHERE_CLAUSE]",
-        " WHERE " + whereClause,
-      );
+      req.query.sql = req.query.sql.replace("[WHERE_CLAUSE]", " WHERE " + whereClause);
     } else {
       builtWhereClause = "";
       req.query.sql = req.query.sql.replace("[WHERE_CLAUSE]", "");
@@ -766,15 +763,28 @@ function buildSearch() {
   } catch (e) {
     console.error("Error while constructing the search query", e);
     searchObj.loading = false;
-    showErrorNotification(
-      "An error occurred while constructing the search query.",
-    );
+    showErrorNotification(t("traces.index.errorConstructingQuery"));
   }
+}
+
+// The stream and view a count was taken over; a run over another dataset must not keep it.
+let countedDataset = "";
+
+// A re-run keeps the last error count and pager on screen until its own count lands.
+function dropKeptCount(results: any) {
+  results.countPending = false;
+  if (searchObj.data.queryResults !== results) return;
+  results.errorCount = undefined;
+  searchObj.meta.resultGrid.showPagination = false;
 }
 
 function fetchTracesCount() {
   const queryReq = searchObj.data.queryPayload;
-  if (!queryReq || !selectedStreamName.value) return;
+  const results = searchObj.data.queryResults;
+  if (!queryReq || !selectedStreamName.value) {
+    dropKeptCount(results);
+    return;
+  }
 
   const streamName = selectedStreamName.value;
   const whereClause = builtWhereClause ? ` WHERE ${builtWhereClause}` : "";
@@ -790,7 +800,15 @@ function fetchTracesCount() {
       org_id: searchObj.organizationIdentifier,
     });
   }
-  currentCountTraceId = generateTraceContext().traceId;
+  const countTraceId = generateTraceContext().traceId;
+  currentCountTraceId = countTraceId;
+  // A newer search replaces queryResults, so a late count must not land on it.
+  let landed = false;
+  const settle = () => {
+    if (currentCountTraceId === countTraceId) currentCountTraceId = null;
+    if (landed) results.countPending = false;
+    else dropKeptCount(results);
+  };
 
   fetchQueryDataWithHttpStream(
     {
@@ -807,54 +825,36 @@ function fetchTracesCount() {
       type: "search",
       pageType: "traces",
       searchType: "ui",
-      traceId: currentCountTraceId,
+      traceId: countTraceId,
       org_id: searchObj.organizationIdentifier,
     },
     {
       data: (_payload: any, response: any) => {
+        if (searchObj.data.queryResults !== results) return;
         const hits: any[] = response.content?.results?.hits || [];
         if (hits.length > 0) {
-          const count = isSpansMode
-            ? (hits[0]?.span_count ?? 0)
-            : (hits[0]?.trace_count ?? 0);
-          searchObj.data.queryResults.total = count;
-          searchObj.data.queryResults.errorCount = hits[0]?.error_count ?? 0;
+          const count = isSpansMode ? (hits[0]?.span_count ?? 0) : (hits[0]?.trace_count ?? 0);
+          results.total = count;
+          results.errorCount = hits[0]?.error_count ?? 0;
           searchObj.meta.resultGrid.showPagination = count > 0;
+          landed = true;
         }
       },
-      error: (_payload: any, _err: any) => {
-        console.error("Failed to fetch traces count");
-        currentCountTraceId = null;
+      error: (_payload: any, err: any) => {
+        // The count is a best-effort badge; the main search reports its own failures.
+        console.warn("Failed to fetch traces count", err);
+        settle();
       },
       complete: (_payload: any) => {
-        currentCountTraceId = null;
+        settle();
       },
       reset: (_payload: any) => {},
     },
   );
 }
 
-const showTraceDetailsError = () => {
-  showErrorNotification(
-    `Trace ${router.currentRoute.value.query.trace_id} not found`,
-  );
-  const query = cloneDeep(router.currentRoute.value.query);
-  delete query.trace_id;
-  router.push({
-    name: "traces",
-    query: {
-      ...query,
-    },
-  });
-  return;
-};
-
 const updateFieldValues = (data) => {
-  const excludedFields = [
-    store.state.zoConfig.timestamp_column,
-    "_start_time_ns",
-    "_end_time_ns",
-  ];
+  const excludedFields = [store.state.zoConfig.timestamp_column, "_start_time_ns", "_end_time_ns"];
   data.forEach((item) => {
     // Create set for each field values and add values to corresponding set
     Object.keys(item).forEach((key) => {
@@ -873,16 +873,48 @@ const updateFieldValues = (data) => {
   });
 };
 
+// The whole editor value is the where clause; a "|" split is quote-unaware and would cut match_all('a | b').
+function buildEditorFilter() {
+  return resolveTracesFilter(
+    searchObj.data.editorValue,
+    tracesParser.value,
+    searchObj.data.stream.selectedStream.value,
+  );
+}
+
+// Every new search and sort (stream, mode, editor) rebuilds its filter in getQueryData, so the selection is checked there.
+const dropStaleSelection = () => {
+  const filters = searchObj.meta.metricsRangeFilters;
+  let dropped = false;
+  for (const [id, entry] of filters) {
+    const current = isRangeSelectionCurrent(entry, {
+      startTime: searchObj.data.datetime.startTime,
+      endTime: searchObj.data.datetime.endTime,
+      stream: searchObj.data.stream.selectedStream.value,
+      searchMode: searchObj.meta.searchMode,
+      editorText: searchObj.data.editorValue,
+    });
+    if (current) continue;
+    filters.delete(id);
+    dropped = true;
+  }
+  if (dropped) searchResultRef.value?.metricsDashboardRef?.clearOriginalTimeRange();
+};
+
 async function getQueryData(
   isPagination: boolean = false,
   isSort: boolean = false,
+  recordRun: boolean = false,
 ) {
+  let boundTraceId: string | null = null;
   try {
     if (searchObj.data.stream.selectedStream.value == "") {
       return false;
     }
+    if (!isPagination) resetTraceRowSelection();
     searchObj.data.errorMsg = "";
     searchObj.data.errorDetail = "";
+    searchObj.data.sqlSyntaxErrorRanges = [];
 
     searchObj.searchApplied = true;
     searchObj.loading = true;
@@ -898,17 +930,23 @@ async function getQueryData(
     let queryReq;
 
     if (!isPagination) {
-      queryReq = buildSearch();
+      queryReq = buildSearch(isSort);
+      if (queryReq == null) return false;
       searchObj.data.queryPayload = queryReq;
+      const dataset = `${selectedStreamName.value}|${searchObj.meta.searchMode}`;
+      const sameDataset = dataset === countedDataset;
+      countedDataset = dataset;
+      if (!sameDataset) searchObj.meta.resultGrid.showPagination = false;
       // Reset hits for a fresh search
       searchObj.data.queryResults = {
         hits: [],
-        total: 0,
+        total: null,
+        countPending: true,
+        errorCount: sameDataset ? searchObj.data.queryResults?.errorCount : undefined,
         from: 0,
         size: queryReq.query.size,
         took: 0,
       };
-      searchObj.meta.resultGrid.showPagination = false;
     } else {
       queryReq = searchObj.data.queryPayload;
     }
@@ -919,42 +957,25 @@ async function getQueryData(
 
     searchObj.data.errorCode = 0;
     queryReq.query.from =
-      searchObj.data.resultGrid.currentPage *
-      searchObj.meta.resultGrid.rowsPerPage;
+      searchObj.data.resultGrid.currentPage * searchObj.meta.resultGrid.rowsPerPage;
 
     queryReq.query.size = searchObj.meta.resultGrid.rowsPerPage;
 
-    // Filters are already in editorValue (set by metrics dashboard brush selections).
-    // Mirror buildSearch: split on | so only the WHERE-clause portion (after the pipe)
-    // is passed to parseDurationWhereClause, not the query-functions prefix.
-    const editorParts = searchObj.data.editorValue.trim().split("|");
-    let filter = (
-      editorParts.length > 1 ? editorParts[1] : editorParts[0]
-    ).trim();
-    const filterParseResult = parseDurationWhereClause(
-      filter,
-      parser,
-      searchObj.data.stream.selectedStream.value,
-    );
-    if (typeof filterParseResult === "string") {
-      filter = filterParseResult;
+    // A search or sort reads the editor and the resolved window; a page fetch keeps page 1's, so its selection still holds.
+    if (!isPagination) {
+      submittedFilter = buildEditorFilter();
+      searchObj.data.appliedEditorValue = String(searchObj.data.editorValue ?? "");
+      dropStaleSelection();
+      searchObj.meta.lastRunSignature = tracesSearchRunSignature(searchObj);
     }
-
-    // Convert span_kind display labels (e.g. 'Server') to numeric OTEL keys (e.g. '2').
-    filter = parseSpanKindWhereClause(
-      filter,
-      parser,
-      searchObj.data.stream.selectedStream.value,
-    );
-
-    const combinedFilter = filter;
+    const combinedFilter = submittedFilter;
+    const historyRun = recordRun && !isPagination ? tracesHistoryRun(queryReq) : null;
 
     if (!isPagination && !isSort) searchResultRef?.value?.getDashboardData();
 
     // Cancel any in-flight stream before starting a new one
     if (currentSearchTraceId) {
-      if (tracesPartitionMap[currentSearchTraceId])
-        delete tracesPartitionMap[currentSearchTraceId];
+      if (tracesRequestState[currentSearchTraceId]) delete tracesRequestState[currentSearchTraceId];
 
       cancelStreamQueryBasedOnRequestId({
         trace_id: currentSearchTraceId,
@@ -966,16 +987,20 @@ async function getQueryData(
     // Generate a unique ID for this search request
     const searchTraceId = getUUID().replace(/-/g, "");
     currentSearchTraceId = searchTraceId;
-    tracesPartitionMap[searchTraceId] = { partition: 0, chunks: {} };
+    tracesRequestState[searchTraceId] = { hasWritten: false };
+    if (isPagination) {
+      recordPageRequest(
+        searchObj.meta.resultGrid.navigation,
+        searchObj.data.resultGrid,
+        searchTraceId,
+      );
+      boundTraceId = searchTraceId;
+    }
 
     const isSpansMode = searchObj.meta.searchMode === "spans";
     const sortCol = searchObj.meta.resultGrid.sortBy || "start_time";
-    const sortOrd = (
-      searchObj.meta.resultGrid.sortOrder || "desc"
-    ).toUpperCase();
-    const schemaFieldNames = searchObj.data.stream.selectedStreamFields.map(
-      (f: any) => f.name,
-    );
+    const sortOrd = (searchObj.meta.resultGrid.sortOrder || "desc").toUpperCase();
+    const schemaFieldNames = searchObj.data.stream.selectedStreamFields.map((f: any) => f.name);
     const validSortCol = (() => {
       if (schemaFieldNames.length === 0) return sortCol;
       return sortCol === "start_time" || schemaFieldNames.includes(sortCol)
@@ -983,10 +1008,31 @@ async function getQueryData(
         : "start_time";
     })();
 
+    // Spans are physically stored sorted by the timestamp column, and the
+    // backend has a dedicated optimizer for timestamp-sorted segments. A span's
+    // `start_time` is monotonically equivalent to the timestamp column, so
+    // ordering by the timestamp column yields the same visible order while
+    // avoiding the costly full re-sort that `ORDER BY start_time` forces.
+    const orderByCol =
+      validSortCol === "start_time" ? store.state.zoConfig.timestamp_column : validSortCol;
+    // Pages are separate queries, so equal sort values need a stable order;
+    // the time sort stays single-key to keep the backend's time-ordered scan.
+    const tieBreaks =
+      orderByCol === store.state.zoConfig.timestamp_column
+        ? ""
+        : ["trace_id", "span_id"]
+            .filter(
+              (col) =>
+                col !== orderByCol &&
+                (schemaFieldNames.length === 0 || schemaFieldNames.includes(col)),
+            )
+            .map((col) => `, ${col} ASC`)
+            .join("");
+
     const spansQueryReq = (() => {
       if (!isSpansMode) return null;
       const whereClause = combinedFilter ? ` WHERE ${combinedFilter}` : "";
-      const spansSql = `SELECT * FROM "${selectedStreamName.value}"${whereClause} ORDER BY ${validSortCol} ${sortOrd}`;
+      const spansSql = `SELECT * FROM "${selectedStreamName.value}"${whereClause} ORDER BY ${orderByCol} ${sortOrd}${tieBreaks}`;
       return {
         query: {
           sql: b64EncodeUnicode(spansSql),
@@ -1024,21 +1070,13 @@ async function getQueryData(
       },
       {
         data: (_payload: any, response: any) => {
-          // Each metadata event signals a new backend partition — advance the counter
-          if (response.type === "search_response_metadata") {
-            tracesPartitionMap[searchTraceId].partition++;
-          }
-
           if (
             response.type === "search_response_metadata" ||
             response.type === "search_response_hits"
           ) {
-            // Track individual hit chunks within the current partition
-            if (response.type === "search_response_hits") {
-              const p = tracesPartitionMap[searchTraceId].partition;
-              tracesPartitionMap[searchTraceId].chunks[p] =
-                (tracesPartitionMap[searchTraceId].chunks[p] ?? 0) + 1;
-            }
+            // A missing entry means a newer request owns the grid now.
+            const requestState = tracesRequestState[searchTraceId];
+            if (!requestState) return;
 
             const rawHits: any[] = response.content?.results?.hits || [];
             if (rawHits.length === 0) return;
@@ -1063,30 +1101,20 @@ async function getQueryData(
             //   }
             // }
 
-            const partition = tracesPartitionMap[searchTraceId]?.partition ?? 1;
-            const chunkCount =
-              tracesPartitionMap[searchTraceId]?.chunks[partition] ?? 0;
-            const isChunkedHits = chunkCount > 1;
-            // appendResult: true when on a later partition or a later chunk within
-            // the current partition (mirrors useSearchResponseHandler logic)
-            const appendResult = partition > 1 || isChunkedHits;
+            const isFirstWrite = !requestState.hasWritten;
 
             const formattedHits =
-              searchObj.meta.searchMode === "traces"
-                ? formatTracesMetaData(rawHits)
-                : rawHits;
+              searchObj.meta.searchMode === "traces" ? formatTracesMetaData(rawHits) : rawHits;
 
             if (searchObj.meta.searchMode === "spans") {
               setServiceColors(rawHits);
             }
 
             isLLMSpanPresent.value =
-              (!appendResult ? false : isLLMSpanPresent.value) ||
+              (isFirstWrite ? false : isLLMSpanPresent.value) ||
               formattedHits.some((hit: any) => isLLMTrace(hit));
 
-            // Replace hits on the first partition of a pagination fetch (clears the
-            // previous page) or on the very first data chunk of a fresh search
-            if ((isPagination && partition === 1) || !appendResult) {
+            if (isFirstWrite) {
               searchObj.data.queryResults.hits = formattedHits;
             } else {
               searchObj.data.queryResults.hits = [
@@ -1094,51 +1122,90 @@ async function getQueryData(
                 ...formattedHits,
               ];
             }
+            requestState.hasWritten = true;
             searchObj.data.queryResults.from = queryReq.query.from;
 
             updateFieldValues(rawHits);
 
             // load the field stored in localstorage and rebuild the columns
-            if (
-              searchObj.meta.searchMode === "spans" ||
-              searchObj.meta.searchMode === "traces"
-            ) {
+            if (searchObj.meta.searchMode === "spans" || searchObj.meta.searchMode === "traces") {
               loadLocalLogFilterField(searchObj.meta.searchMode);
               rebuildColumns();
             }
           }
         },
         error: (_payload: any, err: any) => {
+          // Mirrors the `data` handler's guard: a missing entry means a newer
+          // search already superseded this one, so a late error for the
+          // cancelled request must not clobber the errorMsg a subsequent,
+          // successful search just cleared (o2-enterprise#2643).
+          if (!tracesRequestState[searchTraceId]) return;
+
           searchObj.loading = false;
+          if (!isPagination) dropKeptCount(searchObj.data.queryResults);
+          if (isPagination) noteTracesPageLoad(searchTraceId, "error");
 
           const errData = err?.content || err;
           const { message, trace_id, code, error_detail } = errData ?? {};
+          if (historyRun) {
+            const result = runResultFromError(
+              toRunError({ code, status: errData?.status, message }),
+            );
+            if (result) recordRecent(buildTracesRecord({ ...historyRun, result }));
+          }
 
-          let errorMsg =
-            message || err?.message || "Error while processing request";
+          let errorMsg = message || err?.message || t("traces.index.errorProcessingRequest");
           if (code) {
             searchObj.data.errorCode = code;
             const customMessage = logsErrorMessage(code);
             if (customMessage) errorMsg = t(customMessage);
           }
           if (trace_id) {
-            errorMsg += ` <br><span class='text-subtitle1'>TraceID: ${trace_id}</span>`;
+            // Markup + an English "TraceID:" label on purpose: useQueryError reads
+            // the id back out of this string with /TraceID:\s*([a-f0-9A-F-]+)/i, so a
+            // translated label would stop QueryErrorState from finding the trace id.
+            errorMsg += raw(` <br><span class='text-base font-medium'>TraceID: ${trace_id}</span>`);
           }
           searchObj.data.errorMsg = errorMsg;
           searchObj.data.errorDetail = error_detail || "";
+
+          // Locate the offending token in the query and squiggle it in the
+          // editor (shares the central engine + externalErrors ref with Logs).
+          rangesFromServerError({
+            code,
+            message,
+            errorDetail: error_detail,
+            sqlMode: searchObj.meta.sqlMode,
+            query: searchObj.data.editorValue,
+            streamName: searchObj.data.stream.selectedStream?.value,
+          }).then((ranges) => {
+            searchObj.data.sqlSyntaxErrorRanges = ranges;
+          });
+
           currentSearchTraceId = null;
-          delete tracesPartitionMap[searchTraceId];
+          // Logs keeps the last rows under an error banner, so a failed page must not blank here.
+          delete tracesRequestState[searchTraceId];
         },
         complete: (_payload: any) => {
+          if (historyRun && tracesRequestState[searchTraceId]) {
+            recordRecent(buildTracesRecord({ ...historyRun, result: { status: "ok" } }));
+          }
           searchObj.loading = false;
           currentSearchTraceId = null;
-          delete tracesPartitionMap[searchTraceId];
+          // An exhausted page must not leave the previous page under the new page number.
+          if (tracesRequestState[searchTraceId]?.hasWritten === false) {
+            searchObj.data.queryResults.hits = [];
+            isLLMSpanPresent.value = false;
+          }
+          delete tracesRequestState[searchTraceId];
+          if (isPagination) noteTracesPageLoad(searchTraceId, "done");
           if (!isPagination) {
+            analytics.track("traces_search_completed", {
+              hits: searchObj.data.queryResults?.hits?.length ?? 0,
+            });
             fetchTracesCount();
           }
-          correlationFilters
-            .save()
-            .catch((e) => console.error("[correlation:save] error:", e));
+          correlationFilters.save().catch((e) => console.error("[correlation:save] error:", e));
         },
         reset: (_payload: any) => {
           searchObj.data.queryResults = {};
@@ -1149,9 +1216,22 @@ async function getQueryData(
   } catch (e: any) {
     console.error("Error while fetching traces", e?.message);
     searchObj.loading = false;
-    searchObj.data.errorMsg = e?.message || "Search request failed";
+    if (!isPagination) dropKeptCount(searchObj.data.queryResults);
+    searchObj.data.errorMsg = e?.message || t("traces.index.searchRequestFailed");
     searchObj.data.errorDetail = "";
+    if (boundTraceId) noteTracesPageLoad(boundTraceId, "error");
   }
+}
+
+function resetTraceRowSelection() {
+  const navigation = searchObj.meta.resultGrid.navigation;
+  navigation.selectionActive = false;
+  navigation.currentRowIndex = null;
+  navigation.pendingPageSelection = null;
+}
+
+function noteTracesPageLoad(requestId: string, reason: PageLoadReason) {
+  recordPageLoad(searchObj.data.resultGrid, { requestId, ok: reason === "done", reason });
 }
 
 const updateFieldVisibility = async (field: any) => {
@@ -1179,35 +1259,31 @@ const rebuildColumns = () => {
 const cancelSearch = () => {
   // Cancel dashboard panel queries (RenderDashboardCharts via usePanelDataLoader)
   window.dispatchEvent(new Event("cancelQuery"));
+  if (currentSearchTraceId) dropKeptCount(searchObj.data.queryResults);
+  cancelMainSearch();
+};
+
+function cancelMainSearch() {
   if (!currentSearchTraceId) return;
   cancelStreamQueryBasedOnRequestId({
     trace_id: currentSearchTraceId,
     org_id: searchObj.organizationIdentifier,
   });
+  // Cancelling tears down the listeners, so no terminal event will release this entry.
+  delete tracesRequestState[currentSearchTraceId];
+  if (searchObj.data.resultGrid.pageRequest?.requestId === currentSearchTraceId) {
+    noteTracesPageLoad(currentSearchTraceId, "cancelled");
+  }
   currentSearchTraceId = null;
   searchObj.loading = false;
-};
-
-/**
- *
- * @param startTime - start time in microseconds
- * @param endTime - end time in microseconds
- */
-const updateNewDateTime = (startTime: number, endTime: number) => {
-  searchBarRef.value?.updateNewDateTime({
-    startTime: startTime,
-    endTime: endTime,
-  });
-  $q.notify({
-    type: "positive",
-    message: t("traces.timeRangeUpdated"),
-    timeout: 5000,
-  });
-};
+}
 
 async function extractFields() {
+  const generation = pageGeneration;
   try {
     searchObj.data.stream.selectedStreamFields = [];
+    // Cleared here so a stream with no stats doesn't inherit the previous one's.
+    selectedStreamStats.value = null;
 
     if (!searchObj.data.stream?.selectedStream?.value) return;
 
@@ -1220,17 +1296,25 @@ async function extractFields() {
       ];
       let ftsKeys;
 
-      const stream = await getStream(
-        searchObj.data.stream.selectedStream.value,
-        "traces",
-        true,
+      const stream = await getStream(searchObj.data.stream.selectedStream.value, "traces", true);
+      if (generation !== pageGeneration) return;
+      // Mirror the real stats (doc_time_min/max) into streamResults so that
+      // TracesNoEventsState can compute streamDocTimeRange correctly.
+      const streamResultEntry = searchObj.data.streamResults.list?.find(
+        (s: any) => s.name === searchObj.data.stream.selectedStream.value,
       );
+      if (streamResultEntry && stream?.stats) {
+        streamResultEntry.stats = stream.stats;
+      }
+      // Capture the authoritative stats for the selected stream so the empty
+      // state's "jump to latest data" works even if streamResults.list (from
+      // the streams name-list) is missing stats. This is the same value the
+      // query uses, fetched via getStream(force) above.
+      selectedStreamStats.value = stream?.stats ?? streamResultEntry?.stats ?? null;
       searchObj.data.datetime.queryRangeRestrictionInHour = -1;
       if (
-        (stream.settings.max_query_range > 0 ||
-          store.state.zoConfig.max_query_range > 0) &&
-        (searchObj.data.datetime.queryRangeRestrictionInHour >
-          stream.settings.max_query_range ||
+        (stream.settings.max_query_range > 0 || store.state.zoConfig.max_query_range > 0) &&
+        (searchObj.data.datetime.queryRangeRestrictionInHour > stream.settings.max_query_range ||
           stream.settings.max_query_range == 0 ||
           searchObj.data.datetime.queryRangeRestrictionInHour == -1) &&
         searchObj.data.datetime.queryRangeRestrictionInHour != 0
@@ -1239,15 +1323,12 @@ async function extractFields() {
           stream.settings.max_query_range > 0
             ? stream.settings.max_query_range
             : store.state.zoConfig.max_query_range;
-        searchObj.data.datetime.queryRangeRestrictionMsg = t(
-          "search.queryRangeRestrictionMsg",
-          {
-            range:
-              searchObj.data.datetime.queryRangeRestrictionInHour > 1
-                ? searchObj.data.datetime.queryRangeRestrictionInHour + " hours"
-                : searchObj.data.datetime.queryRangeRestrictionInHour + " hour",
-          },
-        );
+        searchObj.data.datetime.queryRangeRestrictionMsg = t("search.queryRangeRestrictionMsg", {
+          range:
+            searchObj.data.datetime.queryRangeRestrictionInHour > 1
+              ? searchObj.data.datetime.queryRangeRestrictionInHour + " hours"
+              : searchObj.data.datetime.queryRangeRestrictionInHour + " hour",
+        });
       }
       schema.push(...stream.schema);
       ftsKeys = new Set([...stream.settings.full_text_search_keys]);
@@ -1276,26 +1357,19 @@ async function extractFields() {
 
       // Ignoring timestamp as start time is present
       let fields: any = {};
-      const schemaTypeMap = new Map(
-        schema.map((row: any) => [row.name, row.type]),
-      );
+      const schemaTypeMap = new Map(schema.map((row: any) => [row.name, row.type]));
       Object.keys(importantFields).forEach((rowName) => {
-        if (fields[rowName] == undefined) {
-          fields[rowName] = {};
-          searchObj.data.stream.selectedStreamFields.push({
-            name: rowName,
-            ftsKey: ftsKeys.has(rowName),
-            showValues: !idFields[rowName],
-            label: rowName,
-            dataType: schemaTypeMap.get(rowName),
-            isSchemaField: true,
-          });
-        }
+        fields[rowName] = {};
+        searchObj.data.stream.selectedStreamFields.push({
+          name: rowName,
+          ftsKey: ftsKeys.has(rowName),
+          showValues: !idFields[rowName],
+          dataType: schemaTypeMap.get(rowName),
+          isSchemaField: true,
+        });
       });
 
       schema.forEach((row: any) => {
-        // let keys = deepKeys(row);
-        // for (let i in row) {
         if (!importantFields[row.name] && !ignoreFields.includes(row.name)) {
           if (fields[row.name] == undefined) {
             fields[row.name] = {};
@@ -1309,70 +1383,41 @@ async function extractFields() {
           }
         }
       });
+
+      // Apply field grouping
+      try {
+        const isEnterprise = config.isEnterprise === "true" || config.isCloud === "true";
+        const [semanticAliases, keyFieldsConfig, fieldGrouping] = await Promise.all([
+          isEnterprise ? loadSemanticGroups() : Promise.resolve([]),
+          loadKeyFields(),
+          loadFieldGrouping(),
+        ]);
+        if (generation !== pageGeneration) return;
+        const grouping = (fieldGrouping as FieldGroupingConfig).prefix_aliases
+          ? (fieldGrouping as FieldGroupingConfig)
+          : null;
+        const semanticIndex =
+          semanticAliases.length > 0 ? buildSemanticIndex(semanticAliases, grouping) : null;
+        const keySpec = (keyFieldsConfig as KeyFieldsConfig)["traces"] ?? {
+          fields: [],
+          groups: [],
+        };
+        const keyFieldSet = new Set(keySpec.fields.map((f: string) => f.toLowerCase()));
+        const keyGroupSet = new Set(keySpec.groups.map((g: string) => g.toLowerCase()));
+
+        searchObj.data.stream.selectedStreamFields = applyFieldGrouping(
+          searchObj.data.stream.selectedStreamFields as FieldObj[],
+          semanticIndex,
+          keyFieldSet,
+          keyGroupSet,
+        );
+      } catch (groupErr) {
+        console.warn("Field grouping failed for traces, using flat list", groupErr);
+      }
     }
   } catch (e) {
     searchObj.loading = false;
     console.error("Error while extracting fields", e);
-  }
-}
-
-function updateGridColumns() {
-  try {
-    searchObj.data.resultGrid.columns = [];
-
-    searchObj.meta.resultGrid.manualRemoveFields = false;
-
-    searchObj.data.resultGrid.columns.push({
-      name: "@timestamp",
-      accessorfn: (row: any) =>
-        timestampToTimezoneDate(
-          row["trace_start_time"],
-          store.state.timezone,
-          "yyyy-MM-dd HH:mm:ss.SSS",
-        ),
-      prop: (row: any) =>
-        timestampToTimezoneDate(
-          row["trace_start_time"],
-          store.state.timezone,
-          "yyyy-MM-dd HH:mm:ss.SSS",
-        ),
-      label: "Start Time",
-      align: "left",
-      sortable: true,
-    });
-
-    searchObj.data.resultGrid.columns.push({
-      name: "operation_name",
-      field: (row: any) => row.operation_name,
-      prop: (row: any) => row.operation_name,
-      label: "Operation",
-      align: "left",
-      sortable: true,
-    });
-
-    searchObj.data.resultGrid.columns.push({
-      name: "service_name",
-      field: (row: any) => row.service_name,
-      prop: (row: any) => row.service_name,
-      label: "Service",
-      align: "left",
-      sortable: true,
-    });
-
-    searchObj.data.resultGrid.columns.push({
-      name: "duration",
-      field: (row: any) => row.duration,
-      prop: (row: any) => row.duration,
-      label: "Duration",
-      align: "left",
-      sortable: true,
-      format: (val) => formatTimeWithSuffix(val),
-    });
-
-    searchObj.loading = false;
-  } catch (e) {
-    searchObj.loading = false;
-    console.error("Error while updating grid columns");
   }
 }
 
@@ -1384,7 +1429,7 @@ function generateHistogramData() {
   var trace1 = {
     x: xData,
     y: yData,
-    name: "Trace",
+    name: t("traces.trace"),
     type: "scatter",
     mode: "markers",
     hovertemplate: "%{x} <br> %{y}", // hovertemplate for custom tooltip
@@ -1397,7 +1442,7 @@ function generateHistogramData() {
       text: "",
       font: {
         size: 12,
-        color: store.state.theme === "dark" ? "#fff" : "#181a1b",
+        color: chartColor("--color-text-heading"),
       },
     },
     margin: {
@@ -1408,23 +1453,20 @@ function generateHistogramData() {
     },
     font: {
       size: 12,
-      color: store.state.theme === "dark" ? "#fff" : "#181a1b",
+      color: chartColor("--color-text-heading"),
     },
     xaxis: { type: "date" },
     yaxis: { ticksuffix: "ms" },
     scattergap: 0.7,
     height: 150,
-    paper_bgcolor: store.state.theme === "dark" ? "#181a1b" : "#fff",
-    plot_bgcolor: store.state.theme === "dark" ? "#181a1b" : "#fff",
+    paper_bgcolor: chartColor("--color-surface-base"),
+    plot_bgcolor: chartColor("--color-surface-base"),
     autosize: true,
   };
 
   if (searchObj.data?.queryResults?.hits?.length) {
     searchObj.data.queryResults.hits.forEach(
-      (bucket: {
-        zo_sql_timestamp: string | number | Date;
-        duration: number | Date;
-      }) => {
+      (bucket: { zo_sql_timestamp: string | number | Date; duration: number | Date }) => {
         unparsed_x_data.push(bucket.zo_sql_timestamp);
         let histDate = new Date(Math.floor(bucket.zo_sql_timestamp / 1000));
         xData.push(Math.floor(histDate.getTime()));
@@ -1443,50 +1485,145 @@ function generateHistogramData() {
   // }
 }
 
-async function loadPageData() {
+const isAutoRunOff = () => !!store.state.zoConfig?.auto_query_enabled && !searchObj.meta.liveMode;
+
+/** `leftOrg`: the org an org switch left; a URL still on that org is the page's own sync, not a shared link. */
+async function loadPageData({ leftOrg = "" } = {}) {
+  const generation = pageGeneration;
+  pageLoaded = false;
+  const query = router.currentRoute.value.query;
+  // The header switch re-keys the page before the router may have left the old org's URL.
+  const urlFromLeftOrg = !!leftOrg && (query.org_identifier ?? leftOrg) === leftOrg;
+  const streamFromUrl = !urlFromLeftOrg && typeof query.stream === "string";
+  // Claimed before any early return, so a restore that finds no stream is not left for a later landing.
+  // A newer restore wins over one a left load never acted on.
+  const landing = takeRecentLanding("traces") ?? pendingLanding;
+  pendingLanding = landing;
   searchObj.loadingStream = true;
-  if (!searchObj.data?.queryResults?.hits?.length)
-    searchObj.data.resultGrid.currentPage = 0;
+  if (!searchObj.data?.queryResults?.hits?.length) searchObj.data.resultGrid.currentPage = 0;
 
   // resetSearchObj();
-  searchObj.organizationIdentifier =
-    store.state.selectedOrganization.identifier;
+  searchObj.organizationIdentifier = store.state.selectedOrganization.identifier;
 
   searchObj.data.errorMsg = "";
 
   //get stream list
   await getStreamList();
+  if (generation !== pageGeneration) return;
+  const forcedRun = await consumeRunQueryFlag();
+  if (generation !== pageGeneration) return;
+  pageLoaded = true;
+  pendingLanding = null;
   if (searchObj.data.stream.selectedStream.value) {
-    searchData();
+    // Only a restore from recent searches is a user run; any other landing runs without recording.
+    if (landing) {
+      if (landing.run) searchData();
+    } else if ((streamFromUrl || !isAutoRunOff()) && (forcedRun || !reopensStagedEdit())) {
+      searchData(false);
+    }
+  }
+  // A count cut off by leaving has nothing left to land it once this load runs no search.
+  if (searchObj.data.queryResults?.countPending && !searchObj.loading && !currentCountTraceId) {
+    dropKeptCount(searchObj.data.queryResults);
+  }
+  pendingUrlPage = null;
+}
+
+// run-query is one-shot; left in the entry, Back to it would run whatever edit was staged there later.
+const consumeRunQueryFlag = async () => {
+  const query = { ...router.currentRoute.value.query };
+  if (!("run-query" in query)) return false;
+  const forced = query["run-query"] === "true";
+  delete query["run-query"];
+  await router.replace({ query });
+  return forced;
+};
+
+// Back from a trace remounts this page over the results it left; a staged edit comes back staged, not run.
+const reopensStagedEdit = () =>
+  !!searchObj.data.queryResults?.hits?.length &&
+  tracesRunIsStaged(searchObj, store.state.zoConfig?.auto_query_enabled);
+
+const pageActive = ref(true);
+let activatedBefore = false;
+let shownQueryKey = "";
+let searchInterrupted = false;
+let countInterrupted = false;
+
+const routeQueryKey = () => JSON.stringify(router.currentRoute.value.query ?? {});
+
+// The cached page compares this with the URL it returns to, to decide whether its results still apply.
+watch(
+  () => router.currentRoute.value,
+  (route) => {
+    if (pageActive.value && route?.name === "traces") shownQueryKey = routeQueryKey();
+  },
+  { immediate: true },
+);
+
+// A page left in the cache must not keep streaming into shared state, or into another org's view.
+function stopInFlightRequests() {
+  pageGeneration++;
+  if (currentSearchTraceId) {
+    searchInterrupted = true;
+    cancelMainSearch();
+  }
+  if (currentCountTraceId) {
+    countInterrupted = true;
+    cancelStreamQueryBasedOnRequestId({
+      trace_id: currentCountTraceId,
+      org_id: searchObj.organizationIdentifier,
+    });
+    currentCountTraceId = null;
+  }
+}
+
+async function initializePage() {
+  const generation = pageGeneration;
+  pageLoaded = false;
+  const lastOrg = searchObj.organizationIdentifier;
+  const leftOrg = lastOrg && lastOrg !== store.state.selectedOrganization.identifier ? lastOrg : "";
+  if (leftOrg) {
+    resetSearchObj();
+  }
+  restoreUrlQueryParams();
+  // A handoff URL from Service Graph / Services Catalog (or a bookmark of one)
+  // carries a prebuilt filter; apply it before the first query runs.
+  applyHandoffFilter();
+  // Until the stream list answers, an empty list means "not loaded yet", not "no trace streams".
+  searchObj.loadingStream = true;
+  await loadTracesParser().catch((e) => console.error("Failed to load the traces parser", e));
+  if (generation !== pageGeneration) return;
+  if (!searchObj.loading) {
+    await loadPageData({ leftOrg });
+  } else {
+    searchObj.loadingStream = false;
+    pendingUrlPage = null;
+    pageLoaded = true;
   }
 }
 
 onBeforeMount(async () => {
-  if (
-    searchObj.organizationIdentifier &&
-    searchObj.organizationIdentifier !==
-      store.state.selectedOrganization.identifier
-  ) {
-    resetSearchObj();
-  }
   setupContextProvider();
-  restoreUrlQueryParams();
-  await importSqlParser();
-  if (!searchObj.loading) {
-    await loadPageData();
-  }
+  await initializePage();
 });
 
 onDeactivated(() => {
+  pageActive.value = false;
+  // A cached page's state can still change; a write queued then would land on the URL it returns to.
+  stopUrlSync();
+  stopInFlightRequests();
   cleanupContextProvider();
-  clearInterval(refreshIntervalID);
 });
 
 onUnmounted(() => {
+  stopUrlSync();
+  stopInFlightRequests();
   cleanupContextProvider();
 });
 
 onActivated(async () => {
+  pageActive.value = true;
   setupContextProvider();
 
   const savedAutoRun = localStorage.getItem("oo_toggle_auto_run");
@@ -1494,29 +1631,100 @@ onActivated(async () => {
     searchObj.meta.liveMode = savedAutoRun === "true";
   }
 
-  const params = router.currentRoute.value.query;
-  if (params.reload === "true") {
-    restoreUrlQueryParams();
-    await loadPageData();
+  // Vue also fires this right after the first mount, whose load onBeforeMount owns.
+  if (!activatedBefore) {
+    activatedBefore = true;
+    return;
+  }
+  stopUrlSync = syncUrlViewState();
+
+  // Leaving during an await below bumps the generation; the rest of this activation must not run.
+  const generation = pageGeneration;
+  const left = () => generation !== pageGeneration || !pageActive.value;
+  const queryChanged = routeQueryKey() !== shownQueryKey;
+  shownQueryKey = routeQueryKey();
+  const rerunSearch = searchInterrupted;
+  const rerunCount = countInterrupted;
+  searchInterrupted = false;
+  countInterrupted = false;
+  let reloaded = false;
+
+  if (!pageLoaded) {
+    await initializePage();
+    return;
   }
 
-  if (
-    searchObj.organizationIdentifier !=
-    store.state.selectedOrganization.identifier
-  ) {
-    resetSearchObj();
+  const params = router.currentRoute.value.query;
+  if (queryChanged && params.reload === "true") {
     restoreUrlQueryParams();
     await loadPageData();
+    if (left()) return;
+    reloaded = true;
+  }
+
+  if (searchObj.organizationIdentifier != store.state.selectedOrganization.identifier) {
+    const leftOrg = searchObj.organizationIdentifier;
+    resetSearchObj();
+    restoreUrlQueryParams();
+    await loadPageData({ leftOrg });
+    if (left()) return;
+    reloaded = true;
+  }
+
+  // Arriving from Service Graph / Services Catalog / RCA evidence: this view is
+  // keep-alive, so a handoff navigation re-activates it without remounting. Apply
+  // the incoming stream/time/filter and run the query. An empty `filter` is an
+  // unfiltered handoff (stream + range only) and still clears and runs.
+  if (queryChanged && typeof params.filter === "string") {
+    restoreUrlQueryParams();
+    if (applyHandoffFilter()) {
+      await loadPageData();
+      await nextTick();
+      if (left()) return;
+      runQueryFn(false);
+      reloaded = true;
+    }
+  }
+
+  if (reloaded) return;
+  if (queryChanged) {
+    restoreUrlQueryParams();
+    await loadPageData();
+  } else if (rerunSearch) {
+    // Back must show the page the user left, as a remount would from the URL.
+    pendingUrlPage = searchObj.data.resultGrid.currentPage;
+    runQueryFn(false);
+  } else if (rerunCount) {
+    fetchTracesCount();
   }
 });
 
-const runQueryFn = () => {
-  searchObj.data.resultGrid.currentPage = 0;
+/** Runs the search; `record` is false for runs no user asked for, such as a page landing. */
+const runQueryFn = (record = true) => {
+  searchObj.data.resultGrid.currentPage = pendingUrlPage ?? 0;
+  pendingUrlPage = null;
   searchObj.runQuery = false;
-  getQueryData();
+  getQueryData(false, false, record);
 };
 
+/** What a run records once it settles, captured when it is dispatched. */
+function tracesHistoryRun(queryReq: { query: { start_time: number; end_time: number } }) {
+  const datetime = searchObj.data.datetime;
+  return {
+    stream: String(selectedStreamName.value ?? ""),
+    searchMode: String(searchObj.meta.searchMode),
+    query: String(searchObj.data.editorValue ?? ""),
+    time: {
+      type: datetime.type === "absolute" ? "absolute" : "relative",
+      ...(datetime.type === "absolute" ? {} : { period: String(datetime.relativeTimePeriod) }),
+      start_time: Number(queryReq.query.start_time),
+      end_time: Number(queryReq.query.end_time),
+    } as HistoryTime,
+  };
+}
+
 const runQueryOnSort = () => {
+  pendingUrlPage = null;
   searchObj.data.resultGrid.currentPage = 0;
   searchObj.runQuery = false;
   getQueryData(false, true);
@@ -1526,8 +1734,8 @@ function restoreUrlQueryParams() {
   const queryParams = router.currentRoute.value.query;
 
   const date = {
-    startTime: queryParams.from,
-    endTime: queryParams.to,
+    startTime: typeof queryParams.from === "string" ? Number(queryParams.from) : queryParams.from,
+    endTime: typeof queryParams.to === "string" ? Number(queryParams.to) : queryParams.to,
     relativeTimePeriod: queryParams.period || null,
     type: queryParams.period ? "relative" : "absolute",
   };
@@ -1538,28 +1746,20 @@ function restoreUrlQueryParams() {
 
   if (queryParams.query) {
     searchObj.data.editorValue = b64DecodeUnicode(queryParams.query);
+  } else if (queryParams.stream) {
+    searchObj.data.editorValue = "";
   }
 
-  const tab = typeof queryParams.tab === "string" ? queryParams.tab : undefined;
-  if (
-    tab !== undefined &&
-    (
-      ["service-graph", "traces", "spans", "services-catalog"] as const
-    ).includes(tab as "service-graph" | "traces" | "spans" | "services-catalog")
-  ) {
-    if (tab === "service-graph" && config.isEnterprise !== "true") return;
-    searchObj.meta.searchMode = tab as TraceSearchMode;
-  }
+  searchObj.meta.searchMode = supportedTraceSearchMode(queryParams.tab);
 
-  if (
-    queryParams.stream &&
-    searchObj.data.stream.selectedStream.value !== queryParams.stream
-  ) {
+  if (queryParams.stream && searchObj.data.stream.selectedStream.value !== queryParams.stream) {
     searchObj.data.stream.selectedStream = {
       label: queryParams.stream,
       value: queryParams.stream,
     };
   }
+
+  pendingUrlPage = applyUrlListState(queryParams).currentPage;
 }
 
 const onSplitterUpdate = () => {
@@ -1579,23 +1779,17 @@ const restoreFiltersFromQuery = (node: any) => {
     if (node.left.column) {
       let values = [];
       if (node.operator === "IN") {
-        values = node.right.value.map(
-          (_value: { value: string }) => _value.value,
+        values = node.right.value.map((_value: { value: string }) =>
+          unescapeSqlLiteral(_value.value),
         );
       }
-      if (
-        searchObj.data.stream.fieldValues?.[node?.left?.column]?.selectedValues
-      )
-        searchObj.data.stream.fieldValues[node.left.column].selectedValues =
-          values;
+      if (searchObj.data.stream.fieldValues?.[node?.left?.column]?.selectedValues)
+        searchObj.data.stream.fieldValues[node.left.column].selectedValues = values;
     }
   }
 
   // Recurse through AND/OR expressions
-  if (
-    node.type === "binary_expr" &&
-    (node.operator === "AND" || node.operator === "OR")
-  ) {
+  if (node.type === "binary_expr" && (node.operator === "AND" || node.operator === "OR")) {
     restoreFiltersFromQuery(node.left);
     restoreFiltersFromQuery(node.right);
   }
@@ -1606,7 +1800,13 @@ const restoreFilters = (query: string) => {
 
   const defaultQuery = `SELECT * FROM "${selectedStreamName.value}" WHERE `;
 
-  const parsedQuery = parser.astify(defaultQuery + query);
+  let parsedQuery;
+  try {
+    parsedQuery = tracesParser.value.astify(defaultQuery + query);
+  } catch {
+    // A filter the parser rejects just leaves the field-value selections as they are.
+    return;
+  }
 
   restoreFiltersFromQuery(parsedQuery.where);
 };
@@ -1615,36 +1815,33 @@ const setHistogramDate = async (date: any) => {
   searchBarRef.value.dateTimeRef.setCustomDate("absolute", date);
 };
 
-// Handler for metrics dashboard brush selection filters
-// Simply replace the query editor content with metrics filters
-// User can manually add their own filters before clicking "Run Query"
-const onMetricsFiltersUpdated = (filters: string[]) => {
-  const allFilters = [...filters];
-  // Add error filter only if toggle is on and not already present from Error panel brush
-  if (
-    searchObj.meta.showErrorOnly &&
-    !allFilters.includes("span_status = 'ERROR'")
-  ) {
-    allFilters.push("span_status = 'ERROR'");
-  }
-  // Apply each filter term independently so replace-or-append works per field
-  searchBarRef.value?.applyFilters(allFilters);
+// A selection replaces the whole editor text; the programmatic date change never searches, so this is the one search.
+const onMetricsEditorFilterSet = (text: string) => {
+  searchObj.data.editorValue = text;
+  searchBarRef.value?.setEditorValue?.(text);
+  if (store.state.zoConfig?.auto_query_enabled && searchObj.meta.liveMode) searchData();
 };
 
-// Handler for Error Only toggle — only adds/removes span_status condition,
-// leaving all other filters (field sidebar, duration, etc.) intact.
+// With auto-run off the comparison filter stays staged like any other edit; Run applies it and closes Drill down.
+const onMetricsEditorFilterRun = (text: string) => {
+  searchObj.data.editorValue = text;
+  searchBarRef.value?.setEditorValue?.(text);
+  if (store.state.zoConfig?.auto_query_enabled && searchObj.meta.liveMode) searchData();
+};
+
 const onErrorOnlyToggled = (value: boolean) => {
-  if (value) {
-    searchBarRef.value?.applyFilters(["span_status = 'ERROR'"]);
-  } else {
-    searchBarRef.value?.removeFilterByField("span_status");
-  }
+  const filter = searchObj.data.editorValue ?? "";
+  // On ANDs onto the whole filter, so it holds under a top-level OR; off cuts only that condition, not the user's own.
+  const text = value
+    ? mergeFilterTerm("span_status = 'ERROR'", filter)
+    : removeRequiredCondition(filter, "span_status", "'ERROR'");
+  searchObj.data.editorValue = text;
+  searchBarRef.value?.setEditorValue?.(text);
+  if (store.state.zoConfig?.auto_query_enabled && searchObj.meta.liveMode) searchData();
 };
 
 // Handler for Search Mode toggle (Service Graph / Traces / Spans / Services Catalog)
-const onSearchModeChange = (
-  mode: "traces" | "spans" | "service-graph" | "services-catalog",
-) => {
+const onSearchModeChange = (mode: TraceSearchMode) => {
   searchObj.meta.searchMode = mode;
   if (mode === "service-graph" || mode === "services-catalog") return;
   if (
@@ -1666,17 +1863,209 @@ const onSearchModeChange = (
   getQueryData();
 };
 
+watch(
+  () => [router.currentRoute.value.name, router.currentRoute.value.query.tab] as const,
+  ([routeName, tab]) => {
+    // A cached page applies the URL it returns to on activation, not while it sits in the cache.
+    if (routeName !== "traces" || !pageActive.value) return;
+    const mode = supportedTraceSearchMode(tab);
+    if (mode !== searchObj.meta.searchMode) {
+      onSearchModeChange(mode);
+      return;
+    }
+    if (tab !== mode) {
+      const query = { ...router.currentRoute.value.query };
+      delete query.search_mode;
+      query.tab = mode;
+      router.replace({
+        query,
+      });
+    }
+  },
+);
+
 // Handler for Reset Filters button
 // Clears all filters including brush selections
 const onFiltersReset = () => {
-  // Brush selections already cleared in SearchBar.vue
-  // metricsRangeFilters.clear() was called
-  // No additional action needed here
+  // SearchBar already cleared the map; a later baseline-only Drill down must use the current range.
+  searchResultRef.value?.metricsDashboardRef?.clearOriginalTimeRange();
 };
 
 const isStreamSelected = computed(() => {
   return searchObj.data.stream?.selectedStream?.value?.trim()?.length > 0;
 });
+
+const onRemoveTracesFilter = () => {
+  searchObj.data.editorValue = "";
+  searchBarRef.value?.updateQuery?.();
+  searchObj.runQuery = true;
+};
+
+const onJumpToTracesStreamData = (fromUs: number, toUs: number) => {
+  searchBarRef.value?.dateTimeRef?.setAbsoluteTime(fromUs, toUs);
+  searchObj.data.datetime.startTime = fromUs;
+  searchObj.data.datetime.endTime = toUs;
+  searchObj.data.datetime.type = "absolute";
+  runQueryFn();
+};
+
+// Jump handler for the service-graph / services-catalog empty states. Mirrors
+// the datetime + picker sync above, but does not run the traces query — each
+// panel reloads itself from its own watch on the shared datetime.
+const onJumpToPanelStreamData = (fromUs: number, toUs: number) => {
+  searchBarRef.value?.dateTimeRef?.setAbsoluteTime(fromUs, toUs);
+  searchObj.data.datetime.startTime = fromUs;
+  searchObj.data.datetime.endTime = toUs;
+  searchObj.data.datetime.type = "absolute";
+  searchObj.data.datetime.relativeTimePeriod = null;
+};
+
+const onSelectTracesStream = () => {
+  // < md the stream selector lives in the fields drawer, so it must open before the trigger can focus.
+  if (isMobile.value) {
+    mobileFieldsOpen.value = true;
+    setTimeout(() => {
+      document
+        .querySelector<HTMLElement>('[data-test="log-search-index-list-select-stream"] button')
+        ?.click();
+    }, 300);
+    return;
+  }
+  const trigger = document.querySelector<HTMLElement>(
+    '[data-test="log-search-index-list-select-stream"] button',
+  );
+  trigger?.click();
+};
+
+const onPickTracesStream = (streamName: string) => {
+  const match = searchObj.data.stream.streamLists.find(
+    (s: any) => s.value === streamName || s.label === streamName,
+  );
+  if (match) {
+    searchObj.data.stream.selectedStream = match;
+    searchObj.runQuery = true;
+  }
+};
+
+const isAiEnabled = computed(
+  () => config.isEnterprise === "true" && !!store.state.zoConfig.ai_enabled,
+);
+
+// HTTP statuses (< 10000) carry no app meaning, so they fall back to the generic state that offers Ask AI.
+const tracesErrorCode = computed(() => {
+  const code = Number(searchObj.data.errorCode) || 0;
+  return code < 10000 ? 0 : code;
+});
+
+// Authoritative doc time range for the selected stream, captured from
+// getStream(force) in extractFields. Drives the empty-state "jump to latest
+// data" card. Held in the parent (like the logs page) so it never depends on
+// the streams name-list response carrying stats.
+const selectedStreamStats = ref<{
+  doc_time_min: number;
+  doc_time_max: number;
+} | null>(null);
+
+const streamDocTimeRange = computed<{ min: number; max: number } | undefined>(() => {
+  const selected = searchObj.data?.stream?.selectedStream?.value;
+  if (!selected) return undefined;
+
+  let min = Infinity;
+  let max = -Infinity;
+
+  const consider = (st: any) => {
+    if (!st) return;
+    // Ignore non-positive values: the schema endpoint can return a stats
+    // object with doc_time_min/max = 0, which must not mask the real stats
+    // coming from the streams name-list.
+    if (st.doc_time_min > 0 && st.doc_time_min < min) min = st.doc_time_min;
+    if (st.doc_time_max > 0 && st.doc_time_max > max) max = st.doc_time_max;
+  };
+
+  // Primary: streams name-list stats — the same source the logs page uses.
+  for (const s of searchObj.data?.streamResults?.list ?? []) {
+    if (s.name === selected) consider(s.stats);
+  }
+  // Fallback/merge: stats captured from getStream(force) in extractFields.
+  consider(selectedStreamStats.value);
+
+  if (!isFinite(min) || !isFinite(max)) return undefined;
+  return { min, max };
+});
+
+const queryWindowUs = computed<{ start: number; end: number } | undefined>(() => {
+  const dt = searchObj.data.datetime;
+  if (dt?.type === "absolute" && dt.startTime && dt.endTime) {
+    return { start: Number(dt.startTime), end: Number(dt.endTime) };
+  }
+  if (dt?.type === "relative" && dt.relativeTimePeriod) {
+    const r = getConsumableRelativeTime(dt.relativeTimePeriod);
+    if (r) return { start: r.startTime, end: r.endTime };
+  }
+  return undefined;
+});
+
+// Relay AI-chat requests from row cell actions (carrying an explicit message)
+// straight up to MainLayout's O2AIChat panel.
+const sendToAiChat = (value: any, append: boolean = true) => {
+  emit("sendToAiChat", value, append);
+};
+
+// "Ask AI" from the no-events / error empty state: build a natural-language
+// prompt describing the failed traces query, then open the AI chat with it.
+// Mirrors the logs page's onAskAiFixQuery.
+const onAskAiTracing = () => {
+  const filter = searchObj.data.editorValue?.trim() || "(none)";
+
+  // errorMsg may contain HTML (e.g. a <br><span>TraceID…</span>) — strip to text.
+  const el = document.createElement("div");
+  el.innerHTML = searchObj.data.errorMsg || "";
+  const errorText = (el.textContent ?? "").trim();
+  const errorContext = errorText ? ` Error: ${errorText}.` : "";
+
+  // Model input, not screen copy — kept English so the assistant reads the same
+  // wording regardless of the user's locale.
+  const outcome = errorContext
+    ? raw(`The traces query produced an error.${errorContext}`)
+    : raw(`The traces query ran successfully but returned no results.`);
+
+  const mode = searchObj.meta.searchMode === "spans" ? "spans" : "traces";
+  const stream = searchObj.data.stream.selectedStream?.value || "unknown";
+  const period = searchObj.data.datetime.relativeTimePeriod;
+  const timeRange = period ? describePeriod(period) : "custom";
+
+  emit(
+    "sendToAiChat",
+    raw(
+      `${outcome} I am searching ${mode}. The filter expression is: ${filter}. This is a WHERE-clause filter — not a full SQL query. Stream: ${stream}. Time range: ${timeRange}. Can you help me adjust the filter to get results?`,
+    ),
+    false,
+  );
+};
+
+const onConfigureTracesStream = () => {
+  const stream = searchObj.data.stream.selectedStream?.value;
+  if (stream) router.push(`/streams?dialog=${stream}`);
+};
+
+const firstDataArrival = ref<FirstEventResult | null>(null);
+// the first traces stream arrived on an empty org: list it and search, no reload
+const onFirstDataDetected = async (result: FirstEventResult) => {
+  firstDataArrival.value = result;
+  await loadPageData();
+};
+
+// "Ask AI" from the no-streams empty state: open the AI chat asking how to
+// start sending traces, instead of navigating away to the ingestion page.
+const onAskAiSetupTracing = () => {
+  emit(
+    "sendToAiChat",
+    raw(
+      `I don't have any trace streams in OpenObserve yet and want to start sending traces. How do I instrument my services to send traces (e.g. via OpenTelemetry / OTLP)?`,
+    ),
+    false,
+  );
+};
 
 /**
  * Extracts a plain column name from a DataFusion SQL AST column node.
@@ -1693,8 +2082,9 @@ const extractTracesColName = (col: any): string | null => {
  * Wraps the traces WHERE clause (stored in editorValue) into a full SQL
  * statement so that fnParsedSQL can parse it.
  *
- * The traces query editor only stores the WHERE portion of the query,
- * optionally pipe-separated (e.g. "| status='200' and duration>100").
+ * The traces query editor stores the WHERE portion of the query in full, so the
+ * whole editor value is the where clause. It is never split on "|" — the split is
+ * quote-unaware and would truncate a term such as match_all('text | error').
  * fnParsedSQL requires a complete SELECT statement, so we synthesise one.
  *
  * Returns an empty string when there is no active WHERE clause.
@@ -1702,8 +2092,7 @@ const extractTracesColName = (col: any): string | null => {
 const buildTracesWhereSQL = (): string => {
   const query = searchObj.data.editorValue?.trim();
   if (!query) return "";
-  const parts = query.split("|");
-  const whereClause = (parts.length > 1 ? parts[1] : parts[0]).trim();
+  const whereClause = query;
   if (!whereClause) return "";
   const streamName = searchObj.data.stream.selectedStream?.value || "stream";
   return `SELECT * FROM "${streamName}" WHERE ${whereClause}`;
@@ -1735,7 +2124,7 @@ const activeIncludeFilterValues = computed((): Record<string, string[]> => {
         if (node.left?.type === "column_ref") {
           const colName = extractTracesColName(node.left.column);
           if (colName && node.right?.value != null) {
-            const val = String(node.right.value);
+            const val = unescapeSqlLiteral(node.right.value);
             if (!result[colName]) result[colName] = [];
             if (!result[colName].includes(val)) result[colName].push(val);
           }
@@ -1784,7 +2173,7 @@ const activeExcludeFilterValues = computed((): Record<string, string[]> => {
         if (node.left?.type === "column_ref") {
           const colName = extractTracesColName(node.left.column);
           if (colName && node.right?.value != null) {
-            const val = String(node.right.value);
+            const val = unescapeSqlLiteral(node.right.value);
             if (!result[colName]) result[colName] = [];
             if (!result[colName].includes(val)) result[colName].push(val);
           }
@@ -1807,105 +2196,185 @@ const activeExcludeFilterValues = computed((): Record<string, string[]> => {
   return result;
 });
 
-const searchData = () => {
-  if (
-    !(
-      searchObj.data.stream.streamLists.length &&
-      searchObj.data.stream.selectedStream?.label
-    )
-  ) {
+// Errors-only means every result is an error, so a span_status = 'ERROR' under an OR does not count.
+const showErrorOnly = computed(() =>
+  isRequiredCondition(searchObj.data.editorValue ?? "", "span_status", "'ERROR'"),
+);
+
+const searchData = (record = true) => {
+  if (!(searchObj.data.stream.streamLists.length && searchObj.data.stream.selectedStream?.label)) {
     return;
   }
 
-  if (
-    activeTab.value === "service-graph" ||
-    activeTab.value === "services-catalog"
-  )
-    return;
+  if (activeTab.value === "service-graph" || activeTab.value === "services-catalog") return;
 
-  // Clear brush selections when running query
-  // The filters are now part of the query, so brush selections should be cleared
-  searchObj.meta.metricsRangeFilters.clear();
+  runQueryFn(record);
 
-  runQueryFn();
-
-  if (config.isCloud == "true") {
-    segment.track("Button Click", {
-      button: "Search Data",
-      user_org: store.state.selectedOrganization.identifier,
-      user_id: store.state.userInfo.email,
-      stream_name: searchObj.data.stream.selectedStream.value,
-      show_query: searchObj.meta.showQuery,
-      show_histogram: searchObj.meta.showHistogram,
-      sqlMode: searchObj.meta.sqlMode,
-      showFields: searchObj.meta.showFields,
-      page: "Search Logs",
-    });
-  }
+  analytics.track("traces_search_run", {
+    stream_name: searchObj.data.stream.selectedStream.value,
+    show_query: searchObj.meta.showQuery,
+    show_histogram: searchObj.meta.showHistogram,
+    sql_mode: searchObj.meta.sqlMode,
+    show_fields: searchObj.meta.showFields,
+  });
 };
 
 const getMoreData = () => {
-  if (searchObj.meta.refreshInterval == 0) {
-    getQueryData(true);
+  getQueryData(true);
 
-    if (config.isCloud == "true") {
-      segment.track("Button Click", {
-        button: "Get More Data",
-        user_org: store.state.selectedOrganization.identifier,
-        user_id: store.state.userInfo.email,
-        stream_name: searchObj.data.stream.selectedStream.value,
-        page: "Search Logs",
-      });
-    }
-  }
+  analytics.track("traces_more_rows_loaded", {
+    stream_name: searchObj.data.stream.selectedStream.value,
+  });
 };
 
 const onChangeStream = async () => {
   await extractFields();
-  runQueryFn();
+  // Swap in the new stream's columns now, or the URL sync writes the old stream's columns into its URL.
+  if (searchObj.meta.searchMode === "spans" || searchObj.meta.searchMode === "traces") {
+    loadLocalLogFilterField(searchObj.meta.searchMode);
+    rebuildColumns();
+  }
+  refreshOpenFieldValues();
+  if (!isAutoRunOff()) runQueryFn();
 };
 
-const collapseFieldList = () => {
-  if (searchObj.meta.showFields) searchObj.meta.showFields = false;
-  else searchObj.meta.showFields = true;
+const syncSavedViewDateTime = async (datetime: TracesSavedView["datetime"]) => {
+  const picker = searchBarRef.value?.dateTimeRef;
+  if (!picker) return;
+  // The picker's date watcher emits after its programmatic marker resets, so the flag mutes it instead.
+  store.dispatch("setSavedViewFlag", true);
+  try {
+    if (datetime.type === "relative") picker.setRelativeTime(datetime.relativeTimePeriod);
+    else picker.setAbsoluteTime(datetime.startTime, datetime.endTime);
+    picker.setDateType(datetime.type);
+    await nextTick();
+  } finally {
+    store.dispatch("setSavedViewFlag", false);
+  }
+};
+
+let savedViewApplySeq = 0;
+const onApplySavedView = async (view: TracesSavedView) => {
+  if (view.version !== undefined && view.version !== 1) {
+    toast({ variant: "error", message: t("search.errorWhileApplyingSavedView") });
+    return;
+  }
+  await applyTracesView(view, true);
+};
+
+/** Applies a stream, filter, window and mode in place, then runs unless only loading. */
+const applyTracesView = async (view: TracesSavedView, run: boolean) => {
+  const seq = ++savedViewApplySeq;
+  const streamName = view.stream?.value;
+  const streamChanged = streamName !== searchObj.data.stream.selectedStream.value;
+  if (
+    streamChanged &&
+    !searchObj.data.stream.streamLists.some((s: any) => s.value === streamName)
+  ) {
+    toast({
+      variant: "warning",
+      message: t("traces.savedViewStreamMissing", { stream: streamName }),
+    });
+    return;
+  }
+  if (streamChanged) {
+    searchObj.data.stream.selectedStream = { label: streamName, value: streamName };
+    // Not onChangeStream: it runs a search of its own before the view is restored.
+    await extractFields();
+    if (seq !== savedViewApplySeq) return;
+  }
+
+  searchObj.meta.searchMode = view.searchMode;
+  searchObj.data.datetime = { ...searchObj.data.datetime, ...view.datetime };
+  await syncSavedViewDateTime(view.datetime);
+  if (seq !== savedViewApplySeq) return;
+  searchObj.data.editorValue = view.editorValue;
+  searchBarRef.value?.setEditorValue?.(view.editorValue);
+  searchObj.meta.resultGrid.sortBy = view.sortBy;
+  searchObj.meta.resultGrid.sortOrder = view.sortOrder;
+
+  // A zero-hit search never rebuilds the columns, so the view's columns are applied here.
+  searchObj.data.stream.selectedFields = [...(view.selectedFields ?? [])];
+  rebuildColumns();
+  updatedLocalLogFilterField(view.searchMode);
+
+  // getUrlQueryParams copies trace_id/span_id from the route, which would reopen a trace.
+  const query = { ...router.currentRoute.value.query, tab: view.searchMode };
+  delete query.trace_id;
+  delete query.span_id;
+  await router.replace({ query });
+  if (seq !== savedViewApplySeq) return;
+
+  if (view.editorValue && searchObj.data.stream.selectedStreamFields.length) {
+    restoreFilters(view.editorValue);
+  }
+  if (streamChanged) refreshOpenFieldValues();
+  if (run) runQueryFn();
+};
+
+const onRecentRestore = (entry: QueryHistoryEntry, when: RestoreTime, run: boolean) => {
+  if (entry.source !== "traces") {
+    void openRecentOnItsPage(router, entry, when, store.state.selectedOrganization.identifier, run);
+    return;
+  }
+  const restore = tracesRestore(entry, when);
+  const current = searchObj.data.datetime;
+  const window = restore.window;
+  void applyTracesView(
+    {
+      stream: { label: restore.stream, value: restore.stream },
+      editorValue: restore.query,
+      datetime: {
+        type: window?.type ?? current.type,
+        relativeTimePeriod:
+          window?.type === "relative" ? window.period : current.relativeTimePeriod,
+        startTime: window?.type === "absolute" ? window.startUs : current.startTime,
+        endTime: window?.type === "absolute" ? window.endUs : current.endTime,
+      },
+      searchMode: restore.searchMode === "spans" ? "spans" : "traces",
+      sortBy: searchObj.meta.resultGrid.sortBy,
+      sortOrder: searchObj.meta.resultGrid.sortOrder,
+      selectedFields: [...(searchObj.data.stream.selectedFields ?? [])],
+    },
+    run,
+  );
+};
+
+const streamChangeDialog = ref({ show: false, pendingStream: "" });
+
+const applyStreamChange = async (newStream: string) => {
+  searchObj.data.stream.selectedStream = {
+    label: newStream,
+    value: newStream,
+  };
+  searchObj.data.editorValue = "";
+  streamChangeDialog.value.show = false;
+  await onChangeStream();
+};
+
+const onChildStreamChangeRequest = (newStream: string) => {
+  if (searchObj.data.editorValue?.trim()) {
+    streamChangeDialog.value = { show: true, pendingStream: newStream };
+  } else {
+    applyStreamChange(newStream);
+  }
 };
 
 const showFields = computed(() => {
   return searchObj.meta.showFields;
 });
-const showHistogram = computed(() => {
-  return searchObj.meta.showHistogram;
-});
-const showQuery = computed(() => {
-  return searchObj.meta.showQuery;
-});
 const moveSplitter = computed(() => {
   return searchObj.config.splitterModel;
-});
-const changeStream = computed(() => {
-  return searchObj.data.stream.selectedStream;
-});
-const changeRelativeDate = computed(() => {
-  return (
-    searchObj.data.datetime.relative.value +
-    searchObj.data.datetime.relative.period.value
-  );
 });
 // const updateSelectedColumns = computed(() => {
 //   return searchObj.data.stream.selectedFields.length;
 // });
-const runQuery = computed(() => {
-  return searchObj.runQuery;
-});
 
 watch(
   () => searchObj.data.stream.selectedStream.value,
   (streamValue: string) => {
-    if (store.state.zoConfig?.auto_query_enabled && streamValue) {
-      saveTracesStream(
-        store.state.selectedOrganization.identifier,
-        streamValue,
-      );
+    if (streamValue) {
+      saveTracesStream(store.state.selectedOrganization.identifier, streamValue);
     }
   },
 );
@@ -1959,71 +2428,9 @@ watch(
   { immediate: true },
 );
 
-// Debounced auto-run on query text changes in live mode.
-const debouncedAutoRunOnQuery = debounce(() => {
-  if (
-    searchObj.meta.liveMode &&
-    store.state.zoConfig?.auto_query_enabled &&
-    !searchObj.loading
-  ) {
-    searchData();
-  }
-}, 500);
-
-// Debounced auto-run on datetime changes in live mode.
-// Traces has no existing auto-run on datetime, so no guard needed.
-const debouncedAutoRunOnDatetime = debounce(() => {
-  // Absolute time is handled by SearchBar's triggerAbsoluteQueryDebounced (2500ms).
-  // Only auto-run here for relative time to avoid double-triggering.
-  if (
-    searchObj.data.datetime.type === "relative" &&
-    searchObj.meta.liveMode &&
-    store.state.zoConfig?.auto_query_enabled &&
-    !searchObj.loading
-  ) {
-    searchData();
-  }
-}, 500);
-
-watch(
-  () => searchObj.data.query,
-  () => {
-    debouncedAutoRunOnQuery();
-  },
-);
-
-watch(
-  () => [
-    searchObj.data.datetime.type,
-    searchObj.data.datetime.startTime,
-    searchObj.data.datetime.endTime,
-    searchObj.data.datetime.relativeTimePeriod,
-  ],
-  () => {
-    debouncedAutoRunOnDatetime();
-  },
-  { deep: true },
-);
-
-// watch(
-//   changeStream,
-//   (stream, oldStream) => {
-//     if (stream.value === oldStream.value) return;
-//     if (searchObj.data.stream.selectedStream.hasOwnProperty("value")) {
-//       if (oldStream.value) {
-//         searchObj.data.query = "";
-//         searchObj.data.advanceFiltersQuery = "";
-//       }
-//       setTimeout(() => {
-//         runQueryFn();
-//         extractFields();
-//       }, 500);
-//     }
-//   },
-//   {
-//     immediate: false,
-//   },
-// );
+// Auto-run in live mode is driven by explicit triggers at each user-intent
+// handler (filter add/remove, manual date change, redirect, metrics brush), not
+// by watching `searchObj.data.query`.
 
 // Handler for service graph view traces event
 const handleServiceGraphViewTraces = (data: any) => {
@@ -2038,37 +2445,12 @@ const handleServiceGraphViewTraces = (data: any) => {
     };
   }
 
-  // Set the filter query (just the WHERE condition, no SELECT or ORDER BY)
-  if (data.serviceName) {
-    const escapedServiceName = escapeSingleQuotes(data.serviceName);
-    let filterQuery = `service_name = '${escapedServiceName}'`;
-    if (data.operationName) {
-      const escapedOpName = escapeSingleQuotes(data.operationName);
-      filterQuery += ` AND operation_name = '${escapedOpName}'`;
-    }
-    if (data.nodeName) {
-      const escapedNodeName = escapeSingleQuotes(data.nodeName);
-      filterQuery += ` AND service_k8s_node_name = '${escapedNodeName}'`;
-    }
-    if (data.podName) {
-      const escapedPodName = escapeSingleQuotes(data.podName);
-      filterQuery += ` AND service_k8s_pod_name = '${escapedPodName}'`;
-    }
-    if (data.resourceFilter?.field && data.resourceFilter?.value) {
-      const escapedValue = escapeSingleQuotes(data.resourceFilter.value);
-      filterQuery += ` AND ${data.resourceFilter.field} = '${escapedValue}'`;
-    }
-    if (data.errorsOnly) {
-      filterQuery += ` AND span_status = 'ERROR'`;
-    }
-    if (data.minDurationMicros && data.minDurationMicros > 0) {
-      filterQuery += ` AND duration >= ${data.minDurationMicros}`;
-    }
-    if (data.maxDurationMicros && data.maxDurationMicros > 0) {
-      filterQuery += ` AND duration <= ${data.maxDurationMicros}`;
-    }
+  // Set the filter query (just the WHERE condition, no SELECT or ORDER BY).
+  // buildViewTracesFilter returns "" when the payload names no service, which
+  // preserves the pre-existing "only filter when a service is named" guard.
+  const filterQuery = buildViewTracesFilter(data);
+  if (filterQuery) {
     searchObj.data.editorValue = filterQuery;
-    searchObj.data.query = filterQuery;
     searchObj.meta.sqlMode = false; // Traces doesn't use SQL mode
   }
 
@@ -2088,16 +2470,37 @@ const handleServiceGraphViewTraces = (data: any) => {
   });
 };
 
-// Handler for services catalog row click — switches to traces mode filtered by service
-const handleServicesCatalogViewTraces = (serviceName: string) => {
-  const escapedName = escapeSingleQuotes(serviceName);
-  searchObj.data.editorValue = `service_name = '${escapedName}'`;
-  searchObj.data.query = searchObj.data.editorValue;
-  searchObj.meta.sqlMode = false;
-  searchObj.meta.searchMode = "traces";
-  nextTick(() => {
-    runQueryFn();
-  });
+/**
+ * Handler for the services catalog `view-traces` event.
+ *
+ * Normalizes the payload (which may be a plain service name string for backward
+ * compatibility, or a full object with `serviceName`, `serviceType`,
+ * `resourceFilter`, etc.) and delegates to {@link handleServiceGraphViewTraces}
+ * to populate the search bar and run the filtered traces query.
+ *
+ * @param data - Service name string (legacy) or structured filter object.
+ *               Structured objects may include `serviceName`, `serviceType`,
+ *               `operationName`, `nodeName`, `podName`, `callerService`,
+ *               `resourceFilter`, `errorsOnly`, `minDurationMicros`,
+ *               `maxDurationMicros`, `mode`, and `stream`.
+ */
+const handleServicesCatalogViewTraces = (data: string | Record<string, any>) => {
+  // Normalize plain string to object then delegate to the full handler
+  handleServiceGraphViewTraces(normalizeViewTracesPayload(data));
+};
+
+/**
+ * Hydrate a bookmarkable filter handoff. `restoreUrlQueryParams` applies the
+ * stream, time range and tab; this restores the prebuilt filter. A present but
+ * empty `filter` clears the editor, so the handoff shows every span in range.
+ */
+const applyHandoffFilter = (): boolean => {
+  const filter = router.currentRoute.value.query.filter;
+  if (typeof filter !== "string") return false;
+
+  searchObj.data.editorValue = filter;
+  searchObj.meta.sqlMode = false; // Traces doesn't use SQL mode
+  return true;
 };
 
 // watch(updateSelectedColumns, () => {
@@ -2111,68 +2514,92 @@ const handleServicesCatalogViewTraces = (serviceName: string) => {
 watch(
   () => searchObj.meta.searchMode,
   (mode) => {
-    const query = { ...router.currentRoute.value.query };
-    if (mode !== "spans") {
-      query.tab = mode;
-    } else {
-      delete query.tab;
+    if (
+      router.currentRoute.value.query.tab === mode &&
+      router.currentRoute.value.query.search_mode === undefined
+    ) {
+      return;
     }
+    const query = { ...router.currentRoute.value.query };
+    delete query.search_mode;
+    query.tab = mode;
     router.replace({ query });
   },
 );
+
+// ── Keyboard shortcuts ────────────────────────────────────────────────────
+const tracesShortcuts = [
+  {
+    id: "tracesSearch",
+    handler: () => runQueryFn(),
+  },
+  {
+    id: "tracesRefresh",
+    handler: () => {
+      if (isInputFocused()) return;
+      runQueryFn();
+    },
+  },
+  {
+    id: "tracesFocusQuery",
+    handler: () => {
+      // The traces query editor is Monaco — focus its inner textarea.
+      const el = document.querySelector<HTMLElement>(
+        '[data-test="logs-search-bar"] .monaco-editor textarea, [data-test="logs-search-bar"] textarea',
+      );
+      el?.focus();
+    },
+  },
+  {
+    id: "tracesCopyUrl",
+    // The shortcut copies without the Share button, so it applies the button's gate itself.
+    handler: () => {
+      if (tracesQueryNotRun(searchObj)) {
+        toast({ variant: "warning", message: t("search.autoRunPersistNeedsRun") });
+        return;
+      }
+      copyTracesUrl(t);
+    },
+  },
+  {
+    id: "tracesNextRow",
+    handler: (e?: KeyboardEvent) => {
+      if (activeTab.value === "search") searchResultRef.value?.stepTraceRow?.(1, !!e?.repeat);
+    },
+  },
+  {
+    id: "tracesPrevRow",
+    handler: (e?: KeyboardEvent) => {
+      if (activeTab.value === "search") searchResultRef.value?.stepTraceRow?.(-1, !!e?.repeat);
+    },
+  },
+];
+useShortcuts(tracesShortcuts, undefined, { active: pageActive });
 </script>
 
-<style lang="scss" scoped></style>
-<style lang="scss">
-.tracePage {
-  .index-menu .field_list .field_overlay .field_label,
-  .q-field__native,
-  .q-field__input,
-  .q-table tbody td {
-    font-size: 12px !important;
-  }
+<style scoped>
+/* keep(scrollbar): native ::-webkit-scrollbar sizing/shadows on the child field-list
+   & result-grid scrollers, plus a field-label font-size override on child FieldRow
+   DOM — all reached through child components, so not expressible as utilities here. */
+.tracePage :deep(.index-table :hover::-webkit-scrollbar),
+.tracePage :deep(#tracesSearchGridComponent:hover::-webkit-scrollbar) {
+  height: 0.8125rem;
+  width: 0.8125rem;
+}
 
-  .q-splitter__after {
-    overflow: hidden;
-  }
+.tracePage :deep(.index-table ::-webkit-scrollbar-track),
+.tracePage :deep(#tracesSearchGridComponent::-webkit-scrollbar-track) {
+  -webkit-box-shadow: inset 0 0 0.375rem color-mix(in srgb, var(--color-black) 30%, transparent);
+  border-radius: 0.625rem;
+}
 
-  .q-item__label span {
-    /* text-transform: capitalize; */
-  }
+.tracePage :deep(.index-table ::-webkit-scrollbar-thumb),
+.tracePage :deep(#tracesSearchGridComponent::-webkit-scrollbar-thumb) {
+  border-radius: 0.625rem;
+  -webkit-box-shadow: inset 0 0 0.375rem color-mix(in srgb, var(--color-black) 50%, transparent);
+}
 
-  .index-table :hover::-webkit-scrollbar,
-  #tracesSearchGridComponent:hover::-webkit-scrollbar {
-    height: 13px;
-    width: 13px;
-  }
-
-  .index-table ::-webkit-scrollbar-track,
-  #tracesSearchGridComponent::-webkit-scrollbar-track {
-    -webkit-box-shadow: inset 0 0 6px rgba(0, 0, 0, 0.3);
-    border-radius: 10px;
-  }
-
-  .index-table ::-webkit-scrollbar-thumb,
-  #tracesSearchGridComponent::-webkit-scrollbar-thumb {
-    border-radius: 10px;
-    -webkit-box-shadow: inset 0 0 6px rgba(0, 0, 0, 0.5);
-  }
-
-  .q-table__top {
-    padding: 0px !important;
-  }
-
-  .q-table__control {
-    width: 100%;
-  }
-
-  .q-field__control-container {
-    padding-top: 0px !important;
-  }
-
-  .traces-horizontal-splitter .q-splitter__before {
-    z-index: auto;
-    overflow: visible;
-  }
+.tracePage :deep(.index-menu .field_list .field_overlay .field_label) {
+  font-size: var(--text-xs) !important;
 }
 </style>

@@ -1,8 +1,10 @@
+import type { AxiosRequestConfig } from "axios";
 import http from "./http";
 
 const common = {
-  list_Folders: (organization: string, folder_type: string) => {
-    return http().get(`/api/v2/${organization}/folders/${folder_type}`);
+  list_Folders: (organization: string, folder_type: string, options?: AxiosRequestConfig) => {
+    const url = `/api/v2/${organization}/folders/${folder_type}`;
+    return options ? http().get(url, options) : http().get(url);
   },
   new_Folder: (organization: string, folder_type: string, data: any) => {
     return http().post(`/api/v2/${organization}/folders/${folder_type}`, data, {
@@ -20,9 +22,9 @@ const common = {
   get_Folder: (organization: string, folder_type: string, folderId: any) => {
     return http().get(`/api/v2/${organization}/folders/${folder_type}/${folderId}`);
   },
-  move_across_folders: (organization: string, type: string, data: any,folder_id?: any) => {
+  move_across_folders: (organization: string, type: string, data: any, folder_id?: any) => {
     let url = `/api/v2/${organization}/${type}/move`;
-    if(folder_id){
+    if (folder_id) {
       url += `?folder=${folder_id}`;
     }
     return http().patch(url, data);
@@ -30,7 +32,14 @@ const common = {
   list_nodes: (organization: string) => {
     const url = `/api/${organization}/node/list`;
     return http().get(url);
-  }
+  },
 };
 
 export default common;
+
+export interface Folder {
+  folderId: string;
+  name: string;
+  description?: string;
+  [extra: string]: unknown;
+}

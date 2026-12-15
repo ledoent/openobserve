@@ -22,13 +22,16 @@ use std::{
 
 use config::{
     get_config, metrics,
-    utils::{async_walkdir::WalkDir, schema::infer_json_schema_from_values, schema_ext::SchemaExt},
+    utils::{
+        async_walkdir::WalkDir, record_batch_ext::RecordBatchExt,
+        schema::infer_json_schema_from_values, schema_ext::SchemaExt,
+    },
 };
 use futures::StreamExt;
 use hashbrown::HashMap;
 use snafu::ResultExt;
 
-use crate::{errors::*, immutable, memtable, writer::WriterKey};
+use crate::{entry::RecordBatchEntry, errors::*, immutable, memtable, writer::WriterKey};
 
 // check uncompleted parquet files
 // the wal file process have 4 steps:
@@ -47,7 +50,11 @@ use crate::{errors::*, immutable, memtable, writer::WriterKey};
 //    files actually wrote to disk completely, need to continue step 4 and 5
 // 4. the process is killed before step 5, so there are some .parquet files and have lock file, the
 //    files actually wrote to disk completely, need to continue step 5
-pub(crate) async fn check_uncompleted_parquet_files() -> Result<()> {
+//
+// only scans the small wal/logs dir, must run synchronously before the pack
+// index rebuild and wal replay; the expensive orphan .par sweep is in
+// clean_orphan_par_files
+pub(crate) async fn check_uncompleted_lock_files() -> Result<()> {
     let cfg = config::get_config();
     // 1. get all .lock files
     let wal_dir = PathBuf::from(&cfg.common.data_wal_dir).join(crate::WAL_DIR_DEFAULT_PREFIX);
@@ -55,7 +62,9 @@ pub(crate) async fn check_uncompleted_parquet_files() -> Result<()> {
     create_dir_all(&wal_dir).context(OpenDirSnafu {
         path: wal_dir.clone(),
     })?;
+    log::info!("Scanning lock files from {wal_dir:?}");
     let lock_files = wal_scan_files(wal_dir, "lock").await.unwrap_or_default();
+    log::info!("Found {} lock files", lock_files.len());
 
     // 2. check if there is a .wal file with same name, delete it and rename the .par to .parquet
     for lock_file in lock_files.iter() {
@@ -73,13 +82,18 @@ pub(crate) async fn check_uncompleted_parquet_files() -> Result<()> {
             let line = line.context(ReadFileSnafu { path: lock_file })?;
             par_files.push(line);
         }
-        // rename the .par file to .parquet
+        // rename the .par file to .parquet, and the .pack.tmp file to .pack
         for par_file in par_files.iter() {
             let par_file = PathBuf::from(par_file);
-            let parquet_file = par_file.with_extension("parquet");
-            log::warn!("rename par file: {par_file:?} to parquet");
+            let target_file = if par_file.to_string_lossy().ends_with(".pack.tmp") {
+                // strip the .tmp suffix to finalize the pack file
+                par_file.with_extension("")
+            } else {
+                par_file.with_extension("parquet")
+            };
+            log::warn!("rename uncompleted file: {par_file:?} to {target_file:?}");
             if par_file.exists() {
-                std::fs::rename(&par_file, &parquet_file)
+                std::fs::rename(&par_file, &target_file)
                     .context(RenameFileSnafu { path: par_file })?;
             }
         }
@@ -90,7 +104,17 @@ pub(crate) async fn check_uncompleted_parquet_files() -> Result<()> {
         })?;
     }
 
-    // 4. delete all the .par files
+    log::info!("Check uncompleted lock files done");
+
+    Ok(())
+}
+
+// delete orphan .par files (crash before the lock file was written); walks
+// the whole wal/files tree, only call from a background task. only files
+// older than `process_start` are deleted: ingestion is already running while
+// this scans, and a fresh .par may belong to an in-flight persist
+pub(crate) async fn clean_orphan_par_files(process_start: std::time::SystemTime) -> Result<()> {
+    let cfg = config::get_config();
     let parquet_dir = PathBuf::from(&cfg.common.data_wal_dir).join("files");
     // create wal dir if not exists
     create_dir_all(&parquet_dir).context(OpenDirSnafu {
@@ -98,18 +122,44 @@ pub(crate) async fn check_uncompleted_parquet_files() -> Result<()> {
     })?;
     let par_files = wal_scan_files(parquet_dir, "par").await.unwrap_or_default();
     for par_file in par_files.iter() {
+        let created_by_this_process = std::fs::metadata(par_file)
+            .and_then(|m| m.modified())
+            .map(|mtime| mtime >= process_start)
+            .unwrap_or(true);
+        if created_by_this_process {
+            continue;
+        }
         log::warn!("delete uncompleted par file: {par_file:?}");
         std::fs::remove_file(par_file).context(DeleteFileSnafu { path: par_file })?;
     }
+
+    log::info!("Clean orphan par files done");
+
     Ok(())
 }
 
 // replay wal files to create immutable
-pub(crate) async fn replay_wal_files(wal_dir: PathBuf, wal_files: Vec<PathBuf>) -> Result<()> {
+pub(crate) async fn replay_wal_files(
+    wal_dir: PathBuf,
+    wal_files: Vec<PathBuf>,
+    process_start: std::time::SystemTime,
+) -> Result<()> {
     if wal_files.is_empty() {
         return Ok(());
     }
+    let process_start_micros = process_start
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros() as u64;
     for wal_file in wal_files.iter() {
+        let wal_id = wal_file
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.parse::<u64>().ok());
+        if wal_id.is_some_and(|id| id >= process_start_micros) {
+            log::warn!("skip replay of wal file created by this process: {wal_file:?}");
+            continue;
+        }
         log::warn!("replay wal file: {wal_file:?} starting...");
         let file_str = wal_file
             .strip_prefix(&wal_dir)
@@ -175,6 +225,23 @@ pub(crate) async fn replay_wal_files(wal_dir: PathBuf, wal_files: Vec<PathBuf>) 
                 }
             };
             i += 1;
+
+            // entries in Arrow IPC format carry the RecordBatch (with schema),
+            // so they can be written to the memtable directly
+            if let Some(batch) = entry.batch.take() {
+                total += batch.num_rows();
+                let schema = batch.schema();
+                let arrow_size = batch.size();
+                let batch_entry = RecordBatchEntry::new(
+                    key.stream_type.clone(),
+                    batch,
+                    entry.data_size,
+                    arrow_size,
+                );
+                memtable.write(schema, entry, batch_entry)?;
+                continue;
+            }
+
             total += entry.data.len();
 
             // Use Entry org_id if available, otherwise fall back to file path
@@ -301,4 +368,49 @@ pub async fn collect_wal_parquet_metrics() -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn startup_replay_does_not_delete_a_live_writer_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal_dir = dir.path().join("logs");
+        let stream_dir = wal_dir.join("0");
+        let new_wal = |id: u64| {
+            wal::Writer::new(
+                wal::build_file_path(&stream_dir, "default", "logs", id.to_string()),
+                1024,
+                1024,
+                None,
+            )
+            .unwrap()
+            .0
+        };
+
+        // leftover wal of the previous process
+        drop(new_wal(1));
+        let process_start = std::time::SystemTime::now();
+        // live writer of this process, named by its creation time in micros
+        let live_id = chrono::Utc::now().timestamp_micros() as u64;
+        let _live = new_wal(live_id);
+
+        // the scan runs in the background after ingestion starts, so it sees
+        // the live wal too
+        let wal_files = wal_scan_files(&wal_dir, "wal").await.unwrap();
+        assert_eq!(wal_files.len(), 2);
+        replay_wal_files(wal_dir, wal_files, process_start)
+            .await
+            .unwrap();
+
+        let old = wal::build_file_path(&stream_dir, "default", "logs", "1".to_string());
+        let live = wal::build_file_path(&stream_dir, "default", "logs", live_id.to_string());
+        assert!(!old.exists(), "the previous process's wal must be replayed");
+        assert!(
+            live.exists(),
+            "startup replay must not unlink a live writer's WAL"
+        );
+    }
 }

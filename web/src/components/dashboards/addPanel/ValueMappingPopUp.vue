@@ -15,201 +15,49 @@
 
 <!-- eslint-disable vue/no-unused-components -->
 <template>
-  <div
-    class="scroll"
+  <ODialog
+    :open="open"
+    @update:open="
+      (v) => {
+        if (!v) cancelEdit();
+      }
+    "
+    :title="t('dashboard.valueMappingsTitle')"
+    size="md"
+    :neutral-button-label="t('dashboard.valueMappingAddNew')"
+    neutral-button-variant="outline"
+    :primary-button-label="t('dashboard.valueMappingApply')"
+    @click:neutral="addValueMapping"
+    @click:primary="applyValueMapping"
     data-test="dashboard-value-mapping-popup"
-    style="padding: 0px 10px; min-width: min(1200px, 90vw)"
   >
-    <div
-      class="flex justify-between items-center q-pa-md header"
-      style="border-bottom: 2px solid gray; margin-bottom: 5px"
-    >
-      <div class="flex items-center q-table__title q-mr-md">
-        <span>{{ t("dashboard.valueMappingsTitle") }}</span>
-      </div>
-      <q-btn
-        icon="close"
-        class="q-ml-xs"
-        unelevated
-        size="sm"
-        round
-        outline
-        :title="t('dashboard.cancel')"
-        @click.stop="cancelEdit"
-        data-test="dashboard-tab-settings-tab-name-edit-cancel"
-      ></q-btn>
-    </div>
-    <div class="tw:mb-4">
-      <draggable
+    <div class="mb-4">
+      <ValueMappingList
         v-model="editedValueMapping"
-        :options="dragOptions"
-        @mousedown.stop="() => {}"
-        data-test="dashboard-addpanel-config-value-mapping-drag"
-      >
-        <div
-          v-for="(mapping, index) in editedValueMapping"
-          :key="index"
-          class="draggable-row"
-        >
-          <div class="draggable-handle tw:self-center">
-            <q-icon
-              name="drag_indicator"
-              color="grey-13"
-              class="q-mr-xs"
-              :data-test="`dashboard-addpanel-config-value-mapping-drag-handle-${index}`"
-            />
-          </div>
-          <div class="draggable-content tw:flex tw:gap-x-6">
-            <q-select
-              v-model="mapping.type"
-              :label="t('dashboard.valueMappingType')"
-              :options="mappingTypes"
-              :data-test="`dashboard-addpanel-config-value-mapping-type-select-${index}`"
-              emit-value
-              map-options
-              input-debounce="0"
-              behavior="menu"
-              borderless
-              dense
-              class="q-mb-xs tw:flex-1 o2-custom-select-dashboard"
-             hide-bottom-space></q-select>
-            <div
-              v-if="mapping.type === 'value'"
-              class="input-container tw:flex-1"
-            >
-              <q-input
-                v-model="mapping.value"
-                :label="t('dashboard.valueMappingValue')"
-                class="input-spacing"
-                dense
-                :data-test="`dashboard-addpanel-config-value-mapping-value-input-${index}`"
-               borderless hide-bottom-space/>
-            </div>
-            <div
-              v-if="mapping.type === 'regex'"
-              class="input-container tw:flex-1"
-            >
-              <q-input
-                v-model="mapping.pattern"
-                :label="t('dashboard.valueMappingRegex')"
-                class="input-spacing"
-                dense
-                :data-test="`dashboard-addpanel-config-value-mapping-pattern-input-${index}`"
-               borderless hide-bottom-space/>
-            </div>
-            <div
-              v-if="mapping.type === 'range'"
-              class="input-container tw:flex-1"
-            >
-              <q-input
-                v-model="mapping.from"
-                :label="t('dashboard.valueMappingFrom')"
-                class="input-spacing"
-                dense
-                :data-test="`dashboard-addpanel-config-value-mapping-from-input-${index}`"
-               borderless hide-bottom-space/>
-              <q-input
-                v-model="mapping.to"
-                :label="t('dashboard.valueMappingTo')"
-                class="input-spacing tw:flex-1"
-                dense
-                :data-test="`dashboard-addpanel-config-value-mapping-to-input-${index}`"
-               borderless hide-bottom-space/>
-            </div>
-            <q-input
-              v-model="mapping.text"
-              :label="t('dashboard.valueMappingDisplayValue')"
-              class="input-spacing tw:flex-1"
-              dense
-              :data-test="`dashboard-addpanel-config-value-mapping-text-input-${index}`"
-             borderless hide-bottom-space/>
-            <div class="color-section tw:flex-1">
-              <div
-                v-if="mapping.color !== null"
-                class="tw:items-center tw:flex"
-              >
-                <q-input
-                  v-model="mapping.color"
-                  style="width: 90%"
-                  class="input-spacing"
-                  dense
-                 borderless hide-bottom-space>
-                  <template v-slot:append>
-                    <q-icon name="colorize" class="cursor-pointer">
-                      <q-popup-proxy cover transition-show="scale">
-                        <q-color v-model="mapping.color" />
-                      </q-popup-proxy>
-                    </q-icon>
-                  </template>
-                </q-input>
-                <q-icon
-                  :name="outlinedCancel"
-                  style="width: 10%"
-                  class="cursor-pointer tw:align-middle"
-                  size="xs"
-                  :title="t('dashboard.valueMappingRemoveColor')"
-                  @click="removeColorByIndex(index)"
-                />
-              </div>
-              <div v-else class="tw:w-full">
-                <q-btn
-                  :label="t('dashboard.valueMappingSetColor')"
-                  no-caps
-                  flat
-                  dense
-                  class="tw:text-blue-700 tw:font-semibold tw:w-full"
-                  @click="setColorByIndex(index)"
-                />
-              </div>
-            </div>
-            <q-btn
-              icon="close"
-              class="delete-btn"
-              dense
-              flat
-              round
-              @click="removeValueMappingByIndex(index)"
-              :data-test="`dashboard-addpanel-config-value-mapping-delete-btn-${index}`"
-            />
-          </div>
-        </div>
-      </draggable>
-      <div class="flex justify-between">
-        <q-btn
-          @click="addValueMapping"
-          :label="t('dashboard.valueMappingAddNew')"
-          no-caps
-          outline
-          dense
-          data-test="dashboard-addpanel-config-value-mapping-add-btn"
-          class="el-border"
-        />
-        <q-btn
-          @click="applyValueMapping"
-          color="primary"
-          :label="t('dashboard.valueMappingApply')"
-          style="margin-right: 10px"
-          padding="5px 14px"
-          no-caps
-          dense
-          data-test="dashboard-addpanel-config-value-mapping-apply-btn"
-        />
-      </div>
+        :pattern-errors="patternErrors"
+        @remove="removeValueMappingByIndex"
+      />
     </div>
-  </div>
+  </ODialog>
 </template>
 <script lang="ts">
-import { ref, computed } from "vue";
-import { defineComponent } from "vue";
-import { useI18n } from "vue-i18n";
-import { onMounted } from "vue";
-import { VueDraggableNext } from "vue-draggable-next";
-import { outlinedCancel } from "@quasar/extras/material-icons-outlined";
+import { ref, watch, defineComponent, onMounted } from "vue";
+import { useI18nTyped, type I18nText } from "@/types/i18n";
+import ODialog from "@/lib/overlay/Dialog/ODialog.vue";
+import ValueMappingList from "./ValueMappingList.vue";
+import { valueMappingPatternErrors } from "./valueMappingErrors";
 
 export default defineComponent({
   name: "ValueMappingPopUp",
-  components: { draggable: VueDraggableNext as any },
+  components: {
+    ODialog,
+    ValueMappingList,
+  },
   props: {
+    open: {
+      type: Boolean,
+      required: true,
+    },
     valueMapping: {
       type: Array,
       default: () => [],
@@ -217,33 +65,33 @@ export default defineComponent({
   },
   emits: ["close", "save"],
   setup(props: any, { emit }) {
-    const { t } = useI18n();
+    const { t } = useI18nTyped();
 
-    const editedValueMapping = ref(props.valueMapping);
+    // editedValueMapping is populated by the watch below (on every open)
+    const editedValueMapping = ref<any[]>([]);
+    const patternErrors = ref<Record<number, I18nText>>({});
 
-    const dragOptions = ref({
-      animation: 200,
-    });
-
-    const mappingTypes = computed(() => [
-      {
-        label: t("dashboard.valueMappingTypeValue"),
-        value: "value",
+    // Deep-clone prop on every open so edits never leak back to the chart
+    watch(
+      () => props.open,
+      (isOpen) => {
+        if (isOpen) {
+          patternErrors.value = {};
+          editedValueMapping.value = props.valueMapping?.length
+            ? JSON.parse(JSON.stringify(props.valueMapping))
+            : [{ type: "value", value: "", text: "", color: null }];
+        }
       },
-      {
-        label: t("dashboard.valueMappingTypeRange"),
-        value: "range",
-      },
-      {
-        label: t("dashboard.valueMappingTypeRegex"),
-        value: "regex",
-      },
-    ]);
+      { immediate: true },
+    );
 
     const addValueMapping = () => {
       editedValueMapping.value.push({
         type: "value",
         value: "",
+        pattern: "",
+        from: "",
+        to: "",
         text: "",
         color: null,
       });
@@ -251,6 +99,7 @@ export default defineComponent({
 
     const removeValueMappingByIndex = (index: number) => {
       editedValueMapping.value.splice(index, 1);
+      patternErrors.value = {};
     };
 
     onMounted(() => {
@@ -260,19 +109,19 @@ export default defineComponent({
       }
     });
 
-    const setColorByIndex = (index: number) => {
-      editedValueMapping.value[index].color = "#000000";
-    };
-
-    const removeColorByIndex = (index: number) => {
-      editedValueMapping.value[index].color = null;
-    };
-
     const applyValueMapping = () => {
+      const errors = valueMappingPatternErrors(editedValueMapping.value, t);
+      patternErrors.value = errors;
+      if (Object.keys(errors).length > 0) return;
       emit("save", editedValueMapping.value);
     };
 
     const cancelEdit = () => {
+      // Reset to last saved state so unsaved edits are discarded
+      patternErrors.value = {};
+      editedValueMapping.value = props.valueMapping?.length
+        ? JSON.parse(JSON.stringify(props.valueMapping))
+        : [{ type: "value", value: "", text: "", color: null }];
       emit("close");
     };
 
@@ -280,50 +129,12 @@ export default defineComponent({
       t,
       addValueMapping,
       removeValueMappingByIndex,
-      mappingTypes,
-      dragOptions,
-      setColorByIndex,
-      removeColorByIndex,
       applyValueMapping,
       cancelEdit,
       editedValueMapping,
-      outlinedCancel,
+      patternErrors,
+      cancel: "cancel",
     };
   },
 });
 </script>
-
-<style lang="scss" scoped>
-.draggable-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  border-bottom: 1px solid #cccccc70;
-  margin-bottom: 8px;
-}
-
-.draggable-handle {
-  cursor: move;
-  padding: 8px;
-}
-
-.draggable-content {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex: 1;
-}
-
-.input-spacing {
-  margin-right: 10px;
-}
-
-.color-section {
-  display: flex;
-  align-items: center;
-}
-
-.delete-btn {
-  margin-left: 10px;
-}
-</style>

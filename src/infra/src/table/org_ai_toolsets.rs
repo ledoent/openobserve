@@ -20,14 +20,14 @@
 //! org's per-org DEK via [`cipher::get_dek`].
 
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, EntityTrait, Order, QueryFilter, QueryOrder, QuerySelect, Set,
-    SqlErr,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, Order, QueryFilter, QueryOrder,
+    QuerySelect, Set, SqlErr,
 };
 use svix_ksuid::{Ksuid, KsuidLike};
 
-use super::{entity::org_ai_toolsets::*, get_lock};
+use super::entity::org_ai_toolsets::*;
 use crate::{
-    db::{ORM_CLIENT, connect_to_orm},
+    db::{get_orm_client_ro, get_orm_client_rw},
     errors,
     table::cipher,
 };
@@ -37,7 +37,7 @@ use crate::{
 pub struct ListFilter {
     /// Case-insensitive substring match on the `name` column (`LIKE '%val%'`).
     pub name: Option<String>,
-    /// Exact match on the `kind` column (e.g. `"mcp"`, `"cli"`, `"skill"`).
+    /// Exact match on the `kind` column (e.g. `"mcp"`, `"skill"`).
     pub kind: Option<String>,
 }
 
@@ -49,7 +49,7 @@ pub struct OrgToolset {
     pub id: String,
     pub org: String,
     pub name: String,
-    /// One of: `mcp`, `cli`, `skill`, `generic`.
+    /// One of: `mcp`, `skill`, `generic`.
     pub kind: String,
     pub description: Option<String>,
     /// Kind-specific plaintext JSON payload. `None` when no config is needed.
@@ -130,27 +130,22 @@ pub async fn add(mut entry: OrgToolset) -> Result<(), errors::Error> {
         updated_at: Set(entry.updated_at),
     };
 
-    let _lock = get_lock().await;
-    let client = ORM_CLIENT.get_or_init(connect_to_orm).await;
+    let client = get_orm_client_rw().await;
     match Entity::insert(record).exec(client).await {
         Ok(_) => {}
-        Err(e) => {
-            drop(_lock);
-            match e.sql_err() {
-                Some(SqlErr::UniqueConstraintViolation(_)) => {
-                    return Err(errors::Error::DbError(errors::DbError::UniqueViolation));
-                }
-                _ => return Err(e.into()),
+        Err(e) => match e.sql_err() {
+            Some(SqlErr::UniqueConstraintViolation(_)) => {
+                return Err(errors::Error::DbError(errors::DbError::UniqueViolation));
             }
-        }
+            _ => return Err(e.into()),
+        },
     }
-    drop(_lock);
     Ok(())
 }
 
 /// Fetch a toolset by its KSUID `id`. Returns the record with plaintext `data`.
 pub async fn get(org: &str, id: &str) -> Result<Option<OrgToolset>, errors::Error> {
-    let client = ORM_CLIENT.get_or_init(connect_to_orm).await;
+    let client = get_orm_client_ro().await;
     let row = Entity::find()
         .filter(Column::Org.eq(org))
         .filter(Column::Id.eq(id))
@@ -170,7 +165,7 @@ pub async fn get(org: &str, id: &str) -> Result<Option<OrgToolset>, errors::Erro
 /// Fetch a toolset by its unique `(org, name)` pair. Returns the record with
 /// plaintext `data`.
 pub async fn get_by_name(org: &str, name: &str) -> Result<Option<OrgToolset>, errors::Error> {
-    let client = ORM_CLIENT.get_or_init(connect_to_orm).await;
+    let client = get_orm_client_ro().await;
     let row = Entity::find()
         .filter(Column::Org.eq(org))
         .filter(Column::Name.eq(name))
@@ -198,9 +193,17 @@ pub async fn get_by_name(org: &str, name: &str) -> Result<Option<OrgToolset>, er
 pub async fn list(
     org: &str,
     filter: ListFilter,
-    limit: Option<i64>,
+    limit: Option<u64>,
 ) -> Result<Vec<OrgToolset>, errors::Error> {
-    let client = ORM_CLIENT.get_or_init(connect_to_orm).await;
+    list_with(get_orm_client_ro().await, org, filter, limit).await
+}
+
+pub async fn list_with<C: ConnectionTrait>(
+    conn: &C,
+    org: &str,
+    filter: ListFilter,
+    limit: Option<u64>,
+) -> Result<Vec<OrgToolset>, errors::Error> {
     let mut query = Entity::find()
         .filter(Column::Org.eq(org))
         .order_by(Column::CreatedAt, Order::Desc);
@@ -212,10 +215,11 @@ pub async fn list(
         query = query.filter(Column::Kind.eq(kind));
     }
     if let Some(n) = limit {
-        query = query.limit(n as u64);
+        // sqlx binds LIMIT as i64 and panics on anything larger.
+        query = query.limit(n.min(i64::MAX as u64));
     }
 
-    let rows = query.all(client).await?;
+    let rows = query.all(conn).await?;
 
     if rows.is_empty() {
         return Ok(vec![]);
@@ -249,23 +253,28 @@ pub async fn update(entry: OrgToolset) -> Result<(), errors::Error> {
         updated_at: Set(entry.updated_at),
     };
 
-    let _lock = get_lock().await;
-    let client = ORM_CLIENT.get_or_init(connect_to_orm).await;
+    let client = get_orm_client_rw().await;
     record.update(client).await?;
-    drop(_lock);
     Ok(())
 }
 
 /// Delete a toolset by its KSUID `id`.
 pub async fn remove(org: &str, id: &str) -> Result<(), errors::Error> {
-    let _lock = get_lock().await;
-    let client = ORM_CLIENT.get_or_init(connect_to_orm).await;
+    let client = get_orm_client_rw().await;
     Entity::delete_many()
         .filter(Column::Org.eq(org))
         .filter(Column::Id.eq(id))
         .exec(client)
         .await?;
-    drop(_lock);
+    Ok(())
+}
+
+/// Credentials are ciphertext under the org DEK, so they must go before the DEK does.
+pub async fn delete_by_org(org: &str) -> Result<(), errors::Error> {
+    Entity::delete_many()
+        .filter(Column::Org.eq(org))
+        .exec(get_orm_client_rw().await)
+        .await?;
     Ok(())
 }
 
@@ -279,6 +288,19 @@ mod tests {
     // -----------------------------------------------------------------------
     // ListFilter
     // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn list_with_an_out_of_range_limit_does_not_panic() {
+        use sea_orm::{Database, Schema};
+
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        let backend = db.get_database_backend();
+        let stmt = Schema::new(backend).create_table_from_entity(Entity);
+        db.execute(backend.build(&stmt)).await.unwrap();
+
+        let rows = list_with(&db, "org", ListFilter::default(), Some(u64::MAX)).await;
+        assert!(rows.unwrap().is_empty());
+    }
 
     #[test]
     fn test_list_filter_default() {

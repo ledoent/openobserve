@@ -15,229 +15,214 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 -->
 
 <template>
-  <div class="traces-metrics-dashboard tw:w-full">
+  <div data-test="traces-metrics-dashboard" class="traces-metrics-dashboard w-full overflow-hidden">
     <!-- Charts Section -->
     <transition name="slide-fade">
       <div
         v-if="show"
-        class="charts-wrapper tw:py-0! tw:min-h-[8.5rem] tw:h-[10rem]"
+        class="charts-wrapper dashboard-strip flex h-auto min-h-[8.5rem] flex-col overflow-hidden py-0! will-change-[transform,opacity] md:h-40 md:flex-row"
       >
-        <div class="charts-container">
+        <div class="h-40 min-w-0 md:h-auto md:flex-2 dark:hover:shadow-sm">
           <RenderDashboardCharts
             v-if="show"
             ref="dashboardChartsRef"
             :viewOnly="true"
+            :frame="false"
             :dashboardData="dashboardData || {}"
             :currentTimeObj="currentTimeObj"
             :allowAlertCreation="false"
+            :exploreActions="true"
             searchType="dashboards"
             @updated:dataZoom="onDataZoom"
-            @chart:contextmenu="handleChartContextMenu"
+            @exploreCreateAlert="onExploreCreateAlert"
+            @exploreAddToDashboard="onExploreAddToDashboard"
+          />
+        </div>
+        <!-- Tied to the Rate/Errors panels: metrics.json h (9 rows after migration) × 17px cellHeight, 4px GridStack margin -->
+        <div class="h-40 min-w-0 px-1 py-0.5 md:h-[9.5625rem] md:flex-1 md:py-1">
+          <TracesLatencyHeatmap
+            :request="heatmapRequest"
+            :selection="heatmapSelection"
+            :ai-enabled="aiEnabled"
+            @select="onHeatmapSelect"
+            @filter="heatmapSelection && onHeatmapFilter(heatmapSelection)"
+            @drill-down="onHeatmapDrillDown"
+            @clear="onHeatmapClear"
+            @ask-ai="onHeatmapAskAi"
+            @create-alert="createAlert('duration')"
+            @add-to-dashboard="openAddToDashboard('duration')"
           />
         </div>
       </div>
     </transition>
 
-    <TracesMetricsContextMenu
-      v-if="show"
-      :visible="contextMenuVisible"
-      :x="contextMenuPosition.x"
-      :y="contextMenuPosition.y"
-      :value="contextMenuValue"
-      :fieldName="contextMenuFieldName"
-      @select="handleContextMenuSelect"
-      @close="hideContextMenu"
+    <AddToDashboard
+      v-if="addToDashboardPanel"
+      v-model:open="addToDashboardOpen"
+      :dashboard-panel-data="{ data: addToDashboardPanel }"
+      :default-panel-title="addToDashboardPanel.title"
+      :notice="addToDashboardNotice"
     />
 
-    <!-- Unified Analysis Dashboard with Tabs -->
-    <TracesAnalysisDashboard
-      v-if="showAnalysisDashboard"
-      :streamName="streamName"
-      streamType="traces"
-      :timeRange="originalTimeRangeBeforeSelection || timeRange"
-      :rateFilter="analysisRateFilter"
-      :durationFilter="analysisDurationFilter"
-      :errorFilter="analysisErrorFilter"
-      :baseFilter="filter"
-      :streamFields="streamFields"
-      :analysisType="defaultAnalysisTab"
-      :availableAnalysisTypes="['volume', 'error', 'duration']"
-      @close="showAnalysisDashboard = false"
-    />
+    <Teleport v-if="showComparison" defer to="#traces-drill-down-page">
+      <TracesComparison
+        :selection="comparisonSelection"
+        :streamName="streamName"
+        :preset-context="presetContext"
+        @close="showComparison = false"
+        @apply-filter="onComparisonApply"
+      />
+    </Teleport>
   </div>
 </template>
 
 <script lang="ts" setup>
-import {
-  ref,
-  watch,
-  onMounted,
-  onBeforeUnmount,
-  computed,
-  defineAsyncComponent,
-} from "vue";
+import { ref, shallowRef, onMounted, computed, defineAsyncComponent, nextTick, watch } from "vue";
 import { useStore } from "vuex";
-import { useI18n } from "vue-i18n";
+import { useI18nTyped, raw } from "@/types/i18n";
 import useNotifications from "@/composables/useNotifications";
 import { convertDashboardSchemaVersion } from "@/utils/dashboard/convertDashboardSchemaVersion";
+import { SERIES_OVERRIDE_MATCH_BY } from "@/utils/dashboard/seriesOverrides";
 import metrics from "./metrics.json";
-import { deepCopy, formatTimeWithSuffix } from "@/utils/zincutils";
+import { deepCopy } from "@/utils/zincutils";
+import type { MetricsRangeFilter } from "@/ts/interfaces/traces/trace.types";
+import TracesLatencyHeatmap, {
+  type LatencyHeatmapAskAi,
+  type LatencyHeatmapRequest,
+} from "./TracesLatencyHeatmap.vue";
+import type { ComparisonSelection, PresetContext } from "./traceComparison";
+import {
+  buildLatencyHeatmapSql,
+  chartInterval,
+  composeFilter,
+  instantToPickerMs,
+  isRangeSelectionCurrent,
+  selectionTerm,
+  type LatencyHeatmapSelection,
+} from "./latencyHeatmap";
 import useTraces from "@/composables/useTraces";
-import { parseDurationWhereClause } from "@/composables/useDurationPercentiles";
-import { parseSpanKindWhereClause } from "@/utils/traces/constants";
-import useParser from "@/composables/useParser";
+import { resolveTracesFilter } from "@/utils/traces/resolveTracesFilter";
+import { useTracesAlertAction } from "@/plugins/traces/composables/useTracesAlertAction";
+import { buildTracesRedPanel, tracesBucketNotice, type TracesRedChart } from "./tracesRedPanels";
+import type { I18nText } from "@/types/i18n";
 
 const RenderDashboardCharts = defineAsyncComponent(
   () => import("@/views/Dashboards/RenderDashboardCharts.vue"),
 );
 
-const TracesMetricsContextMenu = defineAsyncComponent(
-  () => import("./TracesMetricsContextMenu.vue"),
-);
+const TracesComparison = defineAsyncComponent(() => import("./TracesComparison.vue"));
 
-const TracesAnalysisDashboard = defineAsyncComponent(
-  () => import("./TracesAnalysisDashboard.vue"),
-);
+const AddToDashboard = defineAsyncComponent(() => import("@/plugins/metrics/AddToDashboard.vue"));
+
+export interface AiChatHandoff {
+  query: string;
+  chipName: string;
+  newChat: boolean;
+  autoSend: boolean;
+  context: Record<string, unknown>;
+}
 
 export interface TimeRange {
   startTime: number;
   endTime: number;
 }
 
-const props = defineProps<{
+defineProps<{
   streamName: string;
-  timeRange: TimeRange;
-  filter?: string;
   show?: boolean;
   streamFields?: any[];
+  aiEnabled?: boolean;
 }>();
 
 const emit = defineEmits<{
   (e: "time-range-selected", range: { start: number; end: number }): void;
-  (e: "filters-updated", filters: string[]): void;
+  (e: "editor-filter-set", text: string): void;
+  (e: "editor-filter-run", text: string): void;
+  (e: "send-to-ai-chat", payload: AiChatHandoff): void;
 }>();
+
+const LATENCY_HEATMAP_PANEL_ID = "traces_latency_heatmap";
 
 const { showErrorNotification } = useNotifications();
 const store = useStore();
-const { searchObj } = useTraces();
-const { t } = useI18n();
+const { searchObj, tracesParser } = useTraces();
+const { t } = useI18nTyped();
 
-const autoRefreshEnabled = ref(false);
-const autoRefreshIntervalId = ref<number | null>(null);
+// Read filter and timeRange directly from the shared composable rather than via props.
+// The props go stale during synchronous call chains (e.g., auto_query_enabled
+// triggers searchData → getQueryData → getDashboardData → loadDashboard before
+// Vue has re-rendered SearchResult and propagated the new prop). Reading from the
+// composable — the same object buildSearch() reads — guarantees the latest value.
+const effectiveFilter = computed(() => searchObj.data.editorValue);
+
+const decodeFilter = (text: string | undefined): string =>
+  resolveTracesFilter(text, tracesParser.value, searchObj.data.stream.selectedStream.value);
+const parseEffectiveFilter = (): string => decodeFilter(effectiveFilter.value);
+
+const effectiveTimeRange = computed<TimeRange>(() => ({
+  startTime: searchObj.data.datetime.startTime,
+  endTime: searchObj.data.datetime.endTime,
+}));
+
 const error = ref<string | null>(null);
 const dashboardChartsRef = ref<any>(null);
 const currentTimeObj = ref({
   __global: {
-    start_time: new Date(props.timeRange.startTime),
-    end_time: new Date(props.timeRange.endTime),
+    start_time: new Date(effectiveTimeRange.value.startTime),
+    end_time: new Date(effectiveTimeRange.value.endTime),
   },
 });
 
 const dashboardData = ref(null);
+const heatmapRequest = ref<LatencyHeatmapRequest | null>(null);
+// The box drawn on the heatmap; it is applied only from its popover.
+const heatmapSelection = shallowRef<LatencyHeatmapSelection | null>(null);
 
-// Unified Analysis Dashboard state
-const showAnalysisDashboard = ref(false);
-const analysisDurationFilter = ref({ start: 0, end: 0 });
-const analysisRateFilter = ref({ start: 0, end: 0 });
-const analysisErrorFilter = ref({ start: 0, end: 0 });
-const defaultAnalysisTab = ref<"duration" | "volume" | "error">("volume");
+const showComparison = ref(false);
+// The comparison is a snapshot of the search that opened it, so a new search closes it.
+watch(
+  () => searchObj.loading,
+  (loading, wasLoading) => {
+    if (loading && !wasLoading) showComparison.value = false;
+  },
+);
+const comparisonSelection = shallowRef<ComparisonSelection | null>(null);
+const presetContext = shallowRef<PresetContext | null>(null);
+let comparisonEntry: MetricsRangeFilter | null = null;
+// The range the charts were last loaded for, which a selection's baseline describes.
+let chartsRange: TimeRange | null = null;
+// The editor text the charts ran with; with auto-run off the editor may hold an unrun edit.
+let chartsFilter = "";
+// The stream and mode the charts ran with, for the same reason.
+let chartsStream = "";
+let chartsMode: "spans" | "traces" = "traces";
+// The bucket the charts were drawn with, which an exported panel keeps.
+let chartsInterval: { sql: string; seconds: number } | null = null;
+// The range the open comparison measured, which its Filter/Exclude restores.
+let comparisonRange: TimeRange | null = null;
 // Store the original time range before selection for baseline comparison
 const originalTimeRangeBeforeSelection = ref<TimeRange | null>(null);
 
 // Reactivity trigger for Map changes (Vue 3 doesn't track Map.set() automatically)
 const rangeFiltersVersion = ref(0);
 
-// Stream fields for dimension selector
-// Priority: props > userDefinedSchema > selectedStreamFields
-const streamFields = computed(() => {
-  if (props.streamFields) {
-    return props.streamFields;
-  }
-
-  // Prefer user-defined schema if available
-  if (searchObj.data.stream.userDefinedSchema?.length > 0) {
-    return searchObj.data.stream.userDefinedSchema;
-  }
-
-  return searchObj.data.stream.selectedStreamFields || [];
-});
-
-// Use filters from searchObj
-const showErrorOnly = computed({
-  get: () => searchObj.meta.showErrorOnly,
-  set: (val) => {
-    searchObj.meta.showErrorOnly = val;
-  },
-});
-const rangeFilters = computed(() => searchObj.meta.metricsRangeFilters);
-
-// Check if ANY RED panel has a time-based brush selection
-// This controls the visibility of the "Analyze Dimensions" button
-// - Button shows ONLY when user has made a brush selection on Rate, Duration, or Errors panel
-// - Button hides when no selection exists (baseline = selected, no point in analysis)
-// - When button is clicked, analysis dashboard opens with comparison mode
-const hasAnyBrushSelection = computed(() => {
-  // Force reactivity by accessing rangeFiltersVersion
-  rangeFiltersVersion.value;
-
-  let hasSelection = false;
-  rangeFilters.value.forEach((filter) => {
-    // Check if any RED panel has a time range selection
-    if (
-      (filter.panelTitle === "Duration" ||
-        filter.panelTitle === "Rate" ||
-        filter.panelTitle === "Errors") &&
-      filter.timeStart !== null &&
-      filter.timeEnd !== null
-    ) {
-      hasSelection = true;
-    }
-  });
-
-  return hasSelection;
-});
-
-// Context menu state
-const contextMenuVisible = ref(false);
-const contextMenuPosition = ref({ x: 0, y: 0 });
-const contextMenuValue = ref(0);
-const contextMenuFieldName = ref("");
-const contextMenuData = ref<any>(null);
-const sqlParser = ref<any>(null);
+const rangeFilters = computed<Map<string, MetricsRangeFilter>>(
+  () => searchObj.meta.metricsRangeFilters,
+);
 
 const getBaseFilters = () => {
   let baseFilters = [];
   rangeFilters.value.forEach((rangeFilter) => {
     if (rangeFilter.panelTitle === "Duration") {
-      if (rangeFilter.start !== null && rangeFilter.end !== null) {
-        baseFilters.push(
-          `duration >= ${rangeFilter.start} and duration <= ${rangeFilter.end}`,
-        );
-      } else {
-        baseFilters.push(
-          `duration ${rangeFilter.start ? ">=" : "<="} ${rangeFilter.start || rangeFilter.end}`,
-        );
-      }
+      const bounds: string[] = [];
+      if (rangeFilter.start !== null) bounds.push(`duration >= ${rangeFilter.start}`);
+      if (rangeFilter.end !== null) bounds.push(`duration < ${rangeFilter.end}`);
+      if (bounds.length) baseFilters.push(bounds.join(" and "));
     }
   });
 
-  // Add user-provided filters from query editor, parsing any human-readable
-  // duration values (e.g. '1.50ms') back to raw microseconds for SQL,
-  // and span_kind labels (e.g. 'Server') back to numeric OTEL keys (e.g. '2').
-  if (props.filter?.trim().length) {
-    const parsed = parseDurationWhereClause(
-      props.filter.trim(),
-      sqlParser.value,
-      searchObj.data.stream.selectedStream.value,
-    );
-    baseFilters.push(
-      parseSpanKindWhereClause(
-        typeof parsed === "string" ? parsed : props.filter.trim(),
-        sqlParser.value,
-        searchObj.data.stream.selectedStream.value,
-      ),
-    );
-  }
+  const parsedFilter = parseEffectiveFilter();
+  if (parsedFilter) baseFilters.push(parsedFilter);
 
   return baseFilters;
 };
@@ -248,8 +233,8 @@ const loadDashboard = async () => {
 
     currentTimeObj.value = {
       __global: {
-        start_time: new Date(props.timeRange.startTime),
-        end_time: new Date(props.timeRange.endTime),
+        start_time: new Date(effectiveTimeRange.value.startTime),
+        end_time: new Date(effectiveTimeRange.value.endTime),
       },
     };
 
@@ -258,81 +243,91 @@ const loadDashboard = async () => {
 
     const isSpansMode = searchObj.meta.searchMode === "spans";
     const baseFilters: string[] = getBaseFilters();
-    convertedDashboard.tabs[0].panels.forEach((panel, index) => {
-      // Build WHERE clause based on filters
-      let whereClause = "";
+    const streamName = searchObj.data.stream.selectedStream.value;
+    const interval = chartInterval(
+      effectiveTimeRange.value.startTime,
+      effectiveTimeRange.value.endTime,
+    );
 
-      // Special handling for "Errors" panel - always filter by error status
-      if (panel.title === "Errors") {
-        const errorFilters = ["span_status = 'ERROR'"];
-        if (props.filter?.trim().length) {
-          // Parse human-readable duration values back to raw µs for SQL,
-          // and span_kind labels back to numeric OTEL keys.
-          const parsedFilter = parseDurationWhereClause(
-            props.filter.trim(),
-            sqlParser.value,
-            searchObj.data.stream.selectedStream.value,
-          );
-          errorFilters.push(
-            parseSpanKindWhereClause(
-              typeof parsedFilter === "string"
-                ? parsedFilter
-                : props.filter.trim(),
-              sqlParser.value,
-              searchObj.data.stream.selectedStream.value,
-            ),
-          );
+    heatmapRequest.value = {
+      sql: buildLatencyHeatmapSql(streamName, baseFilters, interval.sql),
+      startTime: effectiveTimeRange.value.startTime,
+      endTime: effectiveTimeRange.value.endTime,
+    };
+    chartsRange = { ...effectiveTimeRange.value };
+    chartsFilter = searchObj.data.editorValue ?? "";
+    chartsStream = streamName;
+    chartsMode = isSpansMode ? "spans" : "traces";
+    chartsInterval = interval;
+    heatmapSelection.value = null;
+    convertedDashboard.tabs[0].panels.forEach(
+      (
+        panel: { title?: string; config: Record<string, unknown>; queries: { query: string }[] },
+        index: number,
+      ) => {
+        // Build WHERE clause based on filters
+        let whereClause = "";
+
+        // Special handling for "Errors" panel - always filter by error status
+        if (panel.title === "Errors") {
+          const errorFilters = ["span_status = 'ERROR'"];
+          const parsedFilter = parseEffectiveFilter();
+          if (parsedFilter) errorFilters.push(parsedFilter);
+
+          if (baseFilters.length) {
+            errorFilters.push(...baseFilters);
+          }
+
+          whereClause = errorFilters.length ? "WHERE " + errorFilters.join(" AND ") : "";
+        } else {
+          whereClause = baseFilters.length ? "WHERE " + baseFilters.join(" AND ") : "";
         }
 
-        if (baseFilters.length) {
-          errorFilters.push(...baseFilters);
+        // Build the final query: substitute placeholders then apply mode transforms
+        let query = panel["queries"][0].query
+          .replace("[STREAM_NAME]", () => `"${streamName}"`)
+          .replace("[WHERE_CLAUSE]", () => whereClause)
+          .replace("[INTERVAL]", interval.sql)
+          // The range clips the first and last buckets, so their per-second value dips, as their heatmap columns thin.
+          .replace("[INTERVAL_SECONDS]", String(interval.seconds));
+
+        if (panel.title === "Rate") {
+          const rateUnit = isSpansMode
+            ? t("traces.metrics.perSecond.spans")
+            : t("traces.metrics.perSecond.traces");
+          panel.config.title_meta = rateUnit;
+          // Ticks read the panel unit and the tooltip reads series overrides, so the unit lives only in the override.
+          panel.config.override_config = [
+            {
+              field: { matchBy: SERIES_OVERRIDE_MATCH_BY.REGEX, value: ".*" },
+              config: [{ type: "unit", value: { unit: "custom", customUnit: rateUnit } }],
+            },
+          ];
         }
 
-        whereClause = errorFilters.length
-          ? "WHERE " + errorFilters.join(" AND ")
-          : "";
-      } else if (panel.title === "Duration" && !isSpansMode) {
-        // Traces mode: restrict Duration percentiles to root spans only so that
-        // each trace contributes exactly one duration value. Root spans are
-        // identified by an absent reference_parent_span_id (NULL or empty string).
-        const durationFilters = [...baseFilters];
-        if (durationFilters.length)
-          whereClause = "WHERE " + durationFilters.join(" AND ");
-      } else {
-        // Spans mode Duration, and Rate panel for both modes: apply combined filters
-        whereClause = baseFilters.length
-          ? "WHERE " + baseFilters.join(" AND ")
-          : "";
-      }
+        // Spans mode: replace trace-level distinct counts with span-level counts
+        // in the Rate and Errors panels.
+        if (isSpansMode && (panel.title === "Rate" || panel.title === "Errors")) {
+          query = query
+            .replace(
+              /approx_distinct\(trace_id\)\s+filter\s*\(where\s+span_status\s*=\s*'ERROR'\)/gi,
+              "count(*) FILTER (WHERE span_status = 'ERROR')",
+            )
+            .replace(/approx_distinct\(trace_id\)/gi, "count(*)");
+        }
 
-      const streamName = searchObj.data.stream.selectedStream.value;
-
-      // Build the final query: substitute placeholders then apply mode transforms
-      let query = panel["queries"][0].query
-        .replace("[STREAM_NAME]", () => `"${streamName}"`)
-        .replace("[WHERE_CLAUSE]", () => whereClause);
-
-      // Spans mode: replace trace-level distinct counts with span-level counts
-      // in the Rate and Errors panels.
-      if (isSpansMode && (panel.title === "Rate" || panel.title === "Errors")) {
-        query = query
-          .replace(
-            /approx_distinct\(trace_id\)\s+filter\s*\(where\s+span_status\s*=\s*'ERROR'\)/gi,
-            "count(*) FILTER (WHERE span_status = 'ERROR')",
-          )
-          .replace(/approx_distinct\(trace_id\)/gi, "count(*)");
-      }
-
-      convertedDashboard.tabs[0].panels[index]["queries"][0].query = query;
-    });
+        convertedDashboard.tabs[0].panels[index]["queries"][0].query = query;
+      },
+    );
 
     dashboardData.value = convertedDashboard;
 
     updateLayout();
   } catch (err: any) {
     console.error("Error loading dashboard:", err);
-    error.value = err.message || "Failed to load metrics dashboard";
-    showErrorNotification(error.value);
+    const message: string = err.message || t("traces.failedToLoadMetricsDashboard");
+    error.value = message;
+    showErrorNotification(raw(message));
   }
 };
 
@@ -346,363 +341,297 @@ const refreshDashboard = () => {
   }
 };
 
-const createRangeFilter = (
-  data,
-  start = null,
-  end = null,
-  timeStart = null,
-  timeEnd = null,
-) => {
-  const panelId = data?.id;
-  const panelTitle = data?.title || "Chart";
-
-  // Support Duration, Rate, and Errors panels
-  if (
-    panelId &&
-    (panelTitle === "Duration" ||
-      panelTitle === "Rate" ||
-      panelTitle === "Errors")
-  ) {
-    searchObj.meta.metricsRangeFilters.set(panelId, {
-      panelTitle,
-      start: start ? Math.floor(start) : null,
-      end: end ? Math.floor(end) : null,
-      timeStart: timeStart ? Math.floor(timeStart) : null,
-      timeEnd: timeEnd ? Math.floor(timeEnd) : null,
-    });
-    // Increment version to trigger reactivity
-    rangeFiltersVersion.value++;
-
-    // Emit filters to parent to update Query Editor
-    emitFiltersToQueryEditor();
-  }
-};
-
-// Build filter strings from current range filters and emit to parent
-const emitFiltersToQueryEditor = () => {
-  const filters: string[] = [];
-
-  searchObj.meta.metricsRangeFilters.forEach((rangeFilter) => {
-    if (rangeFilter.panelTitle === "Duration") {
-      // Duration filter: format µs values as human-readable strings so they
-      // render nicely in the query editor and are decoded by parseDurationWhereClause.
-      if (rangeFilter.start !== null && rangeFilter.end !== null) {
-        filters.push(
-          `duration >= '${formatTimeWithSuffix(rangeFilter.start)}' and duration <= '${formatTimeWithSuffix(rangeFilter.end)}'`,
-        );
-      } else if (rangeFilter.start !== null) {
-        filters.push(
-          `duration >= '${formatTimeWithSuffix(rangeFilter.start)}'`,
-        );
-      } else if (rangeFilter.end !== null) {
-        filters.push(`duration <= '${formatTimeWithSuffix(rangeFilter.end)}'`);
-      }
-    } else if (rangeFilter.panelTitle === "Errors") {
-      // Error filter: just add span_status check
-      filters.push("span_status = 'ERROR'");
-    }
-    // Note: Rate filter only affects time range, not query filter
-  });
-
-  emit("filters-updated", filters);
-};
-
-const onDataZoom = ({
+const onDataZoom = async ({
   start,
   end,
-  start1,
-  end1,
   data,
 }: {
   start: number;
   end: number;
-  start1: number;
-  end1: number;
   data: any; // contains panel schema with data.id as panel id
 }) => {
-  if (start && end) {
-    const panelTitle = data?.title;
-
-    // Store the original time range BEFORE selection for volume analysis baseline
-    // This must be done before emit() which triggers the parent to update the datetime control
-    originalTimeRangeBeforeSelection.value = {
-      startTime: props.timeRange.startTime,
-      endTime: props.timeRange.endTime,
-    };
-
-    searchObj.meta.metricsRangeFilters.clear();
-
-    // For Rate and Errors panels: use placeholder values to indicate time-based selection
-    // Volume/Error analysis will use the time range, not Y-axis values
-    if (panelTitle === "Rate" || panelTitle === "Errors") {
-      // Convert milliseconds to microseconds for OpenObserve timestamp format
-      const timeStartMicros = start * 1000;
-      const timeEndMicros = end * 1000;
-
-      // Use -1 as placeholder to indicate time-based zoom (not Y-axis value zoom)
-      // Pass actual time range as timeStart/timeEnd for volume/error analysis
-      createRangeFilter(data, -1, -1, timeStartMicros, timeEndMicros);
-    } else {
-      // For Duration/other panels: use actual Y-axis values (start1, end1)
-      // ALSO pass time range so all tabs can use it for comparison
-      const timeStartMicros = start * 1000;
-      const timeEndMicros = end * 1000;
-
-      createRangeFilter(data, start1, end1, timeStartMicros, timeEndMicros);
-    }
-
-    // All panels emit time-range-selected to update global datetime control
-    emit("time-range-selected", { start, end });
-  }
+  if (!start || !end) return;
+  const panelTitle = data?.title;
+  if (panelTitle !== "Rate" && panelTitle !== "Errors") return;
+  // Line charts plot zoned wall-clock times, so a brush value is already what the picker expects.
+  await applySelection(panelTitle, data?.id ?? panelTitle, { start, end }, null, null, null, null);
 };
 
-const removeRangeFilter = (panelId: string) => {
-  searchObj.meta.metricsRangeFilters.delete(panelId);
-  // Increment version to trigger reactivity
+const { createAlert } = useTracesAlertAction();
+
+const CHART_BY_PANEL_TITLE: Record<string, TracesRedChart> = { Rate: "rate", Errors: "errors" };
+
+const onExploreCreateAlert = (panel: { title?: string }) => {
+  const chart = CHART_BY_PANEL_TITLE[panel?.title ?? ""];
+  if (chart === "rate" || chart === "errors") createAlert(chart);
+};
+
+const addToDashboardOpen = ref(false);
+const addToDashboardPanel = shallowRef<any>(null);
+const addToDashboardNotice = ref<I18nText | undefined>(undefined);
+
+const openAddToDashboard = (chart: TracesRedChart) => {
+  const interval =
+    chartsInterval ??
+    chartInterval(effectiveTimeRange.value.startTime, effectiveTimeRange.value.endTime);
+  addToDashboardPanel.value = buildTracesRedPanel(chart, {
+    streamName: chartsStream || searchObj.data.stream.selectedStream.value,
+    filter: decodeFilter(chartsFilter),
+    filterText: chartsFilter,
+    view: chartsMode,
+    interval,
+    rateUnit:
+      chartsMode === "spans"
+        ? t("traces.metrics.perSecond.spans")
+        : t("traces.metrics.perSecond.traces"),
+  });
+  const { unit, count } = tracesBucketNotice(interval.seconds);
+  addToDashboardNotice.value = t(`traces.redActions.bucketNoticeSingle.${unit}`, { count });
+  addToDashboardOpen.value = true;
+};
+
+const onExploreAddToDashboard = (panel: { title?: string }) => {
+  const chart = CHART_BY_PANEL_TITLE[panel?.title ?? ""];
+  if (chart) openAddToDashboard(chart);
+};
+
+const onHeatmapSelect = (selection: LatencyHeatmapSelection) => {
+  heatmapSelection.value = selection;
+};
+
+const currentEntry = (panelTitle: MetricsRangeFilter["panelTitle"]) => {
+  const entry = [...rangeFilters.value.values()].find((f) => f.panelTitle === panelTitle);
+  return entry &&
+    isRangeSelectionCurrent(entry, {
+      startTime: searchObj.data.datetime.startTime,
+      endTime: searchObj.data.datetime.endTime,
+      stream: searchObj.data.stream.selectedStream.value,
+      searchMode: searchObj.meta.searchMode,
+      editorText: searchObj.data.editorValue ?? "",
+    })
+    ? entry
+    : undefined;
+};
+
+const isAppliedBox = (entry: MetricsRangeFilter | undefined, box: LatencyHeatmapSelection) =>
+  !!entry &&
+  entry.timeStart === box.timeStartUs &&
+  entry.timeEnd === box.timeEndUs &&
+  entry.start === (box.durationLoUs || null) &&
+  entry.end === box.durationHiUs;
+
+const onHeatmapDrillDown = () => {
+  const box = heatmapSelection.value;
+  if (!box) return;
+  // A box applied before the charts reload is still drawn on them, so it is checked against the editor.
+  if (isAppliedBox(currentEntry("Duration"), box)) {
+    openComparison();
+    return;
+  }
+  const range = chartsRange ?? effectiveTimeRange.value;
+  comparisonEntry = null;
+  comparisonRange = { ...range };
+  comparisonSelection.value = {
+    kind: "duration",
+    windowStartUs: box.timeStartUs,
+    windowEndUs: box.timeEndUs,
+    rangeStartUs: range.startTime,
+    rangeEndUs: range.endTime,
+    durationLoUs: box.durationLoUs || null,
+    durationHiUs: box.durationHiUs,
+    filter: decodeFilter(chartsFilter),
+  };
+  showComparison.value = true;
+};
+
+const onHeatmapClear = () => {
+  const box = heatmapSelection.value;
+  heatmapSelection.value = null;
+  const entry = currentEntry("Duration");
+  const range = originalTimeRangeBeforeSelection.value;
+  if (!box || !isAppliedBox(entry, box) || !entry || !range) return;
+  emit("time-range-selected", {
+    start: instantToPickerMs(Math.floor(range.startTime / 1_000_000) * 1000, store.state.timezone),
+    end: instantToPickerMs(Math.ceil(range.endTime / 1_000_000) * 1000, store.state.timezone),
+  });
+  searchObj.meta.metricsRangeFilters.clear();
+  clearOriginalTimeRange();
   rangeFiltersVersion.value++;
-
-  // Emit updated filters to parent to update Query Editor
-  emitFiltersToQueryEditor();
+  emit("editor-filter-set", entry.baselineFilter);
 };
 
-const formatTimestamp = (timestamp: number) => {
-  const date = new Date(timestamp);
-  const hours = String(date.getHours()).padStart(2, "0");
-  const minutes = String(date.getMinutes()).padStart(2, "0");
-  const seconds = String(date.getSeconds()).padStart(2, "0");
-  return `${hours}:${minutes}:${seconds}`;
-};
-
-const handleChartContextMenu = (event: any) => {
-  // Extract field name from series name
-  // For traces metrics, the panel titles are "Rate", "Errors", "Duration"
-  const panelTitle = event.panelTitle || "";
-  const seriesName = event.seriesName || "";
-
-  if (panelTitle === "Duration") {
-    // Use panel title as field name (Rate, Errors, Duration)
-    contextMenuFieldName.value = panelTitle || seriesName || "Value";
-
-    contextMenuVisible.value = true;
-    contextMenuPosition.value = { x: event.x, y: event.y };
-    contextMenuValue.value = event.value;
-    contextMenuData.value = event;
-  }
-};
-
-const hideContextMenu = () => {
-  contextMenuVisible.value = false;
-};
-
-const openAnalysisDashboard = () => {
-  // Get the current duration range from existing filters
-  let durationStart = null;
-  let durationEnd = null;
-
-  rangeFilters.value.forEach((filter) => {
-    if (filter.panelTitle === "Duration") {
-      durationStart = filter.start;
-      durationEnd = filter.end;
-    }
-  });
-
-  // Set the duration filter for analysis
-  analysisDurationFilter.value = {
-    start: durationStart || 0,
-    end: durationEnd || Number.MAX_SAFE_INTEGER,
-  };
-
-  showAnalysisDashboard.value = true;
-};
-
-const openVolumeAnalysisDashboard = () => {
-  // Get the current rate range from existing filters
-  let rateStart = null;
-  let rateEnd = null;
-  let timeStart = null;
-  let timeEnd = null;
-
-  rangeFilters.value.forEach((filter) => {
-    if (filter.panelTitle === "Rate") {
-      rateStart = filter.start;
-      rateEnd = filter.end;
-      timeStart = filter.timeStart;
-      timeEnd = filter.timeEnd;
-    }
-  });
-
-  // Set the rate filter for analysis
-  analysisRateFilter.value = {
-    start: rateStart || 0,
-    end: rateEnd || Number.MAX_SAFE_INTEGER,
-    timeStart: timeStart || undefined,
-    timeEnd: timeEnd || undefined,
-  };
-
-  showVolumeAnalysisDashboard.value = true;
-};
-
-const openErrorAnalysisDashboard = () => {
-  // Get the current error range from existing filters
-  let errorStart = null;
-  let errorEnd = null;
-  let timeStart = null;
-  let timeEnd = null;
-
-  rangeFilters.value.forEach((filter) => {
-    if (filter.panelTitle === "Errors") {
-      errorStart = filter.start;
-      errorEnd = filter.end;
-      timeStart = filter.timeStart;
-      timeEnd = filter.timeEnd;
-    }
-  });
-
-  // Set the error filter for analysis
-  analysisErrorFilter.value = {
-    start: errorStart || 0,
-    end: errorEnd || Number.MAX_SAFE_INTEGER,
-    timeStart: timeStart || undefined,
-    timeEnd: timeEnd || undefined,
-  };
-
-  showErrorAnalysisDashboard.value = true;
-};
-
-// Unified function to open analysis dashboard with all filters populated
-const openUnifiedAnalysisDashboard = () => {
-  // Check if there are any brush selections
-  const hasBrushSelection = hasAnyBrushSelection.value;
-
-  if (!hasBrushSelection) {
-    // Baseline-only analysis (no brush selection)
-    // Set all filters to undefined to perform analysis only on baseline time range
-    analysisDurationFilter.value = undefined;
-    analysisRateFilter.value = undefined;
-    analysisErrorFilter.value = undefined;
-
-    // Default to volume tab when no brush selection
-    defaultAnalysisTab.value = "volume";
-  } else {
-    // Brush selection exists - compare baseline vs selected time range
-    // Populate all filter types from range filters
-    let durationStart = null,
-      durationEnd = null,
-      durationTimeStart = null,
-      durationTimeEnd = null;
-    let rateStart = null,
-      rateEnd = null,
-      rateTimeStart = null,
-      rateTimeEnd = null;
-    let errorStart = null,
-      errorEnd = null,
-      errorTimeStart = null,
-      errorTimeEnd = null;
-    let latestFilterType = null;
-
-    rangeFilters.value.forEach((filter) => {
-      if (filter.panelTitle === "Duration") {
-        durationStart = filter.start;
-        durationEnd = filter.end;
-        durationTimeStart = filter.timeStart;
-        durationTimeEnd = filter.timeEnd;
-        latestFilterType = "duration";
-      } else if (filter.panelTitle === "Rate") {
-        rateStart = filter.start;
-        rateEnd = filter.end;
-        rateTimeStart = filter.timeStart;
-        rateTimeEnd = filter.timeEnd;
-        latestFilterType = "volume";
-      } else if (filter.panelTitle === "Errors") {
-        errorStart = filter.start;
-        errorEnd = filter.end;
-        errorTimeStart = filter.timeStart;
-        errorTimeEnd = filter.timeEnd;
-        latestFilterType = "error";
-      }
-    });
-
-    // Set all filters
-    analysisDurationFilter.value = {
-      start: durationStart || 0,
-      end: durationEnd || Number.MAX_SAFE_INTEGER,
-      timeStart: durationTimeStart || undefined,
-      timeEnd: durationTimeEnd || undefined,
-    };
-
-    analysisRateFilter.value = {
-      start: rateStart || 0,
-      end: rateEnd || Number.MAX_SAFE_INTEGER,
-      timeStart: rateTimeStart || undefined,
-      timeEnd: rateTimeEnd || undefined,
-    };
-
-    analysisErrorFilter.value = {
-      start: errorStart || 0,
-      end: errorEnd || Number.MAX_SAFE_INTEGER,
-      timeStart: errorTimeStart || undefined,
-      timeEnd: errorTimeEnd || undefined,
-    };
-
-    // Set default tab based on most recent selection, or volume if no selection
-    defaultAnalysisTab.value = latestFilterType || "volume";
-  }
-
-  showAnalysisDashboard.value = true;
-};
-
-const handleContextMenuSelect = (selection: {
-  condition: string;
-  value: number;
-  fieldName: string;
-}) => {
-  createRangeFilter(
-    {
-      id: contextMenuData.value.panelId,
-      title: contextMenuData.value.panelTitle,
+// The chip carries the box, the stream and the filter the charts ran; the user writes the question.
+const onHeatmapAskAi = ({ selection, count, band, window }: LatencyHeatmapAskAi) => {
+  const { timeStartUs, timeEndUs, durationLoUs, durationHiUs } = selection;
+  const stream = chartsStream;
+  const mode = chartsMode;
+  const from = new Date(timeStartUs / 1000).toISOString();
+  const to = new Date(timeEndUs / 1000).toISOString();
+  // Model input, not screen copy: kept English, like the traces page's other Ask AI prompts.
+  const query = `I selected a box on the traces latency heatmap. Spans in the box: ${count}. Duration: ${band}. Time: ${from} to ${to} (shown as ${window}). I am searching ${mode}. Stream: ${stream}. The filter expression is: ${chartsFilter.trim() || "(none)"}. This is a WHERE-clause filter — not a full SQL query. What do these spans have in common, and what explains their duration?`;
+  emit("send-to-ai-chat", {
+    query,
+    chipName: t(
+      "traces.latencyHeatmap.selection.askAiChip",
+      { count: count.toLocaleString() },
+      count,
+    ),
+    newChat: true,
+    autoSend: false,
+    context: {
+      currentPage: "traces",
+      selectedStreams: stream ? [stream] : [],
+      streamType: "traces",
+      currentQuery: chartsFilter,
+      searchMode: mode,
+      timeRange: { type: "absolute", startTime: timeStartUs, endTime: timeEndUs },
+      durationRange: { startUs: durationLoUs || null, endUs: durationHiUs },
+      organization_identifier: store.state.selectedOrganization?.identifier ?? "",
     },
-    selection.condition === "gte" ? selection.value : null,
-    selection.condition === "lte" ? selection.value : null,
+  });
+};
+
+const onHeatmapFilter = async (selection: LatencyHeatmapSelection) => {
+  const { timeStartUs, timeEndUs, durationLoUs: lo, durationHiUs: hi } = selection;
+  // The picker keeps whole seconds; rounding outwards keeps a mid-second clamped edge from emptying the range.
+  const pickerRange = {
+    start: instantToPickerMs(Math.floor(timeStartUs / 1_000_000) * 1000, store.state.timezone),
+    end: instantToPickerMs(Math.ceil(timeEndUs / 1_000_000) * 1000, store.state.timezone),
+  };
+  await applySelection(
+    "Duration",
+    LATENCY_HEATMAP_PANEL_ID,
+    pickerRange,
+    timeStartUs,
+    timeEndUs,
+    lo || null,
+    hi,
   );
-
-  hideContextMenu();
 };
 
-const toggleAutoRefresh = () => {
-  autoRefreshEnabled.value = !autoRefreshEnabled.value;
+// One path for a heatmap box and a Rate or Errors brush; brushes pass null times and take what the picker applied.
+const applySelection = async (
+  panelTitle: "Duration" | "Errors" | "Rate",
+  key: string,
+  pickerRange: { start: number; end: number },
+  timeStartUs: number | null,
+  timeEndUs: number | null,
+  lo: number | null,
+  hi: number | null,
+) => {
+  // A same-kind selection refines the current one and keeps its baseline; any other starts from the editor as shown.
+  const existing = [...rangeFilters.value.values()].find((f) => f.panelTitle === panelTitle);
+  const current =
+    existing &&
+    isRangeSelectionCurrent(existing, {
+      startTime: searchObj.data.datetime.startTime,
+      endTime: searchObj.data.datetime.endTime,
+      stream: searchObj.data.stream.selectedStream.value,
+      searchMode: searchObj.meta.searchMode,
+      editorText: searchObj.data.editorValue ?? "",
+    })
+      ? existing
+      : undefined;
+  const baselineFilter = current?.baselineFilter ?? searchObj.data.editorValue ?? "";
 
-  if (autoRefreshEnabled.value) {
-    startAutoRefresh();
-  } else {
-    stopAutoRefresh();
+  if (!current || !originalTimeRangeBeforeSelection.value) {
+    // The charts show the last search's range; in manual mode the picker may already hold an unsearched box.
+    originalTimeRangeBeforeSelection.value = { ...(chartsRange ?? effectiveTimeRange.value) };
   }
+  searchObj.meta.metricsRangeFilters.clear();
+
+  emit("time-range-selected", pickerRange);
+
+  await nextTick();
+
+  const entry: MetricsRangeFilter = {
+    panelTitle,
+    start: lo,
+    end: hi,
+    timeStart: timeStartUs ?? searchObj.data.datetime.startTime,
+    timeEnd: timeEndUs ?? searchObj.data.datetime.endTime,
+    appliedStart: searchObj.data.datetime.startTime,
+    appliedEnd: searchObj.data.datetime.endTime,
+    baselineFilter,
+    stream: searchObj.data.stream.selectedStream.value,
+    searchMode: searchObj.meta.searchMode,
+  };
+  searchObj.meta.metricsRangeFilters.set(key, entry);
+  rangeFiltersVersion.value++;
+  emit("editor-filter-set", composeFilter(baselineFilter, selectionTerm(entry)));
 };
 
-const startAutoRefresh = () => {
-  if (autoRefreshIntervalId.value !== null) {
-    stopAutoRefresh();
-  }
-
-  autoRefreshIntervalId.value = window.setInterval(() => {
-    refreshDashboard();
-  }, 30000); // 30 seconds
+const COMPARISON_KINDS: Record<string, ComparisonSelection["kind"]> = {
+  Duration: "duration",
+  Errors: "errors",
+  Rate: "rate",
 };
 
-const stopAutoRefresh = () => {
-  if (autoRefreshIntervalId.value !== null) {
-    clearInterval(autoRefreshIntervalId.value);
-    autoRefreshIntervalId.value = null;
-  }
+// An applied box still waiting for Run counts as current, and so does one the charts ran before a staged edit.
+const openComparison = () => {
+  const entry = [...rangeFilters.value.values()][0];
+  const shown = chartsRange ?? effectiveTimeRange.value;
+  presetContext.value = {
+    rangeStartUs: shown.startTime,
+    rangeEndUs: shown.endTime,
+    filter: decodeFilter(chartsFilter),
+  };
+  const range = originalTimeRangeBeforeSelection.value ?? effectiveTimeRange.value;
+  const current =
+    entry &&
+    [searchObj.data.editorValue ?? "", chartsFilter].some((editorText) =>
+      isRangeSelectionCurrent(entry, {
+        startTime: searchObj.data.datetime.startTime,
+        endTime: searchObj.data.datetime.endTime,
+        stream: searchObj.data.stream.selectedStream.value,
+        searchMode: searchObj.meta.searchMode,
+        editorText,
+      }),
+    );
+  comparisonEntry = current ? entry : null;
+  comparisonRange = { ...(current ? range : shown) };
+  comparisonSelection.value =
+    current && COMPARISON_KINDS[entry.panelTitle]
+      ? {
+          kind: COMPARISON_KINDS[entry.panelTitle],
+          windowStartUs: entry.appliedStart,
+          windowEndUs: entry.appliedEnd,
+          rangeStartUs: range.startTime,
+          rangeEndUs: range.endTime,
+          durationLoUs: entry.start,
+          durationHiUs: entry.end,
+          filter: decodeFilter(entry.baselineFilter),
+        }
+      : null;
+  showComparison.value = true;
 };
 
-onMounted(async () => {
+const onComparisonApply = async (term: string) => {
+  const entry = comparisonEntry;
+  // Without a stored selection Drill down compared the editor's own filter, so the term joins it.
+  const base = entry?.baselineFilter ?? searchObj.data.editorValue ?? "";
+  const range =
+    comparisonRange ?? originalTimeRangeBeforeSelection.value ?? effectiveTimeRange.value;
+  // R holds instants, not chart wall-clock values, so it converts like a heatmap box.
+  emit("time-range-selected", {
+    start: instantToPickerMs(Math.floor(range.startTime / 1_000_000) * 1000, store.state.timezone),
+    end: instantToPickerMs(Math.ceil(range.endTime / 1_000_000) * 1000, store.state.timezone),
+  });
+  searchObj.meta.metricsRangeFilters.clear();
+  clearOriginalTimeRange();
+  rangeFiltersVersion.value++;
+  heatmapSelection.value = null;
+  // The picker updates the search range in a watcher; searching before the tick would use the selection's window.
+  await nextTick();
+  emit("editor-filter-run", composeFilter(base, term));
+};
+
+const clearOriginalTimeRange = () => {
+  originalTimeRangeBeforeSelection.value = null;
+};
+
+onMounted(() => {
   loadDashboard();
-  const { sqlParser: loadSqlParser } = useParser();
-  sqlParser.value = await loadSqlParser();
-});
-
-onBeforeUnmount(() => {
-  stopAutoRefresh();
 });
 
 defineExpose({
@@ -713,24 +642,30 @@ defineExpose({
   loadDashboard,
   getBaseFilters,
   rangeFiltersVersion,
-  openUnifiedAnalysisDashboard,
+  openComparison,
+  clearOriginalTimeRange,
 });
 </script>
 
-<style lang="scss" scoped>
-.traces-metrics-dashboard {
-  overflow: hidden;
-
-  :deep(.card-container) {
-    box-shadow: none;
-
-    :first-child {
-      padding: 0 0.0625rem !important;
-    }
-  }
+<style scoped>
+/* keep(lib-override:render-dashboard-charts): RenderDashboardCharts renders its
+   own DOM (reached via :deep). Tighten the side padding AND collapse the top
+   padding/margin it adds for full dashboards (container pt-2 + inner .displayDiv
+   mt-2 = 1rem). In this compact traces view the charts live in a fixed h-40
+   (10rem) overflow-hidden wrapper, so that extra 1rem pushes the plot past the
+   clip line and cuts off the x-axis. Zeroing it restores the main-branch fit. */
+.charts-wrapper :deep(.render-dashboard-charts-container) {
+  padding-left: 0.2rem;
+  padding-right: 0.2rem;
+  padding-top: 0;
 }
 
-// Slide fade transition
+.charts-wrapper :deep(.displayDiv) {
+  margin-top: 0;
+}
+
+/* keep(complex-state): slide-fade-* drive the <transition name="slide-fade">
+   reveal (enter/leave phases) — Tailwind can't express transition-group state. */
 .slide-fade-enter-active,
 .slide-fade-leave-active {
   transition: all 0.4s cubic-bezier(0.4, 0, 0.2, 1);
@@ -738,43 +673,25 @@ defineExpose({
 
 .slide-fade-enter-from {
   opacity: 0;
-  transform: translateY(-10px);
+  transform: translateY(-0.625rem);
   max-height: 0;
 }
 
 .slide-fade-enter-to {
   opacity: 1;
   transform: translateY(0);
-  max-height: 500px;
+  max-height: 31.25rem;
 }
 
 .slide-fade-leave-from {
   opacity: 1;
   transform: translateY(0);
-  max-height: 500px;
+  max-height: 31.25rem;
 }
 
 .slide-fade-leave-to {
   opacity: 0;
-  transform: translateY(-10px);
+  transform: translateY(-0.625rem);
   max-height: 0;
-}
-
-// Charts wrapper
-.charts-wrapper {
-  padding: 0.25rem;
-  overflow: hidden;
-  will-change: transform, opacity;
-}
-
-// Dark mode support
-body.body--dark {
-  .charts-container {
-    border-color: rgba(255, 255, 255, 0.1);
-
-    &:hover {
-      box-shadow: 0 2px 8px rgba(255, 255, 255, 0.08);
-    }
-  }
 }
 </style>

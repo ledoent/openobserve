@@ -3,8 +3,17 @@ const path = require('path');
 const fs = require('fs');
 const testLogger = require('./test-logger.js');
 const logsdata = require('../../../test-data/logs_data.json');
+const { generateTrace } = require('./trace-ingestion.js');
+const { ingestBase } = require('./ingest-url.js');
 
-// Auth storage paths
+// Auth storage paths. Filenames stay canonical (user.json / cloud-config.json)
+// because ~20 spec files and shared utils (cloud-auth.js, enhanced-baseFixtures.js)
+// read these exact paths. Multi-user splitting (ALPHA1_USER_INDEX, 1|2|3) is
+// achieved at the CI layer instead: each shard runs on its own runner and
+// downloads only ITS user's artifact into this dir, so the canonical file always
+// holds the right user's session. USER_INDEX here only selects which Dex user to
+// log in as (email resolution below).
+const USER_INDEX = (process.env.ALPHA1_USER_INDEX || '1').trim();
 const AUTH_DIR = path.join(__dirname, 'auth');
 const AUTH_FILE = path.join(AUTH_DIR, 'user.json');
 const CLOUD_CONFIG_FILE = path.join(AUTH_DIR, 'cloud-config.json');
@@ -28,11 +37,17 @@ async function globalSetup() {
   if (!baseUrl) {
     throw new Error('ZO_BASE_URL must be set');
   }
-  const userEmail = (process.env.ALPHA1_USER_EMAIL || '').trim();
+  // Resolve this shard's Dex user by index: ALPHA1_USER_EMAIL_<N> when provided,
+  // else fall back to the base ALPHA1_USER_EMAIL. This keeps the workflow safe to
+  // roll out incrementally — if _2/_3 aren't set yet, every shard just uses user 1.
+  // Password is shared across all users (single ALPHA1_USER_PASSWORD secret).
+  const userEmail = (process.env[`ALPHA1_USER_EMAIL_${USER_INDEX}`]
+    || process.env.ALPHA1_USER_EMAIL || '').trim();
   const userPassword = (process.env.ALPHA1_USER_PASSWORD || '').trim();
   if (!userEmail || !userPassword) {
     throw new Error('ALPHA1_USER_EMAIL and ALPHA1_USER_PASSWORD must be set');
   }
+  testLogger.info(`[alpha1] Using Dex user index ${USER_INDEX} (${userEmail})`);
 
   // Check if shared auth state exists (downloaded from cleanup job artifact)
   // If valid, skip the entire Dex login flow — just verify and ingest
@@ -83,16 +98,14 @@ async function globalSetup() {
     try {
       await performDexLogin(page, baseUrl, userEmail, userPassword);
 
-      // Navigate to the correct org before saving auth state
-      // Dex login lands on the user's default org (e.g. automation_dashboard)
-      // but tests need to run against the org specified by ORGNAME env var
+      // Switch to target org via UI dropdown — URL ?org_identifier=... alone
+      // does NOT update the Pinia store, so API calls keep using the user's
+      // default org. The dropdown click triggers the proper store update,
+      // and the active org is then persisted in cookies/localStorage which
+      // storageState captures below.
       const targetOrg = process.env.ORGNAME;
       if (targetOrg && targetOrg !== 'default') {
-        const orgUrl = `${baseUrl}/web/?org_identifier=${targetOrg}`;
-        testLogger.info(`[alpha1] Switching to target org: ${targetOrg}`);
-        await page.goto(orgUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
-        await page.waitForLoadState('networkidle', { timeout: 15000 }).catch(() => {});
-        testLogger.info(`[alpha1] Now on: ${page.url()}`);
+        await switchOrgViaDropdown(page, targetOrg);
       }
 
       await context.storageState({ path: AUTH_FILE });
@@ -105,7 +118,7 @@ async function globalSetup() {
       if (isCleanupOnly || process.env.SKIP_INGESTION === 'true') {
         testLogger.info('[alpha1] Skipping data ingestion (cleanup-only run or SKIP_INGESTION=true)');
       } else {
-        await performGlobalIngestion(page);
+        await performGlobalIngestionWithFetch();
       }
 
       testLogger.info('[alpha1] Global setup completed successfully');
@@ -114,12 +127,7 @@ async function globalSetup() {
     } catch (error) {
       lastError = error;
 
-      const debugDir = path.join(__dirname, '..', '..', 'test-results');
-      if (!fs.existsSync(debugDir)) {
-        fs.mkdirSync(debugDir, { recursive: true });
-      }
-      const screenshotPath = path.join(debugDir, `debug-alpha1-login-attempt${attempt}.png`);
-      await page.screenshot({ path: screenshotPath }).catch(() => {});
+      await saveSetupDebug(page, attempt, error);
 
       if (attempt < maxAttempts) {
         testLogger.warn(`[alpha1] Attempt ${attempt} failed: ${error.message}. Retrying...`);
@@ -141,6 +149,25 @@ async function globalSetup() {
 }
 
 /**
+ * Save screenshot + DOM + URL for a failed setup attempt to setup-debug/ (outside
+ * test-results/, which Playwright wipes per invocation). Uploaded by the CI workflow.
+ */
+async function saveSetupDebug(page, attempt, error) {
+  const debugDir = path.join(__dirname, '..', '..', 'setup-debug');
+  const base = path.join(debugDir, `${process.env.ORGNAME || 'default'}-user${USER_INDEX}-attempt${attempt}`);
+  try {
+    fs.mkdirSync(debugDir, { recursive: true });
+    await page.screenshot({ path: `${base}.png`, fullPage: true }).catch(() => {});
+    const html = await page.content().catch(() => '');
+    fs.writeFileSync(`${base}.html`, html);
+    fs.writeFileSync(`${base}.txt`, `url: ${page.url()}\ntime: ${new Date().toISOString()}\nerror: ${error && error.message}\n`);
+    testLogger.info(`[alpha1] Setup debug saved: ${base}.{png,html,txt}`);
+  } catch (e) {
+    testLogger.warn(`[alpha1] Could not save setup debug: ${e.message}`);
+  }
+}
+
+/**
  * Perform Dex OIDC login flow.
  * Navigates to app → Dex → fills credentials → handles approval → verifies login.
  */
@@ -156,15 +183,16 @@ async function performDexLogin(page, baseUrl, userEmail, userPassword) {
   // Check if already logged in (valid session from previous attempt or shared cookies)
   // If the main menu is visible, skip the entire Dex flow
   const menuItem = page.locator('[data-test="menu-link-\\/-item"]');
-  const alreadyLoggedIn = await menuItem.isVisible().catch(() => false);
-  if (alreadyLoggedIn) {
+  const continueWithEmail = page.getByText('Continue with Email');
+  // A one-shot isVisible() misses a still-loading app, then waits for a Dex button that never comes.
+  await menuItem.or(continueWithEmail).first().waitFor({ state: 'visible', timeout: 30000 });
+  if (await menuItem.isVisible().catch(() => false)) {
     testLogger.info('[alpha1] Already logged in — skipping Dex flow');
     return;
   }
 
   // Step 2: Click "Continue with Email" on the Dex page
   // The page may be at /web/login (app login page with Dex button) or already on Dex
-  const continueWithEmail = page.getByText('Continue with Email');
   await continueWithEmail.waitFor({ state: 'visible', timeout: 20000 });
   testLogger.info('[alpha1] Clicking "Continue with Email"...');
   await continueWithEmail.click();
@@ -307,8 +335,20 @@ async function performDexLogin(page, baseUrl, userEmail, userPassword) {
     throw new Error(`Login failed — redirected back to Dex after token exchange: ${page.url()}`);
   }
 
-  await page.locator('[data-test="menu-link-\\/-item"]').waitFor({ state: 'visible', timeout: 15000 });
+  await waitForAppMenu(page, 15000);
   testLogger.info('[alpha1] Login successful — main menu visible');
+}
+
+// A blank page is usually a JS chunk that never downloaded, not a failed login; reload once before giving up.
+async function waitForAppMenu(page, timeout) {
+  const menuItem = page.locator('[data-test="menu-link-\\/-item"]');
+  try {
+    await menuItem.waitFor({ state: 'visible', timeout });
+  } catch (e) {
+    testLogger.warn('[alpha1] Main menu not visible — reloading once', { error: e.message });
+    await page.reload({ waitUntil: 'domcontentloaded', timeout: 60000 });
+    await menuItem.waitFor({ state: 'visible', timeout });
+  }
 }
 
 /**
@@ -350,6 +390,75 @@ async function submitDexLoginForm(page) {
     form.submit();
   });
   testLogger.info('[alpha1] Form submitted via JS form.submit()');
+}
+
+/**
+ * Switch the active org via the navbar dropdown — necessary because the
+ * Pinia store binds API calls to whatever org was loaded at login. Setting
+ * ?org_identifier=... in the URL does NOT update the store; only the
+ * dropdown click flow does.
+ *
+ * @param {import('@playwright/test').Page} page
+ * @param {string} targetOrgId  org identifier from ORGNAME env (e.g. 3B4JlN…)
+ */
+async function switchOrgViaDropdown(page, targetOrgId) {
+  testLogger.info(`[alpha1] Switching active org to: ${targetOrgId}`);
+
+  // Land on /web/ so the navbar (and its org dropdown) renders
+  const baseUrl = (process.env.ZO_BASE_URL || '').replace(/\/$/, '');
+  await page.goto(`${baseUrl}/web/`, { waitUntil: 'domcontentloaded', timeout: 30000 });
+  await waitForAppMenu(page, 20000);
+  await page.waitForTimeout(2000); // navbar dropdown needs SPA hydration
+
+  // Map identifier → org name (dropdown options are by name, not identifier)
+  const orgs = await page.evaluate(async () => {
+    const r = await fetch('/api/organizations?page_num=0&page_size=100');
+    return r.ok ? (await r.json()).data : null;
+  });
+  if (!orgs || !orgs.length) {
+    throw new Error('[alpha1] /api/organizations returned no data — cannot resolve target org');
+  }
+  const target = orgs.find(o => o.identifier === targetOrgId);
+  if (!target) {
+    const available = orgs.map(o => `${o.name} (${o.identifier})`).join(', ');
+    throw new Error(`[alpha1] Target org ${targetOrgId} not found. Available: ${available}`);
+  }
+  testLogger.info(`[alpha1] Target org resolved: ${target.name} (${target.identifier})`);
+
+  // Open dropdown → search-filter → click menu item
+  // (search-input + menu-item-label is more reliable than role=option matching)
+  // Post-UX-revamp: the org selector opens via a dedicated trigger button
+  // ([data-test="navbar-organizations-select-trigger"]); the old inline
+  // 'arrow_drop_down' text no longer exists (now an SVG icon).
+  const dropdown = page.locator('[data-test="navbar-organizations-select-trigger"]');
+  await dropdown.waitFor({ state: 'visible', timeout: 15000 });
+  await dropdown.click();
+  await page.waitForTimeout(1500);
+
+  // Post-UX-revamp: data-test moved to the OSearchInput wrapper <div>;
+  // the real editable element is the nested native <input>.
+  const searchInput = page.locator('[data-test="organization-search-input"] input');
+  await searchInput.waitFor({ state: 'visible', timeout: 10000 });
+  await searchInput.fill(target.name);
+  await page.waitForTimeout(1500);
+
+  // Post-UX-revamp: each org row carries its identifier on a
+  // data-test-org-identifier attribute — match that exactly instead of
+  // parsing "name | id" row text (whose format changed in the revamp).
+  const menuItem = page
+    .locator(`[data-test-org-identifier="${targetOrgId}"]`)
+    .first();
+  await menuItem.waitFor({ state: 'visible', timeout: 5000 });
+  await menuItem.click();
+
+  // Wait for URL to reflect new org (Vue router updates on store change)
+  await page.waitForFunction(
+    (orgId) => new URL(location.href).searchParams.get('org_identifier') === orgId,
+    targetOrgId,
+    { timeout: 15000 },
+  ).catch(() => testLogger.warn('[alpha1] URL did not reflect new org after switch'));
+  await page.waitForLoadState('networkidle', { timeout: 15000 }).catch(() => {});
+  testLogger.info(`[alpha1] Org switch complete; current URL: ${page.url()}`);
 }
 
 /**
@@ -408,89 +517,24 @@ async function fetchCloudConfig(page) {
 }
 
 /**
- * Ingest test data into streams so they appear in UI dropdowns.
- * Uses cloud auth (email:passcode) from cloud-config.json.
+ * Seed the default traces stream the way the OSS global setup does, for the Traces specs that query it.
  */
-async function performGlobalIngestion(page) {
-  let headers;
-  let orgId;
-
-  try {
-    const cloudConfig = JSON.parse(fs.readFileSync(CLOUD_CONFIG_FILE, 'utf-8'));
-    orgId = cloudConfig.orgIdentifier;
-    const basicAuth = Buffer.from(`${cloudConfig.userEmail}:${cloudConfig.passcode}`).toString('base64');
-    headers = {
-      'Authorization': `Basic ${basicAuth}`,
-      'Content-Type': 'application/json',
-    };
-  } catch (e) {
-    testLogger.warn('[alpha1] Cannot read cloud-config.json for ingestion — skipping', { error: e.message });
-    return;
-  }
-
-  const streams = [
-    { name: 'e2e_automate', data: logsdata },
-    { name: 'auto_playwright_stream', data: [{ level: 'info', job: 'test', log: 'test message for openobserve' }] },
-  ];
-
-  for (const stream of streams) {
+async function seedTraces(baseUrl, orgId, headers, count = 20) {
+  let ingested = 0;
+  for (let i = 1; i <= count; i++) {
     try {
-      const response = await page.evaluate(async ({ headers, orgId, streamName, data }) => {
-        const r = await fetch(`/api/${orgId}/${streamName}/_json`, {
-          method: 'POST',
-          headers,
-          body: JSON.stringify(data),
-        });
-        return { status: r.status, text: await r.text() };
-      }, { headers, orgId, streamName: stream.name, data: stream.data });
-
-      if (response.status === 200) {
-        testLogger.info(`[alpha1] Ingested test data into '${stream.name}'`, { status: response.status });
-      } else {
-        testLogger.warn(`[alpha1] Ingestion into '${stream.name}' returned ${response.status}`, { body: response.text.substring(0, 200) });
-      }
+      const r = await fetch(`${ingestBase(baseUrl)}/api/${orgId}/v1/traces`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(generateTrace(i)),
+      });
+      if (r.ok) ingested++;
+      else testLogger.warn(`[alpha1] Trace ${i} ingestion returned ${r.status}`);
     } catch (e) {
-      testLogger.warn(`[alpha1] Failed to ingest into '${stream.name}'`, { error: e.message });
+      testLogger.warn(`[alpha1] Trace ${i} ingestion failed`, { error: e.message });
     }
   }
-
-  // Wait for streams to be indexed
-  testLogger.info('[alpha1] Waiting for streams to be indexed...');
-  const maxWaitMs = 90000;
-  const pollIntervalMs = 3000;
-  const startTime = Date.now();
-
-  while (Date.now() - startTime < maxWaitMs) {
-    try {
-      const streamsResult = await page.evaluate(async ({ orgId, headers }) => {
-        const r = await fetch(`/api/${orgId}/streams?type=logs&page_num=0&page_size=1000`, { headers });
-        if (!r.ok) return { ok: false, status: r.status };
-        const data = await r.json();
-        const names = (data.list || []).map(s => s.name);
-        return { ok: true, names };
-      }, { orgId, headers });
-
-      if (streamsResult.ok) {
-        const hasE2e = streamsResult.names.includes('e2e_automate');
-        const hasAuto = streamsResult.names.includes('auto_playwright_stream');
-        if (hasE2e && hasAuto) {
-          testLogger.info(`[alpha1] Both streams indexed after ${Date.now() - startTime}ms`);
-          break;
-        }
-        testLogger.debug(`[alpha1] Streams not yet indexed (e2e_automate=${hasE2e}, auto_playwright_stream=${hasAuto}), waiting...`);
-      } else {
-        testLogger.debug(`[alpha1] Streams API returned ${streamsResult.status}, retrying...`);
-      }
-    } catch (e) {
-      testLogger.debug(`[alpha1] Error checking streams: ${e.message}`);
-    }
-
-    await page.waitForTimeout(pollIntervalMs);
-  }
-
-  if (Date.now() - startTime >= maxWaitMs) {
-    testLogger.warn(`[alpha1] Streams not fully indexed after ${maxWaitMs}ms — tests may fail on stream selection`);
-  }
+  testLogger.info(`[alpha1] Ingested ${ingested}/${count} traces into the default traces stream`);
 }
 
 /**
@@ -506,12 +550,14 @@ async function verifySharedAuth(baseUrl) {
   const page = await context.newPage();
 
   try {
-    // Navigate to the correct org — shared auth may have been saved on a different default org
+    // Navigate with org_identifier so the SPA loads the target org and the
+    // URL reflects it — without this, page.url() never has the param and
+    // the active-org check below would always trigger a needless re-switch.
     const targetOrg = process.env.ORGNAME;
-    const verifyUrl = (targetOrg && targetOrg !== 'default')
-      ? `${baseUrl}/web/?org_identifier=${targetOrg}`
+    const navUrl = (targetOrg && targetOrg !== 'default')
+      ? `${baseUrl}/web/?org_identifier=${encodeURIComponent(targetOrg)}`
       : `${baseUrl}/web/`;
-    await page.goto(verifyUrl, { timeout: 60000, waitUntil: 'domcontentloaded' });
+    await page.goto(navUrl, { timeout: 60000, waitUntil: 'domcontentloaded' });
     await page.waitForLoadState('networkidle', { timeout: 15000 }).catch(() => {});
 
     // If we ended up on Dex or login page, the session is invalid
@@ -522,9 +568,22 @@ async function verifySharedAuth(baseUrl) {
     }
 
     // Verify the main menu is visible
-    const menuItem = page.locator('[data-test="menu-link-\\/-item"]');
-    await menuItem.waitFor({ state: 'visible', timeout: 15000 });
+    await waitForAppMenu(page, 15000);
     testLogger.info('[alpha1] Shared auth verified — menu visible');
+
+    // Note: no dropdown org-switch needed here. Each test pins its own org by
+    // navigating to /web/?org_identifier=<ORGNAME> (see navigateToBase), which the
+    // app honours on a fresh page load. Forcing a dropdown switch here is both
+    // redundant and flaky (the virtualized selector under load), so we rely on the
+    // per-test URL instead. The passcode below is still fetched per shard org.
+
+    // Re-fetch THIS shard's own org passcode via the session. The downloaded
+    // cloud-config.json holds the shared-auth barrier org's ingestion token,
+    // which 401s against any other org — each org has its own o2oi_ default
+    // ingestion token (see core/organization.rs get_passcode). Overwrite
+    // cloud-config.json with ORGNAME's passcode so per-shard ingestion succeeds.
+    await fetchCloudConfig(page);
+
     return true;
   } catch (e) {
     testLogger.warn(`[alpha1] Shared auth verification error: ${e.message}`);
@@ -546,7 +605,11 @@ async function performGlobalIngestionWithFetch() {
 
   try {
     const cloudConfig = JSON.parse(fs.readFileSync(CLOUD_CONFIG_FILE, 'utf-8'));
-    orgId = cloudConfig.orgIdentifier;
+    // Ingest into THIS shard's org (ORGNAME) rather than the org baked into
+    // cloud-config.json by the shared-auth barrier. The passcode is user-level
+    // (identity), so it authorizes any org the user is a member of — only the
+    // target org differs per shard. Enables per-shard org isolation.
+    orgId = process.env.ORGNAME || cloudConfig.orgIdentifier;
     const basicAuth = Buffer.from(`${cloudConfig.userEmail}:${cloudConfig.passcode}`).toString('base64');
     headers = {
       'Authorization': `Basic ${basicAuth}`,
@@ -554,57 +617,83 @@ async function performGlobalIngestionWithFetch() {
     };
     baseUrl = (process.env.ZO_BASE_URL || '').replace(/\/$/, '');
   } catch (e) {
-    testLogger.warn('[alpha1] Cannot read cloud-config.json for ingestion — skipping', { error: e.message });
-    return;
+    throw new Error(`[alpha1] Cannot read cloud-config.json for seed ingestion: ${e.message}`);
   }
 
+  // Only e2e_automate is pre-provisioned as a shared fixture. The Alerts ui-operations
+  // tests that used to rely on a shared 'auto_playwright_stream' now self-ingest their
+  // own unique per-run streams, so we no longer pre-create (or wait on) that stream —
+  // on the shared cloud org it was routinely stuck "being deleted" by other branch runs.
   const streams = [
     { name: 'e2e_automate', data: logsdata },
-    { name: 'auto_playwright_stream', data: [{ level: 'info', job: 'test', log: 'test message for openobserve' }] },
   ];
 
+  // Specs assume e2e_automate exists, so a failed seed must fail setup rather than surface later as missing data.
   for (const stream of streams) {
-    try {
-      const r = await fetch(`${baseUrl}/api/${orgId}/${stream.name}/_json`, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify(stream.data),
-      });
-      if (r.ok) {
-        testLogger.info(`[alpha1] Ingested test data into '${stream.name}'`, { status: r.status });
-      } else {
-        const text = await r.text();
-        testLogger.warn(`[alpha1] Ingestion into '${stream.name}' returned ${r.status}`, { body: text.substring(0, 200) });
+    let lastError = '';
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      try {
+        const r = await fetch(`${ingestBase(baseUrl)}/api/${orgId}/${stream.name}/_json`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(stream.data),
+        });
+        if (r.ok) {
+          testLogger.info(`[alpha1] Ingested test data into '${stream.name}'`, { status: r.status });
+          lastError = '';
+          break;
+        }
+        lastError = `HTTP ${r.status}: ${(await r.text()).substring(0, 200)}`;
+      } catch (e) {
+        lastError = e.message;
       }
-    } catch (e) {
-      testLogger.warn(`[alpha1] Failed to ingest into '${stream.name}'`, { error: e.message });
+      testLogger.warn(`[alpha1] Ingestion into '${stream.name}' failed (attempt ${attempt}/2)`, { error: lastError });
+    }
+    if (lastError) {
+      throw new Error(`[alpha1] Could not seed '${stream.name}' at ${ingestBase(baseUrl)}: ${lastError}`);
     }
   }
+
+  // Only service-graph.spec.js used to ingest traces on alpha, so the other Traces specs had data only while it ran.
+  await seedTraces(baseUrl, orgId, headers);
 
   // Wait for streams to be indexed
   testLogger.info('[alpha1] Waiting for streams to be indexed...');
   const maxWaitMs = 90000;
   const pollIntervalMs = 3000;
   const startTime = Date.now();
+  let lastSeen = 'no response';
 
   while (Date.now() - startTime < maxWaitMs) {
     try {
-      const r = await fetch(`${baseUrl}/api/${orgId}/streams?type=logs&page_num=0&page_size=1000`, { headers });
+      const r = await fetch(`${baseUrl}/api/${orgId}/streams?type=logs&keyword=e2e_automate`, { headers });
+      lastSeen = `HTTP ${r.status}`;
+      if (r.status === 401 || r.status === 403) {
+        // The ingestion passcode is not authorized for the streams list; retrying cannot succeed.
+        testLogger.warn(`[alpha1] Streams API returned ${r.status} — cannot verify e2e_automate here; tests wait for their own streams`);
+        return;
+      }
       if (r.ok) {
         const data = await r.json();
         const names = (data.list || []).map(s => s.name);
-        if (names.includes('e2e_automate') && names.includes('auto_playwright_stream')) {
-          testLogger.info(`[alpha1] Both streams indexed after ${Date.now() - startTime}ms`);
+        lastSeen += `, names=[${names.join(',')}]`;
+        if (names.includes('e2e_automate')) {
+          testLogger.info(`[alpha1] e2e_automate indexed after ${Date.now() - startTime}ms`);
           return;
         }
       }
     } catch (e) {
-      testLogger.debug(`[alpha1] Error checking streams: ${e.message}`);
+      lastSeen = `error: ${e.message}`;
     }
     await new Promise(r => setTimeout(r, pollIntervalMs));
   }
 
-  testLogger.warn(`[alpha1] Streams not fully indexed after ${maxWaitMs}ms — tests may fail on stream selection`);
+  testLogger.warn(`[alpha1] Streams not fully indexed after ${maxWaitMs}ms (last: ${lastSeen}) — tests may fail on stream selection`);
 }
 
 module.exports = globalSetup;
+// Named helpers reused by mid-run re-authentication (reauth-alpha1.js). Attaching
+// them as properties keeps the default export the globalSetup function Playwright calls.
+module.exports.performDexLogin = performDexLogin;
+module.exports.switchOrgViaDropdown = switchOrgViaDropdown;
+module.exports.fetchCloudConfig = fetchCloudConfig;

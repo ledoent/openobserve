@@ -16,24 +16,20 @@
 import { describe, expect, it, beforeEach, vi, afterEach } from "vitest";
 import { defineComponent } from "vue";
 import { mount } from "@vue/test-utils";
-import { Dialog, Notify } from "quasar";
 import { createI18n } from "vue-i18n";
-import { installQuasar } from "@/test/unit/helpers/install-quasar-plugin";
 import store from "@/test/unit/helpers/store";
+import enLocale from "@/locales/languages/en-US.json";
+import { BREAKDOWN_EMPTY_VALUE } from "@/utils/logs/constants";
+import { getEmptyBreakdownFilter } from "@/utils/logs/breakdownFilter";
 
-installQuasar({
-  plugins: [Dialog, Notify],
-});
-
-// Create i18n instance
+// Create i18n instance. Uses the real `search` messages rather than a stub —
+// these tests pin the exact rendered en-US wording.
 const i18n = createI18n({
   legacy: false,
   locale: "en",
   messages: {
     en: {
-      search: {
-        queryRangeRestrictionMsg: "Query range restricted to {range}",
-      },
+      search: enLocale.search,
     },
   },
 });
@@ -124,6 +120,7 @@ vi.mock("@/utils/zincutils", async (importOriginal) => {
 });
 
 import { useHistogram } from "./useHistogram";
+import { convertStackedLogData } from "@/utils/logs/convertLogData";
 
 // Test wrapper — mounts the composable so `useStore()` resolves.
 const TestComponent = defineComponent({
@@ -167,12 +164,143 @@ describe("useHistogram Composable", () => {
       expect(typeof wrapper.vm.resetHistogramWithError).toBe("function");
     });
 
-    it("should have setMultiStreamHistogramQuery function", () => {
-      expect(typeof wrapper.vm.setMultiStreamHistogramQuery).toBe("function");
-    });
-
     it("should have isHistogramEnabled function", () => {
       expect(typeof wrapper.vm.isHistogramEnabled).toBe("function");
+    });
+  });
+
+  describe("generateHistogramSkeleton", () => {
+    it("skips the skeleton instead of throwing when the run built no request", () => {
+      (mockState.searchObj.data as any).customDownloadQueryObj = {};
+      mockState.searchObj.data.queryResults.aggs = [{ zo_sql_key: "2026-04-24T10:00:00" }];
+      expect(() => wrapper.vm.generateHistogramSkeleton()).not.toThrow();
+    });
+  });
+
+  // --------------------------------------------------------------------------
+  // getHistogramTitle — pins the rendered en-US sentence
+  // --------------------------------------------------------------------------
+  describe("getHistogramTitle", () => {
+    beforeEach(() => {
+      mockState.searchObj.data.queryResults.total = 250;
+      mockState.searchObj.data.queryResults.took = 42;
+    });
+
+    it("renders the title with the scan size in logs mode", () => {
+      mockState.searchObj.meta.logsVisualizeToggle = "logs";
+
+      expect(wrapper.vm.getHistogramTitle()).toBe(
+        "Showing 1 to 100 out of 250 events in 42 ms. (Scan Size: 0 MB)",
+      );
+    });
+
+    it("labels the scan size as delta when a result cache ratio is present", () => {
+      mockState.searchObj.meta.logsVisualizeToggle = "logs";
+      mockState.searchObj.data.queryResults.result_cache_ratio = 50;
+
+      expect(wrapper.vm.getHistogramTitle()).toBe(
+        "Showing 1 to 100 out of 250 events in 42 ms. (Delta Scan Size: 0 MB)",
+      );
+    });
+
+    it("omits the scan size outside logs mode", () => {
+      mockState.searchObj.meta.logsVisualizeToggle = "visualize";
+
+      expect(wrapper.vm.getHistogramTitle()).toBe("Showing 1 to 100 out of 250 events in 42 ms.");
+    });
+
+    it("returns an empty title and sets a notification when it throws", () => {
+      // resultGrid is read first inside the try block — removing it forces the catch.
+      mockState.searchObj.data.resultGrid = undefined as any;
+
+      expect(wrapper.vm.getHistogramTitle()).toBe("");
+      expect(mockState.notificationMsg.value).toBe("Error while generating histogram title.");
+    });
+  });
+
+  // --------------------------------------------------------------------------
+  // getHistogramTitleParts — the structured contract SearchResult's chips
+  // consume. Chips MUST build from these values; deriving them by parsing the
+  // rendered title breaks in every non-English locale.
+  // --------------------------------------------------------------------------
+  describe("getHistogramTitleParts", () => {
+    beforeEach(() => {
+      mockState.searchObj.data.queryResults.total = 250;
+      mockState.searchObj.data.queryResults.took = 42;
+    });
+
+    it("includes the resolved scan label and size in logs mode", () => {
+      mockState.searchObj.meta.logsVisualizeToggle = "logs";
+
+      expect(wrapper.vm.getHistogramTitleParts()).toEqual({
+        start: 1,
+        end: 100,
+        total: "250",
+        took: 42,
+        scanLabel: "Scan Size",
+        scanSize: "0 MB",
+      });
+    });
+
+    it("omits the scan fields outside logs mode", () => {
+      mockState.searchObj.meta.logsVisualizeToggle = "visualize";
+
+      expect(wrapper.vm.getHistogramTitleParts()).toEqual({
+        start: 1,
+        end: 100,
+        total: "250",
+        took: 42,
+      });
+    });
+
+    it("leaves the total open when the histogram failed and only the rows probe counted", () => {
+      mockState.searchObj.data.queryResults.hits = Array.from({ length: 100 }, (_, i) => ({ i }));
+      mockState.searchObj.data.queryResults.total = 101;
+      mockState.searchObj.data.histogram.errorMsg = "Error# 500";
+
+      expect(wrapper.vm.getHistogramTitleParts()).toMatchObject({ end: 100, total: "100+" });
+    });
+
+    it("keeps the exact total when the histogram is unavailable for the query, not failed", () => {
+      mockState.searchObj.meta.resultGrid.rowsPerPage = 50;
+      mockState.searchObj.data.queryResults.hits = Array.from({ length: 100 }, (_, i) => ({ i }));
+      mockState.searchObj.data.queryResults.total = 100;
+      mockState.searchObj.data.histogram.errorMsg = "Histogram is not available for limit queries.";
+      mockState.searchObj.data.histogram.errorCode = -1;
+
+      expect(wrapper.vm.getHistogramTitleParts()).toMatchObject({ end: 50, total: "100" });
+    });
+
+    it("keeps the histogram total exact when the histogram counted the events", () => {
+      mockState.searchObj.data.queryResults.hits = Array.from({ length: 100 }, (_, i) => ({ i }));
+      mockState.searchObj.data.queryResults.aggs = [{ zo_sql_num: 7400000 }];
+      mockState.searchObj.data.queryResults.total = 7400000;
+
+      expect(wrapper.vm.getHistogramTitleParts()).toMatchObject({ end: 100, total: "7.4M" });
+    });
+
+    it("leaves a live-mode total open when only a full first page is known", () => {
+      mockState.searchObj.meta.refreshInterval = 5;
+      mockState.searchObj.data.queryResults.aggs = undefined as any;
+      mockState.searchObj.data.queryResults.total = 0;
+      mockState.searchObj.data.queryResults.hits = Array.from({ length: 100 }, (_, i) => ({ i }));
+
+      expect(wrapper.vm.getHistogramTitleParts()).toMatchObject({ end: 100, total: "100+" });
+    });
+
+    it("keeps a live-mode total exact when the window holds less than a page", () => {
+      mockState.searchObj.meta.refreshInterval = 5;
+      mockState.searchObj.data.queryResults.aggs = undefined as any;
+      mockState.searchObj.data.queryResults.total = 0;
+      mockState.searchObj.data.queryResults.hits = Array.from({ length: 30 }, (_, i) => ({ i }));
+
+      expect(wrapper.vm.getHistogramTitleParts()).toMatchObject({ end: 30, total: "30" });
+    });
+
+    it("returns null when the computation throws, so the chips hide", () => {
+      mockState.searchObj.data.resultGrid = undefined as any;
+
+      expect(wrapper.vm.getHistogramTitleParts()).toBeNull();
     });
   });
 
@@ -184,13 +312,9 @@ describe("useHistogram Composable", () => {
     const ts2 = "2026-04-24T10:01:00";
     const ts3 = "2026-04-24T10:02:00";
 
-    const setAggs = (
-      aggs: any[],
-      breakdownField: string | null = "severity",
-    ) => {
+    const setAggs = (aggs: any[], breakdownField: string | null = "severity") => {
       mockState.searchObj.data.queryResults.aggs = aggs;
-      mockState.searchObj.data.queryResults.histogram_breakdown_field =
-        breakdownField;
+      mockState.searchObj.data.queryResults.histogram_breakdown_field = breakdownField;
     };
 
     it("enters breakdown path and populates breakdownField + breakdownSeries", () => {
@@ -239,8 +363,10 @@ describe("useHistogram Composable", () => {
       ]);
 
       wrapper.vm.generateHistogramData();
-      const series = mockState.searchObj.data.histogram
-        .breakdownSeries as unknown as Map<string, number[]>;
+      const series = mockState.searchObj.data.histogram.breakdownSeries as unknown as Map<
+        string,
+        number[]
+      >;
 
       expect([...series.keys()]).toEqual(["trace", "info", "warn", "error"]);
     });
@@ -252,8 +378,10 @@ describe("useHistogram Composable", () => {
       ]);
 
       wrapper.vm.generateHistogramData();
-      const series = mockState.searchObj.data.histogram
-        .breakdownSeries as unknown as Map<string, number[]>;
+      const series = mockState.searchObj.data.histogram.breakdownSeries as unknown as Map<
+        string,
+        number[]
+      >;
 
       expect([...series.keys()]).toEqual(["Info", "ERROR"]);
     });
@@ -266,8 +394,10 @@ describe("useHistogram Composable", () => {
       ]);
 
       wrapper.vm.generateHistogramData();
-      const series = mockState.searchObj.data.histogram
-        .breakdownSeries as unknown as Map<string, number[]>;
+      const series = mockState.searchObj.data.histogram.breakdownSeries as unknown as Map<
+        string,
+        number[]
+      >;
 
       expect([...series.keys()]).toEqual(["error", "alpha", "zeta"]);
     });
@@ -283,8 +413,10 @@ describe("useHistogram Composable", () => {
       );
 
       wrapper.vm.generateHistogramData();
-      const series = mockState.searchObj.data.histogram
-        .breakdownSeries as unknown as Map<string, number[]>;
+      const series = mockState.searchObj.data.histogram.breakdownSeries as unknown as Map<
+        string,
+        number[]
+      >;
 
       // All keys are strings (alphabetical since none match severity)
       expect([...series.keys()]).toEqual(["200", "404", "500"]);
@@ -303,15 +435,17 @@ describe("useHistogram Composable", () => {
       );
 
       wrapper.vm.generateHistogramData();
-      const series = mockState.searchObj.data.histogram
-        .breakdownSeries as unknown as Map<string, number[]>;
+      const series = mockState.searchObj.data.histogram.breakdownSeries as unknown as Map<
+        string,
+        number[]
+      >;
 
       expect(series.has("0")).toBe(true);
       expect(series.get("0")).toEqual([5]);
       expect(series.get("1")).toEqual([2]);
     });
 
-    it("filters out aggs rows with null/undefined zo_sql_breakdown", () => {
+    it("stacks rows with a null or undefined breakdown under the (empty) series without losing counts", () => {
       setAggs([
         { zo_sql_key: ts1, zo_sql_breakdown: "info", zo_sql_num: 3 },
         { zo_sql_key: ts1, zo_sql_breakdown: null, zo_sql_num: 99 },
@@ -319,13 +453,85 @@ describe("useHistogram Composable", () => {
       ]);
 
       wrapper.vm.generateHistogramData();
-      const series = mockState.searchObj.data.histogram
-        .breakdownSeries as unknown as Map<string, number[]>;
+      const hist = mockState.searchObj.data.histogram;
+      const series = hist.breakdownSeries as unknown as Map<string, number[]>;
 
-      expect([...series.keys()]).toEqual(["info"]);
+      expect(hist.breakdownField).toBe("severity");
       expect(series.get("info")).toEqual([3]);
-      // 99 and 77 should NOT leak into totals
-      expect(mockState.searchObj.data.queryResults.total).toBe(3);
+      expect(series.get("")).toEqual([176]);
+      expect(hist.yData).toEqual([179]);
+      expect(mockState.searchObj.data.queryResults.total).toBe(179);
+    });
+
+    it("stacks a lone zo_sql_breakdown: null row under (empty) without dropping its count", () => {
+      setAggs([
+        { zo_sql_key: ts1, zo_sql_breakdown: "info", zo_sql_num: 3 },
+        { zo_sql_key: ts1, zo_sql_breakdown: null, zo_sql_num: 99 },
+      ]);
+
+      wrapper.vm.generateHistogramData();
+      const hist = mockState.searchObj.data.histogram;
+      const series = hist.breakdownSeries as unknown as Map<string, number[]>;
+
+      expect(hist.breakdownField).toBe("severity");
+      expect(series.get("info")).toEqual([3]);
+      expect(series.get("")).toEqual([99]);
+      expect(mockState.searchObj.data.queryResults.total).toBe(102);
+    });
+
+    it("renders empty-string and error rows as an (empty) series and an error series", () => {
+      setAggs([
+        { zo_sql_key: ts1, zo_sql_breakdown: "", zo_sql_num: 40 },
+        { zo_sql_key: ts1, zo_sql_breakdown: "error", zo_sql_num: 2 },
+        { zo_sql_key: ts2, zo_sql_breakdown: "", zo_sql_num: 8 },
+      ]);
+
+      wrapper.vm.generateHistogramData();
+      const hist = mockState.searchObj.data.histogram;
+      const series = hist.breakdownSeries as unknown as Map<string, number[]>;
+      const { options } = convertStackedLogData(hist.xData, series, hist.chartParams, false);
+
+      expect(options.series.map((s: any) => s.name).sort()).toEqual(["(empty)", "error"]);
+      expect(series.get("")).toEqual([40, 8]);
+      expect(series.get("error")).toEqual([2, 0]);
+      expect(mockState.searchObj.data.queryResults.total).toBe(50);
+    });
+
+    it("merges missing, null and empty-string breakdowns into one (empty) bucket", () => {
+      setAggs([
+        { zo_sql_key: ts1, zo_sql_breakdown: "", zo_sql_num: 1 },
+        { zo_sql_key: ts1, zo_sql_breakdown: null, zo_sql_num: 2 },
+        { zo_sql_key: ts1, zo_sql_num: 4 },
+      ]);
+
+      wrapper.vm.generateHistogramData();
+      const series = mockState.searchObj.data.histogram.breakdownSeries as unknown as Map<
+        string,
+        number[]
+      >;
+
+      expect([...series.keys()]).toEqual([""]);
+      expect(series.get("")).toEqual([7]);
+      expect(mockState.searchObj.data.queryResults.total).toBe(7);
+    });
+
+    it("sums a NULL row and an empty string row in one bucket and filters both on drilldown", () => {
+      setAggs([
+        { zo_sql_key: ts1, zo_sql_num: 11 },
+        { zo_sql_key: ts1, zo_sql_breakdown: "", zo_sql_num: 40 },
+      ]);
+
+      wrapper.vm.generateHistogramData();
+      const histogram = mockState.searchObj.data.histogram;
+      const series = histogram.breakdownSeries as unknown as Map<string, number[]>;
+
+      expect(series.get(BREAKDOWN_EMPTY_VALUE)).toEqual([51]);
+      expect(getEmptyBreakdownFilter(histogram.breakdownField, "include", (f) => f)).toBe(
+        `(${histogram.breakdownField} is null OR ${histogram.breakdownField} = '')`,
+      );
+      expect(getEmptyBreakdownFilter(histogram.breakdownField, "exclude", (f) => f)).toBe(
+        `(${histogram.breakdownField} is not null AND ${histogram.breakdownField} != '')`,
+      );
     });
 
     it("sums multiple aggs rows for the same (timestamp, category)", () => {
@@ -336,8 +542,10 @@ describe("useHistogram Composable", () => {
       ]);
 
       wrapper.vm.generateHistogramData();
-      const series = mockState.searchObj.data.histogram
-        .breakdownSeries as unknown as Map<string, number[]>;
+      const series = mockState.searchObj.data.histogram.breakdownSeries as unknown as Map<
+        string,
+        number[]
+      >;
 
       expect(series.get("info")).toEqual([12]);
     });
@@ -349,14 +557,16 @@ describe("useHistogram Composable", () => {
       ]);
 
       wrapper.vm.generateHistogramData();
-      const series = mockState.searchObj.data.histogram
-        .breakdownSeries as unknown as Map<string, number[]>;
+      const series = mockState.searchObj.data.histogram.breakdownSeries as unknown as Map<
+        string,
+        number[]
+      >;
 
       // If parseInt was skipped we'd see "1020" → 1020 after final parse.
       expect(series.get("info")).toEqual([30]);
     });
 
-    it("merges prior-page breakdown state from histogramResults.value", () => {
+    it("takes only timestamps from histogramResults.value and counts from aggs", () => {
       mockState.histogramResults.value = [
         { zo_sql_key: ts1, zo_sql_breakdown: "info", zo_sql_num: 5 },
         { zo_sql_key: ts1, zo_sql_breakdown: "error", zo_sql_num: 2 },
@@ -367,12 +577,13 @@ describe("useHistogram Composable", () => {
       ]);
 
       wrapper.vm.generateHistogramData();
-      const series = mockState.searchObj.data.histogram
-        .breakdownSeries as unknown as Map<string, number[]>;
+      const series = mockState.searchObj.data.histogram.breakdownSeries as unknown as Map<
+        string,
+        number[]
+      >;
 
-      // info at ts1 = 5 (seed) + 3 (page) = 8; error at ts2 = 4 (page only)
-      expect(series.get("info")).toEqual([8, 0]);
-      expect(series.get("error")).toEqual([2, 4]);
+      expect(series.get("info")).toEqual([3, 0]);
+      expect(series.get("error")).toEqual([0, 4]);
     });
 
     it("keeps skeleton timestamps on the x-axis even when they have no breakdown data", () => {
@@ -384,9 +595,7 @@ describe("useHistogram Composable", () => {
         { zo_sql_key: ts1, zo_sql_num: 0 }, // skeleton
         { zo_sql_key: ts2, zo_sql_num: 0 }, // skeleton
       ];
-      setAggs([
-        { zo_sql_key: ts1, zo_sql_breakdown: "info", zo_sql_num: 4 },
-      ]);
+      setAggs([{ zo_sql_key: ts1, zo_sql_breakdown: "info", zo_sql_num: 4 }]);
 
       wrapper.vm.generateHistogramData();
       const hist = mockState.searchObj.data.histogram;
@@ -430,8 +639,10 @@ describe("useHistogram Composable", () => {
       ]);
 
       wrapper.vm.generateHistogramData();
-      const series = mockState.searchObj.data.histogram
-        .breakdownSeries as unknown as Map<string, number[]>;
+      const series = mockState.searchObj.data.histogram.breakdownSeries as unknown as Map<
+        string,
+        number[]
+      >;
 
       expect(series.get("info")).toEqual([3, 0]);
       expect(series.get("error")).toEqual([0, 7]);
@@ -455,9 +666,7 @@ describe("useHistogram Composable", () => {
 
     it("falls through to flat path when breakdownField is empty string", () => {
       setAggs(
-        [
-          { zo_sql_key: ts1, zo_sql_breakdown: "info", zo_sql_num: 3 },
-        ],
+        [{ zo_sql_key: ts1, zo_sql_breakdown: "info", zo_sql_num: 3 }],
         "", // falsy
       );
 
@@ -468,50 +677,82 @@ describe("useHistogram Composable", () => {
       expect(hist.breakdownSeries).toBeNull();
     });
 
-    it("falls through to flat path when no aggs row has zo_sql_breakdown", () => {
-      setAggs(
-        [
-          { zo_sql_key: ts1, zo_sql_num: 3 },
-          { zo_sql_key: ts2, zo_sql_num: 5 },
-        ],
-        "severity", // field present but aggs lack it
-      );
+    it("stacks under a single (empty) series when no aggs row has zo_sql_breakdown", () => {
+      setAggs([
+        { zo_sql_key: ts1, zo_sql_num: 3 },
+        { zo_sql_key: ts2, zo_sql_num: 5 },
+      ]);
 
       wrapper.vm.generateHistogramData();
       const hist = mockState.searchObj.data.histogram;
+      const series = hist.breakdownSeries as unknown as Map<string, number[]>;
 
-      expect(hist.breakdownField).toBeNull();
-      expect(hist.breakdownSeries).toBeNull();
+      expect(hist.breakdownField).toBe("severity");
+      expect([...series.keys()]).toEqual([""]);
+      expect(series.get("")).toEqual([3, 5]);
       expect(hist.yData).toEqual([3, 5]);
     });
 
-    it("enters breakdown path when at least one aggs row has breakdown", () => {
+    it("stays stacked when an empty-only partition is followed by populated rows", () => {
+      setAggs([{ zo_sql_key: ts1, zo_sql_num: 4 }]);
+      wrapper.vm.generateHistogramData();
+      const first = mockState.searchObj.data.histogram;
+      expect(first.breakdownField).toBe("severity");
+      expect([...(first.breakdownSeries as unknown as Map<string, number[]>).keys()]).toEqual([""]);
+
       setAggs([
-        { zo_sql_key: ts1, zo_sql_num: 10 }, // no breakdown
+        { zo_sql_key: ts1, zo_sql_num: 4 },
+        { zo_sql_key: ts2, zo_sql_breakdown: "error", zo_sql_num: 2 },
+      ]);
+      wrapper.vm.generateHistogramData();
+      const second = mockState.searchObj.data.histogram;
+      const series = second.breakdownSeries as unknown as Map<string, number[]>;
+
+      expect(second.breakdownField).toBe("severity");
+      expect(series.get("")).toEqual([4, 0]);
+      expect(series.get("error")).toEqual([0, 2]);
+      expect(mockState.searchObj.data.queryResults.total).toBe(6);
+    });
+
+    it("stacks an untagged row under (empty) beside a tagged row in the same bucket", () => {
+      setAggs([
+        { zo_sql_key: ts1, zo_sql_num: 10 },
         { zo_sql_key: ts1, zo_sql_breakdown: "info", zo_sql_num: 3 },
       ]);
 
       wrapper.vm.generateHistogramData();
       const hist = mockState.searchObj.data.histogram;
-
-      // hasBreakdown is true because .some() matches the second row.
-      expect(hist.breakdownField).toBe("severity");
-      expect(hist.breakdownSeries).toBeInstanceOf(Map);
       const series = hist.breakdownSeries as unknown as Map<string, number[]>;
-      // The non-breakdown row is skipped; only the info row contributes.
+
+      expect(hist.breakdownField).toBe("severity");
+      expect(series.get("")).toEqual([10]);
       expect(series.get("info")).toEqual([3]);
-      expect(mockState.searchObj.data.queryResults.total).toBe(3);
+      expect(hist.yData).toEqual([13]);
+      expect(mockState.searchObj.data.queryResults.total).toBe(13);
     });
 
-    it("writes chartParams.timezone from the store", () => {
+    it("enters breakdown path when every aggs row has breakdown", () => {
       setAggs([
-        { zo_sql_key: ts1, zo_sql_breakdown: "info", zo_sql_num: 1 },
+        { zo_sql_key: ts1, zo_sql_breakdown: "info", zo_sql_num: 10 },
+        { zo_sql_key: ts1, zo_sql_breakdown: "error", zo_sql_num: 3 },
       ]);
 
       wrapper.vm.generateHistogramData();
-      expect(
-        mockState.searchObj.data.histogram.chartParams.timezone,
-      ).toBe("UTC");
+      const hist = mockState.searchObj.data.histogram;
+
+      expect(hist.breakdownField).toBe("severity");
+      expect(hist.breakdownSeries).toBeInstanceOf(Map);
+      const series = hist.breakdownSeries as unknown as Map<string, number[]>;
+      expect(series.get("info")).toEqual([10]);
+      expect(series.get("error")).toEqual([3]);
+      expect(mockState.searchObj.data.queryResults.total).toBe(13);
+    });
+
+    it("writes chartParams.timezone from the store", () => {
+      setAggs([{ zo_sql_key: ts1, zo_sql_breakdown: "info", zo_sql_num: 1 }]);
+
+      wrapper.vm.generateHistogramData();
+      expect(mockState.searchObj.data.histogram.chartParams.timezone).toBe("UTC");
     });
 
     it("resets errorCode/errorMsg/errorDetail on successful breakdown build", () => {
@@ -519,9 +760,7 @@ describe("useHistogram Composable", () => {
       mockState.searchObj.data.histogram.errorMsg = "stale";
       mockState.searchObj.data.histogram.errorDetail = "stale detail";
 
-      setAggs([
-        { zo_sql_key: ts1, zo_sql_breakdown: "info", zo_sql_num: 1 },
-      ]);
+      setAggs([{ zo_sql_key: ts1, zo_sql_breakdown: "info", zo_sql_num: 1 }]);
 
       wrapper.vm.generateHistogramData();
       const hist = mockState.searchObj.data.histogram;
@@ -530,20 +769,14 @@ describe("useHistogram Composable", () => {
       expect(hist.errorDetail).toBe("");
     });
 
-    it("handles empty aggs array — neither path sets histogram", () => {
+    it("writes an empty stacked histogram for empty aggs when the breakdown field is set", () => {
       mockState.searchObj.data.queryResults.aggs = [];
-      mockState.searchObj.data.queryResults.histogram_breakdown_field =
-        "severity";
+      mockState.searchObj.data.queryResults.histogram_breakdown_field = "severity";
 
-      const before = JSON.stringify(
-        mockState.searchObj.data.histogram.breakdownField,
-      );
       wrapper.vm.generateHistogramData();
-      // aggs is truthy (empty array) but .some() returns false → flat path,
-      // flat path loops over empty data and still writes a histogram.
       const hist = mockState.searchObj.data.histogram;
-      expect(hist.breakdownField).toBeNull();
-      expect(hist.breakdownSeries).toBeNull();
+      expect(hist.breakdownField).toBe("severity");
+      expect((hist.breakdownSeries as unknown as Map<string, number[]>).size).toBe(0);
       expect(hist.xData).toEqual([]);
       expect(hist.yData).toEqual([]);
     });

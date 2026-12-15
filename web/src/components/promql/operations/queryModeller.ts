@@ -14,18 +14,32 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 import {
-  PromVisualQuery,
-  QueryBuilderLabelFilter,
-  QueryBuilderOperationDef,
-  PromQueryModeller,
-  QueryBuilderOperation,
-  PromOperationId,
-  PromVisualQueryOperationCategory,
+  PromqlBuilderQuery,
+  PromqlLabelMatcher,
+  PromqlStepSpec,
+  PromqlRenderer,
+  PromqlStep,
+  PromqlStepId,
+  PromqlStepGroup,
+  normalizeStepId,
 } from "../types";
-import { getOperationDefinitions } from "./index";
+import { buildPromqlStepCatalog } from "./index";
+import { compileLabelFilters } from "../labelBoolean";
 
-class PromQueryModellerClass implements PromQueryModeller {
-  private operations: Map<string, QueryBuilderOperationDef>;
+const SCALAR_PRECEDENCE: Partial<Record<string, number>> = {
+  [PromqlStepId.Addition]: 1,
+  [PromqlStepId.Subtraction]: 1,
+  [PromqlStepId.MultiplyBy]: 2,
+  [PromqlStepId.DivideBy]: 2,
+  [PromqlStepId.Modulo]: 2,
+  [PromqlStepId.Exponent]: 3,
+};
+
+/** `or` binds looser than every arithmetic operator. */
+const UNION_PRECEDENCE = 0;
+
+class PromqlRendererImpl implements PromqlRenderer {
+  private operations: Map<string, PromqlStepSpec>;
 
   constructor() {
     this.operations = new Map();
@@ -33,7 +47,7 @@ class PromQueryModellerClass implements PromQueryModeller {
   }
 
   private initOperations() {
-    const ops = getOperationDefinitions();
+    const ops = buildPromqlStepCatalog();
     ops.forEach((op) => {
       this.operations.set(op.id, op);
     });
@@ -43,15 +57,15 @@ class PromQueryModellerClass implements PromQueryModeller {
    * Render label filters as PromQL string
    * Example: {label1="value1", label2=~"regex.*"}
    */
-  renderLabels(labels: QueryBuilderLabelFilter[]): string {
+  renderLabels(labels: PromqlLabelMatcher[]): string {
     if (labels.length === 0) return "";
 
     const labelStrings = labels.map((label) => {
       // Properly escape backslashes first, then double quotes
       // This is required for PromQL string literals
       const value = label.value
-        .replace(/\\/g, '\\\\')  // Escape backslashes first
-        .replace(/"/g, '\\"');    // Then escape double quotes
+        .replace(/\\/g, "\\\\") // Escape backslashes first
+        .replace(/"/g, '\\"'); // Then escape double quotes
       return `${label.label}${label.op}"${value}"`;
     });
 
@@ -61,92 +75,54 @@ class PromQueryModellerClass implements PromQueryModeller {
   /**
    * Render a single operation
    */
-  private renderOperation(
-    operation: QueryBuilderOperation,
-    innerExpr: string
-  ): string {
-    const def = this.operations.get(operation.id);
+  private renderOperation(operation: PromqlStep, innerExpr: string, rangeSuffix = ""): string {
+    // A panel may persist an old scalar-math step id, so resolve it before
+    // anything looks it up or switches on it.
+    const id = normalizeStepId(operation.id);
+    const def = this.operations.get(id);
     if (!def) return innerExpr;
 
     const params = operation.params || def.defaultParams;
 
     // Handle quantile_over_time first (special case with 2 params)
-    if (operation.id === PromOperationId.QuantileOverTime) {
-      const quantile = params[0] || 0.95;
+    if (id === PromqlStepId.QuantileOverTime) {
+      const quantile = params[0] ?? 0.95;
       const range = params[1] || "$__interval";
-      return `${operation.id}(${quantile}, ${innerExpr}[${range}])`;
+      return `${id}(${quantile}, ${innerExpr}[${range}]${rangeSuffix})`;
     }
 
     // Handle range functions (rate, increase, etc.)
-    if (def.category === PromVisualQueryOperationCategory.RangeFunctions) {
+    if (def.group === PromqlStepGroup.RateAndRange) {
       const range = params[0] || "$__interval";
-      return `${operation.id}(${innerExpr}[${range}])`;
+      return `${id}(${innerExpr}[${range}]${rangeSuffix})`;
     }
 
     // Handle aggregations (sum, avg, etc.)
-    if (def.category === PromVisualQueryOperationCategory.Aggregations) {
-      const byLabelsParam = params[params.length - 1];
-      const otherParams = params.slice(0, -1);
-
-      // Build parameter string for functions like topk(k, ...) or quantile(q, ...)
-      let funcParams = "";
-      if (otherParams.length > 0) {
-        funcParams = otherParams.join(", ");
-      }
-
-      // Handle byLabels as either array or string
-      let labels: string[] = [];
-      if (Array.isArray(byLabelsParam)) {
-        labels = byLabelsParam.filter((l) => l && l.trim());
-      } else if (typeof byLabelsParam === "string" && byLabelsParam.trim()) {
-        labels = byLabelsParam
-          .split(",")
-          .map((l) => l.trim())
-          .filter((l) => l);
-      }
-
-      // Use INFIX form: sum by (label) (...)
-      if (labels.length > 0) {
-        const byClause = ` by (${labels.join(", ")})`;
-
-        if (funcParams) {
-          // e.g., topk by (label) (k, expr)
-          return `${operation.id}${byClause} (${funcParams}, ${innerExpr})`;
-        } else {
-          // e.g., sum by (label) (expr)
-          return `${operation.id}${byClause} (${innerExpr})`;
-        }
-      }
-
-      // No by clause
-      if (funcParams) {
-        // e.g., topk(k, expr)
-        return `${operation.id}(${funcParams}, ${innerExpr})`;
-      }
-      return `${operation.id}(${innerExpr})`;
+    if (def.group === PromqlStepGroup.Aggregation) {
+      return this.renderAggregation(id, def, params, innerExpr);
     }
 
     // Handle histogram_quantile
-    if (operation.id === PromOperationId.HistogramQuantile) {
-      const quantile = params[0] || 0.95;
-      return `${operation.id}(${quantile}, ${innerExpr})`;
+    if (id === PromqlStepId.HistogramQuantile) {
+      const quantile = params[0] ?? 0.95;
+      return `${id}(${quantile}, ${innerExpr})`;
     }
 
     // Handle binary operations (arithmetic)
-    if (def.category === PromVisualQueryOperationCategory.BinaryOps) {
+    if (def.group === PromqlStepGroup.ScalarMath) {
       const value = params[0] || 0;
-      switch (operation.id) {
-        case PromOperationId.Addition:
+      switch (id) {
+        case PromqlStepId.Addition:
           return `${innerExpr} + ${value}`;
-        case PromOperationId.Subtraction:
+        case PromqlStepId.Subtraction:
           return `${innerExpr} - ${value}`;
-        case PromOperationId.MultiplyBy:
+        case PromqlStepId.MultiplyBy:
           return `${innerExpr} * ${value}`;
-        case PromOperationId.DivideBy:
+        case PromqlStepId.DivideBy:
           return `${innerExpr} / ${value}`;
-        case PromOperationId.Modulo:
+        case PromqlStepId.Modulo:
           return `${innerExpr} % ${value}`;
-        case PromOperationId.Exponent:
+        case PromqlStepId.Exponent:
           return `${innerExpr} ^ ${value}`;
         default:
           return innerExpr;
@@ -155,92 +131,135 @@ class PromQueryModellerClass implements PromQueryModeller {
 
     // Handle functions with no parameters
     if (params.length === 0) {
-      return `${operation.id}(${innerExpr})`;
+      return `${id}(${innerExpr})`;
     }
 
     // Handle functions with parameters
-    const paramStr = params.map((p) => (typeof p === "string" ? p : p)).join(", ");
 
     // Functions like clamp that have params before the expression
     if (
       [
-        PromOperationId.Clamp,
-        PromOperationId.ClampMax,
-        PromOperationId.ClampMin,
-        PromOperationId.Round,
-      ].includes(operation.id as PromOperationId)
+        PromqlStepId.Clamp,
+        PromqlStepId.ClampMax,
+        PromqlStepId.ClampMin,
+        PromqlStepId.Round,
+      ].includes(id as PromqlStepId)
     ) {
-      if (operation.id === PromOperationId.Clamp) {
-        return `${operation.id}(${innerExpr}, ${params[0]}, ${params[1]})`;
-      } else if (
-        operation.id === PromOperationId.Round &&
-        params[0] &&
-        params[0] !== 1
-      ) {
-        return `${operation.id}(${innerExpr}, ${params[0]})`;
+      if (id === PromqlStepId.Clamp) {
+        return `${id}(${innerExpr}, ${params[0]}, ${params[1]})`;
+      } else if (id === PromqlStepId.ClampMax || id === PromqlStepId.ClampMin) {
+        return `${id}(${innerExpr}, ${params[0]})`;
+      } else if (id === PromqlStepId.Round && params[0] && params[0] !== 1) {
+        return `${id}(${innerExpr}, ${params[0]})`;
       }
-      return `${operation.id}(${innerExpr})`;
+      return `${id}(${innerExpr})`;
     }
 
     // Default: function(innerExpr)
-    return `${operation.id}(${innerExpr})`;
+    return `${id}(${innerExpr})`;
   }
 
-  /**
-   * Render the complete PromQL query
-   */
-  renderQuery(query: PromVisualQuery): string {
-    // Start with metric and labels
-    let queryStr = query.metric || "";
-    const labelsStr = this.renderLabels(query.labels);
-    if (labelsStr) {
-      queryStr += labelsStr;
-    } else if (queryStr) {
-      // Add empty braces if we have a metric but no labels
-      queryStr += "{}";
+  /** `params` is `[...leading numbers, labels, without?]`; panels saved before `without` lack the flag. */
+  private renderAggregation(
+    id: string,
+    def: PromqlStepSpec,
+    params: PromqlStep["params"],
+    innerExpr: string,
+  ): string {
+    const labelsAt = def.params.findIndex((p) => p.type === "select");
+    const byLabelsParam = params[labelsAt];
+    const without = params[labelsAt + 1] === true;
+    const funcParams = params.slice(0, labelsAt).join(", ");
+
+    let labels: string[] = [];
+    if (Array.isArray(byLabelsParam)) {
+      labels = byLabelsParam.filter((l) => l && l.trim());
+    } else if (typeof byLabelsParam === "string" && byLabelsParam.trim()) {
+      labels = byLabelsParam
+        .split(",")
+        .map((l) => l.trim())
+        .filter((l) => l);
     }
 
-    // Apply operations from LAST to FIRST (right-to-left)
-    // This way, the last added operation wraps all previous ones
+    const args = funcParams ? `${funcParams}, ${innerExpr}` : innerExpr;
+    // `without ()` keeps every label, so it is emitted even with no labels picked.
+    if (without) return `${id} without (${labels.join(", ")}) (${args})`;
+    if (labels.length > 0) return `${id} by (${labels.join(", ")}) (${args})`;
+    return `${id}(${args})`;
+  }
+
+  /** The PromQL text; throws past the branch cap, so a caller keeps its last query instead of writing a blank one. */
+  renderQuery(query: PromqlBuilderQuery): string {
+    const compiled = compileLabelFilters(query.labels);
+    if (!compiled.ok) {
+      throw new Error(`label filters expand to ${compiled.branchCount} selectors`);
+    }
+
+    const steps = query.operations.filter((op) => this.operations.has(normalizeStepId(op.id)));
+    const offsetStep = steps.filter((op) => normalizeStepId(op.id) === PromqlStepId.Offset).pop();
+    const offset = String(offsetStep?.params?.[0] ?? "").trim();
+    const chain = steps.filter((op) => normalizeStepId(op.id) !== PromqlStepId.Offset);
+
+    // A range step reads the selector itself, so it is applied inside each branch of a union.
+    const first = chain[0];
+    const firstIsRange =
+      !!first &&
+      this.operations.get(normalizeStepId(first.id))?.group === PromqlStepGroup.RateAndRange;
+    const suffix = offset ? ` offset ${offset}` : "";
+
+    const leaves = compiled.branches.map((branch) => {
+      const labelsStr = this.renderLabels(branch as PromqlLabelMatcher[]);
+      const selector = (query.metric || "") + (labelsStr || (query.metric ? "{}" : ""));
+      if (firstIsRange) return this.renderOperation(first, selector, suffix);
+      return selector ? selector + suffix : selector;
+    });
+
+    // Each step wraps the expression built so far, so the FIRST step ends up
+    // innermost and the last one outermost.
     // Example: [max, rate, sum] renders as: sum(rate(max(...)))
-    let currentExpr = queryStr;
-    for (let i = 0; i < query.operations.length; i++) {
-      currentExpr = this.renderOperation(query.operations[i], currentExpr);
+    let currentExpr = leaves.join(" or ");
+    let inner: number | undefined = leaves.length > 1 ? UNION_PRECEDENCE : undefined;
+    for (const operation of firstIsRange ? chain.slice(1) : chain) {
+      const id = normalizeStepId(operation.id);
+      const outer = SCALAR_PRECEDENCE[id];
+      // A binary input binds looser than (or as loose as) the operator now wrapping it.
+      if (inner !== undefined && outer !== undefined && inner <= outer) {
+        currentExpr = `(${currentExpr})`;
+      }
+      currentExpr = this.renderOperation(operation, currentExpr);
+      inner = outer;
     }
 
     return currentExpr;
   }
 
   /**
-   * Get operation definition by ID
+   * The catalog entry for a step id, accepting ids as old panels persisted them.
    */
-  getOperationDef(id: string): QueryBuilderOperationDef | undefined {
-    return this.operations.get(id);
+  getStepSpec(id: string): PromqlStepSpec | undefined {
+    return this.operations.get(normalizeStepId(id));
   }
 
-  /**
-   * Get all operations for a specific category
-   */
-  getOperationsForCategory(category: string): QueryBuilderOperationDef[] {
-    return Array.from(this.operations.values()).filter(
-      (op) => op.category === category
-    );
+  /** Every step in one group of the picker. */
+  getStepsForGroup(group: string): PromqlStepSpec[] {
+    return Array.from(this.operations.values()).filter((op) => op.group === group && !op.retired);
   }
 
-  /**
-   * Get all categories
-   */
-  getCategories(): string[] {
-    return Object.values(PromVisualQueryOperationCategory);
+  /** The picker's groups, in declaration order. */
+  getGroups(): string[] {
+    return Object.values(PromqlStepGroup);
   }
 
   /**
    * Get all operations
    */
-  getAllOperations(): QueryBuilderOperationDef[] {
+  getAllSteps(): PromqlStepSpec[] {
     return Array.from(this.operations.values());
   }
 }
 
-// Export singleton instance
-export const promQueryModeller = new PromQueryModellerClass();
+// The constructor resolves the catalog's strings through gt() at IMPORT TIME.
+// Safe only while every importer is reached via a lazy route (i.e. after
+// main.ts has awaited loadLocaleMessages) — eager-import this module and the
+// docs render as raw keys.
+export const promqlRenderer = new PromqlRendererImpl();

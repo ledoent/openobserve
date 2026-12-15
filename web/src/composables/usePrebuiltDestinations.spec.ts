@@ -13,23 +13,34 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // ---------------------------------------------------------------------------
 // Mocks
 // ---------------------------------------------------------------------------
 
-const mockNotify = vi.fn();
-
-vi.mock("quasar", () => ({
-  useQuasar: vi.fn(() => ({ notify: mockNotify })),
+vi.mock("@/lib/feedback/Toast/useToast", () => ({
+  toast: vi.fn(),
 }));
 
-vi.mock("vue-i18n", () => ({
-  useI18n: vi.fn(() => ({
-    t: (key: string) => key,
-  })),
-}));
+// Resolve against the real en.json rather than echoing the key, so these tests
+// also prove the keys exist and interpolate.
+vi.mock("vue-i18n", async () => {
+  const en: any = (await import("@/locales/languages/en-US.json")).default;
+  return {
+    useI18n: vi.fn(() => ({
+      t: (key: string, named?: Record<string, unknown>) => {
+        const msg = key.split(".").reduce((a: any, k) => (a == null ? a : a[k]), en);
+        if (typeof msg !== "string") return key;
+        return named
+          ? msg.replace(/\{(\w+)\}/g, (_: string, p: string) =>
+              named[p] === undefined ? `{${p}}` : String(named[p]),
+            )
+          : msg;
+      },
+    })),
+  };
+});
 
 vi.mock("vuex", () => ({
   useStore: vi.fn(() => ({
@@ -39,37 +50,63 @@ vi.mock("vuex", () => ({
   })),
 }));
 
+// The composable is setup-only in the app but called bare here, so `useMutation`
+// has no injection context. Stub it to run the declared mutationFn directly —
+// the write still reaches the mocked service, which is what the tests assert on.
+vi.mock("@tanstack/vue-query", async (importOriginal) => {
+  const actual: any = await importOriginal();
+  return {
+    ...actual,
+    useMutation: (options: any) => ({
+      mutateAsync: (vars: any) =>
+        (typeof options === "function" ? options() : options).mutationFn(vars),
+    }),
+  };
+});
+
 const {
   mockGetSystemTemplates,
   mockGetByName,
+  mockTemplatePreview,
   mockDestCreate,
   mockDestUpdate,
   mockDestTest,
   mockDestGetByName,
+  mockJiraSetup,
 } = vi.hoisted(() => ({
   mockGetSystemTemplates: vi.fn(),
   mockGetByName: vi.fn(),
+  mockTemplatePreview: vi.fn(),
   mockDestCreate: vi.fn(),
   mockDestUpdate: vi.fn(),
   mockDestTest: vi.fn(),
   mockDestGetByName: vi.fn(),
+  mockJiraSetup: vi.fn(),
 }));
 
-vi.mock("@/services/alert_templates", () => ({
-  default: {
-    get_system_templates: mockGetSystemTemplates,
-    get_by_name: mockGetByName,
-  },
-}));
+vi.mock("@/services/alert_templates", async (importOriginal) => {
+  const { overlayServiceMock } = await import("@/test/unit/helpers/mockService");
+  return overlayServiceMock(await importOriginal(), {
+    default: {
+      get_system_templates: mockGetSystemTemplates,
+      get_by_name: mockGetByName,
+      preview: mockTemplatePreview,
+    },
+  });
+});
 
-vi.mock("@/services/alert_destination", () => ({
-  default: {
-    create: mockDestCreate,
-    update: mockDestUpdate,
-    test: mockDestTest,
-    get_by_name: mockDestGetByName,
-  },
-}));
+vi.mock("@/services/alert_destination", async (importOriginal) => {
+  const { overlayServiceMock } = await import("@/test/unit/helpers/mockService");
+  return overlayServiceMock(await importOriginal(), {
+    default: {
+      create: mockDestCreate,
+      update: mockDestUpdate,
+      test: mockDestTest,
+      get_by_name: mockDestGetByName,
+      jiraSetup: mockJiraSetup,
+    },
+  });
+});
 
 // The real prebuilt-templates utilities are lightweight and have no side
 // effects, so we let them run. However we need to stub out the
@@ -78,14 +115,23 @@ vi.mock("@/utils/prebuilt-templates", async (importOriginal) => {
   const actual: any = await importOriginal();
   return {
     ...actual,
-    generateDestinationUrl: vi.fn(() => "https://hooks.slack.com/test"),
-    generateDestinationHeaders: vi.fn(() => ({
-      "Content-Type": "application/json",
-    })),
+    generateDestinationUrl: vi.fn((type: string, credentials: Record<string, unknown>) =>
+      type === "jira"
+        ? actual.generateDestinationUrl(type, credentials)
+        : type === "servicenow"
+          ? String(credentials.instanceUrl ?? "")
+          : String(credentials.webhookUrl ?? "https://generated.example.com"),
+    ),
+    generateDestinationHeaders: vi.fn((type: string, credentials: Record<string, unknown>) =>
+      type === "jira"
+        ? actual.generateDestinationHeaders(type, credentials)
+        : { "Content-Type": "application/json" },
+    ),
   };
 });
 
-import { usePrebuiltDestinations } from "./usePrebuiltDestinations";
+import { toast } from "@/lib/feedback/Toast/useToast";
+import { usePrebuiltDestinations, type SlackSetupMetadata } from "./usePrebuiltDestinations";
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -100,8 +146,13 @@ function makeSlackCredentials() {
 describe("usePrebuiltDestinations", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.mocked(toast).mockReturnValue(vi.fn());
     // Default template fetch: empty list (no cache)
     mockGetSystemTemplates.mockResolvedValue({ data: [] });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
   });
 
   // -------------------------------------------------------------------------
@@ -114,6 +165,7 @@ describe("usePrebuiltDestinations", () => {
       expect(inst).toHaveProperty("isLoading");
       expect(inst).toHaveProperty("isTestInProgress");
       expect(inst).toHaveProperty("lastTestResult");
+      expect(inst).toHaveProperty("clearTestResult");
       expect(inst).toHaveProperty("availableTypes");
       expect(inst).toHaveProperty("popularTypes");
       expect(inst).toHaveProperty("typesByCategory");
@@ -128,8 +180,7 @@ describe("usePrebuiltDestinations", () => {
     });
 
     it("initial state: isLoading false, isTestInProgress false, lastTestResult null", () => {
-      const { isLoading, isTestInProgress, lastTestResult } =
-        usePrebuiltDestinations();
+      const { isLoading, isTestInProgress, lastTestResult } = usePrebuiltDestinations();
 
       expect(isLoading.value).toBe(false);
       expect(isTestInProgress.value).toBe(false);
@@ -313,6 +364,38 @@ describe("usePrebuiltDestinations", () => {
       expect(callArg.data.type).toBe("email");
       expect(Array.isArray(callArg.data.recipients)).toBe(true);
     });
+
+    it("clears a stale test result on demand", async () => {
+      mockDestTest.mockResolvedValue({ data: { success: true, statusCode: 200 } });
+      const { testDestination, clearTestResult, lastTestResult } = usePrebuiltDestinations();
+
+      await testDestination("slack", makeSlackCredentials());
+      expect(lastTestResult.value).not.toBeNull();
+
+      clearTestResult();
+      expect(lastTestResult.value).toBeNull();
+    });
+
+    it("does not republish an in-flight result after it is cleared", async () => {
+      let resolveRequest:
+        ((value: { data: { success: boolean; statusCode: number } }) => void) | null = null;
+      mockDestTest.mockReturnValue(
+        new Promise((resolve) => {
+          resolveRequest = resolve;
+        }),
+      );
+      const { testDestination, clearTestResult, lastTestResult, isTestInProgress } =
+        usePrebuiltDestinations();
+
+      const pending = testDestination("slack", makeSlackCredentials());
+      await vi.waitFor(() => expect(mockDestTest).toHaveBeenCalledTimes(1));
+      clearTestResult();
+      resolveRequest?.({ data: { success: true, statusCode: 200 } });
+      await pending;
+
+      expect(lastTestResult.value).toBeNull();
+      expect(isTestInProgress.value).toBe(false);
+    });
   });
 
   // -------------------------------------------------------------------------
@@ -333,13 +416,9 @@ describe("usePrebuiltDestinations", () => {
     it("throws and notifies negatively when validation fails", async () => {
       const { createDestination } = usePrebuiltDestinations();
 
-      await expect(
-        createDestination("slack", "my-slack", { webhookUrl: "" }),
-      ).rejects.toThrow();
+      await expect(createDestination("slack", "my-slack", { webhookUrl: "" })).rejects.toThrow();
 
-      expect(mockNotify).toHaveBeenCalledWith(
-        expect.objectContaining({ type: "negative" }),
-      );
+      expect(vi.mocked(toast)).toHaveBeenCalledWith(expect.objectContaining({ variant: "error" }));
     });
 
     it("throws when destination type is unknown", async () => {
@@ -347,9 +426,7 @@ describe("usePrebuiltDestinations", () => {
 
       // validateCredentials runs first and returns "Unknown destination type" error,
       // which is wrapped in a "Validation error:" prefix before reaching the type check.
-      await expect(
-        createDestination("unknownType" as any, "test", {}),
-      ).rejects.toThrow();
+      await expect(createDestination("unknownType" as any, "test", {})).rejects.toThrow();
     });
 
     it("shows positive notification on success", async () => {
@@ -358,8 +435,8 @@ describe("usePrebuiltDestinations", () => {
       const { createDestination } = usePrebuiltDestinations();
       await createDestination("slack", "my-slack", makeSlackCredentials());
 
-      expect(mockNotify).toHaveBeenCalledWith(
-        expect.objectContaining({ type: "positive" }),
+      expect(vi.mocked(toast)).toHaveBeenCalledWith(
+        expect.objectContaining({ variant: "success" }),
       );
     });
 
@@ -425,14 +502,196 @@ describe("usePrebuiltDestinations", () => {
       const { createDestination } = usePrebuiltDestinations();
       // ServiceNow requires the service-now.com domain with the incident table path
       await createDestination("servicenow", "snow-dest", {
-        instanceUrl:
-          "https://myinstance.service-now.com/api/now/table/incident",
+        instanceUrl: "https://myinstance.service-now.com/api/now/table/incident",
         username: "admin",
         password: "secret",
       });
 
       const callArg = mockDestCreate.mock.calls[0][0];
       expect(callArg.data.headers?.Authorization).toMatch(/^Basic /);
+    });
+
+    it("stores typed OAuth setup metadata without duplicating the webhook", async () => {
+      mockDestCreate.mockResolvedValue({ data: {} });
+      const secret = "https://hooks.slack.com/services/T000/B000/secret";
+
+      const { createDestination } = usePrebuiltDestinations();
+      const untrustedSetupMetadata = {
+        setup_method: "oauth" as const,
+        slack_team_id: "T000",
+        slack_team_name: "Acme",
+        slack_channel_id: "B000",
+        prebuilt_type: "attacker-controlled",
+        credential_webhookUrl: secret,
+        arbitrary: "must-not-persist",
+      };
+      await createDestination(
+        "slack",
+        "slack-dest",
+        { webhookUrl: secret, channel: "" },
+        {},
+        false,
+        undefined,
+        untrustedSetupMetadata,
+      );
+
+      const data = mockDestCreate.mock.calls[0][0].data;
+      expect(data.url).toBe(secret);
+      expect(data.metadata).toEqual({
+        prebuilt_type: "slack",
+        setup_method: "oauth",
+        slack_team_id: "T000",
+        slack_team_name: "Acme",
+        slack_channel_id: "B000",
+      });
+      expect(JSON.stringify(data.metadata)).not.toContain(secret);
+      expect(data.metadata).not.toHaveProperty("credential_webhookUrl");
+      expect(data.metadata).not.toHaveProperty("credential_channel");
+      expect(data.metadata).not.toHaveProperty("arbitrary");
+      expect(JSON.stringify(data).split(secret)).toHaveLength(2);
+    });
+
+    it("stores allowlisted manifest metadata without duplicating the webhook", async () => {
+      mockDestCreate.mockResolvedValue({ data: {} });
+      const secret = "https://hooks.slack.com/services/T000/B000/secret";
+
+      const { createDestination } = usePrebuiltDestinations();
+      await createDestination(
+        "slack",
+        "slack-dest",
+        { webhookUrl: secret, channel: "#operations" },
+        {},
+        false,
+        undefined,
+        {
+          setup_method: "manifest",
+          slack_app_name: "  Operations Alerts  ",
+          arbitrary: "must-not-persist",
+        } as SlackSetupMetadata & { arbitrary: string },
+      );
+
+      const data = mockDestCreate.mock.calls[0][0].data;
+      expect(data.metadata).toEqual({
+        prebuilt_type: "slack",
+        credential_channel: "#operations",
+        setup_method: "manifest",
+        slack_app_name: "Operations Alerts",
+      });
+      expect(JSON.stringify(data.metadata)).not.toContain(secret);
+      expect(data.metadata).not.toHaveProperty("arbitrary");
+      expect(JSON.stringify(data).split(secret)).toHaveLength(2);
+    });
+
+    it("persists an explicitly entered Slack channel", async () => {
+      mockDestCreate.mockResolvedValue({ data: {} });
+
+      const { createDestination } = usePrebuiltDestinations();
+      await createDestination(
+        "slack",
+        "slack-dest",
+        { ...makeSlackCredentials(), channel: "#operations" },
+        {},
+        false,
+        undefined,
+        { setup_method: "webhook" },
+      );
+
+      const metadata = mockDestCreate.mock.calls[0][0].data.metadata;
+      expect(metadata.credential_channel).toBe("#operations");
+      expect(metadata).not.toHaveProperty("credential_webhookUrl");
+      expect(metadata).not.toHaveProperty("slack_team_id");
+    });
+
+    it("does not flatten Discord or Teams webhook credentials", async () => {
+      mockDestCreate.mockResolvedValue({ data: {} });
+      const { createDestination } = usePrebuiltDestinations();
+
+      await createDestination("discord", "discord-dest", {
+        webhookUrl: "https://discord.com/api/webhooks/123/secret",
+        username: "OpenObserve",
+      });
+      await createDestination("msteams", "teams-dest", {
+        webhookUrl: "https://outlook.office.com/webhook/test",
+      });
+
+      const discordMetadata = mockDestCreate.mock.calls[0][0].data.metadata;
+      const teamsMetadata = mockDestCreate.mock.calls[1][0].data.metadata;
+      expect(discordMetadata.credential_username).toBe("OpenObserve");
+      expect(discordMetadata).not.toHaveProperty("credential_webhookUrl");
+      expect(teamsMetadata).not.toHaveProperty("credential_webhookUrl");
+    });
+
+    it("persists meaningful false toggles and omits empty allowlisted text", async () => {
+      mockDestCreate.mockResolvedValue({ data: {} });
+      const { createDestination } = usePrebuiltDestinations();
+
+      await createDestination("opsgenie", "opsgenie-dest", {
+        apiKey: "x".repeat(40),
+        euRegion: false,
+        priority: "",
+      });
+
+      const metadata = mockDestCreate.mock.calls[0][0].data.metadata;
+      expect(metadata.credential_euRegion).toBe("false");
+      expect(metadata).not.toHaveProperty("credential_priority");
+      expect(metadata).not.toHaveProperty("credential_apiKey");
+    });
+
+    it("does not duplicate ServiceNow username outside the Authorization header", async () => {
+      mockDestCreate.mockResolvedValue({ data: {} });
+      const { createDestination } = usePrebuiltDestinations();
+
+      await createDestination("servicenow", "snow-dest", {
+        instanceUrl: "https://myinstance.service-now.com/api/now/table/incident",
+        username: "admin",
+        password: "secret",
+        assignmentGroup: "Platform",
+      });
+
+      const metadata = mockDestCreate.mock.calls[0][0].data.metadata;
+      expect(metadata.credential_assignmentGroup).toBe("Platform");
+      expect(metadata).not.toHaveProperty("credential_username");
+      expect(metadata).not.toHaveProperty("credential_password");
+      expect(metadata).not.toHaveProperty("credential_instanceUrl");
+    });
+
+    it("keeps PagerDuty substitutions separate from generic credential metadata", async () => {
+      mockDestCreate.mockResolvedValue({ data: {} });
+      const { createDestination } = usePrebuiltDestinations();
+
+      await createDestination("pagerduty", "pagerduty-dest", {
+        integrationKey: "x".repeat(32),
+        severity: "critical",
+      });
+
+      const metadata = mockDestCreate.mock.calls[0][0].data.metadata;
+      expect(metadata.routing_key).toBe("x".repeat(32));
+      expect(metadata.severity).toBe("critical");
+      expect(metadata).not.toHaveProperty("credential_integrationKey");
+      expect(metadata).not.toHaveProperty("credential_severity");
+    });
+
+    it("does not log an Axios error object containing the webhook on failure", async () => {
+      const secret = "https://hooks.slack.com/services/T000/B000/private";
+      const error = Object.assign(new Error("create failed"), {
+        config: { data: JSON.stringify({ url: secret }) },
+        response: { data: { message: "create failed" } },
+      });
+      mockDestCreate.mockRejectedValue(error);
+      const consoleError = vi.spyOn(console, "error").mockImplementation(() => undefined);
+
+      const { createDestination } = usePrebuiltDestinations();
+      await expect(
+        createDestination("slack", "slack-dest", { webhookUrl: secret }),
+      ).rejects.toThrow("create failed");
+
+      const logged = consoleError.mock.calls
+        .flat()
+        .map((value) => (typeof value === "string" ? value : JSON.stringify(value)))
+        .join(" ");
+      expect(consoleError.mock.calls.flat()).not.toContain(error);
+      expect(logged).not.toContain(secret);
+      consoleError.mockRestore();
     });
   });
 
@@ -444,12 +703,7 @@ describe("usePrebuiltDestinations", () => {
       mockDestUpdate.mockResolvedValue({ data: {} });
 
       const { updateDestination } = usePrebuiltDestinations();
-      await updateDestination(
-        "slack",
-        "original-name",
-        "new-name",
-        makeSlackCredentials(),
-      );
+      await updateDestination("slack", "original-name", "new-name", makeSlackCredentials());
 
       expect(mockDestUpdate).toHaveBeenCalledWith(
         expect.objectContaining({ destination_name: "original-name" }),
@@ -459,24 +713,19 @@ describe("usePrebuiltDestinations", () => {
     it("throws when destination type is unknown", async () => {
       const { updateDestination } = usePrebuiltDestinations();
 
-      await expect(
-        updateDestination("unknownType" as any, "orig", "new", {}),
-      ).rejects.toThrow("Invalid destination type");
+      await expect(updateDestination("unknownType" as any, "orig", "new", {})).rejects.toThrow(
+        "Invalid destination type",
+      );
     });
 
     it("shows positive notification on success", async () => {
       mockDestUpdate.mockResolvedValue({ data: {} });
 
       const { updateDestination } = usePrebuiltDestinations();
-      await updateDestination(
-        "slack",
-        "orig",
-        "new",
-        makeSlackCredentials(),
-      );
+      await updateDestination("slack", "orig", "new", makeSlackCredentials());
 
-      expect(mockNotify).toHaveBeenCalledWith(
-        expect.objectContaining({ type: "positive" }),
+      expect(vi.mocked(toast)).toHaveBeenCalledWith(
+        expect.objectContaining({ variant: "success" }),
       );
     });
 
@@ -484,13 +733,248 @@ describe("usePrebuiltDestinations", () => {
       mockDestUpdate.mockResolvedValue({ data: {} });
 
       const { updateDestination, isLoading } = usePrebuiltDestinations();
+      await updateDestination("slack", "orig", "new", makeSlackCredentials());
+      expect(isLoading.value).toBe(false);
+    });
+
+    it("preserves OAuth setup metadata without flattening the webhook", async () => {
+      mockDestUpdate.mockResolvedValue({ data: {} });
+      const secret = "https://hooks.slack.com/services/T000/B000/secret";
+
+      const { updateDestination } = usePrebuiltDestinations();
+      const untrustedSetupMetadata = {
+        setup_method: "oauth" as const,
+        slack_team_id: "T000",
+        slack_team_name: "Acme",
+        slack_channel_id: "B000",
+        prebuilt_type: "attacker-controlled",
+        credential_webhookUrl: secret,
+        arbitrary: "must-not-persist",
+      };
       await updateDestination(
         "slack",
-        "orig",
-        "new",
-        makeSlackCredentials(),
+        "original",
+        "renamed",
+        { webhookUrl: secret, channel: "#alerts" },
+        {},
+        false,
+        undefined,
+        untrustedSetupMetadata,
       );
-      expect(isLoading.value).toBe(false);
+
+      const data = mockDestUpdate.mock.calls[0][0].data;
+      expect(data.metadata).toEqual({
+        prebuilt_type: "slack",
+        credential_channel: "#alerts",
+        setup_method: "oauth",
+        slack_team_id: "T000",
+        slack_team_name: "Acme",
+        slack_channel_id: "B000",
+      });
+      expect(JSON.stringify(data.metadata)).not.toContain(secret);
+      expect(data.metadata).not.toHaveProperty("credential_webhookUrl");
+      expect(data.metadata).not.toHaveProperty("arbitrary");
+      expect(JSON.stringify(data).split(secret)).toHaveLength(2);
+    });
+
+    it("preserves allowlisted manifest metadata without flattening the webhook", async () => {
+      mockDestUpdate.mockResolvedValue({ data: {} });
+      const secret = "https://hooks.slack.com/services/T000/B000/secret";
+
+      const { updateDestination } = usePrebuiltDestinations();
+      await updateDestination(
+        "slack",
+        "original",
+        "renamed",
+        { webhookUrl: secret, channel: "#alerts" },
+        {},
+        false,
+        undefined,
+        {
+          setup_method: "manifest",
+          slack_app_name: "  Operations Alerts  ",
+          arbitrary: "must-not-persist",
+        } as SlackSetupMetadata & { arbitrary: string },
+      );
+
+      const data = mockDestUpdate.mock.calls[0][0].data;
+      expect(data.metadata).toEqual({
+        prebuilt_type: "slack",
+        credential_channel: "#alerts",
+        setup_method: "manifest",
+        slack_app_name: "Operations Alerts",
+      });
+      expect(JSON.stringify(data.metadata)).not.toContain(secret);
+      expect(data.metadata).not.toHaveProperty("arbitrary");
+      expect(JSON.stringify(data).split(secret)).toHaveLength(2);
+    });
+
+    it("uses the same credential allowlist when updating non-Slack destinations", async () => {
+      mockDestUpdate.mockResolvedValue({ data: {} });
+      const { updateDestination } = usePrebuiltDestinations();
+      const secret = "https://discord.com/api/webhooks/123/private";
+
+      await updateDestination("discord", "original", "renamed", {
+        webhookUrl: secret,
+        username: "OpenObserve",
+      });
+
+      const data = mockDestUpdate.mock.calls[0][0].data;
+      expect(data.url).toBe(secret);
+      expect(data.metadata.credential_username).toBe("OpenObserve");
+      expect(data.metadata).not.toHaveProperty("credential_webhookUrl");
+      expect(JSON.stringify(data.metadata)).not.toContain(secret);
+    });
+  });
+
+  describe("jira", () => {
+    const jiraCloud = {
+      deployment: "cloud",
+      url: "https://acme.atlassian.net/",
+      email: "alerts-bot@example.com",
+      token: "secret-token",
+      projectKey: "OPS",
+      issueTypeId: "10004",
+      priorityId: "",
+      fields: '{"customfield_10020":{"id":"10101"}}',
+    };
+    const jiraHeaders = (authorization: string) => ({
+      "Content-Type": "application/json",
+      Accept: "application/json",
+      Authorization: authorization,
+    });
+    const jiraMetadata = {
+      prebuilt_type: "jira",
+      jira_deployment: "cloud",
+      jira_email: "alerts-bot@example.com",
+      jira_project_key: "OPS",
+      jira_issue_type_id: "10004",
+      jira_priority_id: "",
+      jira_fields: '{"customfield_10020":{"id":"10101"}}',
+    };
+
+    it("creates an Http destination with the Jira URL, headers and metadata", async () => {
+      mockDestCreate.mockResolvedValue({ data: {} });
+      const { createDestination } = usePrebuiltDestinations();
+      await createDestination("jira", "jira-ops", jiraCloud);
+
+      const { data } = mockDestCreate.mock.calls[0][0];
+      expect(data).toMatchObject({
+        name: "jira-ops",
+        type: "http",
+        url: "https://acme.atlassian.net",
+        method: "post",
+        template: "prebuilt_jira",
+        destination_type_name: "jira",
+      });
+      expect(data.headers).toEqual(
+        jiraHeaders(`Basic ${btoa("alerts-bot@example.com:secret-token")}`),
+      );
+      expect(data.metadata).toEqual(jiraMetadata);
+    });
+
+    it("updates with a Bearer token for Data Center and keeps custom headers", async () => {
+      mockDestUpdate.mockResolvedValue({ data: {} });
+      const { updateDestination } = usePrebuiltDestinations();
+      await updateDestination(
+        "jira",
+        "jira-ops",
+        "jira-ops-dc",
+        { ...jiraCloud, deployment: "data_center", email: "", priorityId: "3" },
+        { "X-Team": "sre" },
+      );
+
+      const call = mockDestUpdate.mock.calls[0][0];
+      expect(call.destination_name).toBe("jira-ops");
+      expect(call.data.headers).toEqual({
+        ...jiraHeaders("Bearer secret-token"),
+        "X-Team": "sre",
+      });
+      expect(call.data.metadata).toEqual({
+        ...jiraMetadata,
+        jira_deployment: "data_center",
+        jira_email: "",
+        jira_priority_id: "3",
+      });
+    });
+
+    it("sends no Authorization header on edit when the token is empty", async () => {
+      mockDestUpdate.mockResolvedValue({ data: {} });
+      const { updateDestination } = usePrebuiltDestinations();
+      await updateDestination("jira", "jira-ops", "jira-ops", { ...jiraCloud, token: "" }, {});
+
+      const { headers } = mockDestUpdate.mock.calls[0][0].data;
+      expect(headers).not.toHaveProperty("Authorization");
+    });
+
+    it("tests through the setup route and returns the created issue", async () => {
+      mockJiraSetup.mockResolvedValue({
+        data: { key: "OPS-141", url: "https://acme.atlassian.net/browse/OPS-141" },
+      });
+      const { testDestination, lastTestResult } = usePrebuiltDestinations();
+      const result = await testDestination("jira", jiraCloud);
+
+      expect(mockJiraSetup).toHaveBeenCalledWith(
+        "test-org",
+        expect.objectContaining({
+          action: "test_issue",
+          url: "https://acme.atlassian.net",
+          project_key: "OPS",
+          issue_type_id: "10004",
+          fields: { customfield_10020: { id: "10101" } },
+        }),
+      );
+      expect(mockDestTest).not.toHaveBeenCalled();
+      expect(result).toMatchObject({
+        success: true,
+        issue: { key: "OPS-141", url: "https://acme.atlassian.net/browse/OPS-141" },
+      });
+      expect(lastTestResult.value).toEqual(result);
+    });
+
+    it("tests a saved destination with an empty token and sends its name", async () => {
+      mockJiraSetup.mockResolvedValue({
+        data: { key: "OPS-142", url: "https://acme.atlassian.net/browse/OPS-142" },
+      });
+      const { testDestination } = usePrebuiltDestinations();
+      const saved = { ...jiraCloud, token: "", savedDestination: "jira-ops" };
+      const result = await testDestination("jira", saved);
+
+      expect(result).toMatchObject({ success: true });
+      expect(mockJiraSetup).toHaveBeenCalledWith(
+        "test-org",
+        expect.objectContaining({ action: "test_issue", token: "", destination: "jira-ops" }),
+      );
+    });
+
+    it("still requires the token for a new account or after Change", async () => {
+      mockJiraSetup.mockClear();
+      const { testDestination } = usePrebuiltDestinations();
+      const fresh = await testDestination("jira", { ...jiraCloud, token: "" });
+      const changed = await testDestination("jira", {
+        ...jiraCloud,
+        token: "",
+        savedDestination: "jira-ops",
+        changing: true,
+      });
+
+      expect(fresh.success).toBe(false);
+      expect(changed.success).toBe(false);
+      expect(mockJiraSetup).not.toHaveBeenCalled();
+    });
+
+    it("shows the setup route's error message when the test fails", async () => {
+      mockJiraSetup.mockRejectedValue({
+        message: "Request failed with status code 400",
+        response: { status: 400, data: { message: "Jira: Field 'Team' is required." } },
+      });
+      const { testDestination } = usePrebuiltDestinations();
+      const result = await testDestination("jira", jiraCloud);
+
+      expect(result).toMatchObject({
+        success: false,
+        error: "Jira: Field 'Team' is required.",
+      });
     });
   });
 
@@ -498,32 +982,33 @@ describe("usePrebuiltDestinations", () => {
   // detectPrebuiltType
   // -------------------------------------------------------------------------
   describe("detectPrebuiltType", () => {
-    it("returns type from metadata.prebuilt_type when present", () => {
+    it.each([
+      ["slack", { type: "http", destination_type_name: "slack" }],
+      ["pagerduty", { type: "http", destination_type_name: "pagerduty", metadata: {} }],
+      ["email", { type: "email", template: "prebuilt_email", metadata: {} }],
+    ])("returns %s for a destination the server treats as prebuilt", (expected, destination) => {
       const { detectPrebuiltType } = usePrebuiltDestinations();
-      const result = detectPrebuiltType({
-        metadata: { prebuilt_type: "slack" },
-      });
-      expect(result).toBe("slack");
+      expect(detectPrebuiltType(destination)).toBe(expected);
     });
 
-    it("returns type from system-prebuilt- template prefix", () => {
+    it.each([
+      ["no indicators", { name: "custom-destination" }],
+      ["a system-prebuilt- template", { type: "http", template: "system-prebuilt-discord" }],
+      ["a prebuilt_ template", { type: "http", template: "prebuilt_msteams" }],
+      ["only prebuilt_type metadata", { type: "http", metadata: { prebuilt_type: "slack" } }],
+      ["an unknown destination_type_name", { type: "http", destination_type_name: "custom" }],
+      ["a custom email template", { type: "email", template: "ops_mail" }],
+      [
+        "a prebuilt service URL",
+        {
+          type: "http",
+          url: "https://acme.service-now.com/api/now/table/incident",
+          metadata: {},
+        },
+      ],
+    ])("returns null for a custom destination with %s", (_, destination) => {
       const { detectPrebuiltType } = usePrebuiltDestinations();
-      const result = detectPrebuiltType({
-        template: "system-prebuilt-discord",
-      });
-      expect(result).toBe("discord");
-    });
-
-    it("returns type from prebuilt_ template prefix", () => {
-      const { detectPrebuiltType } = usePrebuiltDestinations();
-      const result = detectPrebuiltType({ template: "prebuilt_msteams" });
-      expect(result).toBe("msteams");
-    });
-
-    it("returns null when no indicators are present", () => {
-      const { detectPrebuiltType } = usePrebuiltDestinations();
-      const result = detectPrebuiltType({ name: "custom-destination" });
-      expect(result).toBeNull();
+      expect(detectPrebuiltType(destination)).toBeNull();
     });
   });
 
@@ -552,9 +1037,9 @@ describe("usePrebuiltDestinations", () => {
       mockDestGetByName.mockResolvedValue({ data: {} });
 
       const { convertToPrebuilt } = usePrebuiltDestinations();
-      await expect(
-        convertToPrebuilt("my-dest", "unknownType" as any),
-      ).rejects.toThrow("Invalid target type");
+      await expect(convertToPrebuilt("my-dest", "unknownType" as any)).rejects.toThrow(
+        "Invalid target type",
+      );
     });
 
     it("shows negative notification when conversion fails", async () => {
@@ -563,9 +1048,7 @@ describe("usePrebuiltDestinations", () => {
       const { convertToPrebuilt } = usePrebuiltDestinations();
       await expect(convertToPrebuilt("missing", "slack")).rejects.toThrow();
 
-      expect(mockNotify).toHaveBeenCalledWith(
-        expect.objectContaining({ type: "negative" }),
-      );
+      expect(vi.mocked(toast)).toHaveBeenCalledWith(expect.objectContaining({ variant: "error" }));
     });
 
     it("sets isLoading to false after conversion", async () => {
@@ -577,6 +1060,53 @@ describe("usePrebuiltDestinations", () => {
       const { convertToPrebuilt, isLoading } = usePrebuiltDestinations();
       await convertToPrebuilt("dest", "slack");
       expect(isLoading.value).toBe(false);
+    });
+  });
+
+  // The http interceptor already shows "Access Required" on a 403.
+  describe("save on 403", () => {
+    const forbidden = { response: { status: 403, data: { message: "Forbidden" } } };
+
+    it.each([
+      [
+        "createDestination",
+        (inst: any) => inst.createDestination("slack", "s", makeSlackCredentials()),
+      ],
+      [
+        "updateDestination",
+        (inst: any) => inst.updateDestination("slack", "s", "s", makeSlackCredentials()),
+      ],
+      ["convertToPrebuilt", (inst: any) => inst.convertToPrebuilt("s", "slack")],
+    ])("%s rethrows without its own error toast", async (_name, save) => {
+      mockDestCreate.mockRejectedValue(forbidden);
+      mockDestUpdate.mockRejectedValue(forbidden);
+      mockDestGetByName.mockResolvedValue({
+        data: { name: "s", url: "", headers: {}, metadata: {} },
+      });
+
+      await expect(save(usePrebuiltDestinations())).rejects.toBe(forbidden);
+
+      expect(vi.mocked(toast)).not.toHaveBeenCalledWith(
+        expect.objectContaining({ variant: "error" }),
+      );
+    });
+
+    it.each([
+      [
+        "createDestination",
+        (inst: any) => inst.createDestination("slack", "s", makeSlackCredentials()),
+      ],
+      [
+        "updateDestination",
+        (inst: any) => inst.updateDestination("slack", "s", "s", makeSlackCredentials()),
+      ],
+    ])("%s still toasts and rethrows a non-object rejection", async (_name, save) => {
+      mockDestCreate.mockRejectedValue(undefined);
+      mockDestUpdate.mockRejectedValue(undefined);
+
+      await expect(save(usePrebuiltDestinations())).rejects.toBeUndefined();
+
+      expect(vi.mocked(toast)).toHaveBeenCalledWith(expect.objectContaining({ variant: "error" }));
     });
   });
 
@@ -605,6 +1135,245 @@ describe("usePrebuiltDestinations", () => {
       const preview = await generatePreview("slack", makeSlackCredentials());
       // Should return a string (fallback template), not throw
       expect(typeof preview).toBe("string");
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // renderTemplateBody
+  // -------------------------------------------------------------------------
+  describe("renderTemplateBody", () => {
+    const NEW_VARIABLES = [
+      "org_name",
+      "alert_type",
+      "episode_id",
+      "alert_period",
+      "alert_agg_value",
+      "alert_description",
+      "alert_start_time",
+      "alert_end_time",
+      "alert_trigger_time",
+      "alert_trigger_time_millis",
+      "alert_trigger_time_seconds",
+    ];
+    // The template is always fetched by name; this is what the fetch returns.
+    const fetchedTemplate = (body: string, kind: "custom" | "content" = "custom") =>
+      mockGetByName.mockResolvedValue({ data: { name: "tmpl", type: "http", kind, body } });
+
+    it("fills every documented variable with a JSON-string-safe value", async () => {
+      const { renderTemplateBody } = usePrebuiltDestinations();
+      fetchedTemplate(`{${NEW_VARIABLES.map((key) => `"${key}": "{${key}}"`).join(", ")}}`);
+
+      const parsed = JSON.parse(await renderTemplateBody("tmpl"));
+
+      expect(mockGetByName).toHaveBeenCalledWith({
+        org_identifier: "test-org",
+        template_name: "tmpl",
+      });
+      for (const key of NEW_VARIABLES) expect(parsed[key]).not.toBe(`{${key}}`);
+      expect(parsed.org_name).toBe("test-org");
+      // Same shape the server sends: %Y-%m-%dT%H:%M:%S.
+      expect(parsed.alert_start_time).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$/);
+      expect(parsed.alert_end_time).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$/);
+      expect(mockTemplatePreview).not.toHaveBeenCalled();
+    });
+
+    it("fills numeric variables so an unquoted token still yields valid JSON", async () => {
+      const { renderTemplateBody } = usePrebuiltDestinations();
+      fetchedTemplate(
+        '{"ts": {alert_trigger_time}, "ms": {alert_trigger_time_millis}, ' +
+          '"s": {alert_trigger_time_seconds}, "period": {alert_period}, "value": {alert_agg_value}, ' +
+          '"threshold": {alert_threshold}, "count": {alert_count}}',
+      );
+
+      const parsed = JSON.parse(await renderTemplateBody("tmpl"));
+
+      expect(Object.values(parsed).every((value) => typeof value === "number")).toBe(true);
+    });
+
+    it("leaves unknown tokens and {rows} as written", async () => {
+      const { renderTemplateBody } = usePrebuiltDestinations();
+      fetchedTemplate("{alert_name} on {rows} with {not_a_variable}");
+
+      const body = await renderTemplateBody("tmpl");
+
+      expect(body).toContain("Test Alert - High CPU Usage");
+      // {rows} is never faked (see useTemplatePreview).
+      expect(body).toContain("{rows}");
+      expect(body).toContain("{not_a_variable}");
+    });
+
+    it("renders a content template through the webhook channel", async () => {
+      mockTemplatePreview.mockResolvedValue({ data: { payload: { text: "hello" } } });
+      fetchedTemplate(JSON.stringify({ title: "CPU" }), "content");
+      const { renderTemplateBody } = usePrebuiltDestinations();
+
+      const body = await renderTemplateBody("tmpl");
+
+      expect(mockTemplatePreview).toHaveBeenCalledWith({
+        org_identifier: "test-org",
+        data: { definition: { title: "CPU" }, channel: "webhook" },
+      });
+      expect(body).toBe(JSON.stringify({ text: "hello" }, null, 2));
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // testCustomDestination
+  // -------------------------------------------------------------------------
+  describe("testCustomDestination", () => {
+    const customInput = (overrides: Record<string, unknown> = {}) => ({
+      url: "  https://hooks.example.com/in  ",
+      method: "put",
+      headers: { "X-Token": "abc" } as Record<string, string>,
+      skipTlsVerify: true,
+      template: "raw",
+      ...overrides,
+    });
+    const fetchedTemplate = (body: string, kind: "custom" | "content" = "custom") =>
+      mockGetByName.mockResolvedValue({ data: { name: "raw", type: "http", kind, body } });
+
+    beforeEach(() => {
+      fetchedTemplate('{"alert": "{alert_name}"}');
+    });
+
+    it("posts the trimmed url, method, skipTlsVerify and rendered body", async () => {
+      mockDestTest.mockResolvedValue({
+        data: { success: true, statusCode: 200, responseBody: "ok" },
+      });
+      const { testCustomDestination, lastTestResult, isTestInProgress } = usePrebuiltDestinations();
+
+      const result = await testCustomDestination(customInput());
+
+      expect(mockDestTest).toHaveBeenCalledWith({
+        org_identifier: "test-org",
+        data: {
+          url: "https://hooks.example.com/in",
+          method: "put",
+          headers: { "X-Token": "abc", "Content-Type": "application/json" },
+          body: '{"alert": "Test Alert - High CPU Usage"}',
+          skipTlsVerify: true,
+        },
+      });
+      expect(result).toEqual(expect.objectContaining({ success: true, statusCode: 200 }));
+      expect(result).not.toHaveProperty("responseBody");
+      expect(lastTestResult.value).toEqual(result);
+      expect(isTestInProgress.value).toBe(false);
+    });
+
+    it("keeps a user content-type header in any case without adding a second", async () => {
+      mockDestTest.mockResolvedValue({ data: { success: true, statusCode: 200 } });
+      const { testCustomDestination } = usePrebuiltDestinations();
+
+      await testCustomDestination(customInput({ headers: { "content-type": "text/plain" } }));
+
+      expect(mockDestTest.mock.calls[0][0].data.headers).toEqual({
+        "content-type": "text/plain",
+      });
+    });
+
+    it("fails without a request when the url is empty", async () => {
+      const { testCustomDestination, lastTestResult } = usePrebuiltDestinations();
+
+      const result = await testCustomDestination(customInput({ url: "   " }));
+
+      expect(result.success).toBe(false);
+      expect(result.error).toBe("Validation error: URL is required");
+      expect(lastTestResult.value).toEqual(result);
+      expect(mockDestTest).not.toHaveBeenCalled();
+    });
+
+    it("fails without a request when no template is selected", async () => {
+      const { testCustomDestination } = usePrebuiltDestinations();
+
+      const result = await testCustomDestination(customInput({ template: undefined }));
+
+      expect(result.success).toBe(false);
+      expect(result.error).toBe("Validation error: Template is required");
+      expect(mockDestTest).not.toHaveBeenCalled();
+    });
+
+    it("sends the webhook payload of a content template", async () => {
+      mockTemplatePreview.mockResolvedValue({ data: { payload: { text: "hello" } } });
+      mockDestTest.mockResolvedValue({ data: { success: true, statusCode: 200 } });
+      fetchedTemplate(JSON.stringify({ title: "CPU" }), "content");
+      const { testCustomDestination } = usePrebuiltDestinations();
+
+      await testCustomDestination(customInput());
+
+      expect(mockTemplatePreview).toHaveBeenCalledWith({
+        org_identifier: "test-org",
+        data: { definition: { title: "CPU" }, channel: "webhook" },
+      });
+      expect(mockDestTest.mock.calls[0][0].data.body).toBe(
+        JSON.stringify({ text: "hello" }, null, 2),
+      );
+    });
+
+    it("reports the backend message when the template cannot be fetched", async () => {
+      mockGetByName.mockRejectedValue(
+        Object.assign(new Error("Request failed with status code 404"), {
+          response: { status: 404, data: { message: "Template not found" } },
+        }),
+      );
+      const { testCustomDestination } = usePrebuiltDestinations();
+
+      const result = await testCustomDestination(customInput({ template: "deleted" }));
+
+      expect(result).toEqual(
+        expect.objectContaining({ success: false, error: "Template not found" }),
+      );
+      expect(mockDestTest).not.toHaveBeenCalled();
+    });
+
+    it("fails without a test request when a content template body is not valid JSON", async () => {
+      fetchedTemplate("{oops", "content");
+      const { testCustomDestination, isTestInProgress } = usePrebuiltDestinations();
+
+      const result = await testCustomDestination(customInput());
+
+      expect(result.success).toBe(false);
+      expect(mockTemplatePreview).not.toHaveBeenCalled();
+      expect(mockDestTest).not.toHaveBeenCalled();
+      expect(isTestInProgress.value).toBe(false);
+    });
+
+    it("prefers the backend message when the request fails", async () => {
+      mockDestTest.mockRejectedValue(
+        Object.assign(new Error("Request failed with status code 400"), {
+          response: { data: { message: "Invalid destination URL" } },
+        }),
+      );
+      const { testCustomDestination } = usePrebuiltDestinations();
+
+      const result = await testCustomDestination(customInput());
+
+      expect(result).toEqual(
+        expect.objectContaining({ success: false, error: "Invalid destination URL" }),
+      );
+    });
+
+    it("does not let a superseded call overwrite the latest result", async () => {
+      let resolveFirst:
+        ((value: { data: { success: boolean; statusCode: number } }) => void) | null = null;
+      mockDestTest
+        .mockReturnValueOnce(
+          new Promise((resolve) => {
+            resolveFirst = resolve;
+          }),
+        )
+        .mockResolvedValueOnce({ data: { success: false, statusCode: 500 } });
+      const { testCustomDestination, lastTestResult, isTestInProgress } = usePrebuiltDestinations();
+
+      const first = testCustomDestination(customInput());
+      await vi.waitFor(() => expect(mockDestTest).toHaveBeenCalledTimes(1));
+      await testCustomDestination(customInput());
+      resolveFirst?.({ data: { success: true, statusCode: 200 } });
+      await first;
+
+      expect(lastTestResult.value).toEqual(
+        expect.objectContaining({ success: false, statusCode: 500 }),
+      );
+      expect(isTestInProgress.value).toBe(false);
     });
   });
 });

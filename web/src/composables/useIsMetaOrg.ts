@@ -2,11 +2,11 @@ import { computed } from "vue";
 import { useStore } from "vuex";
 
 export default function useIsMetaOrg() {
-
   const store = useStore();
 
   const isMetaOrg = computed(() => {
-     return (store.state.selectedOrganization.identifier === store.state.zoConfig.meta_org);
+    const metaOrg = store.state.zoConfig?.meta_org;
+    return !!metaOrg && store.state.selectedOrganization?.identifier === metaOrg;
   });
 
   return {

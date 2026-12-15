@@ -20,12 +20,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::meta::destinations::{
     Destination, DestinationType, Email, Endpoint, HTTPOutputFormat, HTTPType, Module, Template,
-    TemplateType,
+    TemplateKind, TemplateType,
 };
 
 /// Configuration structure for prebuilt destinations loaded from JSON
 #[derive(Debug, Deserialize, Serialize)]
 pub struct PrebuiltDestinationsConfig {
+    /// Monotonic revision of the shipped prebuilt definitions. Bumped whenever a
+    /// shipped body/type is corrected; gates the startup reseed (design §6.3).
+    #[serde(default)]
+    pub revision: u32,
     pub destinations: Vec<PrebuiltDestinationConfig>,
 }
 
@@ -108,11 +112,34 @@ fn load_prebuilt_config() -> PrebuiltDestinationsConfig {
     load_builtin_config()
 }
 
+/// Prefix that marks system-managed template names. The full reserved set is
+/// `prebuilt_<type>` where `<type>` is one of the registered prebuilt
+/// destination types — see `is_prebuilt_template_name` below.
+pub const PREBUILT_TEMPLATE_PREFIX: &str = "prebuilt_";
+
+/// True only for template names the system actually manages: the name must be
+/// `prebuilt_<type>` where `<type>` is a registered prebuilt destination type
+/// (slack, opsgenie, servicenow, ...).
+///
+/// Lives next to `get_prebuilt_template` so the API models
+/// (`openobserve_api_management::models`), the service-layer guards
+/// (`openobserve_core::alerts::templates`), and any future caller all derive
+/// the "is system template" answer from the same source of truth.
+///
+/// User-created templates whose names happen to start with `prebuilt_` but
+/// don't match a registered type stay freely editable and deletable.
+pub fn is_prebuilt_template_name(name: &str) -> bool {
+    name.strip_prefix(PREBUILT_TEMPLATE_PREFIX)
+        .is_some_and(|t| get_prebuilt_template(t).is_some())
+}
+
 /// Get a specific prebuilt template by type (e.g., "slack", "teams", "email")
 pub fn get_prebuilt_template(prebuilt_type: &str) -> Option<Template> {
-    let config = load_prebuilt_config();
+    find_template(&load_prebuilt_config(), prebuilt_type)
+}
 
-    for dest_config in config.destinations {
+fn find_template(config: &PrebuiltDestinationsConfig, prebuilt_type: &str) -> Option<Template> {
+    for dest_config in &config.destinations {
         // Match by ID or destination_type in endpoint
         let matches = dest_config.id == prebuilt_type
             || dest_config
@@ -131,6 +158,11 @@ pub fn get_prebuilt_template(prebuilt_type: &str) -> Option<Template> {
     }
 
     None
+}
+
+/// Get the revision number of the prebuilt configuration
+pub fn get_prebuilt_revision() -> u32 {
+    load_prebuilt_config().revision
 }
 
 /// Convert TemplateConfig to Template
@@ -153,202 +185,132 @@ fn convert_template_config(config: &TemplateConfig, dest_type: &str) -> Template
         is_default: false,
         template_type,
         body: config.body.clone(),
+        kind: TemplateKind::default(),
     }
 }
 
-/// Load built-in config (fallback when JSON file is not available)
-fn load_builtin_config() -> PrebuiltDestinationsConfig {
-    // Return built-in configuration with templates embedded
-    // This ensures the system works even if the JSON file is missing
-    PrebuiltDestinationsConfig {
-        destinations: vec![
-            PrebuiltDestinationConfig {
-                id: "slack".to_string(),
-                name: "Slack".to_string(),
-                description: "Send notifications to Slack channels".to_string(),
-                destination_type: "http".to_string(),
-                icon: "slack-icon".to_string(),
-                popular: true,
-                category: "messaging".to_string(),
-                endpoint: Some(EndpointConfig {
-                    url: "https://hooks.slack.com/services/YOUR/SLACK/WEBHOOK".to_string(),
-                    method: "POST".to_string(),
-                    skip_tls_verify: false,
-                    headers: HashMap::from([("Content-Type".to_string(), "application/json".to_string())]),
-                    output_format: "JSON".to_string(),
-                    destination_type: "slack".to_string(),
-                }),
-                template: TemplateConfig {
-                    name: "prebuilt_slack".to_string(),
-                    body: r#"{"text": "🚨 Alert: {alert_name}"}"#.to_string(),
-                    title: None,
-                },
-                credential_fields: vec![],
-                metadata: HashMap::new(),
-            },
-            PrebuiltDestinationConfig {
-                id: "email".to_string(),
-                name: "Email".to_string(),
-                description: "Send email notifications".to_string(),
-                destination_type: "email".to_string(),
-                icon: "email-icon".to_string(),
-                popular: true,
-                category: "email".to_string(),
-                endpoint: None,
-                template: TemplateConfig {
-                    name: "prebuilt_email".to_string(),
-                    body: "<h2>🚨 Alert: {alert_name}</h2>".to_string(),
-                    title: Some("OpenObserve Alert: {alert_name}".to_string()),
-                },
-                credential_fields: vec![],
-                metadata: HashMap::new(),
-            },
-            PrebuiltDestinationConfig {
-                id: "msteams".to_string(),
-                name: "Microsoft Teams".to_string(),
-                description: "Send notifications to Teams".to_string(),
-                destination_type: "http".to_string(),
-                icon: "teams-icon".to_string(),
-                popular: true,
-                category: "messaging".to_string(),
-                endpoint: Some(EndpointConfig {
-                    url: "https://webhook.office.com/webhookb2/YOUR-TEAMS-WEBHOOK".to_string(),
-                    method: "POST".to_string(),
-                    skip_tls_verify: false,
-                    headers: HashMap::from([("Content-Type".to_string(), "application/json".to_string())]),
-                    output_format: "JSON".to_string(),
-                    destination_type: "teams".to_string(),
-                }),
-                template: TemplateConfig {
-                    name: "prebuilt_msteams".to_string(),
-                    body: r#"{"@type": "MessageCard", "text": "🚨 Alert: {alert_name}"}"#.to_string(),
-                    title: None,
-                },
-                credential_fields: vec![],
-                metadata: HashMap::new(),
-            },
-            PrebuiltDestinationConfig {
-                id: "pagerduty".to_string(),
-                name: "PagerDuty".to_string(),
-                description: "Create incidents in PagerDuty".to_string(),
-                destination_type: "http".to_string(),
-                icon: "pagerduty-icon".to_string(),
-                popular: true,
-                category: "incident".to_string(),
-                endpoint: Some(EndpointConfig {
-                    url: "https://events.pagerduty.com/v2/enqueue".to_string(),
-                    method: "POST".to_string(),
-                    skip_tls_verify: false,
-                    headers: HashMap::from([("Content-Type".to_string(), "application/json".to_string())]),
-                    output_format: "JSON".to_string(),
-                    destination_type: "pagerduty".to_string(),
-                }),
-                template: TemplateConfig {
-                    name: "prebuilt_pagerduty".to_string(),
-                    body: r#"{"event_action": "trigger", "payload": {"summary": "Alert: {alert_name}"}}"#.to_string(),
-                    title: None,
-                },
-                credential_fields: vec![],
-                metadata: HashMap::new(),
-            },
-            PrebuiltDestinationConfig {
-                id: "discord".to_string(),
-                name: "Discord".to_string(),
-                description: "Send notifications to Discord".to_string(),
-                destination_type: "http".to_string(),
-                icon: "discord-icon".to_string(),
-                popular: true,
-                category: "messaging".to_string(),
-                endpoint: Some(EndpointConfig {
-                    url: "https://discord.com/api/webhooks/YOUR/DISCORD/WEBHOOK".to_string(),
-                    method: "POST".to_string(),
-                    skip_tls_verify: false,
-                    headers: HashMap::from([("Content-Type".to_string(), "application/json".to_string())]),
-                    output_format: "JSON".to_string(),
-                    destination_type: "discord".to_string(),
-                }),
-                template: TemplateConfig {
-                    name: "prebuilt_discord".to_string(),
-                    body: r#"{"content": "🚨 Alert: {alert_name}"}"#.to_string(),
-                    title: None,
-                },
-                credential_fields: vec![],
-                metadata: HashMap::new(),
-            },
-            PrebuiltDestinationConfig {
-                id: "webhook".to_string(),
-                name: "Generic Webhook".to_string(),
-                description: "Generic webhook for any HTTP endpoint".to_string(),
-                destination_type: "http".to_string(),
-                icon: "webhook-icon".to_string(),
-                popular: false,
-                category: "generic".to_string(),
-                endpoint: Some(EndpointConfig {
-                    url: "https://your-service.com/webhook".to_string(),
-                    method: "POST".to_string(),
-                    skip_tls_verify: false,
-                    headers: HashMap::from([("Content-Type".to_string(), "application/json".to_string())]),
-                    output_format: "JSON".to_string(),
-                    destination_type: "webhook".to_string(),
-                }),
-                template: TemplateConfig {
-                    name: "prebuilt_webhook".to_string(),
-                    body: r#"{"alert": {"name": "{alert_name}"}}"#.to_string(),
-                    title: None,
-                },
-                credential_fields: vec![],
-                metadata: HashMap::new(),
-            },
-            PrebuiltDestinationConfig {
-                id: "opsgenie".to_string(),
-                name: "Opsgenie".to_string(),
-                description: "Create alerts in Opsgenie".to_string(),
-                destination_type: "http".to_string(),
-                icon: "opsgenie-icon".to_string(),
-                popular: true,
-                category: "incident".to_string(),
-                endpoint: Some(EndpointConfig {
-                    url: "https://api.opsgenie.com/v2/alerts".to_string(),
-                    method: "POST".to_string(),
-                    skip_tls_verify: false,
-                    headers: HashMap::from([("Content-Type".to_string(), "application/json".to_string())]),
-                    output_format: "JSON".to_string(),
-                    destination_type: "opsgenie".to_string(),
-                }),
-                template: TemplateConfig {
-                    name: "prebuilt_opsgenie".to_string(),
-                    body: r#"{"message": "Alert: {alert_name}"}"#.to_string(),
-                    title: None,
-                },
-                credential_fields: vec![],
-                metadata: HashMap::new(),
-            },
-            PrebuiltDestinationConfig {
-                id: "servicenow".to_string(),
-                name: "ServiceNow".to_string(),
-                description: "Create incidents in ServiceNow".to_string(),
-                destination_type: "http".to_string(),
-                icon: "servicenow-icon".to_string(),
-                popular: true,
-                category: "incident".to_string(),
-                endpoint: Some(EndpointConfig {
-                    url: "https://YOUR_INSTANCE.service-now.com/api/now/table/incident".to_string(),
-                    method: "POST".to_string(),
-                    skip_tls_verify: false,
-                    headers: HashMap::from([("Content-Type".to_string(), "application/json".to_string())]),
-                    output_format: "JSON".to_string(),
-                    destination_type: "servicenow".to_string(),
-                }),
-                template: TemplateConfig {
-                    name: "prebuilt_servicenow".to_string(),
-                    body: r#"{"short_description": "Alert: {alert_name}"}"#.to_string(),
-                    title: None,
-                },
-                credential_fields: vec![],
-                metadata: HashMap::new(),
-            },
-        ],
+/// The shipped `config/prebuilt-destinations.json`, compiled into the binary.
+///
+/// Release images copy only the binary into a distroless runtime, so the
+/// relative path that `load_prebuilt_config` reads never exists there. Before
+/// this was embedded, every real deployment fell back to a hand-written copy
+/// whose bodies were one line (`[{alert_status}] {alert_name}`).
+const EMBEDDED_CONFIG: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../config/prebuilt-destinations.json"
+));
+
+/// Bodies the old hand-written fallback shipped for the chat and email templates, as
+/// `(template name, body)`. These templates only change how a message looks, so a row that still
+/// holds one of these bodies is sent with the shipped body.
+pub const LEGACY_BUILTIN_BODIES: &[(&str, &str)] = &[
+    (
+        "prebuilt_slack",
+        r#"{"text": "[{alert_status}] {alert_name}"}"#,
+    ),
+    ("prebuilt_email", "<h2>[{alert_status}] {alert_name}</h2>"),
+    (
+        "prebuilt_msteams",
+        r#"{"@type": "MessageCard", "text": "[{alert_status}] {alert_name}"}"#,
+    ),
+    // A destination of type `teams` saves its copy under the endpoint type's name.
+    (
+        "prebuilt_teams",
+        r#"{"@type": "MessageCard", "text": "[{alert_status}] {alert_name}"}"#,
+    ),
+    (
+        "prebuilt_discord",
+        r#"{"content": "[{alert_status}] {alert_name}"}"#,
+    ),
+];
+
+/// Bodies the old hand-written fallback shipped for templates that open tickets or feed other
+/// systems. The shipped bodies add fields (urgency, impact, caller, links) that change what the
+/// receiving system creates, so a row that holds one of these bodies keeps it: it is not upgraded
+/// on read and the startup reseed does not overwrite it.
+pub const KEPT_LEGACY_BODIES: &[(&str, &str)] = &[
+    (
+        "prebuilt_pagerduty",
+        r#"{"payload": {"summary": "OpenObserve [{alert_status}]: {alert_name}", "severity": "{severity}", "source": "{source}"}, "routing_key": "{routing_key}", "event_action": "trigger"}"#,
+    ),
+    (
+        "prebuilt_webhook",
+        r#"{"alert": {"name": "{alert_name}", "status": "{alert_status}"}}"#,
+    ),
+    (
+        "prebuilt_opsgenie",
+        r#"{"message": "[{alert_status}] {alert_name}", "priority": "{credential_priority}"}"#,
+    ),
+    (
+        "prebuilt_servicenow",
+        r#"{"short_description": "[{alert_status}] {alert_name}", "assignment_group": "{credential_assignmentGroup}"}"#,
+    ),
+];
+
+/// Chat and email bodies that earlier versions of `config/prebuilt-destinations.json` shipped,
+/// keyed by template name. Deployments that had the file on disk saved rows with these bodies.
+const PREVIOUS_SHIPPED_BODIES: &str = include_str!("prebuilt_previous_bodies.json");
+
+fn previous_shipped_bodies() -> &'static HashMap<String, Vec<String>> {
+    static BODIES: std::sync::OnceLock<HashMap<String, Vec<String>>> = std::sync::OnceLock::new();
+    BODIES.get_or_init(|| {
+        serde_json::from_str(PREVIOUS_SHIPPED_BODIES)
+            .expect("prebuilt_previous_bodies.json is valid; a test parses it")
+    })
+}
+
+/// True when `body` is a body that the system once shipped for the chat or email template `name`
+/// and that the read path replaces with the shipped body.
+pub fn is_legacy_builtin_body(name: &str, body: &str) -> bool {
+    LEGACY_BUILTIN_BODIES
+        .iter()
+        .any(|(n, b)| *n == name && *b == body)
+        || previous_shipped_bodies()
+            .get(name)
+            .is_some_and(|bodies| bodies.iter().any(|b| b == body))
+}
+
+/// True when `body` is the old fallback body of a ticketing or webhook template `name`, which the
+/// startup reseed must leave in place.
+pub fn is_kept_legacy_body(name: &str, body: &str) -> bool {
+    KEPT_LEGACY_BODIES
+        .iter()
+        .any(|(n, b)| *n == name && *b == body)
+}
+
+/// Replaces `body` with the shipped body when it is an earlier system body of the chat or email
+/// template `name`. Every stored row goes through this on read, so a row an old node or a lagging
+/// replica still holds is sent with the shipped body. Returns true when it changed `body`.
+pub fn upgrade_legacy_body(name: &str, body: &mut String) -> bool {
+    if !is_legacy_builtin_body(name, body) {
+        return false;
     }
+    let Some(shipped) = name
+        .strip_prefix(PREBUILT_TEMPLATE_PREFIX)
+        .and_then(get_prebuilt_template)
+    else {
+        return false;
+    };
+    if shipped.body == *body {
+        return false;
+    }
+    *body = shipped.body;
+    true
+}
+
+/// True when `body` is exactly the body this binary ships for the system template `name`, so the
+/// system, not a user or an operator's override file, wrote every placeholder in it.
+pub fn is_shipped_prebuilt_body(name: &str, body: &str) -> bool {
+    let Some(prebuilt_type) = name.strip_prefix(PREBUILT_TEMPLATE_PREFIX) else {
+        return false;
+    };
+    find_template(&load_builtin_config(), prebuilt_type).is_some_and(|t| t.body == body)
+}
+
+/// Built-in config: the embedded copy of the shipped JSON.
+fn load_builtin_config() -> PrebuiltDestinationsConfig {
+    serde_json::from_str(EMBEDDED_CONFIG)
+        .expect("config/prebuilt-destinations.json is valid; a test parses it")
 }
 
 fn convert_to_destination(config: PrebuiltDestinationConfig) -> Result<Destination, String> {
@@ -422,7 +384,6 @@ fn convert_to_destination(config: PrebuiltDestinationConfig) -> Result<Destinati
                     } else {
                         Some(headers)
                     },
-                    action_id: None,
                     output_format: Some(output_format),
                     destination_type: Some(endpoint_config.destination_type),
                     metadata: endpoint_metadata,
@@ -467,226 +428,13 @@ fn convert_to_destination(config: PrebuiltDestinationConfig) -> Result<Destinati
     })
 }
 
-/// Built-in fallback destinations in case config file is not available
+/// Built-in destinations, from the embedded config.
 fn load_builtin_destinations() -> Vec<Destination> {
-    use hashbrown::HashMap;
-
-    use crate::meta::destinations::{
-        DestinationType, Email, Endpoint, HTTPOutputFormat, HTTPType, Module,
-    };
-
-    vec![
-        Destination {
-            id: None,
-            org_id: String::new(),
-            name: "Slack Webhook".to_string(),
-            module: Module::Alert {
-                template: Some("prebuilt_slack".to_string()),
-                destination_type: DestinationType::Http(Endpoint {
-                    url: "https://hooks.slack.com/services/YOUR/SLACK/WEBHOOK".to_string(),
-                    method: HTTPType::POST,
-                    skip_tls_verify: false,
-                    headers: Some(HashMap::from([(
-                        "Content-Type".to_string(),
-                        "application/json".to_string(),
-                    )])),
-                    action_id: None,
-                    output_format: Some(HTTPOutputFormat::JSON),
-                    destination_type: Some("slack".to_string()),
-                    metadata: HashMap::from([
-                        ("service".to_string(), "slack".to_string()),
-                        (
-                            "description".to_string(),
-                            "Slack webhook for team notifications".to_string(),
-                        ),
-                    ]),
-                }),
-            },
-        },
-        Destination {
-            id: None,
-            org_id: String::new(),
-            name: "Microsoft Teams Webhook".to_string(),
-            module: Module::Alert {
-                template: Some("prebuilt_msteams".to_string()),
-                destination_type: DestinationType::Http(Endpoint {
-                    url: "https://your-tenant.webhook.office.com/webhookb2/YOUR-TEAMS-WEBHOOK-URL"
-                        .to_string(),
-                    method: HTTPType::POST,
-                    skip_tls_verify: false,
-                    headers: Some(HashMap::from([(
-                        "Content-Type".to_string(),
-                        "application/json".to_string(),
-                    )])),
-                    action_id: None,
-                    output_format: Some(HTTPOutputFormat::JSON),
-                    destination_type: Some("teams".to_string()),
-                    metadata: HashMap::from([
-                        ("service".to_string(), "teams".to_string()),
-                        (
-                            "description".to_string(),
-                            "Microsoft Teams webhook for team notifications".to_string(),
-                        ),
-                    ]),
-                }),
-            },
-        },
-        Destination {
-            id: None,
-            org_id: String::new(),
-            name: "PagerDuty Events API".to_string(),
-            module: Module::Alert {
-                template: Some("prebuilt_pagerduty".to_string()),
-                destination_type: DestinationType::Http(Endpoint {
-                    url: "https://events.pagerduty.com/v2/enqueue".to_string(),
-                    method: HTTPType::POST,
-                    skip_tls_verify: false,
-                    headers: Some(HashMap::from([
-                        ("Content-Type".to_string(), "application/json".to_string()),
-                        (
-                            "Authorization".to_string(),
-                            "Token YOUR_INTEGRATION_KEY".to_string(),
-                        ),
-                    ])),
-                    action_id: None,
-                    output_format: Some(HTTPOutputFormat::JSON),
-                    destination_type: Some("pagerduty".to_string()),
-                    metadata: HashMap::from([
-                        ("service".to_string(), "pagerduty".to_string()),
-                        (
-                            "description".to_string(),
-                            "PagerDuty incident management".to_string(),
-                        ),
-                    ]),
-                }),
-            },
-        },
-        Destination {
-            id: None,
-            org_id: String::new(),
-            name: "Discord Webhook".to_string(),
-            module: Module::Alert {
-                template: Some("prebuilt_discord".to_string()),
-                destination_type: DestinationType::Http(Endpoint {
-                    url: "https://discord.com/api/webhooks/YOUR/DISCORD/WEBHOOK".to_string(),
-                    method: HTTPType::POST,
-                    skip_tls_verify: false,
-                    headers: Some(HashMap::from([(
-                        "Content-Type".to_string(),
-                        "application/json".to_string(),
-                    )])),
-                    action_id: None,
-                    output_format: Some(HTTPOutputFormat::JSON),
-                    destination_type: Some("discord".to_string()),
-                    metadata: HashMap::from([
-                        ("service".to_string(), "discord".to_string()),
-                        (
-                            "description".to_string(),
-                            "Discord webhook for community notifications".to_string(),
-                        ),
-                    ]),
-                }),
-            },
-        },
-        Destination {
-            id: None,
-            org_id: String::new(),
-            name: "Generic Webhook".to_string(),
-            module: Module::Alert {
-                template: Some("prebuilt_webhook".to_string()),
-                destination_type: DestinationType::Http(Endpoint {
-                    url: "https://your-service.com/webhook".to_string(),
-                    method: HTTPType::POST,
-                    skip_tls_verify: false,
-                    headers: Some(HashMap::from([(
-                        "Content-Type".to_string(),
-                        "application/json".to_string(),
-                    )])),
-                    action_id: None,
-                    output_format: Some(HTTPOutputFormat::JSON),
-                    destination_type: Some("webhook".to_string()),
-                    metadata: HashMap::from([
-                        ("service".to_string(), "webhook".to_string()),
-                        (
-                            "description".to_string(),
-                            "Generic webhook destination".to_string(),
-                        ),
-                    ]),
-                }),
-            },
-        },
-        Destination {
-            id: None,
-            org_id: String::new(),
-            name: "Opsgenie".to_string(),
-            module: Module::Alert {
-                template: Some("prebuilt_opsgenie".to_string()),
-                destination_type: DestinationType::Http(Endpoint {
-                    url: "https://api.opsgenie.com/v2/alerts".to_string(),
-                    method: HTTPType::POST,
-                    skip_tls_verify: false,
-                    headers: Some(HashMap::from([
-                        ("Content-Type".to_string(), "application/json".to_string()),
-                        (
-                            "Authorization".to_string(),
-                            "GenieKey YOUR_API_KEY".to_string(),
-                        ),
-                    ])),
-                    action_id: None,
-                    output_format: Some(HTTPOutputFormat::JSON),
-                    destination_type: Some("opsgenie".to_string()),
-                    metadata: HashMap::from([
-                        ("service".to_string(), "opsgenie".to_string()),
-                        (
-                            "description".to_string(),
-                            "Opsgenie incident management and alerting".to_string(),
-                        ),
-                    ]),
-                }),
-            },
-        },
-        Destination {
-            id: None,
-            org_id: String::new(),
-            name: "ServiceNow".to_string(),
-            module: Module::Alert {
-                template: Some("prebuilt_servicenow".to_string()),
-                destination_type: DestinationType::Http(Endpoint {
-                    url: "https://YOUR_INSTANCE.service-now.com/api/now/table/incident".to_string(),
-                    method: HTTPType::POST,
-                    skip_tls_verify: false,
-                    headers: Some(HashMap::from([
-                        ("Content-Type".to_string(), "application/json".to_string()),
-                        (
-                            "Authorization".to_string(),
-                            "Basic YOUR_AUTH_TOKEN".to_string(),
-                        ),
-                    ])),
-                    action_id: None,
-                    output_format: Some(HTTPOutputFormat::JSON),
-                    destination_type: Some("servicenow".to_string()),
-                    metadata: HashMap::from([
-                        ("service".to_string(), "servicenow".to_string()),
-                        (
-                            "description".to_string(),
-                            "ServiceNow incident management".to_string(),
-                        ),
-                    ]),
-                }),
-            },
-        },
-        Destination {
-            id: None,
-            org_id: String::new(),
-            name: "Email Notification".to_string(),
-            module: Module::Alert {
-                template: Some("prebuilt_email".to_string()),
-                destination_type: DestinationType::Email(Email {
-                    recipients: vec!["admin@your-domain.com".to_string()],
-                }),
-            },
-        },
-    ]
+    load_builtin_config()
+        .destinations
+        .into_iter()
+        .filter_map(|dest| convert_to_destination(dest).ok())
+        .collect()
 }
 
 #[cfg(test)]
@@ -696,6 +444,67 @@ mod tests {
     use super::*;
 
     #[test]
+    fn builtin_prebuilt_config_is_revised_and_clean() {
+        let cfg = load_builtin_config();
+        assert!(cfg.revision >= 1, "builtin config must carry revision >= 1");
+        for d in &cfg.destinations {
+            assert!(
+                !d.template.body.contains("{alert_time}"),
+                "dangling {{alert_time}} in builtin body: {}",
+                d.id
+            );
+        }
+    }
+
+    /// CUSTOM bodies: nothing can be injected into the author's raw JSON, so one without
+    /// `{alert_status}` would render a resolve byte-identical to the firing.
+    #[test]
+    fn every_shipped_prebuilt_template_can_announce_a_recovery() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../config/prebuilt-destinations.json"
+        );
+        let cfg: PrebuiltDestinationsConfig =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        // The builtin is not a copy of the file, it is the fallback used
+        // whenever the process does not run from the repo root — which is every
+        // real deployment. Checking only the file passed green while the
+        // fallback shipped a body that its own validation refuses.
+        let builtin = load_builtin_config();
+        for d in cfg.destinations.iter().chain(builtin.destinations.iter()) {
+            assert!(
+                d.template.body.contains("{alert_status}"),
+                "prebuilt '{}' cannot say a recovery is a recovery",
+                d.id
+            );
+            assert!(
+                !d.template.body.to_lowercase().contains("firing")
+                    || d.template.body.contains("{alert_status}"),
+                "prebuilt '{}' hardcodes a status that lies on recovery",
+                d.id
+            );
+        }
+    }
+
+    #[test]
+    fn shipped_prebuilt_json_is_revised_and_clean() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../config/prebuilt-destinations.json"
+        );
+        let raw = std::fs::read_to_string(path).unwrap();
+        let cfg: PrebuiltDestinationsConfig = serde_json::from_str(&raw).unwrap();
+        assert!(cfg.revision >= 1);
+        for d in &cfg.destinations {
+            assert!(
+                !d.template.body.contains("{alert_time}"),
+                "dangling in JSON body: {}",
+                d.id
+            );
+        }
+    }
+
+    #[test]
     fn test_load_prebuilt_destinations() {
         let destinations = load_prebuilt_destinations();
         assert!(
@@ -703,13 +512,13 @@ mod tests {
             "Should load at least some destinations"
         );
 
-        // Should have 8 destinations
-        assert_eq!(destinations.len(), 8);
+        // Should have 9 destinations
+        assert_eq!(destinations.len(), 9);
 
         // Check for specific destinations
         let names: Vec<&str> = destinations.iter().map(|d| d.name.as_str()).collect();
 
-        // Check that we have all 8 expected destination types
+        // Check that we have all 9 expected destination types
         // Names may vary between JSON config and built-in defaults
         let has_slack = names.iter().any(|n| n.contains("Slack"));
         let has_teams = names.iter().any(|n| n.contains("Teams"));
@@ -723,6 +532,7 @@ mod tests {
         });
         let has_opsgenie = names.iter().any(|n| n.contains("Opsgenie"));
         let has_servicenow = names.iter().any(|n| n.contains("ServiceNow"));
+        let has_jira = names.iter().any(|n| n.contains("Jira"));
         let has_email = names.iter().any(|n| n.contains("Email"));
 
         assert!(has_slack, "Missing Slack destination");
@@ -732,6 +542,7 @@ mod tests {
         assert!(has_webhook, "Missing Generic Webhook destination");
         assert!(has_opsgenie, "Missing Opsgenie destination");
         assert!(has_servicenow, "Missing ServiceNow destination");
+        assert!(has_jira, "Missing Jira destination");
         assert!(has_email, "Missing Email destination");
     }
 
@@ -773,17 +584,17 @@ mod tests {
         fs::write(config_path, test_config).unwrap();
 
         // Temporarily replace the main config path
-        if let Ok(config_str) = fs::read_to_string(config_path) {
-            if let Ok(config) = serde_json::from_str::<PrebuiltDestinationsConfig>(&config_str) {
-                let destinations: Vec<Destination> = config
-                    .destinations
-                    .into_iter()
-                    .filter_map(|dest| convert_to_destination(dest).ok())
-                    .collect();
+        if let Ok(config_str) = fs::read_to_string(config_path)
+            && let Ok(config) = serde_json::from_str::<PrebuiltDestinationsConfig>(&config_str)
+        {
+            let destinations: Vec<Destination> = config
+                .destinations
+                .into_iter()
+                .filter_map(|dest| convert_to_destination(dest).ok())
+                .collect();
 
-                assert_eq!(destinations.len(), 1);
-                assert_eq!(destinations[0].name, "Test Destination");
-            }
+            assert_eq!(destinations.len(), 1);
+            assert_eq!(destinations[0].name, "Test Destination");
         }
 
         // Clean up
@@ -835,6 +646,7 @@ mod tests {
             "webhook",
             "opsgenie",
             "servicenow",
+            "jira",
             "email",
         ];
 
@@ -906,6 +718,150 @@ mod tests {
         match result.template_type {
             TemplateType::Email { title } => assert_eq!(title, "OpenObserve Alert"),
             _ => panic!("Expected Email template type"),
+        }
+    }
+    /// Tests run from the crate dir, where `config/prebuilt-destinations.json` does not exist,
+    /// which is the same as a release image: the template must still be the shipped one.
+    #[test]
+    fn slack_template_without_a_config_dir_is_the_shipped_blocks_body() {
+        assert!(!std::path::Path::new("config/prebuilt-destinations.json").exists());
+        let body = get_prebuilt_template("slack").unwrap().body;
+        assert!(body.contains("\"blocks\""), "{body}");
+        assert!(body.contains("{alert_url}"), "{body}");
+        assert!(!is_legacy_builtin_body("prebuilt_slack", &body));
+    }
+
+    /// Slack rejects a header block over 150 characters, and an alert name has no such limit.
+    #[test]
+    fn slack_body_has_no_header_block() {
+        let body = get_prebuilt_template("slack").unwrap().body;
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        for block in v["blocks"].as_array().unwrap() {
+            assert_ne!(block["type"], "header", "{block}");
+        }
+    }
+
+    #[test]
+    fn legacy_bodies_upgrade_and_other_bodies_stay() {
+        let mut slack = r#"{"text": "[{alert_status}] {alert_name}"}"#.to_string();
+        assert!(upgrade_legacy_body("prebuilt_slack", &mut slack));
+        assert!(slack.contains("\"blocks\""), "{slack}");
+
+        let mut teams =
+            r#"{"@type": "MessageCard", "text": "[{alert_status}] {alert_name}"}"#.to_string();
+        assert!(upgrade_legacy_body("prebuilt_teams", &mut teams));
+        assert_eq!(teams, get_prebuilt_template("msteams").unwrap().body);
+
+        let mut email = "<h2>[{alert_status}] {alert_name}</h2>".to_string();
+        assert!(upgrade_legacy_body("prebuilt_email", &mut email));
+        assert_ne!(email, "<h2>[{alert_status}] {alert_name}</h2>");
+
+        let mut edited = r#"{"text": "custom {alert_status}"}"#.to_string();
+        assert!(!upgrade_legacy_body("prebuilt_slack", &mut edited));
+        let mut other_name = r#"{"text": "[{alert_status}] {alert_name}"}"#.to_string();
+        assert!(!upgrade_legacy_body("my_slack", &mut other_name));
+        assert_eq!(other_name, r#"{"text": "[{alert_status}] {alert_name}"}"#);
+
+        let mut shipped = get_prebuilt_template("slack").unwrap().body;
+        assert!(!upgrade_legacy_body("prebuilt_slack", &mut shipped));
+    }
+
+    #[test]
+    fn ticketing_and_webhook_legacy_bodies_are_kept() {
+        for (name, body) in KEPT_LEGACY_BODIES {
+            let mut stored = body.to_string();
+            assert!(!upgrade_legacy_body(name, &mut stored), "{name}");
+            assert_eq!(stored, *body);
+            assert!(is_kept_legacy_body(name, body), "{name}");
+            assert!(!is_legacy_builtin_body(name, body), "{name}");
+        }
+        let servicenow = get_prebuilt_template("servicenow").unwrap().body;
+        assert!(!is_kept_legacy_body("prebuilt_servicenow", &servicenow));
+    }
+
+    #[test]
+    fn earlier_shipped_chat_bodies_upgrade_to_the_shipped_body() {
+        let previous = previous_shipped_bodies();
+        let old_slack = &previous["prebuilt_slack"];
+        assert!(
+            old_slack.iter().any(|b| b.contains("\"header\"")),
+            "the rich Slack body with a header block is listed"
+        );
+        let shipped = get_prebuilt_template("slack").unwrap().body;
+        for body in old_slack {
+            let mut stored = body.clone();
+            assert!(upgrade_legacy_body("prebuilt_slack", &mut stored));
+            assert_eq!(stored, shipped);
+        }
+        for (name, bodies) in previous {
+            let prebuilt_type = name.strip_prefix(PREBUILT_TEMPLATE_PREFIX).unwrap();
+            assert!(
+                matches!(
+                    prebuilt_type,
+                    "slack" | "msteams" | "teams" | "discord" | "email"
+                ),
+                "only chat and email bodies upgrade, found {name}"
+            );
+            let shipped = get_prebuilt_template(prebuilt_type).unwrap().body;
+            assert!(!bodies.contains(&shipped), "{name} lists its shipped body");
+        }
+    }
+
+    #[test]
+    fn only_an_unchanged_shipped_body_counts_as_shipped() {
+        let body = get_prebuilt_template("slack").unwrap().body;
+        assert!(is_shipped_prebuilt_body("prebuilt_slack", &body));
+        assert!(!is_shipped_prebuilt_body(
+            "prebuilt_slack",
+            r#"{"text": "x"}"#
+        ));
+        assert!(!is_shipped_prebuilt_body("my_slack", &body));
+        // An operator's override file is not the body this binary ships.
+        assert!(!is_shipped_prebuilt_body(
+            "prebuilt_webhook",
+            r#"{"payload":{alert_description}}"#
+        ));
+        let teams = get_prebuilt_template("teams").unwrap().body;
+        assert!(is_shipped_prebuilt_body("prebuilt_teams", &teams));
+    }
+
+    #[test]
+    fn opsgenie_body_leaves_the_alias_to_the_episode_stamp() {
+        let body = get_prebuilt_template("opsgenie").unwrap().body;
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(v.get("alias").is_none(), "{body}");
+    }
+
+    #[test]
+    fn teams_alias_resolves_to_the_msteams_template() {
+        let teams = get_prebuilt_template("teams").unwrap();
+        assert_eq!(teams.body, get_prebuilt_template("msteams").unwrap().body);
+    }
+
+    #[test]
+    fn builtin_config_is_the_shipped_json() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../config/prebuilt-destinations.json"
+        );
+        let file: PrebuiltDestinationsConfig =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let builtin = load_builtin_config();
+        assert_eq!(builtin.revision, file.revision);
+        assert_eq!(
+            serde_json::to_value(&builtin.destinations).unwrap(),
+            serde_json::to_value(&file.destinations).unwrap()
+        );
+    }
+
+    #[test]
+    fn no_shipped_body_is_a_legacy_one_liner() {
+        for d in load_builtin_config().destinations {
+            assert!(
+                !is_legacy_builtin_body(&d.template.name, &d.template.body),
+                "'{}' still ships the old one-line body, so the reseed would loop",
+                d.id
+            );
         }
     }
 }

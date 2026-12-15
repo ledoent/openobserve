@@ -1,0 +1,42 @@
+[package]
+name = "openobserve-org-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[features]
+default = []
+enterprise = [
+    "dep:anyhow",
+    "dep:async-trait",
+    "dep:aws-config",
+    "dep:aws-credential-types",
+    "dep:bytes",
+    "dep:chrono",
+    "dep:config",
+    "dep:hashbrown",
+    "dep:infra",
+    "dep:log",
+    "dep:object_store",
+    "dep:serde_json",
+    "dep:tokio",
+]
+
+[dependencies]
+anyhow = { workspace = true, optional = true }
+async-trait = { workspace = true, optional = true }
+aws-config = { workspace = true, optional = true }
+aws-credential-types = { workspace = true, optional = true }
+bytes = { workspace = true, optional = true }
+chrono = { workspace = true, optional = true }
+config = { workspace = true, optional = true }
+hashbrown = { workspace = true, optional = true }
+infra = { workspace = true, optional = true }
+log = { workspace = true, optional = true }
+object_store = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }

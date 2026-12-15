@@ -15,27 +15,22 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 -->
 
 <template>
-  <div>
-    <div class="q-pa-sm">
-      <CopyContent class="copy-content-container-cls" :content="content" />
-    </div>
-    <div style="margin-left: 20px">
-      Check further documentation at
-      <a
-        target="_blank"
-        href="https://axoflow.com/docs/axosyslog-core/chapter-destinations/openobserve/"
-        >https://axoflow.com/docs/axosyslog-core/chapter-destinations/openobserve/</a
-      >
-    </div>
-  </div>
+  <IngestionContent :target-stream="targetStream" snippet-kind="config" config-tool="syslog-ng">
+    <CredentialCodeBlock slug="syslog-ng" :content="content" />
+    <IngestionDocLink
+      href="https://axoflow.com/docs/axosyslog-core/chapter-destinations/openobserve/"
+    />
+  </IngestionContent>
 </template>
 
 <script lang="ts">
-import { defineComponent, ref, type Ref } from "vue";
+import { defineComponent, ref } from "vue";
 import config from "../../../aws-exports";
 import { useStore } from "vuex";
 import { getEndPoint, getImageURL, getIngestionURL } from "../../../utils/zincutils";
-import CopyContent from "@/components/CopyContent.vue";
+import CredentialCodeBlock from "@/components/ingestion/CredentialCodeBlock.vue";
+import IngestionContent from "@/components/ingestion/IngestionContent.vue";
+import IngestionDocLink from "@/components/ingestion/IngestionDocLink.vue";
 export default defineComponent({
   name: "SyslogNg",
   props: {
@@ -46,7 +41,7 @@ export default defineComponent({
       type: String,
     },
   },
-  components: { CopyContent },
+  components: { CredentialCodeBlock, IngestionContent, IngestionDocLink },
   setup() {
     const store = useStore();
     const endpoint: any = ref({
@@ -59,11 +54,14 @@ export default defineComponent({
 
     const ingestionURL = getIngestionURL();
     endpoint.value = getEndPoint(ingestionURL);
+    const syslogStream = "syslog-ng";
+    // the server's format_stream_name stores the dash as an underscore
+    const targetStream = syslogStream.replace(/[^a-zA-Z0-9_:]+/g, "_");
     const content = `destination d_openobserve_http {
     openobserve-log(
         url("${endpoint.value.url}")
         organization("${store.state.selectedOrganization.identifier}")
-        stream("syslog-ng")
+        stream("${syslogStream}")
         user("[EMAIL]")
         password("[PASSCODE]")
     );
@@ -76,6 +74,7 @@ log {
     flags(flow-control);
 };`;
     return {
+      targetStream,
       store,
       config,
       endpoint,

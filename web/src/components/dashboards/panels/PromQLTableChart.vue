@@ -15,55 +15,72 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 -->
 
 <template>
-  <div
-    class="promql-table-chart"
-    style="
-      height: 100%;
-      width: 100%;
-      display: flex;
-      flex-direction: column;
-      position: relative;
-    "
-  >
-    <div style="height: 100%; position: relative">
+  <div class="relative flex h-full w-full flex-col" data-test="promql-table-chart">
+    <div class="relative h-full">
       <TableRenderer
+        ref="innerTableRef"
         :data="{ rows: filteredTableRows, columns: tableColumns }"
-        :wrap-cells="config.wrap_table_cells"
-        :value-mapping="config.mappings ?? []"
-        :show-pagination="config.table_pagination && !store.state.printMode"
-        :rows-per-page="config.table_pagination_rows_per_page"
-        @row-click="$emit('row-click', $event)"
+        :wrap-cells="panelConfig.wrap_table_cells"
+        :density="panelConfig.table_density"
+        :value-mapping="panelConfig.mappings ?? []"
+        :show-pagination="panelConfig.table_pagination && !store.state.printMode"
+        :rows-per-page="panelConfig.table_pagination_rows_per_page"
+        :enable-filtering="enableFiltering"
+        :expandable-rows="!!panelConfig.table_expandable_rows"
+        :row-key-fields="rowKeyFields"
+        @row-click="
+          (evt: MouseEvent | null, row: Record<string, unknown>, index: number) =>
+            $emit('row-click', evt, row, index)
+        "
       >
+        <!-- kube-state omits the metric family entirely when nothing is in that
+             state, so an empty triage table means nothing is wrong rather than
+             nothing was collected. -->
+        <template v-if="panelConfig.curated_empty_means_healthy" #empty>
+          <!-- Hand-rolled to match PanelContainer's tile: OEmptyState pins its title to text-text-heading and has no success tone. -->
+          <div
+            class="text-status-success-text absolute inset-0 flex items-center justify-center gap-1 text-sm"
+            data-test="no-data-all-clear"
+          >
+            <OIcon name="check" size="sm" />
+            <span>{{ t("infra.curated.tileAllClear") }}</span>
+          </div>
+        </template>
+        <template v-else-if="emptyText" #empty>
+          <OEmptyState
+            size="inline"
+            icon="bar-chart"
+            :title="emptyText"
+            :backdrop="false"
+            data-test="no-data"
+          />
+        </template>
+
         <!-- Override bottom slot to add legend filter alongside native pagination -->
         <!-- When legend footer is not shown, TableRenderer's default pagination will be used -->
         <template #bottom="scope" v-if="showLegendFooter">
-          <div class="row items-center full-width" data-test="dashboard-table-pagination">
-            <div class="row items-center q-gutter-xs">
-              <q-select
+          <div class="flex w-full items-center" data-test="dashboard-table-pagination">
+            <div class="flex items-center gap-1">
+              <OSelect
+                class="max-w-100 min-w-50"
                 v-model="selectedLegend"
                 :options="legendOptions"
-                outlined
-                dense
-                emit-value
-                map-options
-                style="min-width: 200px; max-width: 400px"
-                placeholder="Select series to filter"
+                :placeholder="t('dashboard.promQLTableChart.selectSeriesToFilter')"
               >
-                <template v-slot:prepend>
-                  <q-icon name="filter_list" size="xs" />
+                <template #icon-left>
+                  <OIcon name="filter-list" size="xs" />
                 </template>
-              </q-select>
+              </OSelect>
             </div>
-            <q-space />
+            <div class="flex-1" />
             <TablePaginationControls
-              :show-pagination="config.table_pagination && !store.state.printMode"
-              :pagination="scope.pagination"
-              :pagination-options="scope.paginationOptions"
+              :show-pagination="panelConfig.table_pagination && !store.state.printMode"
+              :pagination="{ page: scope.currentPage, rowsPerPage: scope.pageSize }"
               :total-rows="scope.totalRows"
-              :pages-number="scope.pagesNumber"
+              :pages-number="scope.totalPages"
               :is-first-page="scope.isFirstPage"
               :is-last-page="scope.isLastPage"
-              @update:rows-per-page="scope.setRowsPerPage"
+              @update:rows-per-page="scope.setPageSize"
               @first-page="scope.firstPage"
               @prev-page="scope.prevPage"
               @next-page="scope.nextPage"
@@ -71,16 +88,28 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
             />
           </div>
         </template>
+        <!-- "0 of 0" under "All clear" reads as a broken table, so a healthy empty triage table drops the count. -->
+        <template
+          v-else-if="panelConfig.curated_empty_means_healthy && filteredTableRows.length === 0"
+          #bottom
+        >
+          <span />
+        </template>
       </TableRenderer>
     </div>
   </div>
 </template>
 
 <script lang="ts">
-import { defineComponent, ref, computed, watch } from "vue";
+import { defineComponent, ref, computed, watch, type PropType } from "vue";
 import { useStore } from "vuex";
+import { useI18nTyped } from "@/types/i18n";
 import TableRenderer from "./TableRenderer.vue";
 import TablePaginationControls from "../addPanel/TablePaginationControls.vue";
+import OSelect from "@/lib/forms/Select/OSelect.vue";
+import OIcon from "@/lib/core/Icon/OIcon.vue";
+import OEmptyState from "@/lib/core/EmptyState/OEmptyState.vue";
+import type { I18nText } from "@/types/i18n";
 
 export default defineComponent({
   name: "PromQLTableChart",
@@ -93,12 +122,23 @@ export default defineComponent({
       type: Object,
       default: () => ({}),
     },
+    enableFiltering: {
+      type: Boolean,
+      default: false,
+    },
+    /** Replaces the "No Data" title when the table has no rows. */
+    emptyText: {
+      type: String as unknown as PropType<I18nText | null>,
+      default: null,
+    },
   },
-  components: { TableRenderer, TablePaginationControls },
+  components: { TableRenderer, TablePaginationControls, OSelect, OIcon, OEmptyState },
   setup(props) {
     const store = useStore();
+    const { t } = useI18nTyped();
     const filter = ref("");
     const loading = ref(false);
+    const innerTableRef = ref<any>(null);
 
     // Extract columns and rows from processed data
     const tableColumns = computed(() => {
@@ -114,13 +154,21 @@ export default defineComponent({
         console.warn("No rows found in table data");
         return [];
       }
-      // Add unique ID to each row for q-table
+      // Add unique ID to each row for the table
       const rows = props.data.rows.map((row: any, index: number) => ({
         id: `row_${index}`,
         ...row,
       }));
       return rows;
     });
+
+    // A row is its series plus, in the time-series modes, its timestamp; the values change on every refresh.
+    const rowKeyFields = computed(() => [
+      ...(tableColumns.value as { field?: string; name?: string }[])
+        .map((col) => col.field ?? col.name ?? "")
+        .filter((field) => field && field !== "value" && !field.startsWith("value_")),
+      "__legend__",
+    ]);
 
     // Legend filtering logic
     const selectedLegend = ref<string>("");
@@ -145,7 +193,7 @@ export default defineComponent({
 
       if (tableMode === "all") {
         // In "all" mode, add "All series" option
-        options.push({ label: "All series", value: "__all__" });
+        options.push({ label: t("dashboard.promQLTableChart.allSeries"), value: "__all__" });
       }
 
       // Add individual legend options
@@ -162,9 +210,7 @@ export default defineComponent({
     const showLegendFooter = computed(() => {
       const tableMode = props.config?.promql_table_mode || "single";
       // Show legend footer in both "single" and "expanded_timeseries" modes
-      return (
-        (tableMode === "single" || tableMode === "expanded_timeseries")
-      );
+      return tableMode === "single" || tableMode === "expanded_timeseries";
     });
 
     // Filter rows based on selected legend
@@ -187,10 +233,6 @@ export default defineComponent({
       return filtered;
     });
 
-    // Note: paginationOptions is now provided by TableRenderer's slot
-    // and accessible via scope.paginationOptions in the template
-    // This avoids code duplication
-
     const pagination = ref({
       rowsPerPage: 0, // 0 = show all rows (like SQL table)
     });
@@ -198,7 +240,7 @@ export default defineComponent({
     // Watch for data changes and set default legend only if not already set or legend options changed
     watch(
       () => props.data,
-      (newData) => {
+      () => {
         // Only set default legend if no legend is selected yet or if current selection is invalid
         if (legendOptions.value.length > 0) {
           const currentSelectionValid = legendOptions.value.some(
@@ -223,107 +265,34 @@ export default defineComponent({
     );
 
     // Make config reactive to prop changes
-    const config = computed(() => props.config || {});
+    const panelConfig = computed(() => props.config || {});
+
+    const downloadTableAsCSV = (title?: string) => {
+      innerTableRef.value?.downloadTableAsCSV(title);
+    };
+
+    const downloadTableAsJSON = (title?: string) => {
+      innerTableRef.value?.downloadTableAsJSON(title);
+    };
 
     return {
+      t,
       filter,
       store,
       loading,
+      innerTableRef,
       tableColumns,
+      rowKeyFields,
       tableRows,
       filteredTableRows,
       pagination,
       selectedLegend,
       legendOptions,
       showLegendFooter,
-      config,
+      panelConfig,
+      downloadTableAsCSV,
+      downloadTableAsJSON,
     };
   },
 });
 </script>
-
-<style scoped lang="scss">
-.promql-table-chart {
-  position: relative;
-}
-
-.my-sticky-virtscroll-table {
-  /* height or max-height is important */
-  height: calc(100% - 1px);
-  position: absolute;
-  top: 0;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  overflow: auto;
-
-  :deep(.q-table__top),
-  :deep(.q-table__bottom),
-  :deep(thead tr:first-child th) {
-    /* bg color is important for th; just specify one */
-    background-color: #fff;
-  }
-
-  :deep(thead tr th) {
-    will-change: auto !important;
-    position: sticky;
-    z-index: 1;
-  }
-
-  /* this will be the loading indicator */
-  :deep(thead tr:last-child th) {
-    /* height of all previous header rows */
-    top: 48px;
-  }
-
-  :deep(thead tr:first-child th) {
-    top: 0;
-  }
-
-  :deep(.q-virtual-scroll) {
-    will-change: auto !important;
-  }
-
-  // Sticky columns (horizontal scroll)
-  :deep(thead tr th.sticky-column),
-  :deep(tbody tr td.sticky-column) {
-    position: sticky !important;
-    left: 0 !important;
-    z-index: 2;
-    background-color: #fff !important;
-    box-shadow: 2px 0 4px rgba(0, 0, 0, 0.1);
-  }
-
-  :deep(thead tr th.sticky-column) {
-    z-index: 3 !important; // Headers need higher z-index
-  }
-
-  // Support for multiple sticky columns - each subsequent column should be offset
-  :deep(thead tr th.sticky-column:nth-child(2)),
-  :deep(tbody tr td.sticky-column:nth-child(2)) {
-    left: var(--sticky-col-1-width, 150px) !important;
-  }
-
-  :deep(thead tr th.sticky-column:nth-child(3)),
-  :deep(tbody tr td.sticky-column:nth-child(3)) {
-    left: calc(
-      var(--sticky-col-1-width, 150px) + var(--sticky-col-2-width, 150px)
-    ) !important;
-  }
-}
-
-.my-sticky-virtscroll-table.q-dark {
-  :deep(.q-table__top),
-  :deep(.q-table__bottom),
-  :deep(thead tr:first-child th) {
-    /* bg color is important for th; just specify one */
-    background-color: $dark-page !important;
-  }
-
-  // Sticky columns in dark mode
-  :deep(thead tr th.sticky-column),
-  :deep(tbody tr td.sticky-column) {
-    background-color: $dark-page !important;
-  }
-}
-</style>

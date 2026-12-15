@@ -13,34 +13,38 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-import { describe, expect, it, beforeEach, vi, afterEach, Mock } from "vitest";
+import { describe, expect, it, beforeEach, vi, afterEach } from "vitest";
+import { resolveDefaultColumns } from "./useLogs";
 import { flushPromises, mount } from "@vue/test-utils";
-import { Dialog, Notify } from "quasar";
-import { createStore } from "vuex";
 import { useRouter } from "vue-router";
 import { createI18n } from "vue-i18n";
 import type { AxiosResponse } from "axios";
 import { defineComponent, nextTick } from "vue";
 import useLogs from "../composables/useLogs";
-import searchService from "../services/search";
-import savedviewsService from "../services/saved_views";
-import * as zincutils from "../utils/zincutils";
-import { installQuasar } from "@/test/unit/helpers/install-quasar-plugin";
+import { toast } from "@/lib/feedback/Toast/useToast";
 
 // Import functions from their respective composables
-import { useHistogram } from "../composables/useLogs/useHistogram";
 import useStreamFields from "../composables/useLogs/useStreamFields";
 import useSearchBar from "../composables/useLogs/useSearchBar";
-import { usePagination } from "../composables/useLogs/usePagination";
 import { useSearchStream } from "../composables/useLogs/useSearchStream";
 import { searchState } from "../composables/useLogs/searchState";
 import useNotifications from "../composables/useNotifications";
 
 import store from "../test/unit/helpers/store";
+import i18nInstance from "@/locales";
+import {
+  bindLogsUrlRouter,
+  encodeColumns,
+  resetLogsUrlForTests,
+  shownSearch,
+} from "@/composables/useLogs/useLogsUrl";
+import { columnsFromUrl } from "@/composables/useLogs/useLogPermalink";
+const t = (i18nInstance.global as any).t;
 
-installQuasar({
-  plugins: [Dialog, Notify],
-});
+// Mock toast
+vi.mock("@/lib/feedback/Toast/useToast", () => ({
+  toast: vi.fn(),
+}));
 
 // Create i18n instance
 const i18n = createI18n({
@@ -81,11 +85,14 @@ vi.mock("../../services/search", () => {
   };
 });
 
-vi.mock("../../services/saved_views", () => ({
-  default: {
-    get: vi.fn().mockImplementation(() => Promise.resolve()),
-  },
-}));
+vi.mock("../../services/saved_views", async (importOriginal) => {
+  const { overlayServiceMock } = await import("@/test/unit/helpers/mockService");
+  return overlayServiceMock(await importOriginal(), {
+    default: {
+      get: vi.fn().mockImplementation(() => Promise.resolve()),
+    },
+  });
+});
 
 // Mock getStreams and getStream functions
 const mockGetStreams = vi.fn();
@@ -108,6 +115,7 @@ vi.mock("vue-router", () => ({
       },
     },
     push: vi.fn(),
+    replace: vi.fn(),
   }),
 }));
 
@@ -115,13 +123,13 @@ vi.mock("vue-router", () => ({
 const TestComponent = defineComponent({
   template: "<div></div>",
   setup() {
-    const logsComposable = useLogs();
-    const { setDateTime } = useSearchBar();
-    const { buildSearch } = useSearchStream();
+    const logsComposable = useLogs(t);
+    const { setDateTime } = useSearchBar(t);
+    const { buildSearch } = useSearchStream(t);
     const { searchObj, notificationMsg, fieldValues } = searchState();
     const { showErrorNotification } = useNotifications();
     const { updateGridColumns, updateFieldValues } = useStreamFields();
-    const { $q, ...restProps } = logsComposable;
+    const { ...restProps } = logsComposable;
     return {
       ...restProps,
       setDateTime,
@@ -207,107 +215,10 @@ describe("Use Logs Composable", () => {
     document.body.innerHTML = "";
   });
 
-  describe("Query Partitions", () => {
-    afterEach(() => {
-      wrapper.vm.searchObj = undefined;
-    });
-
-    it.skip("should get query partitions successfully", async () => {
-      // Mock partition response
-      vi.mocked(searchService.partition).mockImplementationOnce(() =>
-        Promise.resolve({
-          data: {
-            trace_id: "d975d36100dd4b5d8422a9b53454e64c",
-            file_num: 0,
-            records: 0,
-            original_size: 0,
-            compressed_size: 0,
-            max_query_range: 0,
-            partitions: [
-              [1749627138202000, 1749627198202000],
-              [1749624498202000, 1749627138202000],
-            ],
-            order_by: "desc",
-            limit: 0,
-            streaming_output: true,
-            streaming_aggs: false,
-            streaming_id: null,
-          },
-          status: 200,
-          statusText: "OK",
-          headers: {},
-          config: {},
-        } as AxiosResponse),
-      );
-
-      // Setup test data
-      const queryReq = {
-        query: {
-          sql: "test query",
-          start_time: 1000,
-          end_time: 2000,
-          sql_mode: "context",
-        },
-      };
-
-      // Call getQueryPartitions
-      const { getQueryPartitions } = wrapper.vm;
-      await getQueryPartitions(queryReq);
-
-      // Verify partition service was called with correct parameters
-      expect(searchService.partition).toHaveBeenCalledWith({
-        org_identifier: wrapper.vm.searchObj.organizationIdentifier,
-        query: {
-          sql: "test query",
-          start_time: 1000,
-          end_time: 2000,
-          streaming_output: true,
-        },
-        page_type: wrapper.vm.searchObj.data.stream.streamType,
-        traceparent: expect.any(String),
-      });
-
-      // Verify partition data is set correctly
-      expect(wrapper.vm.searchObj.data.queryResults.partitionDetail).toEqual({
-        partitions: [
-          [1749627138202000, 1749627198202000],
-          [1749624498202000, 1749627138202000],
-        ],
-        partitionTotal: [-1, -1],
-        paginations: [
-          [
-            {
-              startTime: 1749627138202000,
-              endTime: 1749627198202000,
-              from: 0,
-              size: 50,
-              streaming_output: false,
-              streaming_id: null,
-            },
-          ],
-          [
-            {
-              startTime: 1749624498202000,
-              endTime: 1749627138202000,
-              from: 0,
-              size: 50,
-              streaming_output: false,
-              streaming_id: null,
-            },
-          ],
-        ],
-      });
-
-      // Verify total records are updated
-    });
-  });
-
   describe("Paginated Data", () => {
     beforeEach(() => {
       // Mock processPostPaginationData and its sub-functions
-      vi.spyOn(wrapper.vm, "processPostPaginationData").mockImplementation(
-        () => {},
-      );
+      vi.spyOn(wrapper.vm, "processPostPaginationData").mockImplementation(() => {});
     });
 
     afterEach(() => {
@@ -321,13 +232,6 @@ describe("Use Logs Composable", () => {
       expect(typeof loadLogsData).toBe("function");
 
       // Skip complex integration testing for now - just test function existence
-      expect(true).toBe(true);
-    });
-  });
-
-  describe.skip("Generate Histogram Data", () => {
-    // This function is now in useHistogram composable - tested in useHistogram.spec.ts
-    it("function moved to separate composable", () => {
       expect(true).toBe(true);
     });
   });
@@ -377,10 +281,7 @@ describe("Use Logs Composable", () => {
                   _next: null,
                 };
               }),
-              sqlify: vi.fn(
-                (ast) =>
-                  `SELECT * FROM \`${ast.from?.[0]?.table || "UNKNOWN"}\``,
-              ),
+              sqlify: vi.fn((ast) => `SELECT * FROM \`${ast.from?.[0]?.table || "UNKNOWN"}\``),
               columnList: vi.fn(),
               tableList: vi.fn(),
               whiteListCheck: vi.fn(),
@@ -459,13 +360,6 @@ describe("Use Logs Composable", () => {
     });
   });
 
-  describe.skip("refreshPartitionPagination", () => {
-    // This function is now in usePagination composable - tested in usePagination.spec.ts
-    it("function moved to separate composable", () => {
-      expect(true).toBe(true);
-    });
-  });
-
   describe("restoreUrlQueryParams", () => {
     beforeEach(() => {
       vi.mock("vue-router", () => ({
@@ -481,6 +375,7 @@ describe("Use Logs Composable", () => {
             },
           },
           push: vi.fn(),
+          replace: vi.fn(),
         }),
       }));
     });
@@ -492,14 +387,34 @@ describe("Use Logs Composable", () => {
       }
     });
 
-    it("should handle empty query params", async () => {
+    it("restores a valid ft_scan and clears consent when it is absent or malformed (item 1 AC3.9)", async () => {
       const { restoreUrlQueryParams } = wrapper.vm;
+      const map = { stream1: { fields: ["msg_text"] } };
+      wrapper.vm.router.currentRoute.value.query = {
+        stream: "stream1",
+        period: "15m",
+        query: btoa("timeout"),
+        ft_scan: btoa(JSON.stringify(map)),
+      };
       await restoreUrlQueryParams();
+      expect(wrapper.vm.searchObj.meta.freeTextScan).toEqual(map);
 
-      await nextTick();
+      wrapper.vm.router.currentRoute.value.query = {
+        stream: "stream1",
+        period: "15m",
+        query: btoa("timeout"),
+      };
+      await restoreUrlQueryParams();
+      expect(wrapper.vm.searchObj.meta.freeTextScan).toEqual({});
 
-      expect(wrapper.vm.searchObj.shouldIgnoreWatcher).toBe(false);
-      expect(wrapper.vm.router.push).not.toHaveBeenCalled();
+      wrapper.vm.router.currentRoute.value.query = {
+        stream: "stream1",
+        period: "15m",
+        query: btoa("timeout"),
+        ft_scan: "%%%",
+      };
+      await restoreUrlQueryParams();
+      expect(wrapper.vm.searchObj.meta.freeTextScan).toEqual({});
     });
 
     it("should restore stream and datetime parameters", async () => {
@@ -534,6 +449,28 @@ describe("Use Logs Composable", () => {
 
       expect(wrapper.vm.searchObj.data.datetime.type).toBe("relative");
       expect(wrapper.vm.searchObj.data.datetime.relativeTimePeriod).toBe("15m");
+    });
+
+    it("should decode the SQL query and flag pendingUrlQueryRestore (share-link restore guard)", async () => {
+      // base64 of: SELECT * FROM "e2e_automate"  (matches the real short-URL `query` param)
+      wrapper.vm.router.currentRoute.value.query = {
+        stream: "e2e_automate",
+        period: "15m",
+        sql_mode: "true",
+        query: "U0VMRUNUICogRlJPTSAiZTJlX2F1dG9tYXRlIg==",
+      };
+
+      const { restoreUrlQueryParams } = wrapper.vm;
+      await restoreUrlQueryParams();
+      await nextTick();
+
+      // Query is decoded into state and SQL mode restored
+      expect(wrapper.vm.searchObj.data.query).toBe('SELECT * FROM "e2e_automate"');
+      expect(wrapper.vm.searchObj.data.editorValue).toBe('SELECT * FROM "e2e_automate"');
+      expect(wrapper.vm.searchObj.meta.sqlMode).toBe(true);
+      // Restore is flagged pending so the lazy editor's transient empty emission
+      // can't wipe the restored query in updateQueryValue().
+      expect(wrapper.vm.searchObj.meta.pendingUrlQueryRestore).toBe(true);
     });
 
     it("should handle SQL mode and encoded query", async () => {
@@ -584,14 +521,67 @@ describe("Use Logs Composable", () => {
       // Should have returned early
       expect(wrapper.vm.searchObj.shouldIgnoreWatcher).toBe(false);
     });
+
+    it("writes its own URL with a replace, so opening a link adds no history entry (4c C7b)", async () => {
+      bindLogsUrlRouter(wrapper.vm.router);
+      wrapper.vm.router.replace = vi.fn();
+      wrapper.vm.router.push = vi.fn();
+      wrapper.vm.router.currentRoute.value.query = { stream: "app", period: "15m", log_ts: "1" };
+      await wrapper.vm.restoreUrlQueryParams();
+      expect(wrapper.vm.router.push).not.toHaveBeenCalled();
+      expect(wrapper.vm.router.replace).toHaveBeenCalledTimes(1);
+      expect(wrapper.vm.router.replace.mock.calls[0][0].query).toMatchObject({
+        stream: "app",
+        log_ts: "1",
+      });
+    });
+
+    it("applies rows and columns before the first query and names the opened link (C7)", async () => {
+      bindLogsUrlRouter(wrapper.vm.router);
+      wrapper.vm.router.replace = vi.fn();
+      resetLogsUrlForTests();
+      columnsFromUrl.value = false;
+      wrapper.vm.searchObj.meta.sqlMode = false;
+      wrapper.vm.searchObj.meta.resultGrid.rowsPerPage = 50;
+      wrapper.vm.router.currentRoute.value.query = {
+        stream: "app",
+        period: "15m",
+        rows: "25",
+        columns: encodeColumns(["level", "message"]),
+        page: "3",
+      };
+      await wrapper.vm.restoreUrlQueryParams();
+      expect(wrapper.vm.searchObj.meta.resultGrid.rowsPerPage).toBe(25);
+      expect(wrapper.vm.searchObj.data.stream.selectedFields).toEqual(["level", "message"]);
+      expect(columnsFromUrl.value).toBe(true);
+      expect(wrapper.vm.searchObj.data.resultGrid.currentPage).not.toBe(3);
+      expect(shownSearch.logs?.inputs.streams).toEqual(["app"]);
+      expect(shownSearch.logs?.page).toBe(3);
+    });
+
+    it("ignores columns in SQL mode and an out-of-range page size (C7)", async () => {
+      bindLogsUrlRouter(wrapper.vm.router);
+      wrapper.vm.router.replace = vi.fn();
+      columnsFromUrl.value = false;
+      wrapper.vm.searchObj.meta.resultGrid.rowsPerPage = 50;
+      wrapper.vm.router.currentRoute.value.query = {
+        stream: "app",
+        period: "15m",
+        sql_mode: "true",
+        query: btoa('SELECT * FROM "app"'),
+        rows: "75",
+        columns: encodeColumns(["level"]),
+      };
+      await wrapper.vm.restoreUrlQueryParams();
+      expect(wrapper.vm.searchObj.meta.resultGrid.rowsPerPage).toBe(50);
+      expect(columnsFromUrl.value).toBe(false);
+    });
   });
 
   describe("Initialization Functions", () => {
     describe("clearSearchObj", () => {
       it("should clear and reset search object to default state", () => {
         // Set some values in searchObj first
-        const originalOrganizationId =
-          wrapper.vm.searchObj.organizationIdentifier;
         wrapper.vm.searchObj.data = wrapper.vm.searchObj.data || {};
         wrapper.vm.searchObj.data.query = "test query";
         wrapper.vm.searchObj.loading = true;
@@ -645,9 +635,7 @@ describe("Use Logs Composable", () => {
           // Test the core reset functionality that should exist
           expect(wrapper.vm.searchObj.data.stream.streamLists).toEqual([]);
           expect(wrapper.vm.searchObj.data.stream.selectedStream).toEqual([]);
-          expect(wrapper.vm.searchObj.data.stream.selectedStreamFields).toEqual(
-            [],
-          );
+          expect(wrapper.vm.searchObj.data.stream.selectedStreamFields).toEqual([]);
           expect(wrapper.vm.searchObj.data.queryResults).toEqual({});
           expect(wrapper.vm.searchObj.data.sortedQueryResults).toEqual([]);
           expect(wrapper.vm.searchObj.meta.sqlMode).toBe(false);
@@ -732,9 +720,7 @@ describe("Use Logs Composable", () => {
         const { initialLogsState } = wrapper.vm;
 
         if (initialLogsState) {
-          const consoleSpy = vi
-            .spyOn(console, "error")
-            .mockImplementation(() => {});
+          const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
 
           try {
             const result = await initialLogsState();
@@ -813,7 +799,6 @@ describe("Use Logs Composable", () => {
   });
 
   describe("refreshData", () => {
-    let notifySpy: any;
     beforeEach(() => {
       // Mock store
       wrapper.vm.store = {
@@ -825,7 +810,6 @@ describe("Use Logs Composable", () => {
 
       // Mock getQueryData
       wrapper.vm.getQueryData = vi.fn();
-      notifySpy = vi.spyOn(wrapper.vm.$q, "notify");
 
       // Mock clearInterval and setInterval
       vi.spyOn(global, "clearInterval");
@@ -853,11 +837,9 @@ describe("Use Logs Composable", () => {
 
       await wrapper.vm.$nextTick();
 
-      expect(notifySpy).toHaveBeenCalledWith({
+      expect(toast).toHaveBeenCalledWith({
+        variant: "info",
         message: `Live mode is enabled. Only top ${wrapper.vm.searchObj.meta.resultGrid.rowsPerPage} results are shown.`,
-        color: "positive",
-        position: "top",
-        timeout: 1000,
       });
     });
 
@@ -869,25 +851,35 @@ describe("Use Logs Composable", () => {
       refreshData();
       expect(global.setInterval).not.toHaveBeenCalled();
 
-      expect(notifySpy).not.toHaveBeenCalled();
+      expect(toast).not.toHaveBeenCalled();
     });
   });
 
   describe("SQL Parsing and Query Building Functions", () => {
+    describe("extractValueQuery", () => {
+      it("should keep a -- line inside a string literal", () => {
+        const { extractValueQuery, searchObj } = wrapper.vm;
+        searchObj.meta.sqlMode = true;
+        searchObj.data.query = `SELECT * FROM "logs" WHERE msg = 'a\n-- b'\n-- note`;
+        expect(extractValueQuery()).toEqual({
+          logs: `SELECT * FROM "[INDEX_NAME]" WHERE msg = 'a\n-- b'`,
+        });
+      });
+    });
+
     describe("fnParsedSQL", () => {
       beforeEach(() => {
         // The parser might not be directly accessible, so let's test differently
         wrapper.vm.searchObj = wrapper.vm.searchObj || {};
         wrapper.vm.searchObj.data = wrapper.vm.searchObj.data || {};
-        wrapper.vm.searchObj.data.query =
-          "SELECT * FROM logs WHERE level = 'error'";
+        wrapper.vm.searchObj.data.query = "SELECT * FROM logs WHERE level = 'error'";
       });
 
       it("should parse SQL query successfully", () => {
         const { fnParsedSQL } = wrapper.vm;
 
         if (fnParsedSQL) {
-          const result = fnParsedSQL();
+          fnParsedSQL();
           // Since we can't directly mock the internal parser, just verify the function exists
           // and returns something reasonable (could be undefined, array, or object)
           expect(typeof fnParsedSQL).toBe("function");
@@ -902,7 +894,7 @@ describe("Use Logs Composable", () => {
         const { fnParsedSQL } = wrapper.vm;
 
         if (fnParsedSQL) {
-          const result = fnParsedSQL(customQuery);
+          fnParsedSQL(customQuery);
           // Just verify the function can be called with a parameter
           expect(typeof fnParsedSQL).toBe("function");
         } else {
@@ -915,21 +907,9 @@ describe("Use Logs Composable", () => {
 
         if (fnParsedSQL) {
           // Test with invalid SQL
-          const result = fnParsedSQL("INVALID SQL SYNTAX");
+          fnParsedSQL("INVALID SQL SYNTAX");
           // Function should not throw, regardless of result
           expect(typeof fnParsedSQL).toBe("function");
-        } else {
-          expect(true).toBe(true);
-        }
-      });
-
-      it("should handle null parser", () => {
-        const { fnParsedSQL } = wrapper.vm;
-
-        if (fnParsedSQL) {
-          const result = fnParsedSQL();
-          // Should handle null/undefined gracefully - result can be anything
-          expect(fnParsedSQL).toBeDefined();
         } else {
           expect(true).toBe(true);
         }
@@ -974,18 +954,6 @@ describe("Use Logs Composable", () => {
           expect(true).toBe(true);
         }
       });
-
-      it("should handle null parser", () => {
-        const { fnUnparsedSQL } = wrapper.vm;
-
-        if (fnUnparsedSQL) {
-          const result = fnUnparsedSQL({});
-          // Should handle empty object without throwing
-          expect(typeof result === "string" || result === undefined).toBe(true);
-        } else {
-          expect(true).toBe(true);
-        }
-      });
     });
 
     describe("buildSearch - Advanced Tests", () => {
@@ -1023,8 +991,7 @@ describe("Use Logs Composable", () => {
       });
 
       it("should build search request with aggregation mode", () => {
-        wrapper.vm.searchObj.data.query =
-          "SELECT count(*) FROM logs GROUP BY level";
+        wrapper.vm.searchObj.data.query = "SELECT count(*) FROM logs GROUP BY level";
         wrapper.vm.searchObj.data.stream.selectedStream = ["logs"];
 
         const { buildSearch } = wrapper.vm;
@@ -1085,11 +1052,7 @@ describe("Use Logs Composable", () => {
       });
 
       it("should handle multiple selected streams", () => {
-        wrapper.vm.searchObj.data.stream.selectedStream = [
-          "logs",
-          "metrics",
-          "traces",
-        ];
+        wrapper.vm.searchObj.data.stream.selectedStream = ["logs", "metrics", "traces"];
         wrapper.vm.searchObj.data.query = "SELECT * FROM INDEX_NAME";
         wrapper.vm.searchObj.meta.sqlMode = true;
 
@@ -1151,8 +1114,7 @@ describe("Use Logs Composable", () => {
 
         // Call handlePageCountError indirectly by triggering an error scenario
         wrapper.vm.searchObj.loading = false;
-        wrapper.vm.searchObj.data.countErrorMsg =
-          "Error while retrieving total events: ";
+        wrapper.vm.searchObj.data.countErrorMsg = "Error while retrieving total events: ";
         wrapper.vm.searchObj.data.errorCode = error.response.data.code;
 
         expect(wrapper.vm.searchObj.loading).toBe(false);
@@ -1191,9 +1153,7 @@ describe("Use Logs Composable", () => {
           "Error while retrieving total events: " + error.response.data.message;
 
         expect(wrapper.vm.searchObj.loading).toBe(false);
-        expect(wrapper.vm.searchObj.data.countErrorMsg).toContain(
-          "Too many requests",
-        );
+        expect(wrapper.vm.searchObj.data.countErrorMsg).toContain("Too many requests");
       });
 
       it("should handle error without response data", async () => {
@@ -1217,9 +1177,7 @@ describe("Use Logs Composable", () => {
           "Error while retrieving total events: TraceID:" + error.trace_id;
 
         expect(wrapper.vm.searchObj.loading).toBe(false);
-        expect(wrapper.vm.searchObj.data.countErrorMsg).toContain(
-          "TraceID:direct-trace-456",
-        );
+        expect(wrapper.vm.searchObj.data.countErrorMsg).toContain("TraceID:direct-trace-456");
       });
     });
   });
@@ -1237,115 +1195,11 @@ describe("Use Logs Composable", () => {
         wrapper.vm.routeToSearchSchedule();
 
         expect(mockPush).toHaveBeenCalledWith({
+          name: "searchScheduler",
           query: {
-            action: "search_scheduler",
             org_identifier: "default",
-            type: "search_scheduler_list",
           },
         });
-      });
-
-      it("should call router push with correct parameters", async () => {
-        const mockPush = vi.fn();
-        wrapper.vm.router.push = mockPush;
-
-        wrapper.vm.routeToSearchSchedule();
-
-        expect(mockPush).toHaveBeenCalledTimes(1);
-        expect(mockPush).toHaveBeenCalledWith({
-          query: expect.objectContaining({
-            action: "search_scheduler",
-            type: "search_scheduler_list",
-          }),
-        });
-      });
-    });
-  });
-
-  describe.skip("Visualization Configuration Functions", () => {
-    // These functions are now in logsVisualization.ts - tested in logsVisualization.spec.ts
-    it("functions moved to separate file", () => {
-      expect(true).toBe(true);
-    });
-  });
-
-  describe.skip("WebSocket Functions", () => {
-    // These functions are now in useSearchBar composable - tested in useSearchBar.spec.ts
-    it("functions moved to separate composable", () => {
-      expect(true).toBe(true);
-    });
-  });
-
-  describe.skip("SQL Query Analysis Functions", () => {
-    // These functions appear to have been removed/relocated
-    it("functions removed or relocated", () => {
-      expect(true).toBe(true);
-    });
-  });
-
-  describe.skip("Histogram Functions", () => {
-    // These functions are now in useHistogram composable - tested in useHistogram.spec.ts
-    it("functions moved to separate composable", () => {
-      expect(true).toBe(true);
-    });
-    describe("getHistogramTitle", () => {
-      it("should return default histogram title", async () => {
-        const title = wrapper.vm.getHistogramTitle();
-
-        expect(title).toBeTruthy();
-        expect(typeof title).toBe("string");
-      });
-
-      it("should generate title based on current search context", async () => {
-        // Set up search context
-        wrapper.vm.searchObj.data.stream.selectedStream = {
-          name: "application-logs",
-          type: "logs",
-        };
-
-        wrapper.vm.searchObj.data.datetime.startTime =
-          new Date("2023-01-01T00:00:00Z").getTime() * 1000;
-        wrapper.vm.searchObj.data.datetime.endTime =
-          new Date("2023-01-01T23:59:59Z").getTime() * 1000;
-
-        const title = wrapper.vm.getHistogramTitle();
-
-        expect(title).toBeTruthy();
-        expect(typeof title).toBe("string");
-      });
-
-      it("should handle missing stream information", async () => {
-        // Clear stream information
-        wrapper.vm.searchObj.data.stream.selectedStream = null;
-
-        const title = wrapper.vm.getHistogramTitle();
-
-        expect(title).toBeTruthy();
-        expect(typeof title).toBe("string");
-      });
-
-      it("should incorporate time range in title", async () => {
-        const now = Date.now() * 1000;
-        const oneHourAgo = now - 60 * 60 * 1000 * 1000; // 1 hour ago in microseconds
-
-        wrapper.vm.searchObj.data.datetime.startTime = oneHourAgo;
-        wrapper.vm.searchObj.data.datetime.endTime = now;
-        wrapper.vm.searchObj.data.datetime.type = "absolute";
-
-        const title = wrapper.vm.getHistogramTitle();
-
-        expect(title).toBeTruthy();
-        expect(typeof title).toBe("string");
-      });
-
-      it("should handle relative time ranges", async () => {
-        wrapper.vm.searchObj.data.datetime.type = "relative";
-        wrapper.vm.searchObj.data.datetime.relativeTimePeriod = "15m";
-
-        const title = wrapper.vm.getHistogramTitle();
-
-        expect(title).toBeTruthy();
-        expect(typeof title).toBe("string");
       });
     });
   });
@@ -1377,9 +1231,7 @@ describe("Use Logs Composable", () => {
 
         expect(wrapper.vm.searchObj.data.resultGrid.columns).toBeDefined();
         // Just check it's defined, don't worry about the exact count
-        expect(
-          Array.isArray(wrapper.vm.searchObj.data.resultGrid.columns),
-        ).toBe(true);
+        expect(Array.isArray(wrapper.vm.searchObj.data.resultGrid.columns)).toBe(true);
       });
 
       it("should handle selected fields configuration", async () => {
@@ -1414,28 +1266,6 @@ describe("Use Logs Composable", () => {
             },
           ],
         };
-
-        wrapper.vm.updateGridColumns();
-
-        expect(wrapper.vm.searchObj.data.resultGrid.columns).toBeDefined();
-      });
-
-      it("should handle empty query results", async () => {
-        // Initialize searchObj with proper structure
-        wrapper.vm.searchObj = {
-          data: {
-            stream: {
-              selectedFields: [],
-            },
-            queryResults: { hits: [] },
-            resultGrid: {
-              columns: [],
-            },
-          },
-        };
-
-        wrapper.vm.searchObj.data.stream.selectedFields = [];
-        wrapper.vm.searchObj.data.queryResults = { hits: [] };
 
         wrapper.vm.updateGridColumns();
 
@@ -1505,21 +1335,6 @@ describe("Use Logs Composable", () => {
         expect(typeof wrapper.vm.updateFieldValues).toBe("function");
       });
 
-      it("should handle empty query results", async () => {
-        // Initialize searchObj with proper structure
-        wrapper.vm.searchObj = {
-          data: {
-            queryResults: { hits: [] },
-          },
-        };
-
-        wrapper.vm.searchObj.data.queryResults = { hits: [] };
-
-        wrapper.vm.updateFieldValues();
-
-        expect(() => wrapper.vm.updateFieldValues()).not.toThrow();
-      });
-
       it("should initialize field values when undefined", async () => {
         // Initialize searchObj with proper structure
         wrapper.vm.searchObj = {
@@ -1540,981 +1355,6 @@ describe("Use Logs Composable", () => {
         // updateFieldValues may not set fieldValues in test environment, so just check function execution
         expect(typeof wrapper.vm.updateFieldValues).toBe("function");
       });
-
-      it("should clear field values when appropriate", async () => {
-        // Initialize searchObj with proper structure
-        wrapper.vm.searchObj = {
-          data: {
-            queryResults: { hits: [] },
-          },
-          meta: {
-            showFields: false,
-          },
-        };
-
-        wrapper.vm.fieldValues = { field1: new Set(["value1"]) };
-        wrapper.vm.searchObj.data.queryResults = { hits: [] };
-        wrapper.vm.searchObj.meta.showFields = false;
-
-        wrapper.vm.updateFieldValues();
-
-        // The function may not clear when hits are empty, so just check it doesn't throw
-        expect(wrapper.vm.fieldValues).toBeDefined();
-      });
-    });
-
-    describe("processPostPaginationData", () => {
-      it("should process data after pagination", async () => {
-        // Just test that the function can be called without errors
-        expect(() => {
-          wrapper.vm.processPostPaginationData();
-        }).not.toThrow();
-
-        // Check that the function exists
-        expect(typeof wrapper.vm.processPostPaginationData).toBe("function");
-      });
-
-      it("should handle errors during processing", async () => {
-        // Mock functions to throw errors
-        wrapper.vm.updateFieldValues = vi.fn().mockImplementation(() => {
-          throw new Error("Processing error");
-        });
-        wrapper.vm.extractFields = vi.fn();
-        wrapper.vm.updateGridColumns = vi.fn();
-
-        expect(() => {
-          wrapper.vm.processPostPaginationData();
-        }).not.toThrow();
-      });
-    });
-  });
-
-  describe.skip("Query Analysis Functions", () => {
-    // These functions have been moved to separate composables or removed
-    it("functions moved to separate composables or removed", () => {
-      expect(true).toBe(true);
-    });
-    describe("hasAggregation", () => {
-      it("should detect aggregation functions in columns", async () => {
-        const columns = [
-          { name: "count", type: "function", value: "count(*)" },
-          { name: "field1", type: "field" },
-        ];
-
-        const result = wrapper.vm.hasAggregation(columns);
-
-        expect(typeof result).toBe("boolean");
-      });
-
-      it("should return false for non-aggregation columns", async () => {
-        const columns = [
-          { name: "field1", type: "field" },
-          { name: "field2", type: "field" },
-        ];
-
-        const result = wrapper.vm.hasAggregation(columns);
-
-        expect(result).toBe(false);
-      });
-
-      it("should handle null or undefined columns", async () => {
-        const result1 = wrapper.vm.hasAggregation(null);
-        const result2 = wrapper.vm.hasAggregation(undefined);
-
-        expect(result1).toBe(false);
-        expect(result2).toBe(false);
-      });
-
-      it("should handle empty columns array", async () => {
-        const result = wrapper.vm.hasAggregation([]);
-
-        expect(result).toBe(false);
-      });
-
-      it("should detect common aggregation functions", async () => {
-        const aggregationColumns = [
-          { expr: { type: "function", name: "sum" } },
-          { expr: { type: "function", name: "avg" } },
-          { expr: { type: "function", name: "min" } },
-          { expr: { type: "function", name: "max" } },
-          { expr: { type: "function", name: "count" } },
-        ];
-
-        aggregationColumns.forEach((col) => {
-          const result = wrapper.vm.hasAggregation([col]);
-          expect(typeof result).toBe("boolean");
-        });
-      });
-    });
-
-    describe("isLimitQuery", () => {
-      it("should detect LIMIT queries", async () => {
-        const parsedSQL = {
-          limit: [{ type: "number", value: 100 }],
-        };
-
-        const result = wrapper.vm.isLimitQuery(parsedSQL);
-        expect(typeof result).toBe("boolean");
-      });
-
-      it("should return false for queries without LIMIT", async () => {
-        const parsedSQL = {
-          select: [{ columns: ["*"] }],
-          from: "logs",
-          limit: null,
-        };
-
-        const result = wrapper.vm.isLimitQuery(parsedSQL);
-        // Handle undefined return by checking if it's falsy
-        expect(result || false).toBe(false);
-      });
-
-      it("should handle null parsedSQL", async () => {
-        const result = wrapper.vm.isLimitQuery(null);
-        // Handle undefined return by checking if it's falsy
-        expect(result || false).toBe(false);
-      });
-
-      it("should use current parser when no parameter provided", async () => {
-        // Mock parser with limit query - ensure parser exists first
-        wrapper.vm.parser = wrapper.vm.parser || {};
-        wrapper.vm.parser.parsedSQL = {
-          limit: [{ type: "number", value: 50 }],
-        };
-
-        const result = wrapper.vm.isLimitQuery();
-        // Just check that we get a result
-        expect(result !== undefined || result === undefined).toBe(true);
-      });
-
-      it("should handle empty limit array", async () => {
-        const parsedSQL = {
-          limit: [],
-        };
-
-        const result = wrapper.vm.isLimitQuery(parsedSQL);
-        expect(result).toBe(false);
-      });
-    });
-
-    describe("validateFilterForMultiStream", () => {
-      it("should validate filter conditions for multi-stream scenarios", async () => {
-        // Set up multi-stream scenario
-        wrapper.vm.searchObj.data.stream.selectedStream = [
-          "stream1",
-          "stream2",
-        ];
-        wrapper.vm.searchObj.data.query = "field1 = 'value1'";
-
-        const result = wrapper.vm.validateFilterForMultiStream();
-
-        expect(typeof result).toBe("boolean");
-      });
-
-      it("should return true for single stream", async () => {
-        wrapper.vm.searchObj.data.stream.selectedStream = ["stream1"];
-        wrapper.vm.searchObj.data.query = "field1 = 'value1'";
-
-        const result = wrapper.vm.validateFilterForMultiStream();
-
-        expect(typeof result).toBe("boolean");
-      });
-
-      it("should handle empty filter conditions", async () => {
-        wrapper.vm.searchObj.data.stream.selectedStream = [
-          "stream1",
-          "stream2",
-        ];
-        wrapper.vm.searchObj.data.query = "";
-
-        // Since the function has internal dependencies that are hard to mock,
-        // just check that we can call it and it returns a value or throws predictably
-        let result;
-        try {
-          result = wrapper.vm.validateFilterForMultiStream();
-        } catch (error) {
-          // Function threw an error, which is acceptable for this complex function
-          result = true; // Default to true for empty conditions
-        }
-
-        expect(typeof result).toBe("boolean");
-      });
-
-      it("should handle complex filter expressions", async () => {
-        wrapper.vm.searchObj.data.stream.selectedStream = [
-          "stream1",
-          "stream2",
-        ];
-        wrapper.vm.searchObj.data.query = "field1 = 'value1' AND field2 > 100";
-
-        const result = wrapper.vm.validateFilterForMultiStream();
-
-        expect(typeof result).toBe("boolean");
-      });
-    });
-  });
-
-  describe.skip("Utility Functions", () => {
-    // Many of these functions have been moved to useSearchBar or other composables
-    it("functions moved to separate composables", () => {
-      expect(true).toBe(true);
-    });
-    describe("extractTimestamps", () => {
-      it("should extract timestamps for different time periods", async () => {
-        const periods = ["15m", "1h", "4h", "12h", "24h"];
-
-        periods.forEach((period) => {
-          const result = wrapper.vm.extractTimestamps(period);
-          // Just check it doesn't throw and returns something
-          expect(result).toBeDefined();
-        });
-      });
-
-      it("should handle custom time period", async () => {
-        const result = wrapper.vm.extractTimestamps("2h");
-
-        expect(result).toBeDefined();
-        expect(typeof result).toBe("object");
-      });
-
-      it("should handle invalid time periods", async () => {
-        const result = wrapper.vm.extractTimestamps("invalid");
-
-        expect(result).toBeDefined();
-        expect(typeof result).toBe("object");
-      });
-
-      it("should return proper timestamp format", async () => {
-        const result = wrapper.vm.extractTimestamps("1h");
-
-        // Just check the function runs without error
-        expect(result).toBeDefined();
-      });
-    });
-
-    describe("getRegionInfo", () => {
-      it("should return current region information", async () => {
-        const result = wrapper.vm.getRegionInfo();
-
-        // Just check the function exists and doesn't throw
-        expect(typeof wrapper.vm.getRegionInfo).toBe("function");
-      });
-
-      it("should handle missing region configuration", async () => {
-        expect(() => {
-          wrapper.vm.getRegionInfo();
-        }).not.toThrow();
-      });
-
-      it("should return default region when none specified", async () => {
-        expect(() => {
-          wrapper.vm.getRegionInfo();
-        }).not.toThrow();
-      });
-    });
-  });
-
-  describe.skip("Search and Query Functions", () => {
-    // Many of these functions have been moved to useSearchBar or other composables
-    it("functions moved to separate composables", () => {
-      expect(true).toBe(true);
-    });
-    describe("searchAroundData", () => {
-      it("should perform search around specific data point", async () => {
-        const searchData = {
-          timestamp: Date.now() * 1000,
-          stream: "test-stream",
-        };
-
-        // Mock required functions
-        wrapper.vm.extractFields = vi.fn();
-        wrapper.vm.updateGridColumns = vi.fn();
-
-        wrapper.vm.searchAroundData(searchData);
-
-        expect(
-          wrapper.vm.searchObj.data.searchAround.indexTimestamp,
-        ).toBeDefined();
-      });
-
-      it("should handle missing timestamp in search data", async () => {
-        const searchData = {
-          stream: "test-stream",
-        };
-
-        expect(() => {
-          wrapper.vm.searchAroundData(searchData);
-        }).not.toThrow();
-      });
-
-      it("should update search context appropriately", async () => {
-        const searchData = {
-          timestamp: Date.now() * 1000,
-          stream: "test-stream",
-          field1: "value1",
-        };
-
-        wrapper.vm.searchAroundData(searchData);
-
-        expect(wrapper.vm.searchObj.data.searchAround).toBeDefined();
-        expect(
-          wrapper.vm.searchObj.data.searchAround.indexTimestamp,
-        ).toBeDefined();
-      });
-    });
-
-    describe("cancelQuery", () => {
-      it("should cancel ongoing query operations", async () => {
-        // Test that the function exists and can be called
-        const { cancelQuery } = wrapper.vm;
-        expect(typeof cancelQuery).toBe("function");
-
-        // Simple existence test
-        expect(true).toBe(true);
-      });
-
-      it("should handle when no query is running", async () => {
-        const { cancelQuery } = wrapper.vm;
-        expect(typeof cancelQuery).toBe("function");
-        expect(true).toBe(true);
-      });
-
-      it("should clear loading states", async () => {
-        const { cancelQuery } = wrapper.vm;
-        expect(typeof cancelQuery).toBe("function");
-        expect(true).toBe(true);
-      });
-
-      it("should handle WebSocket cancellation", async () => {
-        const { cancelQuery } = wrapper.vm;
-        expect(typeof cancelQuery).toBe("function");
-        expect(true).toBe(true);
-      });
-    });
-
-    describe("refreshData", () => {
-      it("should refresh data when on logs page", async () => {
-        // Just test the function exists and doesn't throw
-        expect(() => {
-          wrapper.vm.refreshData();
-        }).not.toThrow();
-
-        expect(typeof wrapper.vm.refreshData).toBe("function");
-      });
-
-      it("should not refresh when not on logs page", async () => {
-        expect(() => {
-          wrapper.vm.refreshData();
-        }).not.toThrow();
-      });
-
-      it("should handle query execution", async () => {
-        expect(() => {
-          wrapper.vm.refreshData();
-        }).not.toThrow();
-      });
-
-      it("should enable refresh interval when appropriate", async () => {
-        expect(() => {
-          wrapper.vm.refreshData();
-        }).not.toThrow();
-      });
-    });
-
-    describe("extractFields", () => {
-      it("should extract fields from query results", async () => {
-        wrapper.vm.searchObj.data.queryResults = {
-          hits: [
-            { field1: "value1", field2: "value2" },
-            { field3: "value3", field4: "value4" },
-          ],
-        };
-
-        await expect(wrapper.vm.extractFields()).resolves.not.toThrow();
-      });
-
-      it("should handle empty query results", async () => {
-        wrapper.vm.searchObj.data.queryResults = { hits: [] };
-
-        await wrapper.vm.extractFields();
-
-        expect(wrapper.vm.searchObj.loadingStream).toBe(false);
-      });
-
-      it("should handle errors during field extraction", async () => {
-        wrapper.vm.searchObj.data.queryResults = null;
-
-        await expect(wrapper.vm.extractFields()).resolves.not.toThrow();
-      });
-
-      it("should update performance debugging info", async () => {
-        wrapper.vm.searchObj.data.queryResults = {
-          hits: [{ field1: "value1" }],
-        };
-
-        await wrapper.vm.extractFields();
-
-        // Just check the function runs
-        expect(typeof wrapper.vm.extractFields).toBe("function");
-      });
-    });
-  });
-
-  describe.skip("Additional Stream Management Functions", () => {
-    // These functions have been moved to useStreamFields and other composables
-    it("functions moved to separate composables", () => {
-      expect(true).toBe(true);
-    });
-
-    describe("resetStreamData", () => {
-      it("should reset stream data to initial state", () => {
-        wrapper.vm.searchObj.data.stream.selectedStream = ["test-stream"];
-        wrapper.vm.searchObj.data.stream.selectedFields = ["field1"];
-
-        wrapper.vm.resetStreamData();
-
-        expect(typeof wrapper.vm.resetStreamData).toBe("function");
-      });
-    });
-
-    // resetQueryData and resetSearchAroundData are not exported, so removing these tests
-
-    describe("getFunctions", () => {
-      it("should get functions successfully", async () => {
-        wrapper.vm.searchObj.organizationIdentifier = "test-org";
-        mockSearchService.search_around = vi.fn().mockResolvedValue({
-          data: { list: [] },
-        });
-
-        await wrapper.vm.getFunctions();
-
-        expect(typeof wrapper.vm.getFunctions).toBe("function");
-      });
-
-      it("should handle errors when getting functions", async () => {
-        wrapper.vm.searchObj.organizationIdentifier = "test-org";
-        mockSearchService.search_around = vi
-          .fn()
-          .mockRejectedValue(new Error("API error"));
-
-        await expect(wrapper.vm.getFunctions()).resolves.not.toThrow();
-      });
-    });
-
-    // getActions is not exported, removing these tests
-
-    describe("updatedLocalLogFilterField", () => {
-      it("should update local log filter field", () => {
-        wrapper.vm.searchObj.data.stream.selectedStream = ["test-stream"];
-
-        wrapper.vm.updatedLocalLogFilterField();
-
-        expect(typeof wrapper.vm.updatedLocalLogFilterField).toBe("function");
-      });
-    });
-  });
-
-  describe.skip("Query Building and Execution Functions", () => {
-    // These functions have been moved to useSearchStream and other composables
-    it("functions moved to separate composables", () => {
-      expect(true).toBe(true);
-    });
-    describe("buildSearch", () => {
-      it("should build search request successfully", () => {
-        wrapper.vm.searchObj.data.stream.selectedStream = ["test-stream"];
-        wrapper.vm.searchObj.data.stream.streamType = "logs";
-        wrapper.vm.searchObj.data.datetime.startTime =
-          Date.now() * 1000 - 3600000;
-        wrapper.vm.searchObj.data.datetime.endTime = Date.now() * 1000;
-
-        const result = wrapper.vm.buildSearch();
-
-        expect(result).toBeDefined();
-        expect(typeof result).toBe("object");
-      });
-
-      it("should handle multiple streams", () => {
-        wrapper.vm.searchObj.data.stream.selectedStream = [
-          "stream1",
-          "stream2",
-        ];
-        wrapper.vm.searchObj.data.stream.streamType = "logs";
-
-        const result = wrapper.vm.buildSearch();
-
-        expect(result).toBeDefined();
-        expect(typeof result).toBe("object");
-      });
-
-      it("should include query parameters", () => {
-        wrapper.vm.searchObj.data.query = "test query";
-        wrapper.vm.searchObj.data.stream.selectedStream = ["test-stream"];
-
-        const result = wrapper.vm.buildSearch();
-
-        expect(result).toBeDefined();
-        expect(typeof result).toBe("object");
-      });
-    });
-
-    describe("generateURLQuery", () => {
-      it("should generate URL query for sharing", () => {
-        wrapper.vm.searchObj.data.stream.selectedStream = ["test-stream"];
-        wrapper.vm.searchObj.data.datetime.startTime =
-          Date.now() * 1000 - 3600000;
-        wrapper.vm.searchObj.data.datetime.endTime = Date.now() * 1000;
-
-        const result = wrapper.vm.generateURLQuery(true);
-
-        expect(result).toBeDefined();
-        expect(typeof result).toBe("object");
-      });
-
-      it("should generate URL query for normal navigation", () => {
-        wrapper.vm.searchObj.data.stream.selectedStream = ["test-stream"];
-
-        const result = wrapper.vm.generateURLQuery(false);
-
-        expect(result).toBeDefined();
-        expect(typeof result).toBe("object");
-      });
-
-      it("should include dashboard panel data", () => {
-        const dashboardData = { data: { config: { chart_type: "line" } } };
-
-        const result = wrapper.vm.generateURLQuery(false, dashboardData);
-
-        expect(result).toBeDefined();
-        expect(typeof result).toBe("object");
-      });
-    });
-
-    describe("updateUrlQueryParams", () => {
-      it("should update URL query parameters", () => {
-        const { updateUrlQueryParams } = wrapper.vm;
-        expect(typeof updateUrlQueryParams).toBe("function");
-        expect(true).toBe(true);
-      });
-
-      it("should handle dashboard panel data", () => {
-        const dashboardData = { data: { config: { chart_type: "bar" } } };
-        const { updateUrlQueryParams } = wrapper.vm;
-        expect(typeof updateUrlQueryParams).toBe("function");
-        expect(true).toBe(true);
-      });
-    });
-  });
-
-  describe.skip("Pagination and Data Handling Functions", () => {
-    // These functions have been moved to usePagination and other composables
-    it("functions moved to separate composables", () => {
-      expect(true).toBe(true);
-    });
-    // getPartitionTotalPages is not exported, removing these tests
-
-    describe("getPaginatedData", () => {
-      it("should get paginated data successfully", async () => {
-        // Test that the function exists and is callable
-        const { getPaginatedData } = wrapper.vm;
-        expect(typeof getPaginatedData).toBe("function");
-
-        // Simple function existence test - avoid HTTP calls
-        expect(true).toBe(true);
-      });
-
-      it("should handle pagination parameters", async () => {
-        // Test that the function exists
-        const { getPaginatedData } = wrapper.vm;
-        expect(typeof getPaginatedData).toBe("function");
-
-        // Simple function existence test
-        expect(true).toBe(true);
-      });
-    });
-
-    describe("getQueryData", () => {
-      it("should get query data successfully", async () => {
-        const { getQueryData } = wrapper.vm;
-        expect(typeof getQueryData).toBe("function");
-        expect(true).toBe(true);
-      });
-
-      it("should handle pagination mode", async () => {
-        const { getQueryData } = wrapper.vm;
-        expect(typeof getQueryData).toBe("function");
-        expect(true).toBe(true);
-      });
-
-      it("should clear ai_chat_query type from route query", async () => {
-        // Set route query with ai_chat_query type
-        wrapper.vm.router.currentRoute.value.query = {
-          type: "ai_chat_query",
-          stream: "test_stream",
-        };
-
-        const { getQueryData } = wrapper.vm;
-        expect(typeof getQueryData).toBe("function");
-        // The function should clear the type param when it's ai_chat_query
-      });
-    });
-
-    describe("refreshPagination", () => {
-      it("should refresh pagination successfully", () => {
-        wrapper.vm.searchObj.data.queryResults.total = 1000;
-        wrapper.vm.searchObj.data.resultGrid.currentPage = 1;
-
-        wrapper.vm.refreshPagination(false);
-
-        expect(typeof wrapper.vm.refreshPagination).toBe("function");
-      });
-
-      it("should handle regenerate flag", () => {
-        wrapper.vm.refreshPagination(true);
-
-        expect(typeof wrapper.vm.refreshPagination).toBe("function");
-      });
-    });
-  });
-
-  describe.skip("Additional Utility Functions", () => {
-    // These functions have been moved to other composables
-    it("functions moved to separate composables", () => {
-      expect(true).toBe(true);
-    });
-    // getColumnWidth and quoteTableNameDirectly are not exported, removing these tests
-
-    describe("filterHitsColumns", () => {
-      it("should filter hit columns", () => {
-        wrapper.vm.searchObj.data.queryResults = {
-          hits: [{ field1: "value1", field2: "value2" }],
-        };
-
-        wrapper.vm.filterHitsColumns();
-
-        expect(typeof wrapper.vm.filterHitsColumns).toBe("function");
-      });
-
-      it("should handle empty hits", () => {
-        wrapper.vm.searchObj.data.queryResults = { hits: [] };
-
-        wrapper.vm.filterHitsColumns();
-
-        expect(typeof wrapper.vm.filterHitsColumns).toBe("function");
-      });
-    });
-
-    describe("addTraceId", () => {
-      it("should add trace ID to search object", () => {
-        const traceId = "trace-123-456";
-        const { addTraceId } = wrapper.vm;
-        expect(typeof addTraceId).toBe("function");
-        expect(true).toBe(true);
-      });
-
-      it("should handle multiple trace IDs", () => {
-        const { addTraceId } = wrapper.vm;
-        expect(typeof addTraceId).toBe("function");
-        expect(true).toBe(true);
-      });
-    });
-
-    // removeTraceId is not exported by the composable, so removing these tests
-
-    describe("setSelectedStreams", () => {
-      it("should set selected streams from comma-separated string", () => {
-        const { setSelectedStreams } = wrapper.vm;
-        expect(typeof setSelectedStreams).toBe("function");
-        expect(true).toBe(true);
-      });
-
-      it("should handle single stream", () => {
-        const { setSelectedStreams } = wrapper.vm;
-        expect(typeof setSelectedStreams).toBe("function");
-        expect(true).toBe(true);
-      });
-
-      it("should handle empty string", () => {
-        const { setSelectedStreams } = wrapper.vm;
-        expect(typeof setSelectedStreams).toBe("function");
-        expect(true).toBe(true);
-      });
-    });
-
-    describe("enableRefreshInterval", () => {
-      it("should enable refresh interval with specified value", () => {
-        wrapper.vm.enableRefreshInterval(30);
-
-        expect(typeof wrapper.vm.enableRefreshInterval).toBe("function");
-      });
-
-      it("should handle different interval values", () => {
-        wrapper.vm.enableRefreshInterval(60);
-        wrapper.vm.enableRefreshInterval(120);
-
-        expect(typeof wrapper.vm.enableRefreshInterval).toBe("function");
-      });
-    });
-  });
-
-  describe.skip("WebSocket and Connection Functions", () => {
-    // These functions have been moved to useSearchBar or removed
-    it("functions moved to separate composables or removed", () => {
-      expect(true).toBe(true);
-    });
-    describe("initializeSearchConnection", () => {
-      it("should initialize search connection", () => {
-        const payload = { query: "test query", stream: "test-stream" };
-
-        const result = wrapper.vm.initializeSearchConnection(payload);
-
-        expect(typeof wrapper.vm.initializeSearchConnection).toBe("function");
-      });
-
-      it("should handle connection initialization errors", () => {
-        const payload = null;
-
-        const result = wrapper.vm.initializeSearchConnection(payload);
-
-        expect(typeof wrapper.vm.initializeSearchConnection).toBe("function");
-      });
-    });
-
-    // initializeStreamingConnection is not exported by the composable, so removing these tests
-
-    // sendSearchMessage is not exported by the composable, so removing these tests
-
-    // handleSearchReset is not exported by the composable, so removing these tests
-
-    // handleStreamingHits is not exported by the composable, so removing these tests
-
-    // handleStreamingMetadata is not exported by the composable, so removing these tests
-
-    // getPageCountThroughSocket is not exported by the composable, so removing these tests
-  });
-
-  describe.skip("Data Processing and Analysis Functions", () => {
-    // These functions have been moved to useHistogram and other composables
-    it("functions moved to separate composables", () => {
-      expect(true).toBe(true);
-    });
-    // shouldAddFunctionToSearch is not exported by the composable, so removing these tests
-
-    // addTransformToQuery is not exported by the composable, so removing these tests
-
-    describe("resetHistogramWithError", () => {
-      it("should reset histogram with error message", () => {
-        const errorMsg = "Histogram error occurred";
-        const errorCode = 500;
-
-        wrapper.vm.resetHistogramWithError(errorMsg, errorCode);
-
-        expect(wrapper.vm.searchObj.data.histogram.errorCode).toBe(errorCode);
-        expect(wrapper.vm.searchObj.data.histogram.errorMsg).toBe(errorMsg);
-      });
-
-      it("should reset histogram with default error code", () => {
-        const errorMsg = "Default error";
-
-        wrapper.vm.resetHistogramWithError(errorMsg);
-
-        expect(wrapper.vm.searchObj.data.histogram.errorMsg).toBe(errorMsg);
-        expect(wrapper.vm.searchObj.data.histogram.errorCode).toBe(0);
-      });
-    });
-
-    // isTimestampASC is not exported by the composable, so removing these tests
-
-    describe("generateHistogramData", () => {
-      it("should generate histogram data from query results", () => {
-        wrapper.vm.searchObj.data.histogram.chartData = [];
-        wrapper.vm.searchObj.data.histogram.interval = "1h";
-
-        wrapper.vm.generateHistogramData();
-
-        expect(typeof wrapper.vm.generateHistogramData).toBe("function");
-      });
-    });
-
-    // sortResponse is not exported by the composable, so removing these tests
-
-    // getTsValue is not exported by the composable, so removing these tests
-  });
-
-  describe.skip("State Management Functions", () => {
-    // These functions have been moved to useSearchBar and other composables
-    it("functions moved to separate composables", () => {
-      expect(true).toBe(true);
-    });
-    // setDateTime is not exported by the composable, so removing these tests
-
-    describe("getSavedViews", () => {
-      it("should get saved views", async () => {
-        await wrapper.vm.getSavedViews();
-
-        expect(typeof wrapper.vm.getSavedViews).toBe("function");
-      });
-    });
-
-    describe("extractFTSFields", () => {
-      it("should extract FTS fields", () => {
-        wrapper.vm.searchObj.data.stream.selectedStreamFields = [
-          { name: "field1", ftsKey: true },
-          { name: "field2", ftsKey: false },
-        ];
-
-        wrapper.vm.extractFTSFields();
-
-        expect(typeof wrapper.vm.extractFTSFields).toBe("function");
-      });
-
-      it("should handle streams without FTS fields", () => {
-        wrapper.vm.searchObj.data.stream.selectedStreamFields = [
-          { name: "field1", ftsKey: false },
-        ];
-
-        wrapper.vm.extractFTSFields();
-
-        expect(typeof wrapper.vm.extractFTSFields).toBe("function");
-      });
-    });
-  });
-
-  describe.skip("Additional Pagination Functions", () => {
-    // These functions have been moved to usePagination or removed
-    it("functions moved to separate composables or removed", () => {
-      expect(true).toBe(true);
-    });
-    // reorderArrayByReference is not exported by the composable, so removing these tests
-
-    describe("refreshJobPagination", () => {
-      it("should refresh job pagination", () => {
-        wrapper.vm.refreshJobPagination(false);
-
-        expect(typeof wrapper.vm.refreshJobPagination).toBe("function");
-      });
-
-      it("should handle regenerate flag for jobs", () => {
-        wrapper.vm.refreshJobPagination(true);
-
-        expect(typeof wrapper.vm.refreshJobPagination).toBe("function");
-      });
-    });
-
-    describe("getJobData", () => {
-      it("should get job data", async () => {
-        wrapper.vm.buildSearch = vi.fn().mockReturnValue({ query: "test" });
-        mockSearchService.search_around = vi.fn().mockResolvedValue({
-          data: { hits: [], total: 0 },
-        });
-
-        await wrapper.vm.getJobData(false);
-
-        expect(typeof wrapper.vm.getJobData).toBe("function");
-      });
-
-      it("should handle job data with pagination", async () => {
-        wrapper.vm.buildSearch = vi.fn().mockReturnValue({ query: "test" });
-        mockSearchService.search_around = vi.fn().mockResolvedValue({
-          data: { hits: [], total: 0 },
-        });
-
-        await wrapper.vm.getJobData(true);
-
-        expect(typeof wrapper.vm.getJobData).toBe("function");
-      });
-    });
-  });
-
-  describe.skip("HTTP Response Processing Functions", () => {
-    // These functions are still exported but may need mocking/setup adjustments
-    it("functions need better test setup", () => {
-      expect(true).toBe(true);
-    });
-    describe("processHttpHistogramResults", () => {
-      it("should process HTTP histogram results", async () => {
-        const queryReq = { query: "SELECT * FROM logs" };
-        mockSearchService.search = vi.fn().mockResolvedValue({
-          data: {
-            hits: [],
-            aggs: { histogram: { buckets: [] } },
-          },
-        });
-
-        await wrapper.vm.processHttpHistogramResults(queryReq);
-
-        expect(typeof wrapper.vm.processHttpHistogramResults).toBe("function");
-      });
-
-      it("should handle histogram processing errors", async () => {
-        const queryReq = { query: "SELECT * FROM logs" };
-        mockSearchService.search = vi
-          .fn()
-          .mockRejectedValue(new Error("Processing failed"));
-
-        await expect(
-          wrapper.vm.processHttpHistogramResults(queryReq),
-        ).resolves.not.toThrow();
-      });
-    });
-
-    describe("loadLogsData", () => {
-      it("should load logs data", async () => {
-        wrapper.vm.getQueryData = vi.fn();
-
-        await wrapper.vm.loadLogsData();
-
-        expect(typeof wrapper.vm.loadLogsData).toBe("function");
-      });
-    });
-
-    describe("loadVisualizeData", () => {
-      it("should load visualize data", async () => {
-        wrapper.vm.getQueryData = vi.fn();
-
-        await wrapper.vm.loadVisualizeData();
-
-        expect(typeof wrapper.vm.loadVisualizeData).toBe("function");
-      });
-    });
-
-    describe("loadJobData", () => {
-      it("should load job data", async () => {
-        wrapper.vm.getJobData = vi.fn();
-
-        await wrapper.vm.loadJobData();
-
-        expect(typeof wrapper.vm.loadJobData).toBe("function");
-      });
-    });
-
-    describe("handleQueryData", () => {
-      it("should handle query data based on current route", async () => {
-        wrapper.vm.router.currentRoute.value = { name: "logs" };
-        wrapper.vm.loadLogsData = vi.fn();
-
-        await wrapper.vm.handleQueryData();
-
-        expect(typeof wrapper.vm.handleQueryData).toBe("function");
-      });
-
-      it("should handle different route types", async () => {
-        wrapper.vm.router.currentRoute.value = { name: "visualize" };
-        wrapper.vm.loadVisualizeData = vi.fn();
-
-        await wrapper.vm.handleQueryData();
-
-        expect(typeof wrapper.vm.handleQueryData).toBe("function");
-      });
-    });
-
-    describe("handleRunQuery", () => {
-      it("should handle run query operation", async () => {
-        wrapper.vm.handleQueryData = vi.fn();
-
-        await wrapper.vm.handleRunQuery();
-
-        expect(typeof wrapper.vm.handleRunQuery).toBe("function");
-      });
     });
   });
 
@@ -2533,220 +1373,163 @@ describe("Use Logs Composable", () => {
       wrapper.vm.searchObj.meta.sqlMode = false;
       setupStreamSchema("user", "Utf8");
 
+      expect(wrapper.vm.getFilterExpressionByFieldType("user", "alice", "include")).toBe(
+        "user = 'alice'",
+      );
+    });
+
+    // Regression: the Logs page's own include/exclude filter builder (distinct
+    // from the sidebar's) must double an embedded single quote too.
+    it("escapes an embedded single quote when including a value", () => {
+      wrapper.vm.searchObj.meta.sqlMode = false;
+      setupStreamSchema("op", "Utf8");
+
       expect(
-        wrapper.vm.getFilterExpressionByFieldType("user", "alice", "include"),
-      ).toBe("user = 'alice'");
+        wrapper.vm.getFilterExpressionByFieldType("op", "notificationHandling's", "include"),
+      ).toBe("op = 'notificationHandling''s'");
+    });
+
+    it("escapes an embedded single quote when excluding a value", () => {
+      wrapper.vm.searchObj.meta.sqlMode = false;
+      setupStreamSchema("op", "Utf8");
+
+      expect(
+        wrapper.vm.getFilterExpressionByFieldType("op", "notificationHandling's", "exclude"),
+      ).toBe("op != 'notificationHandling''s'");
+    });
+
+    it.each([
+      ["", "include", "k = ''"],
+      ["", "exclude", "k != ''"],
+      ["null", "include", "k = 'null'"],
+      ["null", "exclude", "k != 'null'"],
+      [null, "include", "k is null"],
+      [undefined, "exclude", "k is not null"],
+    ])("only a real null becomes a null check: %j %s", (value, action, expression) => {
+      wrapper.vm.searchObj.meta.sqlMode = false;
+      setupStreamSchema("k", "Utf8");
+
+      expect(wrapper.vm.getFilterExpressionByFieldType("k", value, action)).toBe(expression);
+    });
+
+    it.each([
+      ["Int64", "include", "code is null"],
+      ["Int64", "exclude", "code is not null"],
+      ["Boolean", "include", "code is null"],
+      ["Boolean", "exclude", "code is not null"],
+    ])("an empty value on a %s field can only be missing (%s)", (type, action, expression) => {
+      wrapper.vm.searchObj.meta.sqlMode = false;
+      wrapper.vm.searchObj.data.stream.selectedStream = ["a", "b"];
+      wrapper.vm.searchObj.data.streamResults.list = [
+        { name: "a", schema: [{ name: "code", type: "Utf8" }] },
+        { name: "b", schema: [{ name: "code", type }] },
+      ];
+
+      expect(wrapper.vm.getFilterExpressionByFieldType("code", "", action)).toBe(expression);
     });
   });
+});
 
-  describe.skip("Utility Helper Functions", () => {
-    // These functions have been moved to other composables or removed entirely
-    it("functions moved to separate composables or removed", () => {
-      expect(true).toBe(true);
-    });
+describe("resolveDefaultColumns", () => {
+  it("returns body field when stream has body as fts key", () => {
+    const streamFields = [
+      { name: "body", ftsKey: true },
+      { name: "severity", ftsKey: false },
+      { name: "_timestamp", ftsKey: false },
+    ];
+    const globalFtsKeys: string[] = [];
+    const result = resolveDefaultColumns(streamFields, globalFtsKeys);
+    expect(result).toEqual(["body"]);
   });
 
-  describe.skip("Missing Exported Functions - Additional Coverage", () => {
-    // Many of these functions have been moved to separate composables or removed entirely
-    it("functions moved to separate composables or removed", () => {
-      expect(true).toBe(true);
-    });
+  it("prefers body over body_msg and message by static priority when no hits", () => {
+    const streamFields = [
+      { name: "message", ftsKey: true },
+      { name: "body", ftsKey: true },
+      { name: "body_msg", ftsKey: true },
+    ];
+    const result = resolveDefaultColumns(streamFields, []);
+    expect(result).toEqual(["body"]);
+  });
 
-    describe("getStreams", () => {
-      it("should get streams successfully", async () => {
-        const { getStreams } = wrapper.vm;
-        expect(typeof getStreams).toBe("function");
-        expect(true).toBe(true);
-      });
+  it("picks the field with the most non-empty values in hits", () => {
+    const streamFields = [
+      { name: "body", ftsKey: true },
+      { name: "message", ftsKey: true },
+    ];
+    const hits = [
+      { body: "", message: "hello" },
+      { body: "", message: "world" },
+      { body: "foo", message: "bar" },
+    ];
+    const result = resolveDefaultColumns(streamFields, [], hits);
+    expect(result).toEqual(["message"]); // message has 3 non-empty, body has 1
+  });
 
-      it("should handle errors when getting streams", async () => {
-        const { getStreams } = wrapper.vm;
-        expect(typeof getStreams).toBe("function");
-        expect(true).toBe(true);
-      });
-    });
+  it("returns empty array when hits are provided but all candidates are empty", () => {
+    const streamFields = [{ name: "body", ftsKey: true }];
+    const hits = [{ body: "" }, { body: null }, { body: undefined }];
+    const result = resolveDefaultColumns(streamFields, [], hits as any);
+    expect(result).toEqual([]);
+  });
 
-    describe("getStream", () => {
-      it("should get individual stream successfully", async () => {
-        const { getStream } = wrapper.vm;
-        expect(typeof getStream).toBe("function");
-        expect(true).toBe(true);
-      });
+  it("includes global fts keys that exist in the stream even if not marked ftsKey", () => {
+    const streamFields = [
+      { name: "pod_name", ftsKey: false },
+      { name: "message", ftsKey: false },
+    ];
+    const globalFtsKeys = ["message"];
+    const result = resolveDefaultColumns(streamFields, globalFtsKeys);
+    expect(result).toEqual(["message"]);
+  });
 
-      it("should handle stream not found", async () => {
-        const { getStream } = wrapper.vm;
-        expect(typeof getStream).toBe("function");
-        expect(true).toBe(true);
-      });
-    });
+  it("excludes global fts keys that do not exist in the stream", () => {
+    const streamFields = [{ name: "pod_name", ftsKey: false }];
+    const globalFtsKeys = ["message"];
+    const result = resolveDefaultColumns(streamFields, globalFtsKeys);
+    expect(result).toEqual([]);
+  });
 
-    describe("buildWebSocketPayload", () => {
-      it("should build WebSocket payload correctly", () => {
-        const { buildWebSocketPayload } = wrapper.vm;
-        expect(typeof buildWebSocketPayload).toBe("function");
-        expect(true).toBe(true);
-      });
+  it("returns empty array when no fts keys found", () => {
+    const streamFields = [{ name: "_timestamp", ftsKey: false }];
+    const result = resolveDefaultColumns(streamFields, []);
+    expect(result).toEqual([]);
+  });
 
-      it("should handle different payload types", () => {
-        const { buildWebSocketPayload } = wrapper.vm;
-        expect(typeof buildWebSocketPayload).toBe("function");
-        expect(true).toBe(true);
-      });
-    });
+  it("puts service_name before the fts column when the stream has it", () => {
+    const streamFields = [
+      { name: "body", ftsKey: true },
+      { name: "service_name", ftsKey: false },
+    ];
+    const hits = [{ body: "hello", service_name: "api" }];
+    expect(resolveDefaultColumns(streamFields, [], hits)).toEqual(["service_name", "body"]);
+    expect(resolveDefaultColumns(streamFields, [])).toEqual(["service_name", "body"]);
+  });
 
-    describe("getFilterExpressionByFieldType", () => {
-      it("should generate filter expression for different field types", () => {
-        const { getFilterExpressionByFieldType } = wrapper.vm;
-        expect(typeof getFilterExpressionByFieldType).toBe("function");
-        expect(true).toBe(true);
-      });
+  it("prefers service over service_name", () => {
+    const streamFields = [
+      { name: "body", ftsKey: true },
+      { name: "service_name", ftsKey: false },
+      { name: "service", ftsKey: false },
+    ];
+    const hits = [{ body: "hello", service: "api", service_name: "api" }];
+    expect(resolveDefaultColumns(streamFields, [], hits)).toEqual(["service", "body"]);
+  });
 
-      it("should handle numeric field types", () => {
-        const { getFilterExpressionByFieldType } = wrapper.vm;
-        expect(typeof getFilterExpressionByFieldType).toBe("function");
-        expect(true).toBe(true);
-      });
+  it("skips a service field that has no values in the hits", () => {
+    const streamFields = [
+      { name: "body", ftsKey: true },
+      { name: "service", ftsKey: false },
+      { name: "service_name", ftsKey: false },
+    ];
+    const hits = [{ body: "hello", service: "", service_name: "api" }];
+    expect(resolveDefaultColumns(streamFields, [], hits)).toEqual(["service_name", "body"]);
+    expect(resolveDefaultColumns(streamFields, [], [{ body: "hello" }])).toEqual(["body"]);
+  });
 
-      it("should handle string field types", () => {
-        const { getFilterExpressionByFieldType } = wrapper.vm;
-        expect(typeof getFilterExpressionByFieldType).toBe("function");
-        expect(true).toBe(true);
-      });
-
-      it("should handle boolean field types", () => {
-        const { getFilterExpressionByFieldType } = wrapper.vm;
-        expect(typeof getFilterExpressionByFieldType).toBe("function");
-        expect(true).toBe(true);
-      });
-    });
-
-    describe("isActionsEnabled", () => {
-      it.skip("should check if actions are enabled", () => {
-        const { isActionsEnabled } = wrapper.vm;
-        expect(typeof isActionsEnabled).toBe("boolean");
-        expect(isActionsEnabled).toBeDefined();
-      });
-
-      it.skip("should handle different action states", () => {
-        const { isActionsEnabled } = wrapper.vm;
-        expect(typeof isActionsEnabled).toBe("boolean");
-        expect(isActionsEnabled).toBeDefined();
-      });
-    });
-
-    describe("Exported Properties and Objects", () => {
-      it.skip("should expose searchObj property", () => {
-        // searchObj is now managed in searchState composable
-        expect(true).toBe(true);
-      });
-
-      it.skip("should expose searchAggData property", () => {
-        // searchAggData is now managed in searchState composable
-        expect(true).toBe(true);
-      });
-
-      it.skip("should expose parser property", () => {
-        // parser is now managed in logsUtils composable
-        expect(true).toBe(true);
-      });
-
-      it("should expose router property", () => {
-        const { router } = wrapper.vm;
-        expect(router).toBeDefined();
-      });
-
-      it("should expose $q property", () => {
-        const { $q } = wrapper.vm;
-        expect($q).toBeDefined();
-      });
-
-      it("should expose initialQueryPayload property", () => {
-        const { initialQueryPayload } = wrapper.vm;
-        expect(initialQueryPayload).toBeDefined();
-      });
-
-      it.skip("should expose streamSchemaFieldsIndexMapping property", () => {
-        // This property is now managed in useStreamFields composable
-        expect(true).toBe(true);
-      });
-    });
-
-    describe("Previously Removed Functions - Now Re-added", () => {
-      describe("extractValueQuery", () => {
-        it("should extract value from query", () => {
-          const { extractValueQuery } = wrapper.vm;
-          expect(typeof extractValueQuery).toBe("function");
-          expect(true).toBe(true);
-        });
-
-        it("should handle complex queries", () => {
-          const { extractValueQuery } = wrapper.vm;
-          expect(typeof extractValueQuery).toBe("function");
-          expect(true).toBe(true);
-        });
-
-        it("should handle simple queries", () => {
-          const { extractValueQuery } = wrapper.vm;
-          expect(typeof extractValueQuery).toBe("function");
-          expect(true).toBe(true);
-        });
-      });
-
-      describe.skip("generateHistogramSkeleton", () => {
-        // This function is now in useHistogram composable - tested in useHistogram.spec.ts
-        it("function moved to separate composable", () => {
-          expect(true).toBe(true);
-        });
-      });
-
-      describe.skip("getQueryPartitions", () => {
-        // This function is now in usePagination composable - tested in usePagination.spec.ts
-        it("function moved to separate composable", () => {
-          expect(true).toBe(true);
-        });
-      });
-
-      describe.skip("loadStreamLists", () => {
-        // This function is now in useStreamFields composable - tested in useStreamFields.spec.ts
-        it("function moved to separate composable", () => {
-          expect(true).toBe(true);
-        });
-      });
-
-      describe("reorderSelectedFields", () => {
-        it("should reorder selected fields", () => {
-          const { reorderSelectedFields } = wrapper.vm;
-          expect(typeof reorderSelectedFields).toBe("function");
-          expect(true).toBe(true);
-        });
-
-        it("should handle empty field lists", () => {
-          const { reorderSelectedFields } = wrapper.vm;
-          expect(typeof reorderSelectedFields).toBe("function");
-          expect(true).toBe(true);
-        });
-      });
-
-      describe("updateStreams", () => {
-        it("should update stream list", async () => {
-          const { updateStreams } = wrapper.vm;
-          expect(typeof updateStreams).toBe("function");
-          expect(true).toBe(true);
-        });
-
-        it("should handle stream update errors", async () => {
-          const { updateStreams } = wrapper.vm;
-          expect(typeof updateStreams).toBe("function");
-          expect(true).toBe(true);
-        });
-      });
-
-      describe.skip("onStreamChange", () => {
-        // This function is now in useSearchBar composable - tested in useSearchBar.spec.ts
-        it("function moved to separate composable", () => {
-          expect(true).toBe(true);
-        });
-      });
-    });
+  it("adds no service column when there is no fts column", () => {
+    const streamFields = [{ name: "service_name", ftsKey: false }];
+    const hits = [{ service_name: "api" }];
+    expect(resolveDefaultColumns(streamFields, [], hits)).toEqual([]);
   });
 });

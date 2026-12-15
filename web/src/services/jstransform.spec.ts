@@ -16,6 +16,9 @@
 import { describe, expect, it, beforeEach, vi } from "vitest";
 import jstransform from "@/services/jstransform";
 import http from "@/services/http";
+import analytics from "@/services/product_analytics";
+
+vi.mock("@/services/product_analytics", () => ({ default: { track: vi.fn() } }));
 
 vi.mock("@/services/http", () => ({
   default: vi.fn(() => ({
@@ -61,11 +64,11 @@ describe("jstransform service", () => {
         params.sort_by,
         params.desc,
         params.name,
-        params.org_identifier
+        params.org_identifier,
       );
 
       expect(mockHttpInstance.get).toHaveBeenCalledWith(
-        `/api/${params.org_identifier}/functions?page_num=${params.page_num}&page_size=${params.page_size}&sort_by=${params.sort_by}&desc=${params.desc}&name=${params.name}`
+        `/api/${params.org_identifier}/functions?page_num=${params.page_num}&page_size=${params.page_size}&sort_by=${params.sort_by}&desc=${params.desc}&name=${params.name}`,
       );
     });
 
@@ -87,11 +90,11 @@ describe("jstransform service", () => {
         params.sort_by,
         params.desc,
         params.name,
-        params.org_identifier
+        params.org_identifier,
       );
 
       expect(mockHttpInstance.get).toHaveBeenCalledWith(
-        `/api/production-org/functions?page_num=2&page_size=50&sort_by=created_at&desc=true&name=`
+        `/api/production-org/functions?page_num=2&page_size=50&sort_by=created_at&desc=true&name=`,
       );
     });
   });
@@ -101,7 +104,7 @@ describe("jstransform service", () => {
       const org_identifier = "org123";
       const data = {
         name: "my-function",
-        function: ".field = \"value\"",
+        function: '.field = "value"',
         order: 1,
       };
 
@@ -109,15 +112,12 @@ describe("jstransform service", () => {
 
       await jstransform.create(org_identifier, data);
 
-      expect(mockHttpInstance.post).toHaveBeenCalledWith(
-        `/api/${org_identifier}/functions`,
-        data
-      );
+      expect(mockHttpInstance.post).toHaveBeenCalledWith(`/api/${org_identifier}/functions`, data);
     });
 
     it("should pass the function data as the POST body", async () => {
       const org_identifier = "staging-org";
-      const data = { name: "transform-fn", function: ".status = \"ok\"" };
+      const data = { name: "transform-fn", function: '.status = "ok"' };
 
       mockHttpInstance.post.mockResolvedValue({ data: {} });
 
@@ -137,9 +137,7 @@ describe("jstransform service", () => {
 
       await jstransform.getAssociatedPipelines(org_identifier, name);
 
-      expect(mockHttpInstance.get).toHaveBeenCalledWith(
-        `/api/${org_identifier}/functions/${name}`
-      );
+      expect(mockHttpInstance.get).toHaveBeenCalledWith(`/api/${org_identifier}/functions/${name}`);
     });
 
     it("should use function name in the URL path", async () => {
@@ -151,7 +149,7 @@ describe("jstransform service", () => {
       await jstransform.getAssociatedPipelines(org_identifier, name);
 
       expect(mockHttpInstance.get).toHaveBeenCalledWith(
-        `/api/prod-org/functions/log-enrichment-fn`
+        `/api/prod-org/functions/log-enrichment-fn`,
       );
     });
   });
@@ -161,7 +159,7 @@ describe("jstransform service", () => {
       const org_identifier = "org123";
       const data = {
         name: "existing-function",
-        function: ".new_field = \"new_value\"",
+        function: '.new_field = "new_value"',
       };
 
       mockHttpInstance.put.mockResolvedValue({ data: { success: true } });
@@ -170,7 +168,7 @@ describe("jstransform service", () => {
 
       expect(mockHttpInstance.put).toHaveBeenCalledWith(
         `/api/${org_identifier}/functions/${data.name}`,
-        data
+        data,
       );
     });
 
@@ -184,7 +182,7 @@ describe("jstransform service", () => {
 
       expect(mockHttpInstance.put).toHaveBeenCalledWith(
         `/api/staging-org/functions/transform-v2`,
-        data
+        data,
       );
     });
   });
@@ -200,7 +198,7 @@ describe("jstransform service", () => {
 
       expect(mockHttpInstance.delete).toHaveBeenCalledWith(
         `/api/${org_identifier}/functions/${transform_name}`,
-        {}
+        {},
       );
     });
 
@@ -215,7 +213,7 @@ describe("jstransform service", () => {
 
       expect(mockHttpInstance.delete).toHaveBeenCalledWith(
         `/api/${org_identifier}/functions/${transform_name}`,
-        { params: { force: true } }
+        { params: { force: true } },
       );
     });
 
@@ -230,7 +228,7 @@ describe("jstransform service", () => {
 
       expect(mockHttpInstance.delete).toHaveBeenCalledWith(
         `/api/${org_identifier}/functions/${transform_name}`,
-        {}
+        {},
       );
     });
   });
@@ -246,7 +244,7 @@ describe("jstransform service", () => {
 
       expect(mockHttpInstance.delete).toHaveBeenCalledWith(
         `/api/${org_identifier}/functions/bulk`,
-        { data }
+        { data },
       );
     });
 
@@ -268,7 +266,7 @@ describe("jstransform service", () => {
       const org_identifier = "org123";
       const stream_name = "my-stream";
       const stream_type = "logs";
-      const data = { name: "my-function", function: ".field = \"value\"" };
+      const data = { name: "my-function", function: '.field = "value"' };
 
       mockHttpInstance.put.mockResolvedValue({ data: { success: true } });
 
@@ -276,7 +274,7 @@ describe("jstransform service", () => {
 
       expect(mockHttpInstance.put).toHaveBeenCalledWith(
         `/api/${org_identifier}/${stream_name}/functions/${data.name}?type=${stream_type}`,
-        data
+        data,
       );
     });
 
@@ -284,7 +282,7 @@ describe("jstransform service", () => {
       const org_identifier = "prod-org";
       const stream_name = "metrics-stream";
       const stream_type = "metrics";
-      const data = { name: "metrics-transform", function: ".metric = \"value\"" };
+      const data = { name: "metrics-transform", function: '.metric = "value"' };
 
       mockHttpInstance.put.mockResolvedValue({ data: {} });
 
@@ -298,7 +296,7 @@ describe("jstransform service", () => {
       const org_identifier = "org123";
       const stream_name = "trace-stream";
       const stream_type = "traces";
-      const data = { name: "trace-enrichment", function: ".trace_id = \"value\"" };
+      const data = { name: "trace-enrichment", function: '.trace_id = "value"' };
 
       mockHttpInstance.put.mockResolvedValue({ data: {} });
 
@@ -306,7 +304,7 @@ describe("jstransform service", () => {
 
       expect(mockHttpInstance.put).toHaveBeenCalledWith(
         `/api/org123/trace-stream/functions/trace-enrichment?type=traces`,
-        data
+        data,
       );
     });
   });
@@ -320,10 +318,15 @@ describe("jstransform service", () => {
 
       mockHttpInstance.delete.mockResolvedValue({ data: { success: true } });
 
-      await jstransform.delete_stream_function(org_identifier, stream_name, stream_type, transform_name);
+      await jstransform.delete_stream_function(
+        org_identifier,
+        stream_name,
+        stream_type,
+        transform_name,
+      );
 
       expect(mockHttpInstance.delete).toHaveBeenCalledWith(
-        `/api/${org_identifier}/${stream_name}/functions/${transform_name}?type=${stream_type}`
+        `/api/${org_identifier}/${stream_name}/functions/${transform_name}?type=${stream_type}`,
       );
     });
 
@@ -335,7 +338,12 @@ describe("jstransform service", () => {
 
       mockHttpInstance.delete.mockResolvedValue({ data: {} });
 
-      await jstransform.delete_stream_function(org_identifier, stream_name, stream_type, transform_name);
+      await jstransform.delete_stream_function(
+        org_identifier,
+        stream_name,
+        stream_type,
+        transform_name,
+      );
 
       const calledUrl = mockHttpInstance.delete.mock.calls[0][0];
       expect(calledUrl).toContain(`?type=${stream_type}`);
@@ -353,7 +361,7 @@ describe("jstransform service", () => {
       await jstransform.stream_function(org_identifier, stream_name, stream_type);
 
       expect(mockHttpInstance.get).toHaveBeenCalledWith(
-        `/api/${org_identifier}/streams/${stream_name}/functions?type=${stream_type}`
+        `/api/${org_identifier}/streams/${stream_name}/functions?type=${stream_type}`,
       );
     });
 
@@ -367,7 +375,7 @@ describe("jstransform service", () => {
       await jstransform.stream_function(org_identifier, stream_name, stream_type);
 
       expect(mockHttpInstance.get).toHaveBeenCalledWith(
-        `/api/prod-org/streams/application-logs/functions?type=logs`
+        `/api/prod-org/streams/application-logs/functions?type=logs`,
       );
     });
   });
@@ -382,11 +390,17 @@ describe("jstransform service", () => {
 
       mockHttpInstance.put.mockResolvedValue({ data: { success: true } });
 
-      await jstransform.apply_stream_function(org_identifier, stream_name, stream_type, function_name, data);
+      await jstransform.apply_stream_function(
+        org_identifier,
+        stream_name,
+        stream_type,
+        function_name,
+        data,
+      );
 
       expect(mockHttpInstance.put).toHaveBeenCalledWith(
         `/api/${org_identifier}/streams/${stream_name}/functions/${function_name}?type=${stream_type}`,
-        data
+        data,
       );
     });
 
@@ -399,11 +413,17 @@ describe("jstransform service", () => {
 
       mockHttpInstance.put.mockResolvedValue({ data: {} });
 
-      await jstransform.apply_stream_function(org_identifier, stream_name, stream_type, function_name, data);
+      await jstransform.apply_stream_function(
+        org_identifier,
+        stream_name,
+        stream_type,
+        function_name,
+        data,
+      );
 
       expect(mockHttpInstance.put).toHaveBeenCalledWith(
         `/api/staging-org/streams/traces-stream/functions/trace-transform?type=traces`,
-        data
+        data,
       );
     });
   });
@@ -417,10 +437,15 @@ describe("jstransform service", () => {
 
       mockHttpInstance.delete.mockResolvedValue({ data: { success: true } });
 
-      await jstransform.remove_stream_function(org_identifier, stream_name, stream_type, function_name);
+      await jstransform.remove_stream_function(
+        org_identifier,
+        stream_name,
+        stream_type,
+        function_name,
+      );
 
       expect(mockHttpInstance.delete).toHaveBeenCalledWith(
-        `/api/${org_identifier}/streams/${stream_name}/functions/${function_name}?type=${stream_type}`
+        `/api/${org_identifier}/streams/${stream_name}/functions/${function_name}?type=${stream_type}`,
       );
     });
 
@@ -432,10 +457,15 @@ describe("jstransform service", () => {
 
       mockHttpInstance.delete.mockResolvedValue({ data: {} });
 
-      await jstransform.remove_stream_function(org_identifier, stream_name, stream_type, function_name);
+      await jstransform.remove_stream_function(
+        org_identifier,
+        stream_name,
+        stream_type,
+        function_name,
+      );
 
       expect(mockHttpInstance.delete).toHaveBeenCalledWith(
-        `/api/prod-org/streams/k8s-logs/functions/k8s-transform?type=logs`
+        `/api/prod-org/streams/k8s-logs/functions/k8s-transform?type=logs`,
       );
     });
   });
@@ -454,7 +484,7 @@ describe("jstransform service", () => {
       expect(http).toHaveBeenCalledWith({ headers: { "Content-Type": "multipart/form-data" } });
       expect(mockHttpInstance.post).toHaveBeenCalledWith(
         `/api/${org_identifier}/enrichment_tables/${table_name}?append=${append}`,
-        data
+        data,
       );
     });
 
@@ -484,7 +514,7 @@ describe("jstransform service", () => {
 
       expect(mockHttpInstance.post).toHaveBeenCalledWith(
         `/api/org123/enrichment_tables/ip-lookup-table?append=false`,
-        data
+        data,
       );
     });
   });
@@ -498,11 +528,16 @@ describe("jstransform service", () => {
 
       mockHttpInstance.post.mockResolvedValue({ data: { success: true } });
 
-      await jstransform.create_enrichment_table_from_url(org_identifier, table_name, url, append_data);
+      await jstransform.create_enrichment_table_from_url(
+        org_identifier,
+        table_name,
+        url,
+        append_data,
+      );
 
       expect(mockHttpInstance.post).toHaveBeenCalledWith(
         `/api/${org_identifier}/enrichment_tables/${table_name}/url?append=${append_data}&resume=false&retry=false`,
-        { url, replace_failed: false }
+        { url, replace_failed: false },
       );
     });
 
@@ -522,12 +557,12 @@ describe("jstransform service", () => {
         url,
         append_data,
         resume,
-        retry
+        retry,
       );
 
       expect(mockHttpInstance.post).toHaveBeenCalledWith(
         `/api/staging-org/enrichment_tables/geo-table/url?append=true&resume=true&retry=true`,
-        { url, replace_failed: false }
+        { url, replace_failed: false },
       );
     });
 
@@ -549,7 +584,7 @@ describe("jstransform service", () => {
         append_data,
         resume,
         retry,
-        replace_failed
+        replace_failed,
       );
 
       const callArgs = mockHttpInstance.post.mock.calls[0];
@@ -564,7 +599,12 @@ describe("jstransform service", () => {
 
       mockHttpInstance.post.mockResolvedValue({ data: {} });
 
-      await jstransform.create_enrichment_table_from_url(org_identifier, table_name, url, append_data);
+      await jstransform.create_enrichment_table_from_url(
+        org_identifier,
+        table_name,
+        url,
+        append_data,
+      );
 
       const callArgs = mockHttpInstance.post.mock.calls[0];
       expect(callArgs[0]).toContain("resume=false");
@@ -582,7 +622,7 @@ describe("jstransform service", () => {
       await jstransform.get_all_enrichment_table_statuses(org_identifier);
 
       expect(mockHttpInstance.get).toHaveBeenCalledWith(
-        `/api/${org_identifier}/enrichment_tables/status`
+        `/api/${org_identifier}/enrichment_tables/status`,
       );
     });
 
@@ -594,7 +634,7 @@ describe("jstransform service", () => {
       await jstransform.get_all_enrichment_table_statuses(org_identifier);
 
       expect(mockHttpInstance.get).toHaveBeenCalledWith(
-        `/api/production-org/enrichment_tables/status`
+        `/api/production-org/enrichment_tables/status`,
       );
     });
   });
@@ -603,7 +643,7 @@ describe("jstransform service", () => {
     it("should make POST request to test a function", async () => {
       const org_identifier = "org123";
       const data = {
-        function: ".field = \"test_value\"",
+        function: '.field = "test_value"',
         events: [{ message: "test log", level: "info" }],
       };
 
@@ -613,7 +653,7 @@ describe("jstransform service", () => {
 
       expect(mockHttpInstance.post).toHaveBeenCalledWith(
         `/api/${org_identifier}/functions/test`,
-        data
+        data,
       );
     });
 
@@ -638,45 +678,43 @@ describe("jstransform service", () => {
       const error = new Error("Network error");
       mockHttpInstance.get.mockRejectedValue(error);
 
-      await expect(
-        jstransform.list(1, 20, "name", false, "", "org123")
-      ).rejects.toThrow("Network error");
+      await expect(jstransform.list(1, 20, "name", false, "", "org123")).rejects.toThrow(
+        "Network error",
+      );
     });
 
     it("should propagate errors from create", async () => {
       const error = new Error("Validation error");
       mockHttpInstance.post.mockRejectedValue(error);
 
-      await expect(
-        jstransform.create("org123", { name: "bad-fn" })
-      ).rejects.toThrow("Validation error");
+      await expect(jstransform.create("org123", { name: "bad-fn" })).rejects.toThrow(
+        "Validation error",
+      );
     });
 
     it("should propagate errors from update", async () => {
       const error = new Error("Not found");
       mockHttpInstance.put.mockRejectedValue(error);
 
-      await expect(
-        jstransform.update("org123", { name: "missing-fn" })
-      ).rejects.toThrow("Not found");
+      await expect(jstransform.update("org123", { name: "missing-fn" })).rejects.toThrow(
+        "Not found",
+      );
     });
 
     it("should propagate errors from delete", async () => {
       const error = new Error("Forbidden");
       mockHttpInstance.delete.mockRejectedValue(error);
 
-      await expect(
-        jstransform.delete("org123", "locked-fn")
-      ).rejects.toThrow("Forbidden");
+      await expect(jstransform.delete("org123", "locked-fn")).rejects.toThrow("Forbidden");
     });
 
     it("should propagate errors from stream_function", async () => {
       const error = new Error("Unauthorized");
       mockHttpInstance.get.mockRejectedValue(error);
 
-      await expect(
-        jstransform.stream_function("org123", "my-stream", "logs")
-      ).rejects.toThrow("Unauthorized");
+      await expect(jstransform.stream_function("org123", "my-stream", "logs")).rejects.toThrow(
+        "Unauthorized",
+      );
     });
 
     it("should propagate errors from apply_stream_function", async () => {
@@ -684,7 +722,7 @@ describe("jstransform service", () => {
       mockHttpInstance.put.mockRejectedValue(error);
 
       await expect(
-        jstransform.apply_stream_function("org123", "my-stream", "logs", "my-fn", {})
+        jstransform.apply_stream_function("org123", "my-stream", "logs", "my-fn", {}),
       ).rejects.toThrow("Conflict");
     });
 
@@ -693,7 +731,7 @@ describe("jstransform service", () => {
       mockHttpInstance.post.mockRejectedValue(error);
 
       await expect(
-        jstransform.create_enrichment_table("org123", "my-table", new FormData(), false)
+        jstransform.create_enrichment_table("org123", "my-table", new FormData(), false),
       ).rejects.toThrow("Payload too large");
     });
 
@@ -702,8 +740,97 @@ describe("jstransform service", () => {
       mockHttpInstance.post.mockRejectedValue(error);
 
       await expect(
-        jstransform.test("org123", { function: ".bad = syntax(", events: [] })
+        jstransform.test("org123", { function: ".bad = syntax(", events: [] }),
       ).rejects.toThrow("Function execution error");
+    });
+  });
+
+  describe("product analytics", () => {
+    it("tracks function_created once the request resolves and returns the response", async () => {
+      const response = { data: { code: 200 } };
+      mockHttpInstance.post.mockResolvedValue(response);
+
+      await expect(jstransform.create("org123", { name: "fn" })).resolves.toBe(response);
+
+      expect(analytics.track).toHaveBeenCalledTimes(1);
+      expect(analytics.track).toHaveBeenCalledWith("function_created");
+    });
+
+    it("does not track function_created when the request rejects", async () => {
+      mockHttpInstance.post.mockRejectedValue(new Error("boom"));
+
+      await expect(jstransform.create("org123", { name: "fn" })).rejects.toThrow("boom");
+
+      expect(analytics.track).not.toHaveBeenCalled();
+    });
+
+    const cases: Array<[string, string, () => Promise<any>, string, Record<string, any>?]> = [
+      ["update", "put", () => jstransform.update("o", { name: "fn" }), "function_updated"],
+      ["delete", "delete", () => jstransform.delete("o", "fn"), "function_deleted", { count: 1 }],
+      [
+        "bulkDelete",
+        "delete",
+        () => jstransform.bulkDelete("o", { ids: ["a", "b"] }),
+        "function_deleted",
+        { count: 2 },
+      ],
+      [
+        "test",
+        "post",
+        () => jstransform.test("o", { function: ".", events: [] } as any),
+        "function_tested",
+      ],
+      [
+        "create_enrichment_table",
+        "post",
+        () => jstransform.create_enrichment_table("o", "t", new FormData(), true),
+        "enrichment_table_uploaded",
+        { source: "file", append: true, reload: false },
+      ],
+      [
+        "create_enrichment_table_from_url",
+        "post",
+        () => jstransform.create_enrichment_table_from_url("o", "t", "https://x", false),
+        "enrichment_table_uploaded",
+        { source: "url", append: false, reload: false },
+      ],
+      [
+        "create_enrichment_table_from_url (reload)",
+        "post",
+        () => jstransform.create_enrichment_table_from_url("o", "t", "", false, false, true),
+        "enrichment_table_uploaded",
+        { source: "url", append: false, reload: true },
+      ],
+    ];
+
+    it.each(cases)(
+      "%s tracks its event once the request resolves",
+      async (_n, verb, call, event, props) => {
+        const response = { data: { successful: ["a", "b"], unsuccessful: [] } };
+        mockHttpInstance[verb].mockResolvedValue(response);
+
+        await expect(call()).resolves.toBe(response);
+
+        expect(analytics.track).toHaveBeenCalledTimes(1);
+        if (props) expect(analytics.track).toHaveBeenCalledWith(event, props);
+        else expect(analytics.track).toHaveBeenCalledWith(event);
+      },
+    );
+
+    it.each(cases)("%s does not track when the request rejects", async (_n, verb, call) => {
+      mockHttpInstance[verb].mockRejectedValue(new Error("boom"));
+
+      await expect(call()).rejects.toThrow("boom");
+
+      expect(analytics.track).not.toHaveBeenCalled();
+    });
+
+    it("bulkDelete does not track when the server deleted nothing", async () => {
+      mockHttpInstance.delete.mockResolvedValue({ data: { successful: [], unsuccessful: ["a"] } });
+
+      await jstransform.bulkDelete("o", { ids: ["a"] });
+
+      expect(analytics.track).not.toHaveBeenCalled();
     });
   });
 });

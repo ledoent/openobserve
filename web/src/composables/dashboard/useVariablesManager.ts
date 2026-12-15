@@ -13,23 +13,29 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-import { ref, computed, reactive } from "vue";
+import type { I18nText, TranslateFn } from "@/types/i18n";
+
+import { ref, computed, reactive, watch, getCurrentScope, onScopeDispose } from "vue";
+import { cloneDeep, isEqual } from "lodash-es";
 import {
   buildScopedDependencyGraph,
   detectCyclesInScopedGraph,
-  extractVariableNames,
   type ScopedDependencyGraph,
 } from "@/utils/dashboard/variables/variablesDependencyUtils";
 import { SELECT_ALL_VALUE } from "@/utils/dashboard/constants";
 
+export const LIVE_COMMIT_DEBOUNCE_MS = 300;
+
 export interface VariableConfig {
   name: string;
-  label?: string;
-  type: "query_values" | "custom" | "constant" | "textbox" | "dynamic_filters";
+  label?: I18nText;
+  type: "query_values" | "custom" | "constant" | "textbox" | "date" | "dynamic_filters";
   scope: "global" | "tabs" | "panels";
   tabs?: string[];
   panels?: string[];
   value: any;
+  /** Date variables only: the default output format. */
+  dateFormat?: string;
   multiSelect?: boolean;
   query_data?: {
     stream_type?: string;
@@ -44,11 +50,17 @@ export interface VariableConfig {
     }>;
   };
   options?: Array<{
-    label: string;
+    label: I18nText;
     value: string;
     selected?: boolean;
   }>;
   selectAllValueForMultiSelect?: "first" | "all" | "custom";
+  /**
+   * Load options even when an "all" default already fixes the value. Dashboards
+   * built at runtime have no saved `options` to fall back on, so without this the
+   * picker renders its select-all label over an empty list.
+   */
+  loadOptionsWithAllDefault?: boolean;
   customMultiSelectValue?: string[];
   isVariableLoadingPending?: boolean;
   isLoading?: boolean;
@@ -80,9 +92,7 @@ export const getVariableKey = (
 };
 
 // Helper to expand variables for scopes
-const expandVariablesForScopes = (
-  variables: VariableConfig[],
-): VariableRuntimeState[] => {
+const expandVariablesForScopes = (variables: VariableConfig[]): VariableRuntimeState[] => {
   const expanded: VariableRuntimeState[] = [];
 
   // Helper to get initial value for a variable
@@ -106,13 +116,20 @@ const expandVariablesForScopes = (
       }
     }
 
-    // For custom type variables, select first option as default
+    // For custom type variables, honor the per-option default (the "Default"
+    // checkbox in variable settings, stored as `option.selected`); fall back to
+    // the first option only when none is marked as default.
     if (variable.type === "custom") {
       const options = (variable as any).options;
       if (options && options.length > 0) {
-        return variable.multiSelect
-          ? [options[0].value]
-          : options[0].value;
+        const defaultOptionValues = options
+          .filter((option: any) => option.selected)
+          .map((option: any) => option.value);
+
+        if (variable.multiSelect) {
+          return defaultOptionValues.length > 0 ? defaultOptionValues : [options[0].value];
+        }
+        return defaultOptionValues.length > 0 ? defaultOptionValues[0] : options[0].value;
       }
     }
 
@@ -153,11 +170,7 @@ const expandVariablesForScopes = (
           isVariablePartialLoaded: variable.type !== "query_values" || hasCustomOrAllDefault,
         });
       });
-    } else if (
-      scope === "panels" &&
-      variable.panels &&
-      variable.panels.length > 0
-    ) {
+    } else if (scope === "panels" && variable.panels && variable.panels.length > 0) {
       variable.panels.forEach((panelId) => {
         expanded.push({
           ...variable,
@@ -175,7 +188,7 @@ const expandVariablesForScopes = (
   return expanded;
 };
 
-export const useVariablesManager = () => {
+export const useVariablesManager = (t: TranslateFn) => {
   // ========== STATE ==========
   // TWO-TIER STATE ARCHITECTURE (like __global mechanism)
 
@@ -216,9 +229,7 @@ export const useVariablesManager = () => {
     // Helper to determine if a specific variable is still in its initial loading phase
     const isVarLoading = (v: VariableRuntimeState) => {
       if (v.type !== "query_values") return false;
-      return (
-        v.isLoading || v.isVariableLoadingPending || !v.isVariablePartialLoaded
-      );
+      return v.isLoading || v.isVariableLoadingPending || !v.isVariablePartialLoaded;
     };
 
     // Global variables are always relevant
@@ -231,8 +242,7 @@ export const useVariablesManager = () => {
 
     // Only check variables in visible panels
     const hasLoadingPanels = Object.entries(variablesData.panels).some(
-      ([panelId, vars]) =>
-        panelsVisibility.value[panelId] && vars.some(isVarLoading),
+      ([panelId, vars]) => panelsVisibility.value[panelId] && vars.some(isVarLoading),
     );
 
     return hasLoadingGlobal || hasLoadingTabs || hasLoadingPanels;
@@ -280,6 +290,29 @@ export const useVariablesManager = () => {
 
     return false;
   });
+
+  // Keys a requested commit waits on; null means every visible variable.
+  const settleKeys = ref<Set<string> | null>(new Set());
+
+  // True while a variable the pending commit waits on is fetching or can start fetching.
+  const isSettling = computed(() => {
+    const scope = settleKeys.value;
+    if (scope !== null && scope.size === 0) return false;
+    const allVars = getAllVariablesFlat();
+    return allVars.some((v) => {
+      const key = getVariableKey(v.name, v.scope, v.tabId, v.panelId);
+      if (scope !== null && !scope.has(key)) return false;
+      return isVariableVisible(v) && isVariableBusy(v, key, allVars);
+    });
+  });
+
+  const isLiveMode = ref(false);
+  const autoCommitListeners = new Set<() => void>();
+  let liveCommitTimer: ReturnType<typeof setTimeout> | null = null;
+  const commitRequested = ref(false);
+  const pendingLiveKeys = new Set<string>();
+  // Value each parent's children were last loaded against, so a reload that keeps it leaves them alone.
+  const childrenLoadedAgainst = new Map<string, any>();
 
   // ========== HELPER FUNCTIONS ==========
   const areVariableArraysEqual = (
@@ -341,13 +374,65 @@ export const useVariablesManager = () => {
     return false;
   };
 
+  const hasUsableValue = (value: any) =>
+    value !== null &&
+    value !== undefined &&
+    value !== "" &&
+    (!Array.isArray(value) || value.length > 0);
+
+  const areParentsReady = (key: string, allVars: VariableRuntimeState[]): boolean => {
+    const parents = dependencyGraph.value[key]?.parents || [];
+    return parents.every((parentKey) => {
+      const parentVar = findVariableByKey(parentKey, allVars);
+      return parentVar?.isVariablePartialLoaded === true && hasUsableValue(parentVar.value);
+    });
+  };
+
+  // Still owed a load: fetching now, or waiting on parents that are themselves loading or hold a value.
+  // A parent that finished with no value blocks it for good, so it never counts as busy.
+  const isVariableBusy = (
+    v: VariableRuntimeState,
+    key: string,
+    allVars: VariableRuntimeState[],
+    path: Set<string> = new Set(),
+  ): boolean => {
+    if (v.isLoading) return true;
+    if (v.type !== "query_values") return false;
+    if (v.isVariableLoadingPending !== true && v.isVariablePartialLoaded === true) return false;
+    const nextPath = new Set(path).add(key);
+    return (dependencyGraph.value[key]?.parents || []).every((parentKey) => {
+      const parent = findVariableByKey(parentKey, allVars);
+      if (!parent || nextPath.has(parentKey)) return false;
+      if (isVariableBusy(parent, parentKey, allVars, nextPath)) return true;
+      return parent.isVariablePartialLoaded === true && hasUsableValue(parent.value);
+    });
+  };
+
+  const collectDescendants = (keys: string[]): Set<string> => {
+    const result = new Set<string>();
+    const queue = [...keys];
+    while (queue.length) {
+      const key = queue.shift()!;
+      (dependencyGraph.value[key]?.children || []).forEach((child) => {
+        if (result.has(child)) return;
+        result.add(child);
+        queue.push(child);
+      });
+    }
+    return result;
+  };
+
+  // A value ready without a fetch never reaches onVariablePartiallyLoaded, so its first fetch would look like a change.
+  const recordLoadedAgainst = (vars: (VariableRuntimeState | undefined)[]) => {
+    vars.forEach((v) => {
+      if (!v) return;
+      const key = getVariableKey(v.name, v.scope, v.tabId, v.panelId);
+      childrenLoadedAgainst.set(key, cloneDeep(v.value));
+    });
+  };
+
   const canVariableLoad = (variable: VariableRuntimeState): boolean => {
-    const key = getVariableKey(
-      variable.name,
-      variable.scope,
-      variable.tabId,
-      variable.panelId,
-    );
+    const key = getVariableKey(variable.name, variable.scope, variable.tabId, variable.panelId);
 
     // Check 1: Is visible?
     if (!isVariableVisible(variable)) {
@@ -359,33 +444,8 @@ export const useVariablesManager = () => {
       return false;
     }
 
-    // Check 3: All parents ready?
-    const parents = dependencyGraph.value[key]?.parents || [];
-    const allVars = getAllVariablesFlat();
-
-    const allParentsReady = parents.every((parentKey) => {
-      const parentVar = findVariableByKey(parentKey, allVars);
-      // Parent MUST be marked as partially loaded - this is the authoritative flag
-      // that indicates the variable is ready to be used in queries
-      if (!parentVar) {
-        return false;
-      }
-
-      if (parentVar.isVariablePartialLoaded !== true) {
-        return false;
-      }
-
-      // Additionally check that parent has a valid value
-      const hasValue =
-        parentVar.value !== null &&
-        parentVar.value !== undefined &&
-        parentVar.value !== "" &&
-        (!Array.isArray(parentVar.value) || parentVar.value.length > 0);
-
-      return hasValue;
-    });
-
-    return allParentsReady;
+    // Check 3: All parents loaded with a usable value?
+    return areParentsReady(key, getAllVariablesFlat());
   };
 
   const buildPanelTabMapping = (dashboard: any) => {
@@ -409,6 +469,8 @@ export const useVariablesManager = () => {
     dashboard: any,
     extraPanelTabMapping?: Record<string, string>,
   ) => {
+    cancelPendingCommit();
+    childrenLoadedAgainst.clear();
     currentDashboard.value = dashboard;
     panelTabMapping.value = {
       ...buildPanelTabMapping(dashboard),
@@ -426,7 +488,7 @@ export const useVariablesManager = () => {
       migratedConfig.push({
         name: "Dynamic filters",
         type: "dynamic_filters",
-        label: "Dynamic filters",
+        label: t("dashboard.dynamicFilters"),
         scope: "global",
         value: [],
         options: [],
@@ -457,15 +519,18 @@ export const useVariablesManager = () => {
       }
     });
 
+    // Only defaults that never fetch on their own; anything else still owes its children a first load.
+    recordLoadedAgainst(
+      expandedVars.filter(
+        (v) =>
+          v.type === "query_values" &&
+          v.isVariablePartialLoaded &&
+          v.loadOptionsWithAllDefault !== true,
+      ),
+    );
+
     // Step 3: Build dependency graph
-    try {
-      dependencyGraph.value = buildScopedDependencyGraph(
-        expandedVars,
-        panelTabMapping.value,
-      );
-    } catch (error: any) {
-      throw error;
-    }
+    dependencyGraph.value = buildScopedDependencyGraph(expandedVars, panelTabMapping.value);
 
     // Step 4: Detect cycles
     const cycle = detectCyclesInScopedGraph(dependencyGraph.value);
@@ -484,17 +549,25 @@ export const useVariablesManager = () => {
 
     independentGlobalVars.forEach((v) => {
       // Mark as pending so selector will load them
-      // Non-API types (custom, constant, textbox) need to load to notify manager
+      // Non-API types (custom, constant, textbox, date) need to load to notify manager
       // query_values types without custom/all need API calls
-      if (v.type === "custom" || v.type === "constant" || v.type === "textbox") {
+      if (
+        v.type === "custom" ||
+        v.type === "constant" ||
+        v.type === "textbox" ||
+        v.type === "date"
+      ) {
         // Non-API types still need to load to set values and notify manager
         v.isVariableLoadingPending = true;
       } else if (v.type === "query_values") {
         const hasCustomOrAllDefault =
-          v.selectAllValueForMultiSelect === "custom" ||
-          v.selectAllValueForMultiSelect === "all";
+          v.selectAllValueForMultiSelect === "custom" || v.selectAllValueForMultiSelect === "all";
 
-        if (!hasCustomOrAllDefault) {
+        // An "all" default fixes the VALUE without an API call but leaves the
+        // OPTION list empty, so the picker renders its select-all label over
+        // nothing until the user's own interaction refetches it. Opt-in, because
+        // every saved dashboard uses the "first" default and never hits this.
+        if (!hasCustomOrAllDefault || v.loadOptionsWithAllDefault === true) {
           v.isVariableLoadingPending = true;
         }
       }
@@ -515,7 +588,7 @@ export const useVariablesManager = () => {
 
         // Check if all parents are non-API types (don't require API calls to load)
         // These variables are treated the same: they load synchronously without API calls
-        // 1. Custom type variables: custom, constant, textbox, dynamic_filters
+        // 1. Custom type variables: custom, constant, textbox, date, dynamic_filters
         // 2. Query_values with custom/all defaults (values set from config, not API)
         const allParentsAreNonAPITypes = parentKeys.every((parentKey) => {
           const parentVar = globalVars.find((gv) => {
@@ -526,14 +599,19 @@ export const useVariablesManager = () => {
           if (!parentVar) return false;
 
           // Parent is non-API type if:
-          // - It's a custom type variable (custom, constant, textbox, dynamic_filters)
+          // - It's a custom type variable (custom, constant, textbox, date, dynamic_filters)
           // - OR it's a query_values with custom/all default (no API call needed)
+          // loadOptionsWithAllDefault makes an "all" parent genuinely fetch, so it
+          // is NOT synchronous: pre-marking its child races the parent's response
+          // and ships the child's filter with the parent placeholder unsubstituted.
           const parentIsNonAPIType =
             parentVar.type === "custom" ||
             parentVar.type === "constant" ||
             parentVar.type === "textbox" ||
+            parentVar.type === "date" ||
             parentVar.type === "dynamic_filters" ||
             (parentVar.type === "query_values" &&
+              parentVar.loadOptionsWithAllDefault !== true &&
               (parentVar.selectAllValueForMultiSelect === "custom" ||
                 parentVar.selectAllValueForMultiSelect === "all"));
 
@@ -556,7 +634,7 @@ export const useVariablesManager = () => {
     variablesData.isInitialized = true;
   };
 
-  // ========== COMMIT MECHANISM (like __global in main branch) ==========
+  // ========== COMMIT MECHANISM ==========
   /**
    * Commits all live variable changes to committed state
    * This is triggered when user clicks the Dashboard Refresh button
@@ -594,15 +672,85 @@ export const useVariablesManager = () => {
   const commitScope = (scope: "panels", id: string) => {
     if (scope === "panels") {
       if (variablesData.panels[id]) {
-        committedVariablesData.panels[id] = variablesData.panels[id].map(
-          (v) => ({
-            ...v,
-            value: Array.isArray(v.value) ? [...v.value] : v.value,
-          }),
-        );
+        committedVariablesData.panels[id] = variablesData.panels[id].map((v) => ({
+          ...v,
+          value: Array.isArray(v.value) ? [...v.value] : v.value,
+        }));
       }
     }
   };
+
+  const cancelPendingCommit = () => {
+    if (liveCommitTimer !== null) {
+      clearTimeout(liveCommitTimer);
+      liveCommitTimer = null;
+    }
+    commitRequested.value = false;
+    pendingLiveKeys.clear();
+    settleKeys.value = new Set();
+  };
+
+  const flushRequestedCommit = () => {
+    // Wait for a change still in its debounce, or its dependents get applied half-loaded.
+    if (!commitRequested.value || isSettling.value || liveCommitTimer !== null) return;
+    commitRequested.value = false;
+    settleKeys.value = new Set();
+    commitAll();
+    autoCommitListeners.forEach((listener) => listener());
+  };
+
+  /** Commits once the changed keys and all their dependents resolve (all visible ones when no keys are given). */
+  const commitWhenSettled = (changedKeys?: string[]) => {
+    commitRequested.value = true;
+    const current = settleKeys.value;
+    if (!changedKeys || current === null) {
+      settleKeys.value = null;
+    } else {
+      settleKeys.value = new Set([...current, ...changedKeys, ...collectDescendants(changedKeys)]);
+    }
+    flushRequestedCommit();
+  };
+
+  const scheduleLiveCommit = (changedKey: string) => {
+    pendingLiveKeys.add(changedKey);
+    if (liveCommitTimer !== null) clearTimeout(liveCommitTimer);
+    liveCommitTimer = setTimeout(() => {
+      liveCommitTimer = null;
+      const keys = [...pendingLiveKeys];
+      pendingLiveKeys.clear();
+      commitWhenSettled(keys);
+    }, LIVE_COMMIT_DEBOUNCE_MS);
+  };
+
+  const setLiveMode = (on: boolean) => {
+    if (isLiveMode.value === on) return;
+    isLiveMode.value = on;
+    if (!on) {
+      cancelPendingCommit();
+      return;
+    }
+    if (variablesData.isInitialized && hasUncommittedChanges.value) commitWhenSettled();
+  };
+
+  /** Registers a callback run after each settled commit; returns the unsubscribe. */
+  const onAutoCommit = (listener: () => void) => {
+    autoCommitListeners.add(listener);
+    return () => autoCommitListeners.delete(listener);
+  };
+
+  watch(
+    () => commitRequested.value && !isSettling.value,
+    (ready) => {
+      if (ready) flushRequestedCommit();
+    },
+  );
+
+  if (getCurrentScope()) {
+    onScopeDispose(() => {
+      cancelPendingCommit();
+      autoCommitListeners.clear();
+    });
+  }
 
   // ========== LOADING STATE MANAGEMENT ==========
   /**
@@ -617,6 +765,11 @@ export const useVariablesManager = () => {
 
     // Mark as partially loaded
     variable.isVariablePartialLoaded = true;
+
+    const valueUnchanged =
+      childrenLoadedAgainst.has(variableKey) &&
+      isEqual(childrenLoadedAgainst.get(variableKey), variable.value);
+    childrenLoadedAgainst.set(variableKey, cloneDeep(variable.value));
 
     // Check if parent has null value (no data found)
     const parentHasNullValue =
@@ -654,7 +807,8 @@ export const useVariablesManager = () => {
             // This is critical for scoped variables that need fresh data
             if (childVar.type === "query_values") {
               // Only reset if not already loading/pending
-              if (!childVar.isLoading && !childVar.isVariableLoadingPending) {
+              const keepsLoadedChild = valueUnchanged && childVar.isVariablePartialLoaded;
+              if (!childVar.isLoading && !childVar.isVariableLoadingPending && !keepsLoadedChild) {
                 childVar.isVariablePartialLoaded = false;
                 childVar.isLoading = false;
                 // Reset value and options to force fresh load
@@ -730,13 +884,14 @@ export const useVariablesManager = () => {
     // Start the cascade from the changed variable
     const variableKey = getVariableKey(name, scope, tabId, panelId);
     resetDescendants(variableKey);
+    childrenLoadedAgainst.set(variableKey, cloneDeep(newValue));
 
     // After resetting all descendants, trigger ONLY the immediate children
     // that are ready to load (i.e. all their parents are now ready)
     const immediateChildrenKeys = dependencyGraph.value[variableKey]?.children || [];
     const allVars = getAllVariablesFlat();
 
-    immediateChildrenKeys.forEach(childKey => {
+    immediateChildrenKeys.forEach((childKey) => {
       const childVar = findVariableByKey(childKey, allVars);
       if (!childVar) {
         return;
@@ -749,6 +904,11 @@ export const useVariablesManager = () => {
         childVar.isVariableLoadingPending = true;
       }
     });
+
+    if (!isLiveMode.value) return;
+    // The textbox input already waited the live debounce, so a second one would stack.
+    if (variable.type === "textbox") commitWhenSettled([variableKey]);
+    else scheduleLiveCommit(variableKey);
   };
 
   // ========== VISIBILITY ==========
@@ -763,8 +923,7 @@ export const useVariablesManager = () => {
         if (v.type === "query_values" && !v.isVariablePartialLoaded) {
           // Skip custom and "all" variables - they don't need API calls on visibility change
           const hasCustomOrAllDefault =
-            v.selectAllValueForMultiSelect === "custom" ||
-            v.selectAllValueForMultiSelect === "all";
+            v.selectAllValueForMultiSelect === "custom" || v.selectAllValueForMultiSelect === "all";
 
           if (canVariableLoad(v) && !hasCustomOrAllDefault) {
             v.isVariableLoadingPending = true;
@@ -786,8 +945,7 @@ export const useVariablesManager = () => {
         if (v.type === "query_values" && !v.isVariablePartialLoaded) {
           // Skip custom and "all" variables - they don't need API calls on visibility change
           const hasCustomOrAllDefault =
-            v.selectAllValueForMultiSelect === "custom" ||
-            v.selectAllValueForMultiSelect === "all";
+            v.selectAllValueForMultiSelect === "custom" || v.selectAllValueForMultiSelect === "all";
 
           if (canVariableLoad(v) && !hasCustomOrAllDefault) {
             v.isVariableLoadingPending = true;
@@ -814,10 +972,7 @@ export const useVariablesManager = () => {
     return undefined;
   };
 
-  const getVariablesForPanel = (
-    panelId: string,
-    tabId: string,
-  ): VariableRuntimeState[] => {
+  const getVariablesForPanel = (panelId: string, tabId: string): VariableRuntimeState[] => {
     // Merge: global + tab + panel (LIVE state)
     const merged = [
       ...variablesData.global,
@@ -830,7 +985,6 @@ export const useVariablesManager = () => {
 
   /**
    * Get COMMITTED variables for a panel (used by panels for queries)
-   * This is similar to how panels use currentVariablesDataRef.__global in main branch
    */
   const getCommittedVariablesForPanel = (
     panelId: string,
@@ -838,9 +992,7 @@ export const useVariablesManager = () => {
   ): VariableRuntimeState[] => {
     const merged = [
       ...committedVariablesData.global,
-      ...(tabId && committedVariablesData.tabs[tabId]
-        ? committedVariablesData.tabs[tabId]
-        : []),
+      ...(tabId && committedVariablesData.tabs[tabId] ? committedVariablesData.tabs[tabId] : []),
       ...(committedVariablesData.panels[panelId] || []),
     ];
 
@@ -851,10 +1003,7 @@ export const useVariablesManager = () => {
     return [...variablesData.global, ...(variablesData.tabs[tabId] || [])];
   };
 
-  const getAllVisibleVariables = (
-    tabId?: string,
-    panelId?: string,
-  ): VariableRuntimeState[] => {
+  const getAllVisibleVariables = (tabId?: string, panelId?: string): VariableRuntimeState[] => {
     if (panelId) {
       return getVariablesForPanel(panelId, tabId || "");
     } else if (tabId) {
@@ -875,8 +1024,30 @@ export const useVariablesManager = () => {
   };
 
   // ========== URL SYNCHRONIZATION ==========
+  // A URL-restored value is marked loaded WITHOUT a fetch, and only a completed
+  // fetch notifies children, so a restored parent's chain would never start.
+  const scheduleChildrenOfRestored = (restoredKeys: string[]) => {
+    if (restoredKeys.length === 0) return;
+
+    const allVars = getAllVariablesFlat();
+    const restored = new Set(restoredKeys);
+
+    restoredKeys.forEach((parentKey) => {
+      (dependencyGraph.value[parentKey]?.children || []).forEach((childKey) => {
+        // The URL carried this child too, so its value stands and a fetch would overwrite it.
+        if (restored.has(childKey)) return;
+        const childVar = findVariableByKey(childKey, allVars);
+        if (!childVar || childVar.type !== "query_values") return;
+        if (childVar.isVariablePartialLoaded || childVar.isVariableLoadingPending) return;
+        if (!canVariableLoad(childVar)) return;
+        childVar.isVariableLoadingPending = true;
+      });
+    });
+  };
+
   const loadFromUrl = (route: any) => {
     const query = route.query;
+    const restoredKeys: string[] = [];
 
     Object.entries(query).forEach(([key, value]) => {
       if (!key.startsWith("var-")) return;
@@ -896,6 +1067,7 @@ export const useVariablesManager = () => {
           variable.isVariablePartialLoaded = true;
           variable.isVariableLoadingPending = false;
           variable.isLoading = false;
+          restoredKeys.push(getVariableKey(parsed.name, "global"));
         }
 
         // ALSO apply to all tab/panel instances of same name (drilldown compatibility)
@@ -908,6 +1080,7 @@ export const useVariablesManager = () => {
             tabVar.isVariablePartialLoaded = true;
             tabVar.isVariableLoadingPending = false;
             tabVar.isLoading = false;
+            restoredKeys.push(getVariableKey(tabVar.name, "tabs", tabVar.tabId));
           }
         });
 
@@ -920,16 +1093,14 @@ export const useVariablesManager = () => {
             panelVar.isVariablePartialLoaded = true;
             panelVar.isVariableLoadingPending = false;
             panelVar.isLoading = false;
+            restoredKeys.push(
+              getVariableKey(panelVar.name, "panels", panelVar.tabId, panelVar.panelId),
+            );
           }
         });
       } else {
         // Scoped variable in URL - apply to that specific instance
-        const variable = getVariable(
-          parsed.name,
-          parsed.scope,
-          parsed.tabId,
-          parsed.panelId,
-        );
+        const variable = getVariable(parsed.name, parsed.scope, parsed.tabId, parsed.panelId);
         if (variable) {
           const parsedValue = parseValue(value, variable.type, variable.multiSelect);
           variable.value = parsedValue;
@@ -937,9 +1108,34 @@ export const useVariablesManager = () => {
           variable.isVariablePartialLoaded = true;
           variable.isVariableLoadingPending = false;
           variable.isLoading = false;
+          restoredKeys.push(
+            getVariableKey(parsed.name, parsed.scope, parsed.tabId, parsed.panelId),
+          );
         }
       }
     });
+
+    const allVars = getAllVariablesFlat();
+    recordLoadedAgainst(restoredKeys.map((key) => findVariableByKey(key, allVars)));
+    scheduleChildrenOfRestored(restoredKeys);
+  };
+
+  /** Takes global values another view already loaded, so they are not fetched again, and starts their children's loads. */
+  const adoptLoadedValues = (passed: Partial<VariableRuntimeState>[]) => {
+    const adopted = passed.flatMap((p) => {
+      // A query value mid-fetch or due to reload after its parent changed is not a value to keep.
+      if (p.type === "query_values" && (!p.isVariablePartialLoaded || p.isVariableLoadingPending))
+        return [];
+      const v = variablesData.global.find((g) => g.name === p.name);
+      if (!v) return [];
+      v.value = p.value;
+      v.isVariablePartialLoaded = true;
+      v.isLoading = false;
+      v.isVariableLoadingPending = false;
+      return [v];
+    });
+    recordLoadedAgainst(adopted);
+    scheduleChildrenOfRestored(adopted.map((v) => getVariableKey(v.name, v.scope)));
   };
 
   interface ParsedUrlKey {
@@ -1012,9 +1208,10 @@ export const useVariablesManager = () => {
     // Helper to check if value is valid for URL
     const hasValidValue = (value: any): boolean => {
       if (value === null || value === undefined) return false;
-      if (value === "null") return false;
+      if (value === "" || value === "null") return false;
       if (Array.isArray(value) && value.length === 0) return false;
-      if (Array.isArray(value) && value.every((v) => v === null || v === undefined || v === "")) return false;
+      if (Array.isArray(value) && value.every((v) => v === null || v === undefined || v === ""))
+        return false;
       return true;
     };
 
@@ -1067,12 +1264,18 @@ export const useVariablesManager = () => {
     tabsVisibility: computed(() => tabsVisibility.value),
     panelsVisibility: computed(() => panelsVisibility.value),
     isLoading,
+    isSettling,
+    isLiveMode: computed(() => isLiveMode.value),
     hasUncommittedChanges,
 
     // Methods
     initialize,
     commitAll,
     commitScope,
+    commitWhenSettled,
+    cancelPendingCommit,
+    setLiveMode,
+    onAutoCommit,
     onVariablePartiallyLoaded,
     updateVariableValue,
     setTabVisibility,
@@ -1085,6 +1288,7 @@ export const useVariablesManager = () => {
     isVariableReady,
     getDependentVariables,
     loadFromUrl,
+    adoptLoadedValues,
     getUrlParams,
   };
 };

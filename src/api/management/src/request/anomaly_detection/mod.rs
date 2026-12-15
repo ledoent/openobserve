@@ -1,0 +1,871 @@
+// Copyright 2026 OpenObserve Inc.
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+use std::collections::HashMap;
+
+use axum::{
+    Json,
+    extract::{Path, Query},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+};
+use openobserve_api_common::extractors::Headers;
+pub use openobserve_core::anomaly_detection::{
+    CreateAnomalyConfigRequest, UpdateAnomalyConfigRequest,
+};
+use openobserve_core::auth::UserEmail;
+#[cfg(feature = "enterprise")]
+use openobserve_core::auth::check_folder_write_permissions;
+#[cfg(feature = "enterprise")]
+use openobserve_core::background_access::{
+    anomaly_sources, anomaly_update_sources, guard_loaded, guard_write, rbac_enforced,
+    runnable_anomaly_sources,
+};
+use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
+
+use crate::{
+    common::meta::http::HttpResponse as MetaHttpResponse,
+    request::alerts::{AlertVisibility, permitted_alert_visibility, visible_alert},
+    service::anomaly_detection as anomaly_service,
+};
+
+/// Anomaly detection can be turned off at runtime via O2_ANOMALY_DETECTION_DISABLED.
+/// When off, every endpoint in this module returns 403. Returns the short-circuit
+/// response to bail with, or `None` when the feature is live.
+pub(crate) fn disabled_response() -> Option<Response> {
+    if o2_enterprise::enterprise::common::config::get_config()
+        .anomaly_detection
+        .disabled
+    {
+        Some(
+            MetaHttpResponse::error(
+                StatusCode::FORBIDDEN.as_u16(),
+                "Anomaly detection is disabled".to_string(),
+            )
+            .into_response(),
+        )
+    } else {
+        None
+    }
+}
+
+/// List all anomaly detection configurations for an organization
+#[utoipa::path(
+    get,
+    path = "/{org_id}/anomaly_detection",
+    context_path = "/api",
+    tag = "Anomaly Detection",
+    operation_id = "ListAnomalyConfigs",
+    security(
+        ("Authorization" = [])
+    ),
+    params(
+        ("org_id" = String, Path, description = "Organization identifier"),
+    ),
+    responses(
+        (status = 200, description = "Success", content_type = "application/json", body = Vec<AnomalyConfigResponse>),
+        (status = 403, description = "Forbidden", content_type = "application/json", body = MetaHttpResponse),
+        (status = 500, description = "Internal Server Error", content_type = "application/json", body = MetaHttpResponse),
+    ),
+    extensions(
+        ("x-o2-mcp" = json!({"description": "List anomaly detection configs", "category": "anomaly_detection"})),
+        ("x-o2-ratelimit" = json!({"module": "Anomaly Detection", "operation": "list"}))
+    )
+)]
+#[tracing::instrument(skip_all, fields(org_id = %org_id))]
+pub async fn list_configs(
+    Path(org_id): Path<String>,
+    Headers(user_email): Headers<UserEmail>,
+) -> Response {
+    if let Some(resp) = disabled_response() {
+        return resp;
+    }
+    let visibility = permitted_alert_visibility(&org_id, &user_email.user_id).await;
+    match anomaly_service::list_configs(&org_id, None, None).await {
+        Ok(configs) => {
+            let mut configs = visible_configs(&visibility, configs);
+            add_active_downtimes(&org_id, &mut configs).await;
+            MetaHttpResponse::json(configs)
+        }
+        Err(e) => {
+            tracing::error!("Failed to list anomaly configs: {}", e);
+            MetaHttpResponse::error(StatusCode::INTERNAL_SERVER_ERROR.as_u16(), e.to_string())
+                .into_response()
+        }
+    }
+}
+
+/// Sets `active_downtime` on each config an active downtime's Anomaly detections target matches.
+#[cfg(feature = "enterprise")]
+async fn add_active_downtimes(org_id: &str, configs: &mut [serde_json::Value]) {
+    if !o2_enterprise::enterprise::common::config::get_config()
+        .downtimes
+        .enabled
+        || db::downtimes::list_cached(org_id).is_empty()
+    {
+        return;
+    }
+    let semantic_groups = db::system_settings::get_semantic_field_groups(org_id).await;
+    let now = config::utils::time::now_micros();
+    for value in configs.iter_mut() {
+        let Some(obj) = value.as_object_mut() else {
+            continue;
+        };
+        let text = |key: &str| obj.get(key).and_then(|v| v.as_str()).map(str::to_string);
+        let (Some(anomaly_id), Some(folder_id)) = (text("anomaly_id"), text("folder_id")) else {
+            continue;
+        };
+        let tags: Vec<String> = obj
+            .get("tags")
+            .and_then(|t| serde_json::from_value(t.clone()).ok())
+            .unwrap_or_default();
+        let query_mode = text("query_mode").unwrap_or_default();
+        let dims = o2_enterprise::enterprise::downtimes::scope::anomaly_dimensions(
+            openobserve_core::alerts::downtimes::anomaly_sql(
+                &query_mode,
+                text("custom_sql").as_deref(),
+            ),
+            openobserve_core::alerts::downtimes::anomaly_filters(&query_mode, obj.get("filters")),
+            &tags,
+            &semantic_groups,
+        );
+        if let Some(downtime) = openobserve_core::alerts::downtimes::active_for_anomaly(
+            org_id,
+            &anomaly_id,
+            &folder_id,
+            &dims,
+            now,
+        ) && let Ok(active) = serde_json::to_value(downtime)
+        {
+            obj.insert("active_downtime".to_string(), active);
+        }
+    }
+}
+
+#[cfg(not(feature = "enterprise"))]
+async fn add_active_downtimes(_org_id: &str, _configs: &mut [serde_json::Value]) {}
+
+/// Get a specific anomaly detection configuration
+#[utoipa::path(
+    get,
+    path = "/{org_id}/anomaly_detection/{config_id}",
+    context_path = "/api",
+    tag = "Anomaly Detection",
+    operation_id = "GetAnomalyConfig",
+    security(
+        ("Authorization" = [])
+    ),
+    params(
+        ("org_id" = String, Path, description = "Organization identifier"),
+        ("config_id" = String, Path, description = "Anomaly config identifier"),
+    ),
+    responses(
+        (status = 200, description = "Success", content_type = "application/json", body = AnomalyConfigResponse),
+        (status = 403, description = "Forbidden", content_type = "application/json", body = MetaHttpResponse),
+        (status = 404, description = "Not Found", content_type = "application/json", body = MetaHttpResponse),
+        (status = 500, description = "Internal Server Error", content_type = "application/json", body = MetaHttpResponse),
+    ),
+    extensions(
+        ("x-o2-mcp" = json!({"description": "Get an anomaly detection config by ID", "category": "anomaly_detection"})),
+        ("x-o2-ratelimit" = json!({"module": "Anomaly Detection", "operation": "get"}))
+    )
+)]
+#[tracing::instrument(skip_all, fields(org_id = %org_id, anomaly_id = %anomaly_id))]
+pub async fn get_config(Path((org_id, anomaly_id)): Path<(String, String)>) -> Response {
+    if let Some(resp) = disabled_response() {
+        return resp;
+    }
+    match anomaly_service::get_config(&org_id, &anomaly_id).await {
+        Ok(Some(config)) => MetaHttpResponse::json(config),
+        Ok(None) => MetaHttpResponse::error(
+            StatusCode::NOT_FOUND.as_u16(),
+            format!("Anomaly config not found: {}", anomaly_id),
+        )
+        .into_response(),
+        Err(e) => {
+            tracing::error!("Failed to get anomaly config: {}", e);
+            MetaHttpResponse::error(StatusCode::INTERNAL_SERVER_ERROR.as_u16(), e.to_string())
+                .into_response()
+        }
+    }
+}
+
+#[cfg(feature = "enterprise")]
+async fn guard_stored(org_id: &str, anomaly_id: &str, user_id: &str) -> Option<Response> {
+    guard_loaded(
+        org_id,
+        user_id,
+        runnable_anomaly_sources(org_id, anomaly_id),
+    )
+    .await
+    .err()
+}
+
+/// The create's own checks answer first, so a bad body is never reported as a refused read.
+#[cfg(feature = "enterprise")]
+async fn guard_create(
+    org_id: &str,
+    user_id: &str,
+    req: &CreateAnomalyConfigRequest,
+) -> Result<(), Response> {
+    if !rbac_enforced().await {
+        return Ok(());
+    }
+    anomaly_service::check_create_config(org_id, req)
+        .await
+        .map_err(create_error)?;
+    let sources = anomaly_sources(
+        org_id,
+        &req.stream_type,
+        &req.stream_name,
+        req.custom_sql.as_deref(),
+    );
+    guard_write(org_id, user_id, &sources).await
+}
+
+/// The update's own checks answer first, so a bad body is never reported as a refused read.
+#[cfg(feature = "enterprise")]
+async fn guard_update(
+    org_id: &str,
+    anomaly_id: &str,
+    user_id: &str,
+    req: &UpdateAnomalyConfigRequest,
+) -> Result<(), Response> {
+    if !rbac_enforced().await {
+        return Ok(());
+    }
+    anomaly_service::check_update_config(org_id, anomaly_id, req)
+        .await
+        .map_err(update_error)?;
+    let sources = anomaly_update_sources(org_id, anomaly_id, req.custom_sql.as_deref());
+    guard_loaded(org_id, user_id, sources).await
+}
+
+fn create_error(e: anyhow::Error) -> Response {
+    tracing::error!("Failed to create anomaly config: {}", e);
+    let status = if e.to_string().contains("validation error") {
+        StatusCode::BAD_REQUEST
+    } else {
+        StatusCode::INTERNAL_SERVER_ERROR
+    };
+    MetaHttpResponse::error(status.as_u16(), e.to_string()).into_response()
+}
+
+fn update_error(e: anyhow::Error) -> Response {
+    // Before "not found": the rejected payload is caller-controlled and can contain it.
+    if e.to_string().contains("validation error") {
+        return MetaHttpResponse::error(StatusCode::BAD_REQUEST.as_u16(), e.to_string())
+            .into_response();
+    }
+    if e.to_string().contains("not found") {
+        return MetaHttpResponse::error(StatusCode::NOT_FOUND.as_u16(), e.to_string())
+            .into_response();
+    }
+    tracing::error!("Failed to update anomaly config: {}", e);
+    MetaHttpResponse::error(StatusCode::INTERNAL_SERVER_ERROR.as_u16(), e.to_string())
+        .into_response()
+}
+
+/// The configs of `configs` the caller may list, as the v2 alert list filters them. [pure]
+fn visible_configs(
+    visibility: &AlertVisibility,
+    configs: Vec<serde_json::Value>,
+) -> Vec<serde_json::Value> {
+    configs
+        .into_iter()
+        .filter(|config| {
+            let text = |key: &str| config.get(key).and_then(|v| v.as_str()).unwrap_or_default();
+            visible_alert(
+                visibility,
+                text("anomaly_id"),
+                text("folder_id"),
+                text("name"),
+            )
+        })
+        .collect()
+}
+
+/// The folder a create writes into: the body's, else the `?folder=` the route gate checked. [pure]
+fn create_folder(body: Option<String>, query: Option<&String>) -> Option<String> {
+    body.filter(|folder| !folder.is_empty())
+        .or_else(|| query.filter(|folder| !folder.is_empty()).cloned())
+}
+
+/// Falls back to `fallback` when `owner` is absent or empty.
+fn resolve_owner(owner: Option<String>, fallback: &str) -> Option<String> {
+    if owner.as_deref().unwrap_or("").is_empty() {
+        Some(fallback.to_string())
+    } else {
+        owner
+    }
+}
+
+/// Create a new anomaly detection configuration
+#[utoipa::path(
+    post,
+    path = "/{org_id}/anomaly_detection",
+    context_path = "/api",
+    tag = "Anomaly Detection",
+    operation_id = "CreateAnomalyConfig",
+    security(
+        ("Authorization" = [])
+    ),
+    params(
+        ("org_id" = String, Path, description = "Organization identifier"),
+        ("folder" = Option<String>, Query, description = "Folder to create the config in when the body names none"),
+    ),
+    responses(
+        (status = 200, description = "Created", content_type = "application/json", body = AnomalyConfigResponse),
+        (status = 400, description = "Bad Request", content_type = "application/json", body = MetaHttpResponse),
+        (status = 403, description = "Forbidden", content_type = "application/json", body = MetaHttpResponse),
+        (status = 500, description = "Internal Server Error", content_type = "application/json", body = MetaHttpResponse),
+    ),
+    request_body(
+        content = CreateAnomalyConfigRequest,
+        description = "Anomaly detection configuration",
+        content_type = "application/json",
+    ),
+    extensions(
+        ("x-o2-mcp" = json!({"description": "Create an anomaly detection config", "category": "anomaly_detection"})),
+        ("x-o2-ratelimit" = json!({"module": "Anomaly Detection", "operation": "create"}))
+    )
+)]
+#[tracing::instrument(skip_all, fields(org_id = %org_id))]
+pub async fn create_config(
+    Path(org_id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+    Headers(user_email): Headers<UserEmail>,
+    Json(mut req): Json<CreateAnomalyConfigRequest>,
+) -> Response {
+    if let Some(resp) = disabled_response() {
+        return resp;
+    }
+    req.owner = resolve_owner(req.owner, &user_email.user_id);
+    req.folder_id = create_folder(req.folder_id, query.get("folder"));
+    // The route gate resolves `?folder=`; this body folder is what actually gets written.
+    #[cfg(feature = "enterprise")]
+    if let Some(folder) = req.folder_id.as_deref().filter(|f| !f.is_empty())
+        && !check_folder_write_permissions(&org_id, &user_email.user_id, "alert_folders", folder)
+            .await
+    {
+        return MetaHttpResponse::forbidden("Unauthorized Access");
+    }
+    #[cfg(feature = "enterprise")]
+    if let Err(resp) = guard_create(&org_id, &user_email.user_id, &req).await {
+        return resp;
+    }
+    match anomaly_service::create_config(&org_id, req).await {
+        Ok(config) => MetaHttpResponse::json(config),
+        Err(e) => create_error(e),
+    }
+}
+
+/// Update an existing anomaly detection configuration
+#[utoipa::path(
+    put,
+    path = "/{org_id}/anomaly_detection/{config_id}",
+    context_path = "/api",
+    tag = "Anomaly Detection",
+    operation_id = "UpdateAnomalyConfig",
+    security(
+        ("Authorization" = [])
+    ),
+    params(
+        ("org_id" = String, Path, description = "Organization identifier"),
+        ("config_id" = String, Path, description = "Anomaly config identifier"),
+    ),
+    responses(
+        (status = 200, description = "Success", content_type = "application/json", body = AnomalyConfigResponse),
+        (status = 403, description = "Forbidden", content_type = "application/json", body = MetaHttpResponse),
+        (status = 404, description = "Not Found", content_type = "application/json", body = MetaHttpResponse),
+        (status = 400, description = "Bad Request", content_type = "application/json", body = MetaHttpResponse),
+        (status = 500, description = "Internal Server Error", content_type = "application/json", body = MetaHttpResponse),
+    ),
+    request_body(
+        content = UpdateAnomalyConfigRequest,
+        description = "Updated configuration",
+        content_type = "application/json",
+    ),
+    extensions(
+        ("x-o2-mcp" = json!({"description": "Update an anomaly detection config", "category": "anomaly_detection"})),
+        ("x-o2-ratelimit" = json!({"module": "Anomaly Detection", "operation": "update"}))
+    )
+)]
+#[tracing::instrument(skip_all, fields(org_id = %org_id, anomaly_id = %anomaly_id))]
+pub async fn update_config(
+    Path((org_id, anomaly_id)): Path<(String, String)>,
+    Headers(user_email): Headers<UserEmail>,
+    Json(mut req): Json<UpdateAnomalyConfigRequest>,
+) -> Response {
+    if let Some(resp) = disabled_response() {
+        return resp;
+    }
+    // only a named owner moves ownership; an omitted or empty one keeps the stored owner
+    req.owner = req.owner.filter(|owner| !owner.is_empty());
+    // An update carrying a folder_id is also a move, so the destination needs its own check.
+    #[cfg(feature = "enterprise")]
+    if let Some(folder) = req.folder_id.as_deref().filter(|f| !f.is_empty())
+        && !check_folder_write_permissions(&org_id, &user_email.user_id, "alert_folders", folder)
+            .await
+    {
+        return MetaHttpResponse::forbidden("Unauthorized Access");
+    }
+    #[cfg(feature = "enterprise")]
+    if let Err(resp) = guard_update(&org_id, &anomaly_id, &user_email.user_id, &req).await {
+        return resp;
+    }
+    match anomaly_service::update_config(&org_id, &anomaly_id, req).await {
+        Ok(config) => MetaHttpResponse::json(config),
+        Err(e) => update_error(e),
+    }
+}
+
+/// Delete an anomaly detection configuration
+#[utoipa::path(
+    delete,
+    path = "/{org_id}/anomaly_detection/{config_id}",
+    context_path = "/api",
+    tag = "Anomaly Detection",
+    operation_id = "DeleteAnomalyConfig",
+    security(
+        ("Authorization" = [])
+    ),
+    params(
+        ("org_id" = String, Path, description = "Organization identifier"),
+        ("config_id" = String, Path, description = "Anomaly config identifier"),
+    ),
+    responses(
+        (status = 200, description = "Success", content_type = "application/json", body = DeleteResponse),
+        (status = 403, description = "Forbidden", content_type = "application/json", body = MetaHttpResponse),
+        (status = 404, description = "Not Found", content_type = "application/json", body = MetaHttpResponse),
+        (status = 500, description = "Internal Server Error", content_type = "application/json", body = MetaHttpResponse),
+    ),
+    extensions(
+        ("x-o2-mcp" = json!({"description": "Delete an anomaly detection config by ID", "category": "anomaly_detection", "requires_confirmation": true})),
+        ("x-o2-ratelimit" = json!({"module": "Anomaly Detection", "operation": "delete"}))
+    )
+)]
+#[tracing::instrument(skip_all, fields(org_id = %org_id, anomaly_id = %anomaly_id))]
+pub async fn delete_config(Path((org_id, anomaly_id)): Path<(String, String)>) -> Response {
+    if let Some(resp) = disabled_response() {
+        return resp;
+    }
+    match anomaly_service::delete_config(&org_id, &anomaly_id).await {
+        Ok(_) => MetaHttpResponse::message(
+            StatusCode::OK.as_u16(),
+            "Anomaly config deleted successfully".to_string(),
+        )
+        .into_response(),
+        Err(e) if e.to_string().contains("not found") => {
+            MetaHttpResponse::error(StatusCode::NOT_FOUND.as_u16(), e.to_string()).into_response()
+        }
+        Err(e) => {
+            tracing::error!("Failed to delete anomaly config: {}", e);
+            MetaHttpResponse::error(StatusCode::INTERNAL_SERVER_ERROR.as_u16(), e.to_string())
+                .into_response()
+        }
+    }
+}
+
+/// Trigger manual training for a configuration
+#[utoipa::path(
+    post,
+    path = "/{org_id}/anomaly_detection/{config_id}/train",
+    context_path = "/api",
+    tag = "Anomaly Detection",
+    operation_id = "TrainAnomalyModel",
+    security(
+        ("Authorization" = [])
+    ),
+    params(
+        ("org_id" = String, Path, description = "Organization identifier"),
+        ("config_id" = String, Path, description = "Anomaly config identifier"),
+    ),
+    responses(
+        (status = 200, description = "Success", content_type = "application/json", body = Object),
+        (status = 403, description = "Forbidden", content_type = "application/json", body = MetaHttpResponse),
+        (status = 404, description = "Not Found", content_type = "application/json", body = MetaHttpResponse),
+        (status = 500, description = "Internal Server Error", content_type = "application/json", body = MetaHttpResponse),
+    ),
+    extensions(
+        ("x-o2-mcp" = json!({"description": "Start training the model for an anomaly detection config", "category": "anomaly_detection"})),
+        ("x-o2-ratelimit" = json!({"module": "Anomaly Detection", "operation": "create"}))
+    )
+)]
+#[tracing::instrument(skip_all, fields(org_id = %org_id, anomaly_id = %anomaly_id))]
+pub async fn train_model(
+    Path((org_id, anomaly_id)): Path<(String, String)>,
+    Headers(user_email): Headers<UserEmail>,
+) -> Response {
+    if let Some(resp) = disabled_response() {
+        return resp;
+    }
+    #[cfg(feature = "enterprise")]
+    if let Some(resp) = guard_stored(&org_id, &anomaly_id, &user_email.user_id).await {
+        return resp;
+    }
+    match anomaly_service::train_model(&org_id, &anomaly_id).await {
+        Ok(result) => MetaHttpResponse::json(result),
+        Err(e) if e.to_string().contains("not found") => {
+            MetaHttpResponse::error(StatusCode::NOT_FOUND.as_u16(), e.to_string()).into_response()
+        }
+        Err(e) => {
+            tracing::error!("Failed to train model: {}", e);
+            MetaHttpResponse::error(StatusCode::INTERNAL_SERVER_ERROR.as_u16(), e.to_string())
+                .into_response()
+        }
+    }
+}
+
+/// Cancel an in-progress training run
+#[utoipa::path(
+    delete,
+    path = "/{org_id}/anomaly_detection/{config_id}/train",
+    context_path = "/api",
+    tag = "Anomaly Detection",
+    operation_id = "CancelAnomalyTraining",
+    security(
+        ("Authorization" = [])
+    ),
+    params(
+        ("org_id" = String, Path, description = "Organization identifier"),
+        ("config_id" = String, Path, description = "Anomaly config identifier"),
+    ),
+    responses(
+        (status = 200, description = "Training cancelled"),
+        (status = 403, description = "Forbidden", content_type = "application/json", body = MetaHttpResponse),
+        (status = 404, description = "Not Found", content_type = "application/json", body = MetaHttpResponse),
+        (status = 500, description = "Internal Server Error", content_type = "application/json", body = MetaHttpResponse),
+    ),
+    extensions(
+        ("x-o2-mcp" = json!({"description": "Cancel in-progress training for an anomaly detection config", "category": "anomaly_detection", "requires_confirmation": true})),
+        ("x-o2-ratelimit" = json!({"module": "Anomaly Detection", "operation": "delete"}))
+    )
+)]
+#[tracing::instrument(skip_all, fields(org_id = %org_id, anomaly_id = %anomaly_id))]
+pub async fn cancel_training(Path((org_id, anomaly_id)): Path<(String, String)>) -> Response {
+    if let Some(resp) = disabled_response() {
+        return resp;
+    }
+    match anomaly_service::cancel_training(&org_id, &anomaly_id).await {
+        Ok(()) => MetaHttpResponse::ok("Training cancelled"),
+        Err(e) if e.to_string().contains("not found") => {
+            MetaHttpResponse::error(StatusCode::NOT_FOUND.as_u16(), e.to_string()).into_response()
+        }
+        Err(e) => {
+            MetaHttpResponse::error(StatusCode::INTERNAL_SERVER_ERROR.as_u16(), e.to_string())
+                .into_response()
+        }
+    }
+}
+
+/// Trigger manual detection for a configuration
+#[utoipa::path(
+    post,
+    path = "/{org_id}/anomaly_detection/{config_id}/detect",
+    context_path = "/api",
+    tag = "Anomaly Detection",
+    operation_id = "DetectAnomalies",
+    security(
+        ("Authorization" = [])
+    ),
+    params(
+        ("org_id" = String, Path, description = "Organization identifier"),
+        ("config_id" = String, Path, description = "Anomaly config identifier"),
+    ),
+    responses(
+        (status = 200, description = "Success", content_type = "application/json", body = Object),
+        (status = 403, description = "Forbidden", content_type = "application/json", body = MetaHttpResponse),
+        (status = 404, description = "Not Found", content_type = "application/json", body = MetaHttpResponse),
+        (status = 500, description = "Internal Server Error", content_type = "application/json", body = MetaHttpResponse),
+    ),
+    extensions(
+        ("x-o2-mcp" = json!({"description": "Run anomaly detection now for a config", "category": "anomaly_detection"})),
+        ("x-o2-ratelimit" = json!({"module": "Anomaly Detection", "operation": "create"}))
+    )
+)]
+#[tracing::instrument(skip_all, fields(org_id = %org_id, anomaly_id = %anomaly_id))]
+pub async fn detect_anomalies(
+    Path((org_id, anomaly_id)): Path<(String, String)>,
+    Headers(user_email): Headers<UserEmail>,
+) -> Response {
+    if let Some(resp) = disabled_response() {
+        return resp;
+    }
+    #[cfg(feature = "enterprise")]
+    if let Some(resp) = guard_stored(&org_id, &anomaly_id, &user_email.user_id).await {
+        return resp;
+    }
+    match anomaly_service::detect_anomalies(&org_id, &anomaly_id).await {
+        Ok(result) => MetaHttpResponse::json(result),
+        Err(e) if e.to_string().contains("not found") || e.to_string().contains("disabled") => {
+            MetaHttpResponse::error(StatusCode::NOT_FOUND.as_u16(), e.to_string()).into_response()
+        }
+        Err(e) => {
+            tracing::error!("Failed to detect anomalies: {}", e);
+            MetaHttpResponse::error(StatusCode::INTERNAL_SERVER_ERROR.as_u16(), e.to_string())
+                .into_response()
+        }
+    }
+}
+
+/// Get detection history for a configuration
+#[utoipa::path(
+    get,
+    path = "/{org_id}/anomaly_detection/{config_id}/history",
+    context_path = "/api",
+    tag = "Anomaly Detection",
+    operation_id = "GetDetectionHistory",
+    security(
+        ("Authorization" = [])
+    ),
+    params(
+        ("org_id" = String, Path, description = "Organization identifier"),
+        ("config_id" = String, Path, description = "Anomaly config identifier"),
+        ("limit" = Option<i64>, Query, description = "Maximum number of results"),
+    ),
+    responses(
+        (status = 200, description = "Success", content_type = "application/json", body = Vec<DetectionHistoryItem>),
+        (status = 403, description = "Forbidden", content_type = "application/json", body = MetaHttpResponse),
+        (status = 500, description = "Internal Server Error", content_type = "application/json", body = MetaHttpResponse),
+    ),
+    extensions(
+        // The core getter is still a stub returning [], so an agent would report no history
+        ("x-o2-mcp" = json!({"enabled": false})),
+        ("x-o2-ratelimit" = json!({"module": "Anomaly Detection", "operation": "list"}))
+    )
+)]
+#[tracing::instrument(skip_all, fields(org_id = %org_id, anomaly_id = %anomaly_id))]
+pub async fn get_detection_history(
+    Path((org_id, anomaly_id)): Path<(String, String)>,
+    Query(query): Query<HistoryQuery>,
+) -> Response {
+    if let Some(resp) = disabled_response() {
+        return resp;
+    }
+    let limit = query.limit.unwrap_or(100);
+
+    match anomaly_service::get_detection_history(&org_id, &anomaly_id, limit).await {
+        Ok(history) => MetaHttpResponse::json(history),
+        Err(e) => {
+            tracing::error!("Failed to get detection history: {}", e);
+            MetaHttpResponse::error(StatusCode::INTERNAL_SERVER_ERROR.as_u16(), e.to_string())
+                .into_response()
+        }
+    }
+}
+
+// Request/Response types
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct FilterRequest {
+    pub field: String,
+    pub operator: String,
+    pub value: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct HistoryQuery {
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct AnomalyConfigResponse {
+    // The config row is returned flat, with every column as a top-level key
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct DetectionHistoryItem {
+    pub timestamp: i64,
+    pub anomalies_detected: usize,
+    pub points_scored: usize,
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct DeleteResponse {
+    pub message: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{create_folder, resolve_owner, visible_configs};
+
+    #[test]
+    fn test_list_keeps_only_the_configs_the_caller_may_list() {
+        let config = |id: &str, folder: &str| serde_json::json!({"anomaly_id": id, "folder_id": folder, "name": format!("n-{id}")});
+        let all = || vec![config("a1", "A"), config("b1", "B")];
+        let grants =
+            |objects: &[&str]| Some((false, objects.iter().map(|o| o.to_string()).collect()));
+        let cases = [
+            (None, vec!["a1", "b1"]),
+            (Some((true, Default::default())), vec!["a1", "b1"]),
+            (grants(&["afolder:A"]), vec!["a1"]),
+            (grants(&["alert:b1"]), vec!["b1"]),
+            (grants(&["afolder:default"]), vec![]),
+        ];
+        for (visibility, expected) in cases {
+            let ids: Vec<String> = visible_configs(&visibility, all())
+                .iter()
+                .map(|c| c["anomaly_id"].as_str().unwrap().to_string())
+                .collect();
+            assert_eq!(ids, expected, "{visibility:?}");
+        }
+    }
+
+    #[test]
+    fn test_create_writes_the_body_folder_else_the_gated_query_folder() {
+        let s = |v: &str| Some(v.to_string());
+        let cases = [
+            (s("body"), s("query"), s("body")),
+            (None, s("query"), s("query")),
+            (s(""), s("query"), s("query")),
+            (None, s(""), None),
+            (None, None, None),
+        ];
+        for (body, query, expected) in cases {
+            assert_eq!(
+                create_folder(body.clone(), query.as_ref()),
+                expected,
+                "{body:?} {query:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_owner_fallback_when_absent() {
+        let result = resolve_owner(None, "fallback@example.com");
+        assert_eq!(result, Some("fallback@example.com".to_string()));
+    }
+
+    #[test]
+    fn test_owner_fallback_when_empty_string() {
+        let result = resolve_owner(Some("".to_string()), "fallback@example.com");
+        assert_eq!(result, Some("fallback@example.com".to_string()));
+    }
+
+    #[test]
+    fn test_owner_preserved_when_set() {
+        let result = resolve_owner(
+            Some("custom@example.com".to_string()),
+            "fallback@example.com",
+        );
+        assert_eq!(result, Some("custom@example.com".to_string()));
+    }
+
+    mod stream_access {
+        use axum::{Json, body::to_bytes, extract::Path, http::StatusCode, response::Response};
+        use openobserve_api_common::extractors::Headers;
+        use openobserve_core::{auth::UserEmail, authz::fake_checker};
+        use sea_orm::{ActiveModelTrait, ConnectionTrait, IntoActiveModel, Schema};
+        use serde_json::json;
+
+        use super::super::*;
+
+        fn denied_user() -> Headers<UserEmail> {
+            Headers(UserEmail {
+                user_id: format!("{}@example.com", config::ider::uuid()),
+            })
+        }
+
+        async fn status_and_message(resp: Response) -> (StatusCode, String) {
+            let status = resp.status();
+            let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+            (
+                status,
+                body["message"].as_str().unwrap_or_default().to_string(),
+            )
+        }
+
+        async fn stored_config(org: &str, id: &str, enabled: bool) {
+            use infra::table::entity::anomaly_detection_config::{Entity, Model};
+
+            let db = infra::db::get_orm_client_rw().await;
+            let backend = db.get_database_backend();
+            let create = Schema::new(backend)
+                .create_table_from_entity(Entity)
+                .if_not_exists()
+                .take();
+            db.execute(backend.build(&create)).await.unwrap();
+            let model: Model = serde_json::from_value(json!({
+                "anomaly_id": id, "org_id": org, "stream_name": "secret",
+                "stream_type": "logs", "enabled": enabled, "name": "a1",
+                "query_mode": "filters", "filters": [], "detection_function": "count(*)",
+                "histogram_interval": "5m", "schedule_interval": "1h",
+                "detection_window_seconds": 3600, "training_window_days": 7,
+                "retrain_interval_days": 7, "threshold": 97, "seasonality": "none",
+                "is_trained": false, "current_model_version": 0, "rcf_num_trees": 50,
+                "rcf_tree_size": 256, "rcf_shingle_size": 8, "alert_enabled": false,
+                "folder_id": "f1", "status": 0, "retries": 0, "last_updated": 0,
+                "created_at": 1000, "updated_at": 1000
+            }))
+            .unwrap();
+            model.into_active_model().insert(db).await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn an_invalid_create_from_a_denied_user_gets_the_validation_400() {
+            fake_checker();
+            let req: CreateAnomalyConfigRequest = serde_json::from_value(json!({
+                "name": "a1", "stream_name": "secret", "stream_type": "logs",
+                "query_mode": "bogus", "detection_function": "count(*)",
+                "histogram_interval": "5m", "schedule_interval": "1h",
+                "detection_window_seconds": 3600
+            }))
+            .unwrap();
+            let resp = create_config(
+                Path("ad_org1".to_string()),
+                Query(Default::default()),
+                denied_user(),
+                Json(req),
+            )
+            .await;
+            let (status, message) = status_and_message(resp).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert!(message.contains("validation error"), "{message}");
+        }
+
+        #[tokio::test]
+        async fn an_invalid_update_from_a_denied_user_gets_the_validation_400() {
+            fake_checker();
+            let id = config::ider::uuid();
+            stored_config("ad_org1", &id, true).await;
+            let req = UpdateAnomalyConfigRequest {
+                histogram_interval: Some("0m".to_string()),
+                ..Default::default()
+            };
+            let resp =
+                update_config(Path(("ad_org1".to_string(), id)), denied_user(), Json(req)).await;
+            let (status, message) = status_and_message(resp).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert!(message.contains("validation error"), "{message}");
+        }
+
+        #[tokio::test]
+        async fn detect_and_train_on_a_disabled_config_answer_before_the_stream_check() {
+            fake_checker();
+            let id = config::ider::uuid();
+            stored_config("ad_org1", &id, false).await;
+            let detected =
+                detect_anomalies(Path(("ad_org1".to_string(), id.clone())), denied_user()).await;
+            assert_ne!(detected.status(), StatusCode::FORBIDDEN);
+            let trained = train_model(Path(("ad_org1".to_string(), id)), denied_user()).await;
+            let (status, message) = status_and_message(trained).await;
+            assert_ne!(status, StatusCode::FORBIDDEN);
+            assert!(message.contains("disabled"), "{message}");
+        }
+    }
+}

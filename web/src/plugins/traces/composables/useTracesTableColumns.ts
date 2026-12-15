@@ -21,8 +21,8 @@
  * rebuilt — e.g. after loading selectedFields from localStorage, after a
  * mode switch, or after the user adds/removes/reorders a column.
  *
- * Cell rendering is handled via scoped slots on <TenstackTable>:
- *   #cell-{columnId}="{ item, cell }"
+ * Cell rendering is handled via scoped slots on <OTable>:
+ *   #cell-{columnId}="{ row, value, column }"
  *
  * Column order is fully driven by `selectedFields` (an ordered string[]).
  * LLM columns (input_tokens, output_tokens, cost) are injected dynamically
@@ -35,27 +35,35 @@
  */
 
 import { ref } from "vue";
-import { type ColumnDef } from "@tanstack/vue-table";
 import { useStore } from "vuex";
 import { timestampToTimezoneDate } from "@/utils/zincutils";
-import { useI18n } from "vue-i18n";
+import { raw, useI18nTyped, type I18nKey, type TranslateFn } from "@/types/i18n";
 import { SPAN_KIND_MAP } from "@/utils/traces/constants";
+import type { OTableColumnDef } from "@/lib/core/Table/OTable.types";
+import {
+  SPAN_ERROR_COLUMN_ID,
+  SPAN_EVENTS_COLUMN_ID,
+  spanResultCellsFor,
+} from "@/plugins/traces/components/spanResultCells";
 
 /** IDs of LLM columns injected at runtime — never stored in selectedFields. */
-export const LLM_COLUMN_IDS = new Set([
-  "input_tokens",
-  "output_tokens",
-  "cost",
-]);
+export const LLM_COLUMN_IDS = new Set(["input_tokens", "output_tokens", "cost"]);
+
+/** IDs of the Spans-view columns derived per row — never stored in selectedFields. */
+export const SPAN_DERIVED_COLUMN_IDS = new Set([SPAN_ERROR_COLUMN_ID, SPAN_EVENTS_COLUMN_ID]);
 
 /**
  * Known column metadata. Any field name NOT in this map gets a generic
  * prettified header and default width.
+ *
+ * `headerKey` stays an i18n key, not resolved text: this map is at module scope,
+ * so `t()` here would freeze the copy at the locale active on import.
  */
 const KNOWN_COLUMN_META: Record<
   string,
   {
-    header: string;
+    headerKey: I18nKey;
+    headerTooltipKey?: I18nKey;
     size: number;
     meta: Record<string, unknown>;
     accessorFn?: (row: any) => any;
@@ -63,96 +71,146 @@ const KNOWN_COLUMN_META: Record<
   }
 > = {
   service_name: {
-    header: "Service",
+    headerKey: "traces.tableColumns.service",
     size: 160,
-    meta: { cellClass: "tw:text-[var(--o2-text-1)]", slot: true },
+    meta: { cellClass: "text-text-secondary" },
   },
   operation_name: {
-    header: "Operation Name",
+    headerKey: "traces.tableColumns.operationName",
     size: 200,
-    meta: { cellClass: "tw:text-[var(--o2-text-1)]", slot: true },
+    meta: { cellClass: "text-text-secondary" },
   },
   duration: {
-    header: "Duration",
+    headerKey: "traces.tableColumns.duration",
     size: 120,
     meta: {
       sortable: true,
-      slot: true,
-      cellClass: "tw:text-[var(--o2-text-4)]!",
+      cellClass: "text-text-heading!",
     },
   },
   spans: {
-    header: "Spans",
+    headerKey: "traces.tableColumns.spans",
+    headerTooltipKey: "traces.results.spansColumnTooltip",
     size: 100,
     meta: {
-      align: "center",
-      slot: false,
-      cellClass: "tw:text-[var(--o2-text-1)]!",
+      align: "right",
+      cellClass: "text-text-secondary!",
     },
     accessorFn: (row: any) => row.spans,
   },
   span_kind: {
-    header: "Span Kind",
+    headerKey: "traces.tableColumns.spanKind",
     size: 120,
-    meta: { align: "center", slot: false, closable: true },
-    accessorFn: (row: any) =>
-      SPAN_KIND_MAP[row.span_kind] ?? row.span_kind ?? "",
+    meta: { align: "left", closable: true },
+    accessorFn: (row: any) => SPAN_KIND_MAP[row.span_kind] ?? row.span_kind ?? "",
   },
   span_status: {
-    header: "Span Status",
+    headerKey: "traces.tableColumns.spanStatus",
     size: 120,
-    meta: { align: "center", slot: true, disableCellAction: true },
+    meta: { align: "left", disableCellAction: true },
   },
   status: {
-    header: "Status",
+    headerKey: "traces.tableColumns.status",
     size: 120,
-    meta: { align: "center", slot: true, disableCellAction: true },
+    meta: { align: "left", disableCellAction: true },
   },
   service_latency: {
-    header: "Service Latency",
+    headerKey: "traces.tableColumns.serviceLatency",
     size: 160,
-    meta: { slot: true, disableCellAction: true },
+    meta: { disableCellAction: true },
   },
   input_tokens: {
-    header: "Input Tokens",
+    headerKey: "traces.tableColumns.inputTokens",
     size: 130,
-    meta: { align: "right", slot: true },
+    meta: { align: "right" },
   },
   output_tokens: {
-    header: "Output Tokens",
+    headerKey: "traces.tableColumns.outputTokens",
     size: 130,
-    meta: { align: "right", slot: true },
+    meta: { align: "right" },
   },
   cost: {
-    header: "Cost",
+    headerKey: "traces.tableColumns.cost",
     size: 130,
-    meta: { align: "right", slot: true },
+    meta: { align: "right" },
   },
 };
 
-function toColumnDef(fieldName: string): ColumnDef<Record<string, any>> {
+function toColumnDef(
+  fieldName: string,
+  t: TranslateFn,
+  searchMode?: "traces" | "spans",
+): OTableColumnDef<Record<string, any>> {
   const known = KNOWN_COLUMN_META[fieldName];
-  if (known) {
+  // "status" is a traces-mode special column; in spans mode treat it as generic
+  if (known && !(fieldName === "status" && searchMode === "spans")) {
     return {
       id: fieldName,
-      header: known.header,
+      header: t(known.headerKey),
       size: known.size,
-      meta: { ...known.meta },
+      meta: {
+        ...known.meta,
+        ...(known.headerTooltipKey ? { headerTooltip: t(known.headerTooltipKey) } : {}),
+      },
       ...(known.accessorFn ? { accessorFn: known.accessorFn } : {}),
       ...(known.sortable ? { sortable: known.sortable } : {}),
     };
   }
   // Generic: prettify field name as header, default size
-  const header = fieldName
-    .replace(/_/g, " ")
-    .replace(/\b\w/g, (c) => c.toUpperCase());
+  const header = fieldName.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
   return {
     id: fieldName,
-    header,
+    header: raw(header),
     size: 160,
-    meta: { slot: false, closable: true },
+    meta: { closable: true },
     accessorFn: (row: any) => row[fieldName],
   };
+}
+
+function spanDerivedColumns(
+  t: TranslateFn,
+  timestampField: string,
+): OTableColumnDef<Record<string, any>>[] {
+  return [
+    {
+      id: SPAN_ERROR_COLUMN_ID,
+      header: t("traces.results.errorColumn"),
+      size: 240,
+      meta: { align: "left", disableCellAction: true, cellOverflowTooltip: false },
+      accessorFn: (row: any) => {
+        const error = spanResultCellsFor(row, timestampField).error;
+        return error ? [error.code, error.message].filter(Boolean).join(" ") : "";
+      },
+    },
+    {
+      id: SPAN_EVENTS_COLUMN_ID,
+      header: t("traces.results.eventsColumn"),
+      size: 150,
+      meta: { align: "left", disableCellAction: true, cellOverflowTooltip: false },
+      accessorFn: (row: any) => spanResultCellsFor(row, timestampField).events.total,
+    },
+  ];
+}
+
+/** Marks the last non-timestamp column to absorb leftover width, which clamps every other column to its size. */
+export function fillLastColumn(
+  cols: OTableColumnDef<Record<string, any>>[],
+  timestampCol: string,
+): void {
+  for (const col of cols) {
+    if (!(col.meta as Record<string, unknown> | undefined)?.fillRemaining) continue;
+    const {
+      autoWidth: _autoWidth,
+      fillRemaining: _fillRemaining,
+      ...meta
+    } = col.meta as Record<string, unknown>;
+    col.meta = meta;
+    delete col.minSize;
+  }
+  const last = cols.at(-1);
+  if (!last || last.id === timestampCol) return;
+  last.minSize = last.size;
+  last.meta = { ...last.meta, autoWidth: true, fillRemaining: true };
 }
 
 export function useTracesTableColumns() {
@@ -160,27 +218,26 @@ export function useTracesTableColumns() {
    * Rebuild the `columns` ref from the given parameters.
    * Call this whenever selectedFields, searchMode, or showLlmColumns changes.
    */
-  const columns = ref<ColumnDef<Record<string, any>>[]>([]);
+  const columns = ref<OTableColumnDef<Record<string, any>>[]>([]);
   const store = useStore();
-  const { t } = useI18n();
+  const { t } = useI18nTyped();
 
   const buildColumns = (
     showLlmColumns: boolean,
     searchMode: "traces" | "spans",
     selectedFields: string[],
-  ): ColumnDef<Record<string, any>>[] => {
-    const cols: ColumnDef<Record<string, any>>[] = selectedFields.map((field) =>
-      toColumnDef(field),
-    );
+  ): OTableColumnDef<Record<string, any>>[] => {
+    const cols: OTableColumnDef<Record<string, any>>[] = selectedFields
+      .filter((field) => !SPAN_DERIVED_COLUMN_IDS.has(field))
+      .map((field) => toColumnDef(field, t, searchMode));
 
-    const timestampCol =
-      store?.state?.zoConfig?.timestamp_column || "_timestamp";
+    const timestampCol = store?.state?.zoConfig?.timestamp_column || "_timestamp";
     if (!selectedFields.find((col) => col === timestampCol))
       cols.unshift({
         id: timestampCol,
-        header: t("traces.timestamp") + ` (${store.state.timezone})`,
+        header: raw(`${t("traces.timestamp")} (${store.state.timezone})`),
         size: 210,
-        meta: { slot: true, sortable: true, class: "tw:capitalize!" },
+        meta: { sortable: true, headerClass: "capitalize!" },
         accessorFn: (row: any) =>
           timestampToTimezoneDate(
             (row[timestampCol] ?? row["zo_sql_timestamp"]) / 1000,
@@ -193,16 +250,16 @@ export function useTracesTableColumns() {
     // They are not stored in selectedFields — managed by the showLlmColumns flag.
     if (searchMode === "traces" && showLlmColumns) {
       const tailIdx = cols.findIndex((c) => c.id === "service_latency");
-      const llm: ColumnDef<Record<string, any>>[] = [];
+      const llm: OTableColumnDef<Record<string, any>>[] = [];
 
       if (!selectedFields.includes("input_tokens")) {
-        llm.push(toColumnDef("input_tokens"));
+        llm.push(toColumnDef("input_tokens", t, searchMode));
       }
       if (!selectedFields.includes("output_tokens")) {
-        llm.push(toColumnDef("output_tokens"));
+        llm.push(toColumnDef("output_tokens", t, searchMode));
       }
       if (!selectedFields.includes("cost")) {
-        llm.push(toColumnDef("cost"));
+        llm.push(toColumnDef("cost", t, searchMode));
       }
 
       if (tailIdx !== -1) {
@@ -219,7 +276,14 @@ export function useTracesTableColumns() {
           (col.meta as Record<string, unknown>).sortable = true;
         }
       });
+
+      const statusIdx = cols.findIndex((c) => c.id === "span_status");
+      const derived = spanDerivedColumns(t, timestampCol);
+      if (statusIdx === -1) cols.push(...derived);
+      else cols.splice(statusIdx + 1, 0, ...derived);
     }
+
+    fillLastColumn(cols, timestampCol);
 
     columns.value = cols;
     return cols;

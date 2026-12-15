@@ -16,6 +16,9 @@
 import { describe, expect, it, beforeEach, vi } from "vitest";
 import pipelines from "@/services/pipelines";
 import http from "@/services/http";
+import analytics from "@/services/product_analytics";
+
+vi.mock("@/services/product_analytics", () => ({ default: { track: vi.fn() } }));
 
 vi.mock("@/services/http", () => ({
   default: vi.fn(() => ({
@@ -50,21 +53,19 @@ describe("pipelines service", () => {
 
       await pipelines.getPipelines(org_identifier);
 
-      expect(mockHttpInstance.get).toHaveBeenCalledWith(
-        `/api/${org_identifier}/pipelines`
-      );
+      expect(mockHttpInstance.get).toHaveBeenCalledWith(`/api/${org_identifier}/pipelines`);
     });
 
     it("should use the org_identifier in the URL path", async () => {
       const org_identifier = "production-org";
 
-      mockHttpInstance.get.mockResolvedValue({ data: { list: [{ id: "p1", name: "my-pipeline" }] } });
+      mockHttpInstance.get.mockResolvedValue({
+        data: { list: [{ id: "p1", name: "my-pipeline" }] },
+      });
 
       await pipelines.getPipelines(org_identifier);
 
-      expect(mockHttpInstance.get).toHaveBeenCalledWith(
-        `/api/production-org/pipelines`
-      );
+      expect(mockHttpInstance.get).toHaveBeenCalledWith(`/api/production-org/pipelines`);
     });
   });
 
@@ -80,7 +81,7 @@ describe("pipelines service", () => {
       await pipelines.getPipeline(params);
 
       expect(mockHttpInstance.get).toHaveBeenCalledWith(
-        `/api/${params.org_identifier}/pipelines/${params.name}`
+        `/api/${params.org_identifier}/pipelines/${params.name}`,
       );
     });
 
@@ -95,7 +96,7 @@ describe("pipelines service", () => {
       await pipelines.getPipeline(params);
 
       expect(mockHttpInstance.get).toHaveBeenCalledWith(
-        `/api/staging-org/pipelines/logs-enrichment`
+        `/api/staging-org/pipelines/logs-enrichment`,
       );
     });
   });
@@ -112,7 +113,7 @@ describe("pipelines service", () => {
       await pipelines.toggleState(org_identifier, pipeline_id, enable, from_now);
 
       expect(mockHttpInstance.put).toHaveBeenCalledWith(
-        `/api/${org_identifier}/pipelines/${pipeline_id}/enable?value=${enable}&from_now=${from_now}`
+        `/api/${org_identifier}/pipelines/${pipeline_id}/enable?value=${enable}&from_now=${from_now}`,
       );
     });
 
@@ -127,7 +128,7 @@ describe("pipelines service", () => {
       await pipelines.toggleState(org_identifier, pipeline_id, enable, from_now);
 
       expect(mockHttpInstance.put).toHaveBeenCalledWith(
-        `/api/org123/pipelines/pipeline-002/enable?value=false&from_now=true`
+        `/api/org123/pipelines/pipeline-002/enable?value=false&from_now=true`,
       );
     });
 
@@ -159,7 +160,7 @@ describe("pipelines service", () => {
 
       expect(mockHttpInstance.post).toHaveBeenCalledWith(
         `/api/${org_identifier}/pipelines/bulk/enable?value=${enable}`,
-        data
+        data,
       );
     });
 
@@ -174,7 +175,7 @@ describe("pipelines service", () => {
 
       expect(mockHttpInstance.post).toHaveBeenCalledWith(
         `/api/staging-org/pipelines/bulk/enable?value=false`,
-        data
+        data,
       );
     });
 
@@ -204,7 +205,7 @@ describe("pipelines service", () => {
       await pipelines.deletePipeline(params);
 
       expect(mockHttpInstance.delete).toHaveBeenCalledWith(
-        `/api/${params.org_id}/pipelines/${params.pipeline_id}`
+        `/api/${params.org_id}/pipelines/${params.pipeline_id}`,
       );
     });
 
@@ -219,7 +220,7 @@ describe("pipelines service", () => {
       await pipelines.deletePipeline(params);
 
       expect(mockHttpInstance.delete).toHaveBeenCalledWith(
-        `/api/production-org/pipelines/pipe-xyz-999`
+        `/api/production-org/pipelines/pipe-xyz-999`,
       );
     });
   });
@@ -235,7 +236,7 @@ describe("pipelines service", () => {
 
       expect(mockHttpInstance.delete).toHaveBeenCalledWith(
         `/api/${org_identifier}/pipelines/bulk`,
-        { data }
+        { data },
       );
     });
 
@@ -270,7 +271,7 @@ describe("pipelines service", () => {
 
       expect(mockHttpInstance.post).toHaveBeenCalledWith(
         `/api/${params.org_identifier}/pipelines`,
-        params.data
+        params.data,
       );
     });
 
@@ -306,7 +307,7 @@ describe("pipelines service", () => {
 
       expect(mockHttpInstance.put).toHaveBeenCalledWith(
         `/api/${params.org_identifier}/pipelines`,
-        params.data
+        params.data,
       );
     });
 
@@ -320,10 +321,7 @@ describe("pipelines service", () => {
 
       await pipelines.updatePipeline(params);
 
-      expect(mockHttpInstance.put).toHaveBeenCalledWith(
-        `/api/staging-org/pipelines`,
-        params.data
-      );
+      expect(mockHttpInstance.put).toHaveBeenCalledWith(`/api/staging-org/pipelines`, params.data);
     });
 
     it("should pass the data object as the PUT body", async () => {
@@ -349,9 +347,7 @@ describe("pipelines service", () => {
 
       await pipelines.getPipelineStreams(org_identifier);
 
-      expect(mockHttpInstance.get).toHaveBeenCalledWith(
-        `/api/${org_identifier}/pipelines/streams`
-      );
+      expect(mockHttpInstance.get).toHaveBeenCalledWith(`/api/${org_identifier}/pipelines/streams`);
     });
 
     it("should use the org_identifier in the URL path", async () => {
@@ -361,9 +357,7 @@ describe("pipelines service", () => {
 
       await pipelines.getPipelineStreams(org_identifier);
 
-      expect(mockHttpInstance.get).toHaveBeenCalledWith(
-        `/api/production-org/pipelines/streams`
-      );
+      expect(mockHttpInstance.get).toHaveBeenCalledWith(`/api/production-org/pipelines/streams`);
     });
   });
 
@@ -380,7 +374,7 @@ describe("pipelines service", () => {
       mockHttpInstance.get.mockRejectedValue(error);
 
       await expect(
-        pipelines.getPipeline({ name: "missing-pipeline", org_identifier: "org123" })
+        pipelines.getPipeline({ name: "missing-pipeline", org_identifier: "org123" }),
       ).rejects.toThrow("Not found");
     });
 
@@ -389,7 +383,7 @@ describe("pipelines service", () => {
       mockHttpInstance.post.mockRejectedValue(error);
 
       await expect(
-        pipelines.createPipeline({ org_identifier: "org123", data: { name: "bad-pipeline" } })
+        pipelines.createPipeline({ org_identifier: "org123", data: { name: "bad-pipeline" } }),
       ).rejects.toThrow("Validation error");
     });
 
@@ -398,7 +392,7 @@ describe("pipelines service", () => {
       mockHttpInstance.put.mockRejectedValue(error);
 
       await expect(
-        pipelines.updatePipeline({ org_identifier: "org123", data: { name: "conflict-pipeline" } })
+        pipelines.updatePipeline({ org_identifier: "org123", data: { name: "conflict-pipeline" } }),
       ).rejects.toThrow("Conflict");
     });
 
@@ -407,7 +401,7 @@ describe("pipelines service", () => {
       mockHttpInstance.delete.mockRejectedValue(error);
 
       await expect(
-        pipelines.deletePipeline({ pipeline_id: "p1", org_id: "org123" })
+        pipelines.deletePipeline({ pipeline_id: "p1", org_id: "org123" }),
       ).rejects.toThrow("Forbidden");
     });
 
@@ -415,9 +409,9 @@ describe("pipelines service", () => {
       const error = new Error("Unauthorized");
       mockHttpInstance.put.mockRejectedValue(error);
 
-      await expect(
-        pipelines.toggleState("org123", "pipeline-001", true, false)
-      ).rejects.toThrow("Unauthorized");
+      await expect(pipelines.toggleState("org123", "pipeline-001", true, false)).rejects.toThrow(
+        "Unauthorized",
+      );
     });
 
     it("should propagate errors from getPipelineStreams", async () => {
@@ -425,6 +419,127 @@ describe("pipelines service", () => {
       mockHttpInstance.get.mockRejectedValue(error);
 
       await expect(pipelines.getPipelineStreams("org123")).rejects.toThrow("Server error");
+    });
+  });
+
+  describe("product analytics", () => {
+    it("tracks pipeline_created once the request resolves and returns the response", async () => {
+      const response = { data: { code: 200 } };
+      mockHttpInstance.post.mockResolvedValue(response);
+
+      await expect(
+        pipelines.createPipeline({ org_identifier: "org123", data: { name: "p" } }),
+      ).resolves.toBe(response);
+
+      expect(analytics.track).toHaveBeenCalledTimes(1);
+      expect(analytics.track).toHaveBeenCalledWith("pipeline_created");
+    });
+
+    it("does not track pipeline_created when the request rejects", async () => {
+      mockHttpInstance.post.mockRejectedValue(new Error("boom"));
+
+      await expect(
+        pipelines.createPipeline({ org_identifier: "org123", data: { name: "p" } }),
+      ).rejects.toThrow("boom");
+
+      expect(analytics.track).not.toHaveBeenCalled();
+    });
+
+    const cases: Array<[string, string, () => Promise<any>, string, Record<string, any>?]> = [
+      [
+        "updatePipeline",
+        "put",
+        () => pipelines.updatePipeline({ org_identifier: "o", data: {} }),
+        "pipeline_updated",
+      ],
+      [
+        "deletePipeline",
+        "delete",
+        () => pipelines.deletePipeline({ pipeline_id: "p", org_id: "o" }),
+        "pipeline_deleted",
+        { count: 1 },
+      ],
+      [
+        "bulkDelete",
+        "delete",
+        () => pipelines.bulkDelete("o", { ids: ["a", "b"] }),
+        "pipeline_deleted",
+        { count: 2 },
+      ],
+      [
+        "toggleState (pause)",
+        "put",
+        () => pipelines.toggleState("o", "p", false, false),
+        "pipeline_paused",
+        { count: 1 },
+      ],
+      [
+        "toggleState (resume)",
+        "put",
+        () => pipelines.toggleState("o", "p", true, true),
+        "pipeline_resumed",
+        { count: 1 },
+      ],
+      [
+        "bulkToggleState (pause)",
+        "post",
+        () => pipelines.bulkToggleState("o", false, { ids: ["a", "b"] }),
+        "pipeline_paused",
+        { count: 2 },
+      ],
+      [
+        "bulkToggleState (resume)",
+        "post",
+        () => pipelines.bulkToggleState("o", true, { ids: ["a", "b"] }),
+        "pipeline_resumed",
+        { count: 2 },
+      ],
+    ];
+
+    it.each(cases)(
+      "%s tracks its event once the request resolves",
+      async (_n, verb, call, event, props) => {
+        const response = { data: { successful: ["a", "b"], unsuccessful: [] } };
+        mockHttpInstance[verb].mockResolvedValue(response);
+
+        await expect(call()).resolves.toBe(response);
+
+        expect(analytics.track).toHaveBeenCalledTimes(1);
+        if (props) expect(analytics.track).toHaveBeenCalledWith(event, props);
+        else expect(analytics.track).toHaveBeenCalledWith(event);
+      },
+    );
+
+    it.each(cases)("%s does not track when the request rejects", async (_n, verb, call) => {
+      mockHttpInstance[verb].mockRejectedValue(new Error("boom"));
+
+      await expect(call()).rejects.toThrow("boom");
+
+      expect(analytics.track).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["bulkDelete", "delete", () => pipelines.bulkDelete("o", { ids: ["a"] })],
+      ["bulkToggleState", "post", () => pipelines.bulkToggleState("o", true, { ids: ["a"] })],
+    ] as Array<[string, string, () => Promise<unknown>]>)(
+      "%s does not track when nothing was affected",
+      async (_label, verb, call) => {
+        mockHttpInstance[verb].mockResolvedValue({ data: { successful: [], unsuccessful: ["a"] } });
+
+        await call();
+
+        expect(analytics.track).not.toHaveBeenCalled();
+      },
+    );
+
+    it("bulk delete counts only the pipelines the server deleted", async () => {
+      mockHttpInstance.delete.mockResolvedValue({
+        data: { successful: ["a"], unsuccessful: ["b"] },
+      });
+
+      await pipelines.bulkDelete("o", { ids: ["a", "b"] });
+
+      expect(analytics.track).toHaveBeenCalledWith("pipeline_deleted", { count: 1 });
     });
   });
 });

@@ -14,39 +14,50 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 import { ref } from "vue";
+import { gt } from "@/types/i18n";
 import type { SearchRequestPayload } from "@/ts/interfaces";
 import authService from "@/services/auth";
 import store from "@/stores";
-import {
-  getUUID,
-  useLocalCurrentUser,
-  useLocalUserInfo,
-} from "@/utils/zincutils";
+import { getUUID } from "@/utils/zincutils";
+import { expireSession } from "@/utils/sessionServices";
 import { attemptTokenRefresh } from "@/services/http";
+import { patchLargeNumbersInJson } from "@/utils/nsFieldsPatch";
 
 // Create and manage stream workers
 let streamWorker: Worker | null = null;
 const createStreamWorker = () => {
   if (!streamWorker && window.Worker) {
-    streamWorker = new Worker(
-      new URL("../workers/streamWorker.js", import.meta.url),
-      { type: "module" },
-    );
+    streamWorker = new Worker(new URL("../workers/streamWorker.js", import.meta.url), {
+      type: "module",
+    });
   }
   return streamWorker;
 };
+
+// Chrome, Safari and Firefox wordings of a fetch body read that lost its connection.
+const NETWORK_FAILURE_PATTERN = /network error|Load failed|Failed to fetch|NetworkError/i;
+const isNetworkFailure = (error: unknown): boolean =>
+  error instanceof TypeError && NETWORK_FAILURE_PATTERN.test(error.message);
+
+// Status and message sit on prototypes of a Response or Error, which the error spread would drop.
+const withErrorFields = (error: unknown): unknown =>
+  error instanceof Response
+    ? { status: error.status, message: error.statusText || `HTTP ${error.status}` }
+    : error instanceof Error
+      ? { ...error, message: error.message }
+      : error;
 
 // Type definitions similar to WebSocket but for HTTP/2 streaming
 type StreamHandler = (data: any, traceId: string) => void;
 type ErrorHandler = (error: any, traceId: string) => void;
 type CompleteHandler = (traceId: string) => void;
-type ResetHandler = (data: any, traceId: string) => void;
+type ActivityHandler = () => void;
 
 type TraceRecord = {
   data: StreamHandler[];
   error: ErrorHandler[];
   complete: CompleteHandler[];
-  reset: ResetHandler[];
+  activity: ActivityHandler[];
   isInitiated: boolean;
   streamId: string | null;
   abortController: AbortController | null;
@@ -55,9 +66,7 @@ type TraceRecord = {
 
 const traceMap = ref<Record<string, TraceRecord>>({});
 const activeStreamId = ref<string | null>(null);
-const streamConnections = ref<
-  Record<string, ReadableStreamDefaultReader<Uint8Array>>
->({});
+const streamConnections = ref<Record<string, ReadableStreamDefaultReader<Uint8Array>>>({});
 const abortControllers = ref<Record<string, AbortController>>({});
 const errorOccurred = ref(false);
 
@@ -72,11 +81,7 @@ type StreamResponseType =
   | "promql_metadata";
 
 const useHttpStreaming = () => {
-  const onData = (
-    traceId: string,
-    type: StreamResponseType | "end",
-    response: any,
-  ) => {
+  const onData = (traceId: string, type: StreamResponseType | "end", response: any) => {
     if (!traceMap.value[traceId]) return;
 
     if (response === "end" || response === "[[DONE]]") {
@@ -88,25 +93,13 @@ const useHttpStreaming = () => {
     }
 
     if (typeof response === "string") {
-      response = JSON.parse(response);
+      response = JSON.parse(patchLargeNumbersInJson(response));
     }
 
-    const wsResponse = wsMapper[type as StreamResponseType](
-      traceId,
-      response,
-      type,
-    );
+    const wsResponse = wsMapper[type as StreamResponseType](traceId, response, type);
 
     for (const handler of traceMap.value[traceId].data) {
       handler(wsResponse, traceId);
-    }
-  };
-
-  const onComplete = (traceId: string) => {
-    if (!traceMap.value[traceId]) return;
-
-    for (const handler of traceMap.value[traceId].complete) {
-      handler(traceId);
     }
   };
 
@@ -124,24 +117,10 @@ const useHttpStreaming = () => {
     cleanUpListeners(traceId);
   };
 
-  const onReset = (data: any, traceId: string) => {
-    if (!traceMap.value[traceId]) return;
-
-    for (const handler of traceMap.value[traceId].reset) {
-      handler(data, traceId);
-    }
-  };
-
   const fetchQueryDataWithHttpStream = async (
     data: {
       queryReq: SearchRequestPayload | any;
-      type:
-        | "search"
-        | "histogram"
-        | "pageCount"
-        | "values"
-        | "promql"
-        | "traces";
+      type: "search" | "histogram" | "pageCount" | "values" | "promql" | "traces";
       traceId: string;
       org_id: string;
       pageType?: string;
@@ -153,17 +132,20 @@ const useHttpStreaming = () => {
       data: (data: any, response: any) => void;
       error: (data: any, response: any) => void;
       complete: (data: any, response: any) => void;
-      reset: (data: any, response: any) => void;
+      // Accepted for caller compatibility only: an HTTP stream never resets, so nothing dispatches it.
+      reset?: (data: any, response: any) => void;
+      // Fires on every raw chunk read, before any parsing, so a caller can time out a silent stream.
+      onActivity?: () => void;
     },
   ) => {
-    const { traceId, org_id } = data;
+    const { traceId } = data;
 
     if (!traceMap.value[traceId]) {
       traceMap.value[traceId] = {
         data: [],
         error: [],
         complete: [],
-        reset: [],
+        activity: [],
         isInitiated: false,
         streamId: null,
         abortController: null,
@@ -175,7 +157,7 @@ const useHttpStreaming = () => {
     traceMap.value[traceId].data.push((res) => handlers.data(data, res));
     traceMap.value[traceId].error.push((err) => handlers.error(data, err));
     traceMap.value[traceId].complete.push((_) => handlers.complete(data, _));
-    traceMap.value[traceId].reset.push((res) => handlers.reset(data, res));
+    if (handlers.onActivity) traceMap.value[traceId].activity.push(handlers.onActivity);
 
     // If the stream connection is already initiated for this trace, exit early
     if (traceMap.value[traceId].isInitiated) {
@@ -186,43 +168,20 @@ const useHttpStreaming = () => {
     traceMap.value[traceId].isInitiated = true;
 
     // Initiate the HTTP/2 stream connection
-    initiateStreamConnection(data, handlers);
+    initiateStreamConnection(data);
   };
 
-  const initiateStreamConnection = async (
-    data: {
-      queryReq: SearchRequestPayload | any;
-      type:
-        | "search"
-        | "histogram"
-        | "pageCount"
-        | "values"
-        | "promql"
-        | "traces";
-      traceId: string;
-      org_id: string;
-      pageType?: string;
-      searchType?: string;
-      meta?: any;
-      clear_cache?: boolean;
-    },
-    handlers: {
-      data: (data: any, response: any) => void;
-      error: (data: any, response: any) => void;
-      complete: (data: any, response: any) => void;
-      reset: (data: any, response: any) => void;
-    },
-  ) => {
-    const {
-      traceId,
-      org_id,
-      type,
-      queryReq,
-      searchType,
-      pageType,
-      meta,
-      clear_cache,
-    } = data;
+  const initiateStreamConnection = async (data: {
+    queryReq: SearchRequestPayload | any;
+    type: "search" | "histogram" | "pageCount" | "values" | "promql" | "traces";
+    traceId: string;
+    org_id: string;
+    pageType?: string;
+    searchType?: string;
+    meta?: any;
+    clear_cache?: boolean;
+  }) => {
+    const { traceId, org_id, type, queryReq, searchType, pageType, meta, clear_cache } = data;
     const abortController = new AbortController();
 
     // Store the abort controller for this trace
@@ -231,46 +190,30 @@ const useHttpStreaming = () => {
 
     // Construct URL based on search type
     let url = "";
-    const use_cache =
-      (window as any).use_cache !== undefined
-        ? (window as any).use_cache
-        : true;
+    const use_cache = (window as any).use_cache !== undefined ? (window as any).use_cache : true;
 
     // Check if this is a multi-stream request (similar to search.ts logic)
     const isMultiStream = typeof queryReq.query?.sql !== "string";
 
     //TODO OK: Create method to get the url based on the type
     if (type === "search" || type === "histogram" || type === "pageCount") {
-      const streamEndpoint = isMultiStream
-        ? "_search_multi_stream"
-        : "_search_stream";
+      const streamEndpoint = isMultiStream ? "_search_multi_stream" : "_search_stream";
 
       url = `/${streamEndpoint}?type=${pageType}&search_type=${searchType}&use_cache=${use_cache}`;
       if (meta?.dashboard_id) url += `&dashboard_id=${meta?.dashboard_id}`;
       if (meta?.dashboard_name)
         url += `&dashboard_name=${encodeURIComponent(meta?.dashboard_name)}`;
       if (meta?.folder_id) url += `&folder_id=${meta?.folder_id}`;
-      if (meta?.folder_name)
-        url += `&folder_name=${encodeURIComponent(meta?.folder_name)}`;
+      if (meta?.folder_name) url += `&folder_name=${encodeURIComponent(meta?.folder_name)}`;
       if (meta?.panel_id) url += `&panel_id=${meta?.panel_id}`;
-      if (meta?.panel_name)
-        url += `&panel_name=${encodeURIComponent(meta?.panel_name)}`;
+      if (meta?.panel_name) url += `&panel_name=${encodeURIComponent(meta?.panel_name)}`;
       if (meta?.run_id) url += `&run_id=${meta?.run_id}`;
       if (meta?.tab_id) url += `&tab_id=${meta?.tab_id}`;
-      if (meta?.tab_name)
-        url += `&tab_name=${encodeURIComponent(meta?.tab_name)}`;
+      if (meta?.tab_name) url += `&tab_name=${encodeURIComponent(meta?.tab_name)}`;
       if (meta?.fallback_order_by_col)
         url += `&fallback_order_by_col=${meta?.fallback_order_by_col}`;
       if (clear_cache) url += `&clear_cache=${clear_cache}`;
-      if (meta?.is_ui_histogram)
-        url += `&is_ui_histogram=${meta?.is_ui_histogram}`;
-
-      if (type === "histogram") {
-        let is_multi_stream_search = false;
-        if (queryReq.query?.sql.indexOf(" UNION ALL ") !== -1)
-          is_multi_stream_search = true;
-        url += `&is_multi_stream_search=${is_multi_stream_search}`;
-      }
+      if (meta?.is_ui_histogram) url += `&is_ui_histogram=${meta?.is_ui_histogram}`;
     } else if (type === "values") {
       url = `/_values_stream`;
       if (meta?.keyword) url += `?keyword=${encodeURIComponent(meta.keyword)}`;
@@ -278,8 +221,7 @@ const useHttpStreaming = () => {
       // PromQL streaming endpoint
       // For instant queries, set start == end to get a single evaluation point
       const queryType = queryReq.query_type || "range";
-      const startTime =
-        queryType === "instant" ? queryReq.end_time : queryReq.start_time;
+      const startTime = queryType === "instant" ? queryReq.end_time : queryReq.start_time;
       const endTime = queryReq.end_time;
 
       // Always use query_range endpoint (returns matrix format)
@@ -290,15 +232,12 @@ const useHttpStreaming = () => {
       if (meta?.dashboard_name)
         url += `&dashboard_name=${encodeURIComponent(meta?.dashboard_name)}`;
       if (meta?.folder_id) url += `&folder_id=${meta?.folder_id}`;
-      if (meta?.folder_name)
-        url += `&folder_name=${encodeURIComponent(meta?.folder_name)}`;
+      if (meta?.folder_name) url += `&folder_name=${encodeURIComponent(meta?.folder_name)}`;
       if (meta?.panel_id) url += `&panel_id=${meta?.panel_id}`;
-      if (meta?.panel_name)
-        url += `&panel_name=${encodeURIComponent(meta?.panel_name)}`;
+      if (meta?.panel_name) url += `&panel_name=${encodeURIComponent(meta?.panel_name)}`;
       if (meta?.run_id) url += `&run_id=${meta?.run_id}`;
       if (meta?.tab_id) url += `&tab_id=${meta?.tab_id}`;
-      if (meta?.tab_name)
-        url += `&tab_name=${encodeURIComponent(meta?.tab_name)}`;
+      if (meta?.tab_name) url += `&tab_name=${encodeURIComponent(meta?.tab_name)}`;
     } else if (type === "traces") {
       // Traces latest_stream endpoint — GET with query params
       const {
@@ -374,11 +313,7 @@ const useHttpStreaming = () => {
 
       if (worker) {
         // Set up worker message handling
-        const dispatchWorkerEvent = (
-          type: string,
-          eventTraceId: string,
-          data: any,
-        ) => {
+        const dispatchWorkerEvent = (type: string, eventTraceId: string, data: any) => {
           switch (type) {
             case "search_response_metadata":
               onData(eventTraceId, "search_response_metadata", data);
@@ -436,9 +371,7 @@ const useHttpStreaming = () => {
         // string shadow fields (_start_time_ns/_end_time_ns) before JSON.parse
         // corrupts 19-digit nanosecond timestamps. Spans mode uses type="search"
         // with pageType="traces"; aggregation mode uses type="traces" directly.
-        const patchNsFields =
-          type === "traces" ||
-          (type === "search" && pageType === "traces");
+        const patchNsFields = type === "traces" || (type === "search" && pageType === "traces");
 
         // Initialize the stream in the worker
         worker.postMessage({
@@ -461,6 +394,8 @@ const useHttpStreaming = () => {
               }
 
               const { done, value } = await reader.read();
+
+              for (const handler of traceMap.value[traceId]?.activity ?? []) handler();
 
               if (done) {
                 worker.postMessage({
@@ -495,14 +430,16 @@ const useHttpStreaming = () => {
                 // Refresh succeeded but stream is broken — signal error so UI can retry
                 onError(traceId, {
                   status: 401,
-                  message: "Session refreshed, please retry search",
+                  message: gt("search.sessionRefreshedRetrySearch"),
                 });
               } catch {
                 // Refresh failed — logout/reload already handled inside attemptTokenRefresh
               }
             } else {
-              console.error("Error reading stream:", error);
-              onError(traceId, error);
+              // A dropped connection (offline, sleep, tab freeze) is not an app fault.
+              if (isNetworkFailure(error)) console.warn("Error reading stream:", error);
+              else console.error("Error reading stream:", error);
+              onError(traceId, withErrorFields(error));
             }
           } finally {
             // Always release the reader lock to prevent resource leaks
@@ -522,26 +459,20 @@ const useHttpStreaming = () => {
       activeStreamId.value = traceId;
     } catch (error) {
       if ((error as any).name === "AbortError") {
-        // console.error('Stream was canceled');
+        // An aborted stream reaches no completion handler, so release it here.
+        cleanUpListeners(traceId);
       } else if ((error as any).status === 401) {
         // A refresh was already attempted in Path 1 (initial fetch 401 handler).
         // Reaching here means the refresh didn't help or json() parsing failed
         // on a 401 response — fall back to logout.
-        store.dispatch("logout");
-        useLocalCurrentUser("", true);
-        useLocalUserInfo("", true);
-        sessionStorage.clear();
-        window.location.reload();
+        expireSession(store);
       } else {
-        onError(traceId, error);
+        onError(traceId, withErrorFields(error));
       }
     }
   };
 
-  const cancelStreamQueryBasedOnRequestId = (payload: {
-    trace_id: string;
-    org_id: string;
-  }) => {
+  const cancelStreamQueryBasedOnRequestId = (payload: { trace_id: string; org_id: string }) => {
     const { trace_id } = payload;
 
     // Check if this trace is still active before attempting cancellation
@@ -569,6 +500,11 @@ const useHttpStreaming = () => {
   const cleanUpListeners = (traceId: string) => {
     if (traceMap.value[traceId]) {
       delete traceMap.value[traceId];
+    }
+    // Also release the controller: leaving it here after a normal completion
+    // leaked it (and the panel state its abort listeners hold) for the session.
+    if (abortControllers.value[traceId]) {
+      delete abortControllers.value[traceId];
     }
   };
 
@@ -616,11 +552,7 @@ const useHttpStreaming = () => {
     await authService.refresh_token();
   };
 
-  const convertToWsResponse = (
-    traceId: string,
-    response: any,
-    type: StreamResponseType,
-  ) => {
+  const convertToWsResponse = (traceId: string, response: any, type: StreamResponseType) => {
     let resp = {
       content: {
         results: response.results || response,
@@ -643,11 +575,7 @@ const useHttpStreaming = () => {
     };
   };
 
-  const convertToWsEventProgress = (
-    traceId: string,
-    response: any,
-    type: StreamResponseType,
-  ) => {
+  const convertToWsEventProgress = (traceId: string, response: any) => {
     return {
       content: {
         percent: response?.percent,
@@ -656,11 +584,7 @@ const useHttpStreaming = () => {
     };
   };
 
-  const convertToWsEnd = (
-    traceId: string,
-    response: any,
-    type: StreamResponseType,
-  ) => {
+  const convertToWsEnd = () => {
     return {
       content: {
         end: true,
@@ -676,11 +600,7 @@ const useHttpStreaming = () => {
     };
   };
 
-  const convertToPromQLResponse = (
-    traceId: string,
-    response: any,
-    type: StreamResponseType,
-  ) => {
+  const convertToPromQLResponse = (traceId: string, response: any) => {
     // Backend sends: PromqlResponse { data: QueryResult { result_type, result } }
     // We need to extract the QueryResult and return it in a format compatible with the old API
     return {
@@ -692,10 +612,7 @@ const useHttpStreaming = () => {
     };
   };
 
-  const convertToPromQLMetadata = (
-    traceId: string,
-    response: any,
-  ) => {
+  const convertToPromQLMetadata = (traceId: string, response: any) => {
     return {
       content: {
         ...response,

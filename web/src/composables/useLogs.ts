@@ -13,14 +13,16 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-import { useQuasar } from "quasar";
-import { useI18n } from "vue-i18n";
-import { reactive, onBeforeMount, nextTick } from "vue";
+import { reactive, onBeforeMount, nextTick, watch } from "vue";
+import type { TranslateFn } from "@/types/i18n";
 import { useStore } from "vuex";
 import { useRouter } from "vue-router";
 import { cloneDeep } from "lodash-es";
 
-import { b64DecodeUnicode, useLocalTimezone } from "@/utils/zincutils";
+import { b64DecodeUnicode } from "@/utils/zincutils";
+import { resolveUrlViewToggle } from "@/composables/useLogs/logsViewToggle";
+import { checkFeatureAccess, buildFeatureGateContext } from "@/utils/enterpriseFeatures";
+import { applyTimezone } from "@/utils/storage";
 
 import useNotifications from "@/composables/useNotifications";
 import useStreams from "@/composables/useStreams";
@@ -31,45 +33,46 @@ import { searchState } from "@/composables/useLogs/searchState";
 import { useSearchStream } from "@/composables/useLogs/useSearchStream";
 import { DEFAULT_LOGS_CONFIG } from "@/utils/logs/constants";
 import { logsUtils } from "@/composables/useLogs/logsUtils";
+import type { ExtendedParsedSQLResult } from "@/composables/useLogs/logsUtils";
 import { usePagination } from "@/composables/useLogs/usePagination";
 
 import useStreamFields from "@/composables/useLogs/useStreamFields";
 import { useHistogram } from "@/composables/useLogs/useHistogram";
 import useSearchBar from "@/composables/useLogs/useSearchBar";
 import { quoteSqlIdentifierIfNeeded } from "@/utils/query/sqlIdentifiers";
-import useStreamingSearch from "@/composables/useStreamingSearch";
+import { sqlLiteral } from "@/utils/query/sqlFilterBuilder";
+import { stripCommentLines } from "@/utils/query/sqlComments";
+import { toast } from "@/lib/feedback/Toast/useToast";
+import { raw } from "@/types/i18n";
+import { useLogsAutoRun } from "@/composables/useLogs/logsAutoRun";
+import type { RunReason } from "@/composables/useLogs/useAutoRun";
+import { resetTransient } from "@/utils/logs/transientSearchKeys";
+import { refreshFreeTextSchemas } from "@/composables/useLogs/freeTextSearch";
+import { decodeFtScan } from "@/utils/logs/freeTextScan";
+import { featureState } from "@/utils/featureGate";
+import {
+  decodeColumns,
+  endLogsArrival,
+  initShownSearchFromUrl,
+  parseRowsParam,
+  writeLogsUrl,
+} from "@/composables/useLogs/useLogsUrl";
+import { columnsFromUrl } from "@/composables/useLogs/useLogPermalink";
 
-const useLogs = () => {
+const useLogs = (t: TranslateFn) => {
   const store = useStore();
-  const { t } = useI18n();
-  const $q = useQuasar();
 
-  let {
-    searchObj,
-    searchObjDebug,
-    initialQueryPayload,
-    resetFunctions,
-    notificationMsg,
-    fieldValues,
-  } = searchState();
+  let { searchObj, initialQueryPayload, resetFunctions, notificationMsg } = searchState();
 
-  const { getHistogramTitle } = useHistogram();
+  const { getHistogramTitle, getHistogramTitleParts } = useHistogram();
 
-  const { refreshPartitionPagination, getPaginatedData } = usePagination();
+  const { getPaginatedData } = usePagination();
 
-  const { buildSearch } = useSearchStream();
+  const { buildSearch } = useSearchStream(t);
 
-  const { getFunctions, getActions, getQueryData } = useSearchBar();
+  const { getFunctions, getQueryData } = useSearchBar(t);
 
-  const {
-    fnParsedSQL,
-    fnUnparsedSQL,
-    extractTimestamps,
-    addTransformToQuery,
-    isActionsEnabled,
-    showCancelSearchNotification,
-    isTimestampASC,
-  } = logsUtils();
+  const { fnParsedSQL, fnUnparsedSQL, addTransformToQuery } = logsUtils();
 
   const {
     updateFieldValues,
@@ -77,11 +80,11 @@ const useLogs = () => {
     updateGridColumns,
     filterHitsColumns,
     getStreamList,
+    prefetchSelectedStreamFields,
   } = useStreamFields();
 
   const { showErrorNotification } = useNotifications();
-  const { getStreams } = useStreams();
-  const { cancelStreamQueryBasedOnRequestId } = useStreamingSearch();
+  const { getStreams, getStream } = useStreams(t);
 
   const router = useRouter();
 
@@ -93,19 +96,18 @@ const useLogs = () => {
   });
 
   const clearSearchObj = () => {
-    searchObj = reactive(
-      Object.assign({}, JSON.parse(JSON.stringify(DEFAULT_LOGS_CONFIG))),
-    );
+    searchObj = reactive(Object.assign({}, JSON.parse(JSON.stringify(DEFAULT_LOGS_CONFIG))));
   };
 
-  const getJobData = async (isPagination = false) => {
+  const getJobData = async (isPagination = false, snapshot: any = null) => {
+    const scheduling = searchObj.meta.jobId === "";
     try {
       // window will have more priority
       // if window has use_web_socket property then use that
       // else use organization settings
-      const queryReq: any = buildSearch();
-      if (queryReq == false) {
-        throw new Error(notificationMsg.value || "Something went wrong.");
+      const queryReq: any = snapshot ? cloneDeep(snapshot) : buildSearch();
+      if (!queryReq) {
+        throw new Error(notificationMsg.value || t("search.somethingWentWrongPeriod"));
       }
       if (searchObj.meta.jobId == "") {
         queryReq.query.size = parseInt(searchObj.meta.jobRecords);
@@ -114,10 +116,7 @@ const useLogs = () => {
 
       if (queryReq != null) {
         // in case of live refresh, reset from to 0
-        if (
-          searchObj.meta.refreshInterval > 0 &&
-          router.currentRoute.value.name == "logs"
-        ) {
+        if (searchObj.meta.refreshInterval > 0 && router.currentRoute.value.name == "logs") {
           queryReq.query.from = 0;
           searchObj.meta.refreshHistogram = true;
         }
@@ -133,12 +132,10 @@ const useLogs = () => {
             if (
               searchObj.meta.refreshInterval == 0 &&
               router.currentRoute.value.name == "logs" &&
-              searchObj.data.queryResults.hasOwnProperty("hits")
+              Object.prototype.hasOwnProperty.call(searchObj.data.queryResults, "hits")
             ) {
-              const start_time: number =
-                initialQueryPayload.value?.query?.start_time || 0;
-              const end_time: number =
-                initialQueryPayload.value?.query?.end_time || 0;
+              const start_time: number = initialQueryPayload.value?.query?.start_time || 0;
+              const end_time: number = initialQueryPayload.value?.query?.end_time || 0;
               queryReq.query.start_time = start_time;
               queryReq.query.end_time = end_time;
             }
@@ -148,42 +145,40 @@ const useLogs = () => {
       }
       searchObj.data.queryResults.subpage = 1;
       if (searchObj.meta.jobId == "") {
-        searchService
-          .schedule_search(
-            {
-              org_identifier: searchObj.organizationIdentifier,
-              query: queryReq,
-              page_type: searchObj.data.stream.streamType,
-            },
-            "ui",
-          )
-          .then((res: any) => {
-            $q.notify({
-              type: "positive",
-              message: "Job Added Succesfully",
-              timeout: 2000,
-              actions: [
-                {
-                  label: "Go To Job Scheduler",
-                  color: "white",
-                  handler: () => routeToSearchSchedule(),
-                },
-              ],
-            });
-          });
+        await searchService.schedule_search(
+          {
+            org_identifier: searchObj.organizationIdentifier,
+            query: queryReq,
+            page_type: searchObj.data.stream.streamType,
+          },
+          "ui",
+        );
+        toast({
+          variant: "success",
+          message: t("toastMessages.composables.jobAddedSuccessfully"),
+          action: {
+            label: t("toastMessages.composables.goToJobScheduler"),
+            handler: () => routeToSearchSchedule(),
+          },
+        });
       } else {
         await getPaginatedData(queryReq);
       }
       if (searchObj.meta.jobId == "") {
         searchObj.data.histogram.chartParams.title = getHistogramTitle();
+        searchObj.data.histogram.chartParams.titleParts = getHistogramTitleParts();
       }
     } catch (e: any) {
       searchObj.loading = false;
-      showErrorNotification(
-        notificationMsg.value || "Error occurred during the search operation.",
-      );
+      if (!scheduling) {
+        showErrorNotification(
+          raw(
+            notificationMsg.value ||
+              t("toastMessages.useLogs.errorOccurredDuringTheSearchOperation"),
+          ),
+        );
+      }
       throw e;
-      // notificationMsg.value = "";
     }
   };
 
@@ -198,17 +193,36 @@ const useLogs = () => {
 
     await filterHitsColumns();
     searchObj.data.histogram.chartParams.title = getHistogramTitle();
+    searchObj.data.histogram.chartParams.titleParts = getHistogramTitleParts();
   };
 
   const routeToSearchSchedule = () => {
+    // Search Scheduler is now its own route (was an `action=search_scheduler` overlay).
     router.push({
-      query: {
-        action: "search_scheduler",
-        org_identifier: searchObj.organizationIdentifier,
-        type: "search_scheduler_list",
-      },
+      name: "searchScheduler",
+      query: { org_identifier: searchObj.organizationIdentifier },
     });
   };
+
+  const armRefreshInterval = () => {
+    clearInterval(store.state.refreshIntervalID);
+    if (!(searchObj.meta.refreshInterval > 0)) return;
+    const refreshIntervalID = setInterval(() => {
+      if (
+        searchObj.meta.logsVisualizeToggle === "logs" &&
+        searchObj.data.stream.selectedStream.length > 0
+      ) {
+        useLogsAutoRun().engine.tick();
+      }
+    }, searchObj.meta.refreshInterval * 1000);
+    store.dispatch("setRefreshIntervalID", refreshIntervalID);
+  };
+
+  useLogsAutoRun().setRearmRefresh(() => {
+    if (searchObj.meta.refreshInterval > 0 && router.currentRoute.value.name === "logs") {
+      armRefreshInterval();
+    }
+  });
 
   const refreshData = () => {
     try {
@@ -217,27 +231,15 @@ const useLogs = () => {
         router.currentRoute.value.name == "logs" &&
         enableRefreshInterval(searchObj.meta.refreshInterval)
       ) {
-        clearInterval(store.state.refreshIntervalID);
-        const refreshIntervalID = setInterval(async () => {
-          if (
-            searchObj.loading == false &&
-            searchObj.loadingHistogram == false &&
-            searchObj.meta.logsVisualizeToggle == "logs" &&
-            searchObj.data.stream.selectedStream.length > 0
-          ) {
-            searchObj.loading = true;
-            await getQueryData(false);
-          }
-        }, searchObj.meta.refreshInterval * 1000);
-        store.dispatch("setRefreshIntervalID", refreshIntervalID);
+        armRefreshInterval();
 
         // only notify if user is in logs page
         if (searchObj.meta.logsVisualizeToggle == "logs") {
-          $q.notify({
-            message: `Live mode is enabled. Only top ${searchObj.meta.resultGrid.rowsPerPage} results are shown.`,
-            color: "positive",
-            position: "top",
-            timeout: 1000,
+          toast({
+            variant: "info",
+            message: t("toastMessages.composables.liveModeIsEnabledOnlyTop", {
+              count: searchObj.meta.resultGrid.rowsPerPage,
+            }),
           });
         }
       } else {
@@ -258,47 +260,67 @@ const useLogs = () => {
     }
   };
 
-  const cancelInflightRequests = () => {
-    const orgId = searchObj.organizationIdentifier;
-    if (searchObj.data.lastSearchTraceId) {
-      cancelStreamQueryBasedOnRequestId({
-        trace_id: searchObj.data.lastSearchTraceId,
-        org_id: orgId,
-      });
-      searchObj.data.lastSearchTraceId = "";
-    }
-    if (searchObj.data.lastHistogramTraceId) {
-      cancelStreamQueryBasedOnRequestId({
-        trace_id: searchObj.data.lastHistogramTraceId,
-        org_id: orgId,
-      });
-      searchObj.data.lastHistogramTraceId = "";
-    }
-  };
-
-  const loadLogsData = async () => {
+  const loadLogsData = async (
+    reason: RunReason = "landing",
+    options: { ignoreUrl?: boolean; origin?: string } = {},
+  ) => {
     try {
-      cancelInflightRequests();
+      const autoRun = useLogsAutoRun();
+      const wasLoading = searchObj.loading;
+      autoRun.engine.resetScope(reason === "url" ? "url" : "org");
+      const generationAtStart = autoRun.engine.currentGeneration("grid")?.id;
+      // Sync, because a run cancelled or failed before it completes clears its pending record again.
+      const sentDuringLoad = new Set<number>();
+      const stopWatchingSends = watch(
+        () => searchObj.meta.pendingExecution?.generation,
+        (generation) => generation !== undefined && sentDuringLoad.add(generation),
+        { flush: "sync" },
+      );
+      searchObj.loading = wasLoading;
       resetFunctions();
 
-      // Create initialStreamSelected variable to handle first time load when api call for function & actions are
-      // in-progress and user select stream from dropdown in that case it loads data but it should wait for
-      // additional details from the user like filter conditions and time range selection before load data
-      // it should work in case of page refresh, navigate user from streams page or short url
-      let initialStreamSelected: boolean =
-        searchObj.data.stream.selectedStream.length > 0;
-
-      await getStreamList();
-      await getFunctions();
-      if (isActionsEnabled.value) await getActions();
-      await extractFields();
+      const query = router.currentRoute.value.query;
+      const fromUrl = !options.ignoreUrl && (!!query.stream || query.sql_mode === "true");
+      try {
+        // The URL search waits on all of these, so they run side by side rather than one after another.
+        if (fromUrl) prefetchSelectedStreamFields();
+        const requestOrg = store.state.selectedOrganization.identifier;
+        await Promise.all([getStreamList(true, { fromUrl }), getFunctions()]);
+        if (store.state.selectedOrganization.identifier !== requestOrg) return;
+        await extractFields();
+      } finally {
+        stopWatchingSends();
+      }
+      const latest = autoRun.engine.currentGeneration("grid");
+      const userSearchInFlight =
+        latest?.kind === "explicit" &&
+        latest.id !== generationAtStart &&
+        searchObj.meta.pendingExecution?.generation === latest.id;
+      // A search the user sent meanwhile owns the loading state; its completion or cancel clears it.
       if (searchObj.meta.jobId == "") {
-        if (initialStreamSelected) {
-          await getQueryData();
-        } else {
-          searchObj.loading = false;
+        // A search the user sent while the stream metadata loaded, even one cancelled since, supersedes this landing run.
+        const userSearchSent =
+          latest?.kind === "explicit" &&
+          latest.id !== generationAtStart &&
+          (sentDuringLoad.has(latest.id) ||
+            [searchObj.meta.pendingExecution, searchObj.meta.executed].some(
+              (run) => run?.generation === latest.id,
+            ));
+        const result =
+          searchObj.data.stream.selectedStream.length > 0 && !userSearchSent
+            ? autoRun.request(fromUrl ? "url" : reason, { origin: options.origin })
+            : "skipped-ineligible";
+        // A run that is about to start keeps loading on, or the histogram flashes "No data" first.
+        if (result === "scheduled" && !userSearchInFlight)
+          releaseLoadingIfRunNeverStarts(latest?.id);
+        else if (result !== "scheduled" && result !== "dispatched") {
+          endLogsArrival();
+          if (!userSearchInFlight) searchObj.loading = false;
+          showNoQueryAppliedIfIdle();
         }
       } else {
+        if (!userSearchInFlight) searchObj.loading = false;
+        autoRun.engine.resetScope("job");
         await getJobData();
       }
       refreshData();
@@ -307,12 +329,27 @@ const useLogs = () => {
     }
   };
 
+  const releaseLoadingIfRunNeverStarts = (gridGenerationBefore: number | undefined) => {
+    setTimeout(() => {
+      const current = useLogsAutoRun().engine.currentGeneration("grid");
+      if (current?.id === gridGenerationBefore) searchObj.loading = false;
+    }, 0);
+  };
+
+  const showNoQueryAppliedIfIdle = () => {
+    if (searchObj.loading || searchObj.meta.executed || searchObj.meta.pendingExecution) return;
+    if (searchObj.data.stream.streamLists.length) searchObj.data.errorMsg = "";
+    if (!Array.isArray(searchObj.data.queryResults?.hits)) {
+      searchObj.data.queryResults = { hits: [] };
+    }
+    if (!searchObj.data.queryResults.hits.length) searchObj.meta.searchApplied = false;
+  };
+
   const loadVisualizeData = async () => {
     try {
       resetFunctions();
       await getStreamList();
       await getFunctions();
-      if (isActionsEnabled.value) await getActions();
       await extractFields();
     } catch (e: any) {
       searchObj.loading = false;
@@ -324,7 +361,6 @@ const useLogs = () => {
       resetFunctions();
       await getStreamList();
       await getFunctions();
-      if (isActionsEnabled.value) await getActions();
       await extractFields();
     } catch (e: any) {
       searchObj.loading = false;
@@ -333,6 +369,7 @@ const useLogs = () => {
 
   const loadJobData = async () => {
     try {
+      useLogsAutoRun().engine.resetScope("job");
       resetFunctions();
       await getStreamList();
       await getFunctions();
@@ -347,11 +384,6 @@ const useLogs = () => {
 
   const handleRunQuery = async (clear_cache = false) => {
     try {
-      cancelInflightRequests();
-      searchObj.loading = true;
-      searchObj.meta.refreshHistogram = true;
-      initialQueryPayload.value = null;
-      searchObj.data.queryResults.aggs = null;
       searchObj.meta.clearCache = clear_cache;
       if (
         Object.hasOwn(router.currentRoute.value.query, "type") &&
@@ -360,13 +392,40 @@ const useLogs = () => {
       ) {
         delete router.currentRoute.value.query.type;
       }
-      await getQueryData();
+      useLogsAutoRun().engine.requestRun("run");
     } catch (e: any) {
       console.log("Error while loading logs data");
     }
   };
 
-  const restoreUrlQueryParams = async (dashboardPanelData: any = null) => {
+  const runGridSearch = async (
+    generationId: number,
+    mode: "full" | "page" | "page-size" = "full",
+    origin?: string,
+  ) => {
+    if (mode !== "page") {
+      searchObj.meta.refreshHistogram = true;
+      initialQueryPayload.value = null;
+      if (searchObj.data.queryResults) searchObj.data.queryResults.aggs = null;
+    }
+    searchObj.loading = true;
+    searchObj.loadingProgressPercentage = 0;
+    if (mode === "full") {
+      await refreshFreeTextSchemas(searchObj, store.state.zoConfig, (name) =>
+        getStream(name, searchObj.data.stream.streamType || "logs", true, true),
+      );
+      if (!useLogsAutoRun().engine.isCurrent(generationId)) return;
+    }
+    await getQueryData(mode === "page", { generationId, reuseSchema: mode !== "full", origin });
+  };
+
+  const resetRunStateForReapply = () => {
+    useLogsAutoRun().engine.resetScope("reapply");
+    resetTransient(searchObj as unknown as Record<string, unknown>);
+    searchObj.meta.freeTextScan = {};
+  };
+
+  const restoreUrlQueryParams = async (_dashboardPanelData: any = null) => {
     searchObj.shouldIgnoreWatcher = true;
     const queryParams: any = router.currentRoute.value.query;
     // Allow SQL mode queries without stream param (will be auto-detected from SQL)
@@ -399,36 +458,42 @@ const useLogs = () => {
       // If value of sqlMode is changed, watcher gets called which resets the editor and query value
       // The editor value and query value assigned below, is overrided by the watcher
       await nextTick();
-      searchObj.data.editorValue = b64DecodeUnicode(queryParams.query);
-      searchObj.data.query = b64DecodeUnicode(queryParams.query);
+      // b64DecodeUnicode is string|undefined only on its decode-error path; the
+      // guard above ensures a valid encoded query, so decode yields a string.
+      const decodedQuery = b64DecodeUnicode(queryParams.query)!;
+      searchObj.data.editorValue = decodedQuery;
+      searchObj.data.query = decodedQuery;
+      // The Monaco query editor is lazy-loaded and, while it mounts, fires its
+      // change callback with an empty "" BEFORE this restored value is applied.
+      // Flag the restore as pending so updateQueryValue() ignores that transient
+      // empty emission instead of wiping the query (and flipping SQL mode off) —
+      // the intermittent "shared SQL link opens an empty editor" bug. The flag is
+      // cleared the moment the real (non-empty) value lands in the editor.
+      if (decodedQuery.trim() !== "") {
+        searchObj.meta.pendingUrlQueryRestore = true;
+      }
     }
+    searchObj.meta.freeTextScan = decodeFtScan(queryParams.ft_scan);
 
     if (
-      queryParams.hasOwnProperty("defined_schemas") &&
+      Object.prototype.hasOwnProperty.call(queryParams, "defined_schemas") &&
       queryParams.defined_schemas != ""
     ) {
       searchObj.meta.useUserDefinedSchemas = queryParams.defined_schemas;
     }
 
-    if (
-      queryParams.refresh &&
-      enableRefreshInterval(parseInt(queryParams.refresh))
-    ) {
+    if (queryParams.refresh && enableRefreshInterval(parseInt(queryParams.refresh))) {
       searchObj.meta.refreshInterval = parseInt(queryParams.refresh);
     }
 
-    if (
-      queryParams.refresh &&
-      !enableRefreshInterval(parseInt(queryParams.refresh))
-    ) {
+    if (queryParams.refresh && !enableRefreshInterval(parseInt(queryParams.refresh))) {
       delete queryParams.refresh;
     }
 
-    useLocalTimezone(queryParams.timezone);
+    applyTimezone(store, queryParams.timezone);
 
     if (queryParams.functionContent) {
-      searchObj.data.tempFunctionContent =
-        b64DecodeUnicode(queryParams.functionContent) || "";
+      searchObj.data.tempFunctionContent = b64DecodeUnicode(queryParams.functionContent) || "";
       searchObj.meta.functionEditorPlaceholderFlag = false;
       searchObj.data.transformType = "function";
     }
@@ -449,59 +514,68 @@ const useLogs = () => {
     }
 
     if (queryParams.show_histogram) {
-      searchObj.meta.showHistogram =
-        queryParams.show_histogram == "true" ? true : false;
+      searchObj.meta.showHistogram = queryParams.show_histogram == "true" ? true : false;
+    }
+
+    const rows = parseRowsParam(queryParams.rows);
+    if (rows !== null) searchObj.meta.resultGrid.rowsPerPage = rows;
+    const columns = searchObj.meta.sqlMode ? null : decodeColumns(queryParams.columns);
+    if (columns !== null) {
+      searchObj.data.stream.selectedFields = columns;
+      searchObj.meta.isFtsDefaultColumn = false;
+      columnsFromUrl.value = true;
     }
 
     searchObj.shouldIgnoreWatcher = false;
-    if (
-      Object.hasOwn(queryParams, "type") &&
-      queryParams.type == "search_history_re_apply"
-    ) {
+    if (Object.hasOwn(queryParams, "type") && queryParams.type == "search_history_re_apply") {
       delete queryParams.type;
     }
 
-    if (store.state.zoConfig?.super_cluster_enabled && queryParams.regions) {
+    const superCluster =
+      store.state.zoConfig?.super_cluster_enabled &&
+      featureState(store.state.zoConfig?.features, "super_cluster") !== "locked";
+    if (superCluster && queryParams.regions) {
       searchObj.meta.regions = queryParams.regions.split(",");
     }
 
-    if (store.state.zoConfig?.super_cluster_enabled && queryParams.clusters) {
+    if (superCluster && queryParams.clusters) {
       searchObj.meta.clusters = queryParams.clusters.split(",");
     }
 
     if (
-      queryParams.hasOwnProperty("logs_visualize_toggle") &&
+      Object.prototype.hasOwnProperty.call(queryParams, "logs_visualize_toggle") &&
       queryParams.logs_visualize_toggle != ""
     ) {
-      searchObj.meta.logsVisualizeToggle = queryParams.logs_visualize_toggle;
+      searchObj.meta.logsVisualizeToggle = resolveUrlViewToggle(
+        queryParams.logs_visualize_toggle,
+        checkFeatureAccess("logPatterns", buildFeatureGateContext(store.state.zoConfig)).allowed,
+        queryParams.stream_type,
+      );
     }
 
     //here we restore the fn editor state from the url query params
     if (queryParams.fn_editor) {
-      searchObj.meta.showTransformEditor =
-        queryParams.fn_editor == "true" ? true : false;
+      searchObj.meta.showTransformEditor = queryParams.fn_editor == "true" ? true : false;
     }
 
-    // TODO OK : Replace push with replace and test all scenarios
-    router.push({
-      query: {
-        ...queryParams,
-        sql_mode: searchObj.meta.sqlMode,
-        defined_schemas: searchObj.meta.useUserDefinedSchemas,
-      },
+    initShownSearchFromUrl(queryParams);
+    void writeLogsUrl("replace", {
+      ...queryParams,
+      sql_mode: searchObj.meta.sqlMode,
+      defined_schemas: searchObj.meta.useUserDefinedSchemas,
     });
   };
 
   const enableRefreshInterval = (value: number) => {
-    return (
-      value >= (Number(store.state?.zoConfig?.min_auto_refresh_interval) || 0)
-    );
+    return value >= (Number(store.state?.zoConfig?.min_auto_refresh_interval) || 0);
   };
 
   const updateStreams = async () => {
     if (searchObj.data.streamResults?.list?.length) {
       const streamType = searchObj.data.stream.streamType || "logs";
+      const requestOrg = store.state.selectedOrganization.identifier;
       const streams: any = await getStreams(streamType, false);
+      if (store.state.selectedOrganization.identifier !== requestOrg) return;
       searchObj.data.streamResults["list"] = streams.list;
 
       searchObj.data.stream.streamLists = [];
@@ -509,19 +583,16 @@ const useLogs = () => {
         const itemObj = {
           label: item.name,
           value: item.name,
+          internal: item.is_internal === true,
         };
         searchObj.data.stream.streamLists.push(itemObj);
       });
     } else {
-      searchObj.loading = true;
-      loadLogsData();
+      loadLogsData("activation");
     }
   };
 
-  const reorderArrayByReference = (
-    arr1: string[],
-    arr2: string[],
-  ): string[] => {
+  const reorderArrayByReference = (arr1: string[], arr2: string[]): string[] => {
     return [...arr1].sort((a, b) => {
       const indexA = arr2.indexOf(a);
       const indexB = arr2.indexOf(b);
@@ -535,15 +606,27 @@ const useLogs = () => {
 
   const reorderSelectedFields = () => {
     const selectedFields = [...searchObj.data.stream.selectedFields].filter(
-      (_field) =>
-        _field !== (store?.state?.zoConfig?.timestamp_column || "_timestamp"),
+      (_field) => _field !== (store?.state?.zoConfig?.timestamp_column || "_timestamp"),
     );
 
-    let colOrder = searchObj.data.resultGrid.colOrder[
-      searchObj.data.stream.selectedStream
-    ].filter(
-      (_field) =>
-        _field !== (store?.state?.zoConfig?.timestamp_column || "_timestamp"),
+    // selectedStream array is coerced to its comma-joined string form as key.
+    // Two shapes have to be tolerated:
+    //  • missing — the table only reports an order once the user reorders, so
+    //    "no entry" means "no order".
+    //  • object — a saved view round-trips this array through the API and comes
+    //    back as `{0:"a",1:"b"}`. Calling `.filter` on that throws, and because
+    //    closeColumn()/add-field both start here, EVERY column add/remove then
+    //    dies silently.
+    const storedColOrder =
+      searchObj.data.resultGrid.colOrder[searchObj.data.stream.selectedStream.join(",")];
+    const colOrderList: string[] = Array.isArray(storedColOrder)
+      ? storedColOrder
+      : storedColOrder && typeof storedColOrder === "object"
+        ? (Object.values(storedColOrder) as string[])
+        : [];
+
+    let colOrder = colOrderList.filter(
+      (_field) => _field !== (store?.state?.zoConfig?.timestamp_column || "_timestamp"),
     );
 
     // Skip reordering when colOrder is empty to prevent unstable sort in Firefox
@@ -560,7 +643,7 @@ const useLogs = () => {
 
   const getFilterExpressionByFieldType = (
     field: string | number,
-    field_value: string | number | boolean,
+    field_value: string | number | boolean | null | undefined,
     action: string,
   ) => {
     let operator = action == "include" ? "=" : "!=";
@@ -569,15 +652,11 @@ const useLogs = () => {
 
       const getStreamFieldTypes = (stream: any) => {
         if (!stream.schema) return {};
-        return Object.fromEntries(
-          stream.schema.map((schema: any) => [schema.name, schema.type]),
-        );
+        return Object.fromEntries(stream.schema.map((schema: any) => [schema.name, schema.type]));
       };
 
       const fieldTypeList = searchObj.data.streamResults.list
-        .filter((stream: any) =>
-          searchObj.data.stream.selectedStream.includes(stream.name),
-        )
+        .filter((stream: any) => searchObj.data.stream.selectedStream.includes(stream.name))
         .reduce(
           (acc: any, stream: any) => ({
             ...acc,
@@ -590,26 +669,17 @@ const useLogs = () => {
         fieldType = fieldTypeList[field];
       }
 
-      if (
-        field_value === "null" ||
-        field_value === "" ||
-        field_value === null
-      ) {
-        operator = action == "include" ? "is" : "is not";
-        field_value = "null";
-      }
       const quotedField =
-        searchObj.meta.sqlMode === true
-          ? quoteSqlIdentifierIfNeeded(String(field))
-          : field;
-      let expression =
-        field_value == "null"
-          ? `${quotedField} ${operator} ${field_value}`
-          : `${quotedField} ${operator} '${field_value}'`;
-
-      const isNumericType = (type: string) =>
-        ["int64", "float64"].includes(type.toLowerCase());
+        searchObj.meta.sqlMode === true ? quoteSqlIdentifierIfNeeded(String(field)) : field;
+      const isNumericType = (type: string) => ["int64", "float64"].includes(type.toLowerCase());
       const isBooleanType = (type: string) => type.toLowerCase() === "boolean";
+      const isTyped = isNumericType(fieldType) || isBooleanType(fieldType);
+
+      // "" and the text "null" are values a string holds; a number or boolean shown as "" is missing.
+      if (field_value === null || field_value === undefined || (isTyped && field_value === "")) {
+        return `${quotedField} ${action == "include" ? "is" : "is not"} null`;
+      }
+      let expression = `${quotedField} ${operator} ${sqlLiteral(field_value)}`;
 
       if (isNumericType(fieldType)) {
         expression = `${quotedField} ${operator} ${field_value}`;
@@ -622,10 +692,8 @@ const useLogs = () => {
     } catch (e: any) {
       console.log("Error while getting filter expression by field type", e);
       const quotedField =
-        searchObj.meta.sqlMode === true
-          ? quoteSqlIdentifierIfNeeded(String(field))
-          : field;
-      return `${quotedField} ${operator} '${field_value}'`;
+        searchObj.meta.sqlMode === true ? quoteSqlIdentifierIfNeeded(String(field)) : field;
+      return `${quotedField} ${operator} ${sqlLiteral(field_value)}`;
     }
   };
 
@@ -653,10 +721,7 @@ const useLogs = () => {
         return {};
       }
 
-      const orgQuery: string = searchObj.data.query
-        .split("\n")
-        .filter((line: string) => !line.trim().startsWith("--"))
-        .join("\n");
+      const orgQuery: string = stripCommentLines(searchObj.data.query);
       const outputQueries: any = {};
       const parsedSQL = fnParsedSQL(orgQuery);
 
@@ -672,10 +737,8 @@ const useLogs = () => {
         newParsedSQL.where = parsedSQL.where;
 
         query = fnUnparsedSQL(newParsedSQL).replace(/`/g, '"');
-        outputQueries[parsedSQL.from[0].table] = query.replace(
-          "INDEX_NAME",
-          "[INDEX_NAME]",
-        );
+        const tableName = parsedSQL.from[0]?.table;
+        if (tableName) outputQueries[tableName] = query.replace("INDEX_NAME", "[INDEX_NAME]");
       } else {
         // parse join queries & union queries
         if (Object.hasOwn(parsedSQL, "from") && parsedSQL.from.length > 1) {
@@ -696,13 +759,11 @@ const useLogs = () => {
             newParsedSQL.where = parsedSQL.where;
 
             query = fnUnparsedSQL(newParsedSQL).replace(/`/g, '"');
-            outputQueries[parsedSQL.from[0].table] = query.replace(
-              "INDEX_NAME",
-              "[INDEX_NAME]",
-            );
+            const tableName = parsedSQL.from[0]?.table;
+            if (tableName) outputQueries[tableName] = query.replace("INDEX_NAME", "[INDEX_NAME]");
           }
 
-          let nextTable = parsedSQL._next;
+          let nextTable: ExtendedParsedSQLResult | null | undefined = parsedSQL._next;
           let depth = 0;
           const MAX_DEPTH = 100;
           while (nextTable && depth++ < MAX_DEPTH) {
@@ -714,10 +775,8 @@ const useLogs = () => {
               newParsedSQL.where = nextTable.where;
 
               query = fnUnparsedSQL(newParsedSQL).replace(/`/g, '"');
-              outputQueries[nextTable.from[0].table] = query.replace(
-                "INDEX_NAME",
-                "[INDEX_NAME]",
-              );
+              const tableName = nextTable.from[0]?.table;
+              if (tableName) outputQueries[tableName] = query.replace("INDEX_NAME", "[INDEX_NAME]");
             }
             nextTable = nextTable._next;
           }
@@ -763,10 +822,7 @@ const useLogs = () => {
         return {
           type: "column_ref",
           table: node.table || null,
-          column:
-            node.column && node.column.expr
-              ? node.column.expr.value
-              : node.column,
+          column: node.column && node.column.expr ? node.column.expr.value : node.column,
         };
 
       case "single_quote_string":
@@ -787,12 +843,16 @@ const useLogs = () => {
   }
 
   return {
+    resolveDefaultColumns,
     getJobData,
     refreshData,
     loadLogsData,
     restoreUrlQueryParams,
     updateStreams,
     handleRunQuery,
+    runGridSearch,
+    resetRunStateForReapply,
+    armRefreshInterval,
     reorderSelectedFields,
     getFilterExpressionByFieldType,
     extractValueQuery,
@@ -801,12 +861,80 @@ const useLogs = () => {
     routeToSearchSchedule,
     processPostPaginationData,
     router,
-    $q,
     clearSearchObj,
     loadVisualizeData,
     loadPatternsData,
     getHistogramTitle,
+    getHistogramTitleParts,
   };
+};
+
+// Priority order for FTS field selection as default columns
+const FTS_PRIORITY = ["body", "body_msg", "message", "log", "msg"];
+
+// Service fields shown before the FTS column; the first one present wins
+const SERVICE_COLUMNS = ["service", "service_name"];
+
+const hasValue = (h: Record<string, unknown>, field: string) =>
+  h[field] !== undefined && h[field] !== null && h[field] !== "";
+
+export const resolveDefaultColumns = (
+  streamFields: Array<{ name: string; ftsKey: boolean }>,
+  globalFtsKeys: string[],
+  hits?: Record<string, unknown>[],
+): string[] => {
+  const fts = resolveFtsColumn(streamFields, globalFtsKeys, hits);
+  if (fts.length === 0) return [];
+  const service = SERVICE_COLUMNS.find(
+    (f) =>
+      f !== fts[0] &&
+      streamFields.some((sf) => sf.name === f) &&
+      (!hits?.length || hits.some((h) => hasValue(h, f))),
+  );
+  return service ? [service, ...fts] : fts;
+};
+
+const resolveFtsColumn = (
+  streamFields: Array<{ name: string; ftsKey: boolean }>,
+  globalFtsKeys: string[],
+  hits?: Record<string, unknown>[],
+): string[] => {
+  const streamFieldNames = new Set(streamFields.map((f) => f.name));
+  const streamFtsNames = streamFields.filter((f) => f.ftsKey).map((f) => f.name);
+
+  // Only include global FTS keys that actually exist in this stream's fields
+  const globalFtsInStream = globalFtsKeys.filter((k) => streamFieldNames.has(k));
+  const candidates = [...new Set([...streamFtsNames, ...globalFtsInStream])];
+
+  if (candidates.length === 0) return [];
+
+  const priorityIndex = (name: string) => {
+    const idx = FTS_PRIORITY.indexOf(name);
+    return idx === -1 ? FTS_PRIORITY.length : idx;
+  };
+
+  // When hits are available, pick the candidate with the highest fill rate.
+  // Break ties using FTS_PRIORITY so the more meaningful body field wins when
+  // multiple candidates are equally populated (e.g. body beats log).
+  if (hits && hits.length > 0) {
+    let bestField = "";
+    let bestCount = -1;
+    for (const field of candidates) {
+      const count = hits.filter((h) => hasValue(h, field)).length;
+      if (
+        count > bestCount ||
+        (count === bestCount && priorityIndex(field) < priorityIndex(bestField))
+      ) {
+        bestCount = count;
+        bestField = field;
+      }
+    }
+    return bestField && bestCount > 0 ? [bestField] : [];
+  }
+
+  // No hits yet — fall back to static priority order
+  const sorted = candidates.sort((a, b) => priorityIndex(a) - priorityIndex(b));
+  return sorted.slice(0, 1);
 };
 
 export default useLogs;

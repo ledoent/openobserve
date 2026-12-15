@@ -16,6 +16,9 @@
 import { describe, expect, it, beforeEach, vi } from "vitest";
 import template from "@/services/alert_templates";
 import http from "@/services/http";
+import analytics from "@/services/product_analytics";
+
+vi.mock("@/services/product_analytics", () => ({ default: { track: vi.fn() } }));
 
 vi.mock("@/services/http", () => ({
   default: vi.fn(() => ({
@@ -60,7 +63,7 @@ describe("alert_templates service", () => {
 
       expect(mockHttpInstance.post).toHaveBeenCalledWith(
         `/api/${params.org_identifier}/alerts/templates`,
-        params.data
+        params.data,
       );
     });
 
@@ -77,7 +80,7 @@ describe("alert_templates service", () => {
 
       expect(mockHttpInstance.post).toHaveBeenCalledWith(
         `/api/${params.org_identifier}/alerts/templates`,
-        params.data
+        params.data,
       );
     });
   });
@@ -99,7 +102,7 @@ describe("alert_templates service", () => {
 
       expect(mockHttpInstance.put).toHaveBeenCalledWith(
         `/api/${params.org_identifier}/alerts/templates/${encodeURIComponent(params.template_name)}`,
-        params.data
+        params.data,
       );
     });
 
@@ -116,7 +119,7 @@ describe("alert_templates service", () => {
 
       expect(mockHttpInstance.put).toHaveBeenCalledWith(
         `/api/${params.org_identifier}/alerts/templates/${encodeURIComponent(params.template_name)}`,
-        params.data
+        params.data,
       );
     });
 
@@ -133,7 +136,7 @@ describe("alert_templates service", () => {
 
       expect(mockHttpInstance.put).toHaveBeenCalledWith(
         `/api/${params.org_identifier}/alerts/templates/my%20slack%20template`,
-        params.data
+        params.data,
       );
     });
   });
@@ -147,7 +150,7 @@ describe("alert_templates service", () => {
       await template.list(params);
 
       expect(mockHttpInstance.get).toHaveBeenCalledWith(
-        `/api/${params.org_identifier}/alerts/templates`
+        `/api/${params.org_identifier}/alerts/templates`,
       );
     });
 
@@ -166,7 +169,7 @@ describe("alert_templates service", () => {
       await template.list(params);
 
       expect(mockHttpInstance.get).toHaveBeenCalledWith(
-        `/api/${params.org_identifier}/alerts/templates`
+        `/api/${params.org_identifier}/alerts/templates`,
       );
     });
   });
@@ -183,7 +186,7 @@ describe("alert_templates service", () => {
       await template.get_by_name(params);
 
       expect(mockHttpInstance.get).toHaveBeenCalledWith(
-        `/api/${params.org_identifier}/alerts/templates/${encodeURIComponent(params.template_name)}`
+        `/api/${params.org_identifier}/alerts/templates/${encodeURIComponent(params.template_name)}`,
       );
     });
 
@@ -193,12 +196,14 @@ describe("alert_templates service", () => {
         template_name: "template with spaces & special chars",
       };
 
-      mockHttpInstance.get.mockResolvedValue({ data: { name: "template with spaces & special chars" } });
+      mockHttpInstance.get.mockResolvedValue({
+        data: { name: "template with spaces & special chars" },
+      });
 
       await template.get_by_name(params);
 
       expect(mockHttpInstance.get).toHaveBeenCalledWith(
-        `/api/${params.org_identifier}/alerts/templates/${encodeURIComponent(params.template_name)}`
+        `/api/${params.org_identifier}/alerts/templates/${encodeURIComponent(params.template_name)}`,
       );
     });
   });
@@ -215,7 +220,7 @@ describe("alert_templates service", () => {
       await template.delete(params);
 
       expect(mockHttpInstance.delete).toHaveBeenCalledWith(
-        `/api/${params.org_identifier}/alerts/templates/${encodeURIComponent(params.template_name)}`
+        `/api/${params.org_identifier}/alerts/templates/${encodeURIComponent(params.template_name)}`,
       );
     });
 
@@ -230,7 +235,7 @@ describe("alert_templates service", () => {
       await template.delete(params);
 
       expect(mockHttpInstance.delete).toHaveBeenCalledWith(
-        `/api/${params.org_identifier}/alerts/templates/my%20email%20template`
+        `/api/${params.org_identifier}/alerts/templates/my%20email%20template`,
       );
     });
   });
@@ -246,7 +251,7 @@ describe("alert_templates service", () => {
 
       expect(mockHttpInstance.delete).toHaveBeenCalledWith(
         `/api/${org_identifier}/alerts/templates/bulk`,
-        { data }
+        { data },
       );
     });
 
@@ -260,7 +265,7 @@ describe("alert_templates service", () => {
 
       expect(mockHttpInstance.delete).toHaveBeenCalledWith(
         `/api/${org_identifier}/alerts/templates/bulk`,
-        { data }
+        { data },
       );
     });
 
@@ -274,7 +279,7 @@ describe("alert_templates service", () => {
 
       expect(mockHttpInstance.delete).toHaveBeenCalledWith(
         `/api/${org_identifier}/alerts/templates/bulk`,
-        { data }
+        { data },
       );
     });
   });
@@ -295,7 +300,7 @@ describe("alert_templates service", () => {
       await template.get_system_templates(params);
 
       expect(mockHttpInstance.get).toHaveBeenCalledWith(
-        `/api/${params.org_identifier}/alerts/templates/system/prebuilt`
+        `/api/${params.org_identifier}/alerts/templates/system/prebuilt`,
       );
     });
 
@@ -307,7 +312,7 @@ describe("alert_templates service", () => {
       await template.get_system_templates(params);
 
       expect(mockHttpInstance.get).toHaveBeenCalledWith(
-        `/api/${params.org_identifier}/alerts/templates/system/prebuilt`
+        `/api/${params.org_identifier}/alerts/templates/system/prebuilt`,
       );
     });
   });
@@ -318,7 +323,7 @@ describe("alert_templates service", () => {
       mockHttpInstance.post.mockRejectedValue(error);
 
       await expect(
-        template.create({ org_identifier: "org123", template_name: "t1", data: {} })
+        template.create({ org_identifier: "org123", template_name: "t1", data: {} }),
       ).rejects.toThrow("Validation error");
     });
 
@@ -327,7 +332,7 @@ describe("alert_templates service", () => {
       mockHttpInstance.put.mockRejectedValue(error);
 
       await expect(
-        template.update({ org_identifier: "org123", template_name: "t1", data: {} })
+        template.update({ org_identifier: "org123", template_name: "t1", data: {} }),
       ).rejects.toThrow("Not found");
     });
 
@@ -335,9 +340,7 @@ describe("alert_templates service", () => {
       const error = new Error("Unauthorized");
       mockHttpInstance.get.mockRejectedValue(error);
 
-      await expect(
-        template.list({ org_identifier: "org123" })
-      ).rejects.toThrow("Unauthorized");
+      await expect(template.list({ org_identifier: "org123" })).rejects.toThrow("Unauthorized");
     });
 
     it("should propagate errors from delete", async () => {
@@ -345,7 +348,7 @@ describe("alert_templates service", () => {
       mockHttpInstance.delete.mockRejectedValue(error);
 
       await expect(
-        template.delete({ org_identifier: "org123", template_name: "t1" })
+        template.delete({ org_identifier: "org123", template_name: "t1" }),
       ).rejects.toThrow("Forbidden");
     });
 
@@ -353,9 +356,66 @@ describe("alert_templates service", () => {
       const error = new Error("Server error");
       mockHttpInstance.get.mockRejectedValue(error);
 
-      await expect(
-        template.get_system_templates({ org_identifier: "org123" })
-      ).rejects.toThrow("Server error");
+      await expect(template.get_system_templates({ org_identifier: "org123" })).rejects.toThrow(
+        "Server error",
+      );
+    });
+  });
+
+  describe("product analytics", () => {
+    const cases: Array<[string, string, () => Promise<unknown>, unknown[]]> = [
+      [
+        "create",
+        "post",
+        () => template.create({ org_identifier: "org1", data: {} }),
+        ["alert_template_created"],
+      ],
+      [
+        "update",
+        "put",
+        () => template.update({ org_identifier: "org1", template_name: "t", data: {} }),
+        ["alert_template_updated"],
+      ],
+      [
+        "delete",
+        "delete",
+        () => template.delete({ org_identifier: "org1", template_name: "t" }),
+        ["alert_template_deleted", { count: 1 }],
+      ],
+      [
+        "bulkDelete",
+        "delete",
+        () => template.bulkDelete("org1", { ids: ["a", "b"] }),
+        ["alert_template_deleted", { count: 2 }],
+      ],
+    ];
+
+    it.each(cases)("%s tracks once the request resolves", async (_label, verb, call, args) => {
+      const response = { data: { successful: ["a", "b"], unsuccessful: [], success: true } };
+      mockHttpInstance[verb].mockResolvedValue(response);
+
+      await expect(call()).resolves.toBe(response);
+
+      expect(analytics.track).toHaveBeenCalledTimes(1);
+      expect(analytics.track).toHaveBeenCalledWith(...args);
+    });
+
+    it.each(cases)("%s does not track when the request rejects", async (_label, verb, call) => {
+      mockHttpInstance[verb].mockRejectedValue(new Error("boom"));
+
+      await expect(call()).rejects.toThrow("boom");
+
+      expect(analytics.track).not.toHaveBeenCalled();
+    });
+
+    it.each([["bulkDelete", "delete", () => template.bulkDelete("org1", { ids: ["a"] })]] as Array<
+      [string, string, () => Promise<unknown>]
+    >)("%s does not track when nothing was affected", async (_label, verb, call) => {
+      mockHttpInstance[verb].mockResolvedValue({ data: { successful: [], unsuccessful: ["a"] } });
+
+      await call();
+
+      expect(analytics.track).not.toHaveBeenCalled();
     });
   });
 });

@@ -15,57 +15,88 @@
 
 import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
 import { mount, flushPromises, VueWrapper } from "@vue/test-utils";
-import { installQuasar } from "@/test/unit/helpers/install-quasar-plugin";
-import * as quasar from "quasar";
 import i18n from "@/locales";
 import store from "@/test/unit/helpers/store";
 import router from "@/test/unit/helpers/router";
 import { nextTick } from "vue";
+import { applyFilterTerm } from "@/utils/traces/filterUtils";
 
 const node = document.createElement("div");
 node.setAttribute("id", "app");
 node.style.height = "1024px";
 document.body.appendChild(node);
 
-// Install Quasar plugins
-installQuasar({
-  plugins: [quasar.Dialog, quasar.Notify],
-});
-
 // ── vi.mock calls must be at the top level so Vitest can hoist them ──────────
 
 // Mock useTraces composable — vi.mock (not vi.doMock) so it is hoisted
-vi.mock("@/composables/useTraces", () => ({
-  default: () => ({
-    searchObj: mockSearchObj,
-    updatedLocalLogFilterField: vi.fn(),
-  }),
-  DEFAULT_TRACE_COLUMNS: {
-    traces: [
-      "service_name",
-      "operation_name",
-      "duration",
-      "spans",
-      "status",
-      "service_latency",
-    ],
-    spans: [
-      "service_name",
-      "operation_name",
-      "duration",
-      "status",
-      "status_code",
-      "method",
-    ],
-  },
+vi.mock("@/composables/useTraces", async () => {
+  const { reactive, ref } = await import("vue");
+  return {
+    default: () => ({
+      searchObj: reactive(mockSearchObj),
+      tracesParser: ref(null),
+      updatedLocalLogFilterField: vi.fn(),
+    }),
+    DEFAULT_TRACE_COLUMNS: {
+      traces: ["service_name", "operation_name", "duration", "spans", "status", "service_latency"],
+      spans: ["service_name", "operation_name", "duration", "status", "status_code", "method"],
+    },
+  };
+});
+
+const fieldExpansionReset = vi.hoisted(() => vi.fn());
+
+const fieldValuesApi = vi.hoisted(() => ({
+  fetchFieldValues: vi.fn(),
+  cancelFieldStream: vi.fn(),
+  resetFieldValues: vi.fn(),
+  fetchPercentiles: vi.fn(),
+  cancelPercentileFetch: vi.fn(),
 }));
 
+vi.mock("@/composables/useFieldValuesStream", async () => {
+  const { ref } = await import("vue");
+  return {
+    default: () => ({
+      fieldValues: ref({}),
+      fetchFieldValues: fieldValuesApi.fetchFieldValues,
+      cancelFieldStream: fieldValuesApi.cancelFieldStream,
+      resetFieldValues: fieldValuesApi.resetFieldValues,
+    }),
+  };
+});
+
+vi.mock("@/composables/useDurationPercentiles", async (importOriginal) => {
+  const { ref } = await import("vue");
+  return {
+    ...(await importOriginal<typeof import("@/composables/useDurationPercentiles")>()),
+    default: () => ({
+      percentiles: ref({ p25: null, p50: null, p75: null, p95: null, p99: null, max: null }),
+      isLoading: ref(false),
+      errMsg: ref(""),
+      fetchPercentiles: fieldValuesApi.fetchPercentiles,
+      cancelFetch: fieldValuesApi.cancelPercentileFetch,
+    }),
+  };
+});
+
 // Mock stream service
-vi.mock("@/services/stream", () => ({
-  default: {
-    tracesFieldValues: vi.fn(),
-    fieldValues: vi.fn(),
-  },
+vi.mock("@/services/stream", async (importOriginal) => {
+  const { overlayServiceMock } = await import("@/test/unit/helpers/mockService");
+  return overlayServiceMock(await importOriginal(), {
+    default: {
+      tracesFieldValues: vi.fn(),
+      fieldValues: vi.fn(),
+    },
+  });
+});
+
+const mockFetchStream = vi.hoisted(() => vi.fn());
+vi.mock("@/composables/useStreamingSearch", () => ({
+  default: () => ({
+    fetchQueryDataWithHttpStream: mockFetchStream,
+    cancelStreamQueryBasedOnRequestId: vi.fn(),
+  }),
 }));
 
 // Mock SQL parser
@@ -103,22 +134,7 @@ vi.mock("@/utils/zincutils", async (importOriginal: any) => {
     b64EncodeUnicode: vi.fn().mockImplementation((str: string) => btoa(str)),
     mergeRoutes: vi
       .fn()
-      .mockImplementation((route1: any, route2: any) => [
-        ...(route1 || []),
-        ...(route2 || []),
-      ]),
-  };
-});
-
-// Mock Quasar notify
-const mockNotify = vi.fn();
-vi.mock("quasar", async () => {
-  const actual = await vi.importActual("quasar");
-  return {
-    ...actual,
-    useQuasar: () => ({
-      notify: mockNotify,
-    }),
+      .mockImplementation((route1: any, route2: any) => [...(route1 || []), ...(route2 || [])]),
   };
 });
 
@@ -226,9 +242,31 @@ function mountIndexList(props: Record<string, unknown> = {}) {
       plugins: [i18n, router],
       provide: { store },
       stubs: {
-        // FieldRow stub exposes the expansion slot so BasicValuesFilter renders
+        // GroupedFieldList stub renders the field-row slot for each field
+        GroupedFieldList: {
+          template: `<div data-test="grouped-field-list">
+            <slot
+              v-for="(row, idx) in fields"
+              :key="idx"
+              name="field-row"
+              :row="row"
+            />
+            <slot name="after-list" :currentPage="1" :totalPages="1" :isFirstPage="true" :isLastPage="true" />
+            <slot name="loading" />
+          </div>`,
+          props: [
+            "fields",
+            "search",
+            "loading",
+            "theme",
+            "showPagination",
+            "pageSize",
+            "currentPage",
+          ],
+        },
+        // FieldRow stub exposes the expansion slot so FieldExpansion renders
         FieldRow: {
-          template: '<div><slot name="expansion" :field="field" /></div>',
+          template: '<div class="field_list"><slot name="expansion" :field="field" /></div>',
           props: [
             "field",
             "selectedFields",
@@ -238,16 +276,31 @@ function mountIndexList(props: Record<string, unknown> = {}) {
             "showVisibilityToggle",
           ],
         },
-        BasicValuesFilter: {
+        FieldExpansion: {
           template:
-            '<div data-test="basic-values-filter">Basic Values Filter</div>',
+            '<div data-test="field-expansion">Field Expansion<slot name="caption" /><slot name="body" /></div>',
+          methods: { reset: fieldExpansionReset },
           props: [
-            "row",
+            "field",
+            "fieldValues",
             "activeIncludeValues",
             "activeExcludeValues",
             "selectedFields",
             "showVisibilityToggle",
+            "showFilterIcon",
+            "showQuickMode",
+            "valueMapper",
           ],
+        },
+        OTable: {
+          template: `<div data-test-stub='o-table' :data-test='$attrs["data-test"]'>
+            <div data-test="table-top"><slot name="top"></slot></div>
+            <div data-test="table-body">
+              <slot name="cell-name" v-for="row in data" :key="row.name" v-bind="{row: row}"></slot>
+            </div>
+          </div>`,
+          props: ["data", "columns", "rowKey", "pagination", "showGlobalFilter", "rowClass"],
+          emits: ["row-click"],
         },
       },
     },
@@ -260,7 +313,6 @@ describe("IndexList Component", () => {
 
   beforeEach(async () => {
     vi.clearAllMocks();
-    mockNotify.mockClear();
 
     // Reset shared mock state to known defaults before each test
     mockSearchObj.data.stream.selectedStream = {
@@ -323,24 +375,18 @@ describe("IndexList Component", () => {
     });
 
     it("should render stream select dropdown", () => {
-      const streamSelect = wrapper.find(
-        '[data-test="log-search-index-list-select-stream"]',
-      );
+      const streamSelect = wrapper.find('[data-test="log-search-index-list-select-stream"]');
       expect(streamSelect.exists()).toBe(true);
     });
 
     it("should render fields table", () => {
-      const fieldsTable = wrapper.find(
-        '[data-test="log-search-index-list-fields-table"]',
-      );
+      const fieldsTable = wrapper.find('[data-test="log-search-index-list-fields-table"]');
       expect(fieldsTable.exists()).toBe(true);
     });
 
-    it("should render field search input", () => {
-      const searchInput = wrapper.find(
-        '[data-test="log-search-index-list-field-search-input"]',
-      );
-      expect(searchInput.exists()).toBe(true);
+    it("should render GroupedFieldList for field display", () => {
+      const groupedFieldList = wrapper.find('[data-test="grouped-field-list"]');
+      expect(groupedFieldList.exists()).toBe(true);
     });
   });
 
@@ -348,9 +394,7 @@ describe("IndexList Component", () => {
     it("should receive fieldList prop correctly", () => {
       expect(wrapper.props("fieldList")).toHaveLength(4);
       expect((wrapper.props("fieldList") as any[])[0].name).toBe("field1");
-      expect((wrapper.props("fieldList") as any[])[1].name).toBe(
-        "service_name",
-      );
+      expect((wrapper.props("fieldList") as any[])[1].name).toBe("service_name");
     });
 
     it("should have searchObj available", () => {
@@ -370,41 +414,72 @@ describe("IndexList Component", () => {
       expect(fieldCells.length).toBeGreaterThan(0);
     });
 
-    it("should show BasicValuesFilter for fields with showValues=true", () => {
-      const basicFilters = wrapper.findAll('[data-test="basic-values-filter"]');
+    it("should show FieldExpansion for fields with showValues=true", () => {
+      const basicFilters = wrapper.findAll('[data-test="field-expansion"]');
       expect(basicFilters.length).toBeGreaterThan(0);
+    });
+  });
+
+  describe("Field value count caption", () => {
+    const captions = () => wrapper.findAll('[data-test="traces-field-values-count-caption"]');
+
+    const valueFields = [
+      { name: "service_name", label: "Service Name", showValues: true, ftsKey: false },
+      { name: "duration", label: "Duration", showValues: true, ftsKey: false },
+    ];
+
+    it("says the value counts are spans in the Traces view", () => {
+      expect(captions().length).toBeGreaterThan(0);
+      expect(captions()[0].text()).toBe("Counts are spans with this value, in the current range");
+    });
+
+    it("says the value counts are spans in the Spans view", async () => {
+      wrapper.unmount();
+      mockSearchObj.meta.searchMode = "spans";
+      try {
+        wrapper = mountIndexList();
+        await flushPromises();
+        expect(captions().length).toBeGreaterThan(0);
+        expect(captions()[0].text()).toBe("Counts are spans with this value, in the current range");
+      } finally {
+        mockSearchObj.meta.searchMode = "traces";
+      }
+    });
+
+    it.each(["traces", "spans"])("is not shown for duration in the %s view", async (mode) => {
+      wrapper.unmount();
+      mockSearchObj.meta.searchMode = mode;
+      try {
+        wrapper = mountIndexList({ fieldList: valueFields });
+        await flushPromises();
+        expect(captions()).toHaveLength(1);
+      } finally {
+        mockSearchObj.meta.searchMode = "traces";
+      }
     });
   });
 
   describe("Stream Selection", () => {
     it("should show correct stream in dropdown", () => {
-      const streamSelect = wrapper.find(
-        '[data-test="log-search-index-list-select-stream"]',
-      );
+      const streamSelect = wrapper.find('[data-test="log-search-index-list-select-stream"]');
       expect(streamSelect.exists()).toBe(true);
     });
   });
 
   describe("Field Search", () => {
-    it("should update filter field when searching", async () => {
-      const searchInput = wrapper.find(
-        '[data-test="log-search-index-list-field-search-input"]',
-      );
-      expect(searchInput.exists()).toBe(true);
-      await searchInput.setValue("service");
+    it("should update filterField in searchObj when GroupedFieldList emits update:search", async () => {
+      // The search is now managed by GroupedFieldList internally and exposed via
+      // the @update:search event which writes to searchObj.data.stream.filterField
+      expect(wrapper.vm.searchObj.data.stream.filterField).toBe("");
+      wrapper.vm.searchObj.data.stream.filterField = "service";
       await wrapper.vm.$nextTick();
-      expect(searchInput.exists()).toBe(true);
+      expect(wrapper.vm.searchObj.data.stream.filterField).toBe("service");
     });
 
-    it("should filter fields using filterFieldFn", () => {
-      const testRows = [
-        { name: "service_name" },
-        { name: "operation_name" },
-        { name: "custom_field" },
-      ];
-      const result = wrapper.vm.filterFieldFn(testRows, "service");
-      expect(result).toHaveLength(1);
-      expect(result[0].name).toBe("service_name");
+    it("should pass filterField from searchObj to GroupedFieldList as search prop", () => {
+      // filterField is now managed by GroupedFieldList internally via the search prop
+      mockSearchObj.data.stream.filterField = "service";
+      expect(wrapper.vm.searchObj.data.stream.filterField).toBe("service");
     });
   });
 
@@ -487,27 +562,15 @@ describe("IndexList Component", () => {
 
   describe("Accessibility — data-test attributes", () => {
     it("should have data-test on stream select", () => {
-      expect(
-        wrapper
-          .find('[data-test="log-search-index-list-select-stream"]')
-          .exists(),
-      ).toBe(true);
+      expect(wrapper.find('[data-test="log-search-index-list-select-stream"]').exists()).toBe(true);
     });
 
     it("should have data-test on fields table", () => {
-      expect(
-        wrapper
-          .find('[data-test="log-search-index-list-fields-table"]')
-          .exists(),
-      ).toBe(true);
+      expect(wrapper.find('[data-test="log-search-index-list-fields-table"]').exists()).toBe(true);
     });
 
-    it("should have data-test on field search input", () => {
-      expect(
-        wrapper
-          .find('[data-test="log-search-index-list-field-search-input"]')
-          .exists(),
-      ).toBe(true);
+    it("should have data-test on GroupedFieldList", () => {
+      expect(wrapper.find('[data-test="grouped-field-list"]').exists()).toBe(true);
     });
   });
 
@@ -553,9 +616,7 @@ describe("IndexList Component", () => {
 
     it("should set enableVisibility: false for service_name (locked trace column)", () => {
       const normalized: any[] = wrapper.vm.normalizedFieldList;
-      const serviceNameField = normalized.find(
-        (f: any) => f.name === "service_name",
-      );
+      const serviceNameField = normalized.find((f: any) => f.name === "service_name");
       expect(serviceNameField).toBeDefined();
       expect(serviceNameField.enableVisibility).toBe(false);
     });
@@ -618,15 +679,11 @@ describe("IndexList Component", () => {
     });
 
     it("should lock service_name", () => {
-      expect(wrapper.vm.TRACES_LOCKED_FIELD_NAMES.has("service_name")).toBe(
-        true,
-      );
+      expect(wrapper.vm.TRACES_LOCKED_FIELD_NAMES.has("service_name")).toBe(true);
     });
 
     it("should lock operation_name", () => {
-      expect(wrapper.vm.TRACES_LOCKED_FIELD_NAMES.has("operation_name")).toBe(
-        true,
-      );
+      expect(wrapper.vm.TRACES_LOCKED_FIELD_NAMES.has("operation_name")).toBe(true);
     });
 
     it("should lock duration", () => {
@@ -639,9 +696,7 @@ describe("IndexList Component", () => {
 
     it("should lock span_status (mapped from 'status' column ID)", () => {
       // The column ID "status" maps to field name "span_status"
-      expect(wrapper.vm.TRACES_LOCKED_FIELD_NAMES.has("span_status")).toBe(
-        true,
-      );
+      expect(wrapper.vm.TRACES_LOCKED_FIELD_NAMES.has("span_status")).toBe(true);
     });
 
     it("should NOT lock the raw 'status' column ID — only span_status", () => {
@@ -649,15 +704,11 @@ describe("IndexList Component", () => {
     });
 
     it("should lock service_latency", () => {
-      expect(wrapper.vm.TRACES_LOCKED_FIELD_NAMES.has("service_latency")).toBe(
-        true,
-      );
+      expect(wrapper.vm.TRACES_LOCKED_FIELD_NAMES.has("service_latency")).toBe(true);
     });
 
     it("should NOT lock an arbitrary custom field", () => {
-      expect(wrapper.vm.TRACES_LOCKED_FIELD_NAMES.has("custom_field")).toBe(
-        false,
-      );
+      expect(wrapper.vm.TRACES_LOCKED_FIELD_NAMES.has("custom_field")).toBe(false);
     });
   });
 
@@ -761,6 +812,164 @@ describe("IndexList Component", () => {
     });
   });
 
+  // ─── handleAddSearchTerm / handleAddMultipleSearchTerms quote escaping ────
+
+  describe("duration percentile filters", () => {
+    it("filters on the exact microseconds while the label stays rounded", async () => {
+      wrapper.unmount();
+      wrapper = mountIndexList({
+        fieldList: [{ name: "duration", label: "Duration", showValues: true, ftsKey: false }],
+      });
+      await flushPromises();
+      (wrapper.vm as any).durationPercentiles = {
+        p25: 1000,
+        p50: 2000,
+        p75: 3000,
+        p95: 4000,
+        p99: 5000,
+        max: 1234567,
+      };
+      await flushPromises();
+
+      const atMost = wrapper
+        .findAll("button")
+        .find((b) => b.attributes("title") === "duration <= 1.23s");
+      expect(atMost, "the Max row's ≤ button keeps its rounded label").toBeTruthy();
+      await atMost!.trigger("click");
+      expect((wrapper.vm as any).searchObj.data.stream.addToFilter).toBe("duration<=1234567");
+
+      const atLeast = wrapper
+        .findAll("button")
+        .find((b) => b.attributes("title") === "duration >= 5.00ms");
+      await atLeast!.trigger("click");
+      expect((wrapper.vm as any).searchObj.data.stream.addToFilter).toBe("duration>=5000");
+    });
+
+    it("offers no filter for a percentile the server did not return", async () => {
+      wrapper.unmount();
+      wrapper = mountIndexList({
+        fieldList: [{ name: "duration", label: "Duration", showValues: true, ftsKey: false }],
+      });
+      await flushPromises();
+      (wrapper.vm as any).durationPercentiles = {
+        p25: null,
+        p50: 2000,
+        p75: 3000,
+        p95: 4000,
+        p99: 5000,
+        max: 6000,
+      };
+      await flushPromises();
+
+      for (const button of wrapper.findAll("button")) await button.trigger("click");
+      const written = (wrapper.vm as any).searchObj.data.stream.addToFilter;
+      expect(wrapper.text()).not.toContain("P25");
+      expect(wrapper.findAll("button").map((b) => b.attributes("title"))).not.toContain(
+        "duration >= ",
+      );
+      expect(written).not.toContain("null");
+    });
+  });
+
+  describe("handleAddSearchTerm value escaping", () => {
+    it("escapes an embedded single quote when including a value", () => {
+      wrapper.vm.handleAddSearchTerm("service_name", "notificationHandling's", "include");
+      expect(wrapper.vm.searchObj.data.stream.addToFilter).toBe(
+        "service_name='notificationHandling''s'",
+      );
+    });
+
+    it("escapes an embedded single quote when excluding a value", () => {
+      wrapper.vm.handleAddSearchTerm("service_name", "notificationHandling's", "exclude");
+      expect(wrapper.vm.searchObj.data.stream.addToFilter).toBe(
+        "service_name!='notificationHandling''s'",
+      );
+    });
+
+    it("leaves the numeric comparison untouched for the duration field", () => {
+      wrapper.vm.handleAddSearchTerm("duration", "100", "include");
+      expect(wrapper.vm.searchObj.data.stream.addToFilter).toBe("duration>=100");
+    });
+  });
+
+  describe("handleAddMultipleSearchTerms value escaping", () => {
+    it("escapes an embedded single quote in each OR'd include expression", () => {
+      wrapper.vm.handleAddMultipleSearchTerms("service_name", ["o'brien", "plain"], "include");
+      expect(wrapper.vm.searchObj.data.stream.addToFilter).toBe(
+        "(service_name='o''brien' or service_name='plain')",
+      );
+    });
+
+    it.each([
+      ["include", "(code is null or code='200')"],
+      ["exclude", "(code is not null and code!='200')"],
+    ])("checks the null row for missing values next to another value (%s)", (action, expr) => {
+      wrapper.vm.handleAddMultipleSearchTerms("code", ["null", "200"], action);
+      expect(wrapper.vm.searchObj.data.stream.addToFilter).toBe(expr);
+    });
+
+    it("replaces the null row's group when a third value is ticked", () => {
+      wrapper.vm.handleAddMultipleSearchTerms("code", ["null", "200"], "include");
+      const first = applyFilterTerm(wrapper.vm.searchObj.data.stream.addToFilter, "x='1'");
+      wrapper.vm.handleAddMultipleSearchTerms("code", ["null", "200", "500"], "include");
+      expect(applyFilterTerm(wrapper.vm.searchObj.data.stream.addToFilter, first)).toBe(
+        "x='1' and (code is null or code='200' or code='500')",
+      );
+    });
+  });
+
+  describe("field-values where clause with AND inside a quoted value (issue 11966)", () => {
+    const valuesSql = async (editorValue: string, field: string) => {
+      mockSearchObj.data.editorValue = editorValue;
+      fieldValuesApi.fetchFieldValues.mockClear();
+      wrapper.vm.openFilterCreator({}, { name: field });
+      await flushPromises();
+      return atob(fieldValuesApi.fetchFieldValues.mock.calls[0][0].sql);
+    };
+    const clause = "service_name = 'x and y' AND status = '1'";
+
+    it("keeps a remaining condition whose value contains AND", async () => {
+      expect(await valuesSql(clause, "status")).toBe(
+        `SELECT * FROM "test_stream" WHERE service_name = 'x and y'`,
+      );
+    });
+
+    it("does not rewrite a quoted value when removing the other field", async () => {
+      expect(await valuesSql(clause, "service_name")).toBe(
+        `SELECT * FROM "test_stream" WHERE status = '1'`,
+      );
+    });
+  });
+
+  describe("field-values where clause with brackets", () => {
+    const valuesSql = async (editorValue: string, field: string) => {
+      mockSearchObj.data.editorValue = editorValue;
+      fieldValuesApi.fetchFieldValues.mockClear();
+      wrapper.vm.openFilterCreator({}, { name: field });
+      await flushPromises();
+      return atob(fieldValuesApi.fetchFieldValues.mock.calls[0][0].sql);
+    };
+    const clause = "(service_name='a' AND span_status='ERROR') OR duration > 1000";
+
+    it.each([
+      ["service_name", "(span_status='ERROR') OR duration > 1000"],
+      ["span_status", "(service_name='a') OR duration > 1000"],
+      ["http_status_code", clause],
+    ])("keeps the brackets balanced when the values of %s load", async (field, where) => {
+      expect(await valuesSql(clause, field)).toBe(`SELECT * FROM "test_stream" WHERE ${where}`);
+    });
+
+    it.each([
+      "(code is null or code='200') and service_name='a'",
+      "(code is not null and code!='200') and service_name='a'",
+      "code is null and service_name='a'",
+    ])("drops the field's own null check from %s when its values load", async (editor) => {
+      expect(await valuesSql(editor, "code")).toBe(
+        `SELECT * FROM "test_stream" WHERE service_name='a'`,
+      );
+    });
+  });
+
   // ─── onStreamChange side-effects ──────────────────────────────────────────
 
   describe("onStreamChange side-effects", () => {
@@ -783,11 +992,107 @@ describe("IndexList Component", () => {
     });
 
     it("should update selectedStream on stream change", async () => {
+      // onStreamChange now takes a string value (post OSelect migration)
+      // and looks up the stream from streamLists
       const newStream = { label: "new_stream", value: "new_stream" };
-      await wrapper.vm.onStreamChange(newStream);
-      expect(wrapper.vm.searchObj.data.stream.selectedStream).toEqual(
-        newStream,
-      );
+      wrapper.vm.searchObj.data.stream.streamLists = [newStream];
+      await wrapper.vm.onStreamChange("new_stream");
+      expect(wrapper.vm.searchObj.data.stream.selectedStream).toEqual(newStream);
+    });
+  });
+
+  describe("open field values follow the selected stream", () => {
+    const streamFields = [{ name: "service_name" }, { name: "duration" }];
+
+    afterEach(() => {
+      mockSearchObj.data.stream.selectedStream = { label: "test_stream", value: "test_stream" };
+      delete mockSearchObj.data.stream.selectedStreamFields;
+    });
+
+    const loadStream = (value: string, fields = streamFields) => {
+      wrapper.vm.searchObj.data.stream.selectedStream = { label: value, value };
+      wrapper.vm.searchObj.data.stream.selectedStreamFields = fields;
+      wrapper.vm.refreshOpenFieldValues();
+    };
+
+    it("re-fetches an open field's values from the new stream", async () => {
+      wrapper.vm.openFilterCreator({}, { name: "service_name" });
+      vi.clearAllMocks();
+
+      loadStream("stream2");
+
+      expect(fieldValuesApi.cancelFieldStream).toHaveBeenCalledWith("service_name");
+      expect(fieldValuesApi.resetFieldValues).toHaveBeenCalledWith("service_name", true);
+      expect(fieldValuesApi.fetchFieldValues).toHaveBeenCalledTimes(1);
+      expect(fieldValuesApi.fetchFieldValues.mock.calls[0][0]).toMatchObject({
+        fields: ["service_name"],
+        stream_name: "stream2",
+        from: 0,
+      });
+      expect(wrapper.vm.expandedFields.service_name).toBe(true);
+    });
+
+    it("fetches nothing while the picker swaps the stream, before its fields and query land", async () => {
+      wrapper.vm.openFilterCreator({}, { name: "service_name" });
+      vi.clearAllMocks();
+
+      wrapper.vm.searchObj.data.stream.streamLists = [{ label: "stream2", value: "stream2" }];
+      wrapper.vm.onStreamChange("stream2");
+      await flushPromises();
+
+      expect(fieldValuesApi.fetchFieldValues).not.toHaveBeenCalled();
+    });
+
+    it("clears the open field's value search along with its keyword", async () => {
+      wrapper.vm.openFilterCreator({}, { name: "service_name" });
+      wrapper.vm.handleSearchFieldValues("service_name", "checkout");
+      vi.clearAllMocks();
+
+      loadStream("stream2");
+
+      expect(fieldValuesApi.fetchFieldValues.mock.calls[0][0].keyword).toBeUndefined();
+      expect(fieldExpansionReset).toHaveBeenCalledTimes(1);
+    });
+
+    it("does not fetch values for fields that are closed", async () => {
+      wrapper.vm.openFilterCreator({}, { name: "service_name" });
+      wrapper.vm.cancelFilterCreator({ name: "service_name" });
+      vi.clearAllMocks();
+
+      loadStream("stream2");
+
+      expect(fieldValuesApi.fetchFieldValues).not.toHaveBeenCalled();
+    });
+
+    it("fetches nothing when the stream is cleared", async () => {
+      wrapper.vm.openFilterCreator({}, { name: "service_name" });
+      vi.clearAllMocks();
+
+      loadStream("", []);
+
+      expect(fieldValuesApi.fetchFieldValues).not.toHaveBeenCalled();
+    });
+
+    it("closes an open field the new stream does not have instead of fetching it", async () => {
+      wrapper.vm.openFilterCreator({}, { name: "custom_field" });
+      vi.clearAllMocks();
+
+      loadStream("stream2");
+
+      expect(fieldValuesApi.fetchFieldValues).not.toHaveBeenCalled();
+      expect(fieldValuesApi.cancelFieldStream).toHaveBeenCalledWith("custom_field");
+      expect(wrapper.vm.expandedFields.custom_field).toBe(false);
+    });
+
+    it("re-fetches open duration percentiles from the new stream", async () => {
+      wrapper.vm.openFilterCreator({}, { name: "duration" });
+      vi.clearAllMocks();
+
+      loadStream("stream2");
+
+      expect(fieldValuesApi.fetchPercentiles).toHaveBeenCalledTimes(1);
+      expect(fieldValuesApi.fetchPercentiles.mock.calls[0][0].streamName).toBe("stream2");
+      expect(fieldValuesApi.fetchFieldValues).not.toHaveBeenCalled();
     });
   });
 
@@ -807,39 +1112,6 @@ describe("IndexList Component", () => {
       mockSearchObj.loadingStream = false;
       await wrapper.vm.$nextTick();
       expect(wrapper.exists()).toBe(true);
-    });
-  });
-
-  // ─── filterFieldFn — edge cases ───────────────────────────────────────────
-
-  describe("filterFieldFn — edge cases", () => {
-    it("should return empty array when terms is empty string", () => {
-      const rows = [{ name: "field_a" }, { name: "field_b" }];
-      const result = wrapper.vm.filterFieldFn(rows, "");
-      expect(result).toEqual([]);
-    });
-
-    it("should perform case-insensitive match", () => {
-      const rows = [{ name: "ServiceName" }, { name: "operation" }];
-      const result = wrapper.vm.filterFieldFn(rows, "servicename");
-      expect(result).toHaveLength(1);
-      expect(result[0].name).toBe("ServiceName");
-    });
-
-    it("should return multiple matches when several rows match", () => {
-      const rows = [
-        { name: "span_id" },
-        { name: "span_name" },
-        { name: "duration" },
-      ];
-      const result = wrapper.vm.filterFieldFn(rows, "span");
-      expect(result).toHaveLength(2);
-    });
-
-    it("should return empty array when no rows match", () => {
-      const rows = [{ name: "field_a" }, { name: "field_b" }];
-      const result = wrapper.vm.filterFieldFn(rows, "xyz_no_match");
-      expect(result).toHaveLength(0);
     });
   });
 

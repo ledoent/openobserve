@@ -16,142 +16,221 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 <template>
   <div
-    style="width: 100%; height: 100%"
+    class="h-full w-full"
     @mouseleave="hidePopupsAndOverlays"
     @mouseenter="showPopupsAndOverlays"
   >
-    <div
-      ref="chartPanelRef"
-      style="height: 100%; position: relative"
-      :class="chartPanelClass"
-    >
+    <div class="relative h-full" ref="chartPanelRef" :class="chartPanelClass">
       <div
-        v-if="!errorDetail?.message"
+        v-if="!errorDetail?.message && !isAwaitingFirstLoad"
         :style="{ height: chartPanelHeight, width: '100%' }"
       >
         <MapsRenderer
           v-if="panelSchema.type == 'maps'"
           :data="panelData.chartType == 'maps' ? panelData : { options: {} }"
         ></MapsRenderer>
-        <GeoMapRenderer
-          v-else-if="panelSchema.type == 'geomap'"
-          :data="
-            panelData.chartType == 'geomap'
-              ? panelData
-              : { options: { backgroundColor: 'transparent' } }
-          "
-        />
+        <GeoMapRenderer v-else-if="panelSchema.type == 'geomap'" :data="geoMapRendererData" />
         <PromQLTableChart
-          v-else-if="
-            panelSchema.type == 'table' && panelSchema.queryType === 'promql'
-          "
+          v-else-if="panelSchema.type == 'table' && panelSchema.queryType === 'promql'"
+          ref="tableRendererRef"
           :data="tableRendererData"
           :config="panelSchema.config"
-          @row-click="onChartClick"
+          :enable-filtering="!!panelSchema.config?.table_filtering && !store.state.printMode"
+          :empty-text="customNoDataText ? noDataTitle : null"
+          @row-click="onPanelClick"
         />
         <TableRenderer
           v-else-if="panelSchema.type == 'table'"
-          :data="
-            panelData.chartType == 'table'
-              ? panelData
-              : { options: { backgroundColor: 'transparent' } }
-          "
+          :data="tableRendererData"
           :value-mapping="panelSchema?.config?.mappings ?? []"
-          @row-click="onChartClick"
+          @row-click="onPanelClick"
+          @explore-cell="(params) => exploreCellInLogs(params.columnId, params.value, params.row)"
+          @format-column="onFormatColumn"
           ref="tableRendererRef"
           :wrap-cells="panelSchema.config?.wrap_table_cells"
-          :show-pagination="
-            panelSchema.config?.table_pagination && !store.state.printMode
-          "
+          :density="panelSchema.config?.table_density"
+          :show-pagination="panelSchema.config?.table_pagination && !store.state.printMode"
           :rows-per-page="panelSchema.config?.table_pagination_rows_per_page"
-        />
+          :enable-filtering="!!panelSchema.config?.table_filtering && !store.state.printMode"
+          :expandable-rows="!!panelSchema.config?.table_expandable_rows"
+          :row-key-fields="tableRowKeyFields"
+          :enable-column-format="enableColumnFormat"
+          :drilldown-columns="
+            store.state.printMode || store.state.kioskMode || !allowDrilldown
+              ? []
+              : drilldownColumnAliases
+          "
+          :drilldown-all-columns="
+            !store.state.printMode &&
+            !store.state.kioskMode &&
+            allowDrilldown &&
+            drilldownAllColumns
+          "
+        >
+          <template v-if="customNoDataText" #empty>
+            <OEmptyState
+              size="inline"
+              icon="bar-chart"
+              :title="noDataTitle"
+              :backdrop="false"
+              data-test="no-data"
+            />
+          </template>
+        </TableRenderer>
         <div
           v-else-if="panelSchema.type == 'html'"
-          class="col column"
-          style="width: 100%; height: 100%; flex: 1"
+          class="column flex h-full w-full flex-1 flex-col"
         >
           <HTMLRenderer
             :htmlContent="panelSchema.htmlContent"
-            style="width: 100%; height: 100%"
-            class="col"
-            :variablesData="currentVariablesData || variablesData"
+            class="flex h-full w-full flex-col"
+            :variablesData="textPanelVariablesData"
             :tabId="tabId"
             :panelId="panelSchema.id"
           />
         </div>
         <div
           v-else-if="panelSchema.type == 'markdown'"
-          class="col column"
-          style="width: 100%; height: 100%; flex: 1"
+          class="column flex h-full w-full flex-1 flex-col"
         >
           <MarkdownRenderer
             :markdownContent="panelSchema.markdownContent"
-            style="width: 100%; height: 100%"
-            class="col"
-            :variablesData="currentVariablesData || variablesData"
+            class="flex h-full w-full flex-col"
+            :variablesData="textPanelVariablesData"
             :tabId="tabId"
             :panelId="panelSchema.id"
           />
         </div>
 
+        <AlertListPanelRenderer
+          v-else-if="panelSchema.type == 'alert-list'"
+          :config="panelSchema.config"
+          :refresh-signal="selectedTimeObj"
+        />
+        <FlameGraphPanelRenderer
+          v-else-if="panelSchema.type == 'flame-graph'"
+          :data="panelData.chartType == 'flame-graph' ? panelData : null"
+          :config="panelSchema.config"
+        />
+        <LogsPanelRenderer
+          v-else-if="panelSchema.type == 'logs'"
+          :data="panelData.chartType == 'logs' ? panelData : null"
+          :config="panelSchema.config"
+        />
         <CustomChartRenderer
           v-else-if="panelSchema.type == 'custom_chart'"
           :data="panelData"
-          style="width: 100%; height: 100%"
-          class="col"
+          class="flex h-full w-full flex-col"
           @error="errorDetail = $event"
         />
         <ChartRenderer
           v-else
           ref="chartRendererRef"
-          :data="
-            panelSchema.queryType === 'promql' ||
-            (panelData.chartType != 'geomap' &&
-              panelData.chartType != 'table' &&
-              panelData.chartType != 'maps' &&
-              loading)
-              ? panelData
-              : noData == 'No Data'
-                ? {
-                    options: {
-                      backgroundColor: 'transparent',
-                    },
-                  }
-                : panelData
-          "
+          :data="chartRendererData"
           :height="chartPanelHeight"
-          @updated:data-zoom="onDataZoom"
+          :label="raw(panelTitle)"
+          :render-type="panelSchema?.type === 'metric' ? 'svg' : 'canvas'"
+          @updated:data-zoom="(event) => !store.state.kioskMode && onDataZoom(event)"
           @error="errorDetail = $event"
-          @click="onChartClick"
-          @contextmenu="onChartContextMenu"
-          @domcontextmenu="onChartDomContextMenu"
+          @click="onPanelClick"
+          @contextmenu="(event) => !store.state.kioskMode && onChartContextMenu(event)"
+          @domcontextmenu="(event) => !store.state.kioskMode && onChartDomContextMenu(event)"
+          :find-line-on-context-menu="findsLineOnContextMenu"
+          @mouseover="onChartMouseOver"
+          @mouseout="onChartMouseOut"
+          @finished="onChartFinished"
+        />
+        <ExemplarMarkerList
+          v-if="exemplarPoints.length"
+          :points="exemplarPoints"
+          :timezone="store.state.timezone"
+          :format-value="formatExemplarValue"
+          @focus-marker="(point) => exemplarInteraction.openCard(point.marker, true)"
+          @activate-marker="(point) => exemplarInteraction.follow(point.marker)"
+        />
+        <ExemplarCard
+          v-if="exemplarActiveMarker"
+          :marker="exemplarActiveMarker"
+          :query-labels="exemplarQueryLabels"
+          :unit="exemplarActiveUnit.unit"
+          :unit-custom="exemplarActiveUnit.unitCustom ?? undefined"
+          :decimals="panelSchema.config?.decimals"
+          :timezone="store.state.timezone"
+          :verdict="exemplarVerdict"
+          :anchor="exemplarCardAnchor"
+          :clamped="exemplarActiveClamp"
+          :locked-reason="tracesLocked ? tracesLockedReason : undefined"
+          @enter="exemplarInteraction.onCardEnter"
+          @leave="exemplarInteraction.onCardLeave"
+          @open-trace="exemplarInteraction.openTrace"
+        />
+        <QueryAnnotationTooltip
+          v-if="hoveredQueryAnnotation"
+          :marker="hoveredQueryAnnotation.marker"
+          :timezone="store.state.timezone"
+          :x="hoveredQueryAnnotation.x"
+          :y="hoveredQueryAnnotation.y"
         />
       </div>
       <div
-        v-if="
-          !errorDetail?.message &&
-          panelSchema.type != 'geomap' &&
-          panelSchema.type != 'maps' &&
-          !loading
-        "
-        class="noData"
-        data-test="no-data"
+        v-if="metricItems.length && !noData && !loading"
+        class="pointer-events-none absolute inset-0 z-8"
+        data-test="dashboard-metric-copy-overlay"
       >
-        {{ noData }}
+        <div
+          class="pointer-events-auto absolute"
+          v-for="m in metricItems"
+          :key="m.idx"
+          :style="metricZoneStyle(m)"
+          @mouseenter="hoveredMetricIdx = m.idx"
+          @mouseleave="hoveredMetricIdx = null"
+          @click="onMetricZoneClick(m, $event)"
+        >
+          <OTooltip v-if="m.fullLabel" :content="m.fullLabel" />
+          <OButton
+            v-if="m.iconStyle"
+            :aria-label="t('common.copyToClipboard')"
+            class="absolute"
+            v-show="hoveredMetricIdx === m.idx || metricCopiedIdx === m.idx"
+            variant="ghost"
+            size="icon-xs-sq"
+            :style="m.iconStyle"
+            @click="copyMetricItem(m)"
+            data-test="dashboard-metric-copy-btn"
+            :data-copied="metricCopiedIdx === m.idx ? 'true' : undefined"
+          >
+            <OIcon :name="metricCopiedIdx === m.idx ? 'check' : 'content-copy'" size="sm" />
+          </OButton>
+        </div>
       </div>
-      <div
+      <OEmptyState
         v-if="
-          errorDetail?.message &&
-          !panelSchema?.error_config?.custom_error_handeling
+          noData &&
+          !isAwaitingFirstLoad &&
+          !errorDetail?.message &&
+          panelSchema.type != 'maps' &&
+          panelSchema.type != 'table' &&
+          !loading &&
+          !panelSchema.config?.curated_no_data_eligible
         "
-        class="errorMessage"
+        size="inline"
+        icon="bar-chart"
+        :title="noDataTitle"
+        :backdrop="false"
+        data-test="no-data"
+        class="noData [container-type:size] absolute! inset-0 h-full !min-h-0 w-full !p-2"
+      />
+      <div
+        v-if="errorDetail?.message && !panelSchema?.error_config?.custom_error_handeling"
+        class="absolute top-[20%] h-[80%] w-full overflow-hidden text-center text-ellipsis"
+        data-test="panel-schema-renderer-error-message"
       >
-        <q-icon size="md" name="warning" />
-        <div style="height: 80%; width: 100%">
+        <OIcon size="md" name="warning" />
+        <div class="h-4/5 w-full">
           {{
             errorDetail?.code?.toString().startsWith("4")
               ? errorDetail.message
-              : "Error Loading Data"
+              : t("common.errorLoadingData")
           }}
         </div>
       </div>
@@ -162,154 +241,71 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
           !panelSchema?.error_config?.default_data_on_error &&
           panelSchema?.error_config?.custom_error_message
         "
-        class="customErrorMessage"
+        class="absolute top-[20%] h-[80%] w-full overflow-hidden text-center text-ellipsis"
+        data-test="panel-schema-renderer-custom-error-message"
       >
         {{ panelSchema?.error_config?.custom_error_message }}
       </div>
-      <div
-        class="row"
-        style="position: absolute; top: 0px; width: 100%; z-index: 999"
-      >
+      <div class="absolute top-0 z-999 flex w-full">
         <LoadingProgress
           :loading="loading"
           :loadingProgressPercentage="loadingProgressPercentage"
         />
       </div>
+
       <div
-        v-if="isCursorOverPanel"
-        class="flex items-center q-gutter-x-xs"
-        style="
-          position: absolute;
-          top: 0px;
-          right: 0px;
-          z-index: 9;
-          padding-right: 2px;
-          padding-top: 2px;
-        "
-        @click.stop
-      >
-        <q-btn
-          v-if="
-            showLegendsButton &&
-            noData !== 'No Data' &&
-            ![
-              'table',
-              'html',
-              'markdown',
-              'custom_chart',
-              'geomap',
-              'maps',
-              'heatmap',
-              'metric',
-              'gauge',
-            ].includes(panelSchema.type)
-          "
-          color="primary"
-          icon="format_list_bulleted"
-          round
-          outline
-          size="sm"
-          @click="$emit('show-legends')"
-          class="el-border"
-        >
-          <q-tooltip anchor="top middle" self="bottom right">
-            Show Legends
-          </q-tooltip>
-        </q-btn>
-        <q-btn
-          v-if="
-            [
-              'area',
-              'area-stacked',
-              'bar',
-              'h-bar',
-              'line',
-              'scatter',
-              'stacked',
-              'h-stacked',
-            ].includes(panelSchema.type) &&
-            checkIfPanelIsTimeSeries === true &&
-            allowAnnotationsAdd &&
-            !viewOnly
-          "
-          color="primary"
-          :icon="isAddAnnotationMode ? 'cancel' : 'edit'"
-          round
-          outline
-          size="sm"
-          @click="toggleAddAnnotationMode"
-          class="el-border"
-        >
-          <q-tooltip anchor="top middle" self="bottom right">
-            {{
-              isAddAnnotationMode ? "Exit Annotations Mode" : "Add Annotations"
-            }}
-          </q-tooltip>
-        </q-btn>
-      </div>
-      <div
-        class="crosslink-drilldown-menu"
-        :class="{
-          'crosslink-drilldown-menu--dark': store.state.theme === 'dark',
-        }"
+        class="rounded-default bg-dropdown-bg shadow-overlay absolute top-0 left-0 z-9999999 hidden min-w-50 border border-transparent px-0 py-1 whitespace-nowrap"
+        data-test="drilldown-menu"
         ref="drilldownPopUpRef"
         @mouseleave="hidePopupsAndOverlays"
       >
-        <template
-          v-for="(drilldown, index) in drilldownArray"
-          :key="JSON.stringify(drilldown)"
-        >
-          <q-separator
+        <template v-for="(drilldown, index) in drilldownArray" :key="JSON.stringify(drilldown)">
+          <OSeparator
             v-if="
               drilldown._isCrossLink &&
-              index > 0 &&
-              !drilldownArray[index - 1]._isCrossLink
+              Number(index) > 0 &&
+              !drilldownArray[Number(index) - 1]._isCrossLink
             "
           />
           <div
-            class="crosslink-drilldown-menu-item"
+            v-if="drilldownLockedReason(drilldown)"
+            class="text-dropdown-item-disabled flex cursor-not-allowed items-center px-4 py-2 text-sm"
+            aria-disabled="true"
+            tabindex="0"
+            :data-test="`drilldown-menu-item-${drilldown.name}`"
+          >
+            <OIcon
+              size="xs"
+              class="text-icon-locked me-2"
+              name="lock"
+              :data-test="`drilldown-menu-item-${drilldown.name}-lock`"
+            />
+            <span class="flex min-w-0 flex-col">
+              <span class="select-none">{{ drilldown.name }}</span>
+              <span
+                class="text-text-secondary text-xs select-none"
+                :data-test="`drilldown-menu-item-${drilldown.name}-reason`"
+                >{{ drilldownLockedReason(drilldown) }}</span
+              >
+            </span>
+          </div>
+          <div
+            v-else
+            class="text-dropdown-item-text hover:bg-dropdown-item-hover-bg active:bg-dropdown-item-active-bg flex cursor-pointer items-center px-4 py-2 text-sm transition-colors duration-200"
+            :data-test="`drilldown-menu-item-${drilldown.name}`"
             @click="openDrilldown(index)"
           >
-            <q-icon
-              size="xs"
-              class="q-mr-sm"
-              :name="drilldown._isCrossLink ? 'open_in_new' : 'link'"
-            />
-            <span>{{ drilldown.name }}</span>
+            <OIcon size="xs" class="me-2" :name="drilldown._isCrossLink ? 'open-in-new' : 'link'" />
+            <span class="select-none">{{ drilldown.name }}</span>
           </div>
         </template>
       </div>
       <div
-        style="
-          border: 1px solid gray;
-          border-radius: 4px;
-          padding: 3px;
-          position: absolute;
-          top: 0px;
-          left: 0px;
-          display: none;
-          max-width: 200px;
-          white-space: normal;
-          word-wrap: break-word;
-          overflow-wrap: break-word;
-          z-index: 9999999;
-        "
-        :class="store.state.theme === 'dark' ? 'bg-dark' : 'bg-white'"
+        class="border-border-default rounded-default bg-surface-base absolute top-0 left-0 z-9999999 hidden max-w-50 border p-0.75 [overflow-wrap:break-word] whitespace-normal [word-wrap:break-word]"
         ref="annotationPopupRef"
       >
-        <div
-          class="q-px-sm q-py-xs"
-          style="
-            display: flex;
-            flex-direction: row;
-            align-items: center;
-            position: relative;
-            word-break: break-word;
-          "
-        >
-          <span style="word-break: break-word">{{
-            selectedAnnotationData.text
-          }}</span>
+        <div class="relative flex flex-row items-center px-2 py-1 break-words">
+          <span class="break-words">{{ selectedAnnotationData.text }}</span>
         </div>
       </div>
       <!-- Annotation Dialog -->
@@ -318,6 +314,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
         :dashboardId="dashboardId"
         :annotation="annotationToAddEdit"
         @close="closeAddAnnotation"
+        @saved="reloadAnnotations"
         :panelsList="panelsList"
       />
       <!-- Alert Context Menu -->
@@ -326,10 +323,39 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
         :x="contextMenuPosition.x"
         :y="contextMenuPosition.y"
         :value="contextMenuValue"
+        :panel-query-index="contextMenuData?.panelQueryIndex"
+        :series-role="contextMenuData?.seriesRole"
+        :unit="panelSchema?.config?.unit"
+        :unit-custom="panelSchema?.config?.unit_custom"
+        :locked="alertsLocked"
+        :locked-reason="alertsLockedReason"
         @select="handleCreateAlert"
         @close="hideContextMenu"
       />
     </div>
+
+    <!-- Cell explorer drawer -->
+    <ODrawer
+      v-model:open="cellDrawer.open"
+      side="right"
+      :width="85"
+      bleed
+      :title="t('panel.logExplorer.title')"
+      data-test="dashboard-cell-explorer-drawer"
+      @update:open="onCellDrawerOpenChange"
+    >
+      <DashboardLogDrawer
+        v-if="cellDrawer.open"
+        :stream="cellDrawer.stream"
+        :stream-type="cellDrawer.streamType"
+        :field="cellDrawer.field"
+        :value="cellDrawer.value"
+        :start-time="cellDrawer.startTime"
+        :end-time="cellDrawer.endTime"
+        :base-where="cellDrawer.baseWhere"
+        @send-to-ai-chat="onCellSendToAiChat"
+      />
+    </ODrawer>
   </div>
 </template>
 
@@ -346,27 +372,80 @@ import {
   defineAsyncComponent,
   onMounted,
   onUnmounted,
+  type PropType,
 } from "vue";
 import { useStore } from "vuex";
+import { useTheme } from "@/composables/useTheme";
+import { useLicenseLock } from "@/composables/useFeatureLock";
+import { chartColor } from "@/utils/chartTheme";
+import { raw, useI18nTyped } from "@/types/i18n";
+import { usePanelTitle } from "@/composables/dashboard/usePanelTitle";
 import { usePanelDataLoader } from "@/composables/dashboard/usePanelDataLoader";
 import { convertPanelData } from "@/utils/dashboard/convertPanelData";
+import {
+  CustomChartSkippedError,
+  panelRefreshEpoch,
+  type CustomChartContext,
+} from "@/utils/dashboard/convertCustomChartData";
+import { SELECT_ALL_VALUE } from "@/utils/dashboard/constants";
 import { getDataValue } from "@/utils/dashboard/aliasUtils";
+import { showsMissingValue } from "@/utils/dashboard/tableConfigUtils";
 import useDashboardPanelData from "@/composables/dashboard/useDashboardPanel";
 import { useRoute, useRouter } from "vue-router";
 import useNotifications from "@/composables/useNotifications";
 import { validateSQLPanelFields } from "@/utils/dashboard/panelValidation";
 import { useAnnotationsData } from "@/composables/dashboard/useAnnotationsData";
+import { usePanelAnnotationSources } from "@/composables/dashboard/usePanelAnnotationSources";
+import QueryAnnotationTooltip from "./QueryAnnotationTooltip.vue";
+import type { QueryAnnotationMarker } from "@/ts/interfaces/dashboard";
+import {
+  getVariablesReferencedInQueries,
+  withTimeRangeVariables,
+} from "@/utils/dashboard/variables/variablesUtils";
 import LoadingProgress from "@/components/common/LoadingProgress.vue";
 import {
+  forecastPointOf,
   usePanelAlertCreation,
   usePanelDownload,
 } from "@/composables/dashboard/usePanelActions";
 import { usePanelDrilldown } from "@/composables/dashboard/usePanelDrilldown";
+import { alertableQueryIndexes } from "@/utils/alerts/prefill/fromPanel";
+import { overlayNewDataOnOldOptions, isOverlayEligible } from "@/utils/dashboard/streaming";
+import { usePanelExemplars } from "@/composables/dashboard/usePanelExemplars";
+import { usePanelExemplarInteraction } from "@/composables/dashboard/usePanelExemplarInteraction";
+import { useExemplarTraceLookup } from "@/composables/dashboard/useExemplarTraceLookup";
 import {
-  overlayNewDataOnOldOptions,
-  isOverlayEligible,
-} from "@/utils/dashboard/streaming";
+  applyExemplarSeries,
+  seriesValueExtent,
+  toChartTimeMs,
+} from "@/utils/dashboard/exemplars/applyExemplarSeries";
+import { isExemplarEligible } from "@/utils/dashboard/exemplars/exemplarEligibility";
+import {
+  applyHeatmapExemplarSeries,
+  cachedHeatmapExemplarPlacement,
+} from "@/utils/dashboard/exemplars/heatmapExemplars";
+import { buildExemplarTraceRoute } from "@/utils/dashboard/exemplars/exemplarTraceRoute";
+import {
+  exemplarBaseUnit,
+  exemplarPlacement,
+  interpolateParsed,
+  parseSeries,
+} from "@/utils/dashboard/exemplars/exemplarPlacement";
+import { formatUnitValue, getUnitValue } from "@/utils/dashboard/convertDataIntoUnitValue";
+import ExemplarCard from "@/components/dashboards/exemplars/ExemplarCard.vue";
+import ExemplarMarkerList from "@/components/dashboards/exemplars/ExemplarMarkerList.vue";
+import type { ExemplarMarker, InjectedExemplars, TraceVerdict } from "@/ts/interfaces/exemplars";
 import { detectChunkingDirection } from "@/utils/dashboard/chunkingDirection";
+import type { SeriesLimitInfo } from "@/utils/dashboard/panelDiagnostics";
+import type { RegionJoinInfo } from "@/utils/dashboard/convertMapsData";
+import type { SankeyNotice } from "@/utils/dashboard/convertSankeyData";
+import type { TreemapNotice } from "@/utils/dashboard/convertTreemapData";
+
+interface CustomChartVariable {
+  name: string;
+  value?: unknown;
+  type?: string;
+}
 
 const ChartRenderer = defineAsyncComponent(() => {
   return import("@/components/dashboards/panels/ChartRenderer.vue");
@@ -396,20 +475,45 @@ const MarkdownRenderer = defineAsyncComponent(() => {
   return import("./panels/MarkdownRenderer.vue");
 });
 
+const AlertListPanelRenderer = defineAsyncComponent(
+  () => import("./panels/AlertListPanelRenderer.vue"),
+);
+const FlameGraphPanelRenderer = defineAsyncComponent(
+  () => import("./panels/FlameGraphPanelRenderer.vue"),
+);
+const LogsPanelRenderer = defineAsyncComponent(() => import("./panels/LogsPanelRenderer.vue"));
+
 const AddAnnotation = defineAsyncComponent(() => {
   return import("./addPanel/AddAnnotation.vue");
 });
-const CustomChartRenderer = defineAsyncComponent(() => {
-  return import("./panels/CustomChartRenderer.vue");
-});
+// Statically imported by several route-level components, so it cannot be
+// code-split into its own chunk — import it statically to avoid the mixed
+// dynamic/static import build warning.
+import CustomChartRenderer from "./panels/CustomChartRenderer.vue";
 
 const AlertContextMenu = defineAsyncComponent(() => {
   return import("./AlertContextMenu.vue");
 });
 
+const DashboardLogDrawer = defineAsyncComponent(() => {
+  return import("./DashboardLogDrawer.vue");
+});
+
+import OButton from "@/lib/core/Button/OButton.vue";
+import OIcon from "@/lib/core/Icon/OIcon.vue";
+import OTooltip from "@/lib/overlay/Tooltip/OTooltip.vue";
+import ODrawer from "@/lib/overlay/Drawer/ODrawer.vue";
+import OSeparator from "@/lib/core/Separator/OSeparator.vue";
+import { copyToClipboard } from "@/utils/clipboard";
+import { calculateWidthText } from "@/utils/dashboard/chartDimensionUtils";
+import { resolveNoDataText } from "@/utils/dashboard/noDataText";
+import OEmptyState from "@/lib/core/EmptyState/OEmptyState.vue";
+
 export default defineComponent({
   name: "PanelSchemaRenderer",
   components: {
+    OSeparator,
+    QueryAnnotationTooltip,
     ChartRenderer,
     AlertContextMenu,
     TableRenderer,
@@ -418,9 +522,20 @@ export default defineComponent({
     MapsRenderer,
     HTMLRenderer,
     MarkdownRenderer,
+    AlertListPanelRenderer,
+    FlameGraphPanelRenderer,
+    LogsPanelRenderer,
     AddAnnotation,
     CustomChartRenderer,
     LoadingProgress,
+    OButton,
+    OIcon,
+    OTooltip,
+    OEmptyState,
+    ODrawer,
+    DashboardLogDrawer,
+    ExemplarCard,
+    ExemplarMarkerList,
   },
   props: {
     selectedTimeObj: {
@@ -469,10 +584,27 @@ export default defineComponent({
       required: false,
       type: Boolean,
     },
+    // Off where the viewer can't follow a drilldown, such as the anonymous public page.
+    allowDrilldown: {
+      default: true,
+      required: false,
+      type: Boolean,
+    },
+    allowAnnotationsAPI: {
+      default: true,
+      required: false,
+      type: Boolean,
+    },
     allowAlertCreation: {
       default: false,
       required: false,
       type: Boolean,
+    },
+    /** The registered alert source a right-click alert names, so its toast says where it came from. */
+    alertSource: {
+      default: "panel",
+      required: false,
+      type: String,
     },
     runId: {
       type: String,
@@ -507,6 +639,11 @@ export default defineComponent({
       type: Boolean,
       default: false,
     },
+    // Table preview's per-column format icon; explicit opt-in, not derived from `viewOnly` (which tracks print mode) — only PanelEditor sets this.
+    enableColumnFormat: {
+      type: Boolean,
+      default: false,
+    },
     shouldRefreshWithoutCache: {
       type: Boolean,
       required: false,
@@ -518,6 +655,31 @@ export default defineComponent({
       default: false,
     },
     regionClusterParams: {
+      type: Object,
+      required: false,
+      default: undefined,
+    },
+    /**
+     * Pre-fetched PromQL results to render instead of the panel running its own
+     * query. `{ data, metadata?, resultMetaData? }`, where `data` is one entry
+     * per query (the shape the PromQL executor writes to `state.data`). Used by
+     * the metrics explorer, which owns the fetch lifecycle via its preview
+     * queue but still wants to render through this component. Undefined for
+     * normal dashboard panels, which fetch their own data.
+     */
+    injectedPromqlData: {
+      type: Object,
+      required: false,
+      default: undefined,
+    },
+    // A viewer's session choice; null defers to the panel's saved `show_exemplars`.
+    exemplarsOverride: {
+      type: Boolean as PropType<boolean | null>,
+      required: false,
+      default: null,
+    },
+    // Exemplar state owned by a caller that fetches them itself (the metrics explorer).
+    injectedExemplars: {
       type: Object,
       required: false,
       default: undefined,
@@ -534,15 +696,30 @@ export default defineComponent({
     "updated:vrlFunctionFieldList",
     "loading-state-change",
     "limit-number-of-series-warning-message-update",
+    "series-limit-update",
+    "region-join-update",
+    "sankey-notice-update",
+    "treemap-notice-update",
+    "panel-diagnostics-update",
+    "sparkline-warning-update",
     "is-partial-data-update",
     "series-data-update",
     "contextmenu",
     "show-legends",
+    "format-column",
+    "sendToAiChat",
   ],
   setup(props, { emit }) {
     const store = useStore();
+    const { isDark } = useTheme();
+    const { t } = useI18nTyped();
     const route = useRoute();
     const router = useRouter();
+    const panelTitle = usePanelTitle({
+      title: () => props.panelSchema?.title,
+      variablesData: () => props.variablesData,
+      context: () => ({ tabId: props.tabId, panelId: props.panelSchema?.id }),
+    });
 
     // ============================================================================
     // Hidden Queries Feature Setup
@@ -553,17 +730,12 @@ export default defineComponent({
     //
     // IMPORTANT: PanelSchemaRenderer is used in multiple contexts:
     // - AddPanel.vue (provides page key "addpanel") - needs hiding feature ✓
-    // - metrics/Index.vue (provides page key "metrics") - needs hiding feature ✓
+    // - MetricsVisualize.vue (provides page key "metrics") - needs hiding feature ✓
     // - ViewPanel.vue (provides page key "dashboard") - doesn't need it
     // - VisualizeLogsQuery.vue (provides page key "logs") - doesn't need it
     // - PreviewAlert.vue (no page key) - doesn't need it
     // - PanelContainer.vue (no page key) - doesn't need it
     // - PreviewPromqlQuery.vue (no page key) - doesn't need it
-    //
-    // To avoid breaking these other contexts, we:
-    // 1. Inject with null default to detect if page key was explicitly provided
-    // 2. Only call useDashboardPanelData if a page key exists
-    // 3. Return empty array [] if no hiddenQueries (no filtering applied)
     // ============================================================================
 
     const dashboardPanelDataPageKey: any = inject(
@@ -576,17 +748,19 @@ export default defineComponent({
     // wrong panel data in contexts that don't need the hiding feature
     let dashboardPanelDataForHiding: any = null;
     if (dashboardPanelDataPageKey) {
-      const result = useDashboardPanelData(dashboardPanelDataPageKey);
+      const result = useDashboardPanelData(dashboardPanelDataPageKey, t);
       dashboardPanelDataForHiding = result.dashboardPanelData;
     }
 
-    // Returns array of hidden query indices (e.g., [0, 2] means queries 0 and 2 are hidden)
-    // Returns [] if no page key or no hiddenQueries - which means no filtering
-    const hiddenQueries = computed(() => {
-      return dashboardPanelDataForHiding?.layout?.hiddenQueries || [];
+    // The editor's live toggles win in the editor; elsewhere the saved hide flags apply.
+    const hiddenQueries = computed((): number[] => {
+      if (dashboardPanelDataForHiding)
+        return dashboardPanelDataForHiding.layout?.hiddenQueries || [];
+      return (panelSchema.value?.queries ?? []).flatMap((query: any, i: number) =>
+        query?.config?.hide ? [i] : [],
+      );
     });
 
-    // stores the converted data which can be directly used for rendering different types of panels
     const panelData: any = shallowRef({}); // holds the data to render the panel after getting data from the api based on panel config
     const chartPanelRef: any = ref(null); // holds the ref to the whole div
     const chartRendererRef: any = ref(null); // holds the ref to the ChartRenderer component
@@ -596,6 +770,10 @@ export default defineComponent({
     const annotationPopupRef: any = ref(null);
 
     const limitNumberOfSeriesWarningMessage: any = ref("");
+    const seriesLimit = ref<SeriesLimitInfo | null>(null);
+    const regionJoin = shallowRef<RegionJoinInfo | null>(null);
+    const sankeyNotice = ref<SankeyNotice | null>(null);
+    const treemapNotice = ref<TreemapNotice | null>(null);
 
     const chartPanelStyle = ref({
       height: "100%",
@@ -605,6 +783,98 @@ export default defineComponent({
     const isCursorOverPanel = ref(false);
     const showPopupsAndOverlays = () => {
       isCursorOverPanel.value = true;
+    };
+
+    // Metric chart: one copy icon per rendered value (multi-SQL renders many).
+    // Values are already unit/decimal/timestamp formatted at the metric level;
+    // _metricLayout gives the canvas pixel position so the icon sits beside it.
+    // Values whose cell has no overlap-free spot for the icon are dropped —
+    // no copy affordance beats covering the digits.
+    const metricItems = computed(() => {
+      if (props.panelSchema?.type !== "metric") return [];
+      const series = panelData.value?.options?.series ?? [];
+      return series
+        .map((s: any, idx: number) => ({
+          idx,
+          text: s?._metricText,
+          layout: s?._metricLayout,
+          fullLabel: s?._metricLayout?.labelCut ? raw(s?._metricLabel) : undefined,
+        }))
+        .filter((m: any) => m.layout && m.text != null && String(m.text).trim() !== "")
+        .map((m: any) => {
+          const num = parseFloat(
+            String(m.text)
+              .replace(/,/g, "")
+              .replace(/[^0-9.eE+-]/g, ""),
+          );
+          // The zone is also the drilldown hit area, so only the copy button is withheld for a zero.
+          const copyable = Number.isNaN(num) || num !== 0;
+          return { ...m, iconStyle: copyable ? metricIconStyle(m) : null };
+        });
+    });
+    // Hover zone = each value's grid cell.
+    const metricZoneStyle = (m: any) => ({
+      left: `${m?.layout?.left ?? 0}px`,
+      top: `${m?.layout?.top ?? 0}px`,
+      width: `${m?.layout?.width ?? 0}px`,
+      height: `${m?.layout?.height ?? 0}px`,
+    });
+    // Fixed copy-button size (icon-xs-sq), matching the table chart.
+    const COPY_BTN_PX = 28;
+    // Icon placement: beside the value (the font fit reserves the slot),
+    // else wrapped below/above it, else docked at the right edge (tiny cells).
+    const metricIconStyle = (m: any) => {
+      const layout = m?.layout;
+      if (!layout) return null;
+      const fs = layout?.fontSize || 24;
+      const width = layout?.width ?? 0;
+      const height = layout?.height ?? 0;
+      const cxLocal = (layout?.cx ?? 0) - (layout?.left ?? 0);
+      const cyLocal = (layout?.cy ?? 0) - (layout?.top ?? 0);
+      const textWidth = calculateWidthText(String(m?.text ?? ""), `${fs}px`);
+
+      const besideLeft = cxLocal + textWidth / 2 + 2;
+      if (besideLeft + COPY_BTN_PX + 2 <= width && height >= COPY_BTN_PX) {
+        return {
+          left: `${besideLeft}px`,
+          top: `${Math.min(Math.max(cyLocal, COPY_BTN_PX / 2), height - COPY_BTN_PX / 2)}px`,
+          transform: "translateY(-50%)",
+        };
+      }
+
+      const centeredLeft = Math.max(0, Math.min(cxLocal - COPY_BTN_PX / 2, width - COPY_BTN_PX));
+      // rendered line is ~1.2em tall around the vertical center
+      const halfTextHeight = (fs * 1.2) / 2;
+      const belowTop = cyLocal + halfTextHeight + (layout?.labelClearance ?? 0) + 2;
+      if (belowTop + COPY_BTN_PX <= height) {
+        return { left: `${centeredLeft}px`, top: `${belowTop}px` };
+      }
+      const aboveTop = cyLocal - halfTextHeight - 2 - COPY_BTN_PX;
+      if (aboveTop >= 0) {
+        return { left: `${centeredLeft}px`, top: `${aboveTop}px` };
+      }
+
+      // cell too small for any clean spot — dock at the right edge with a
+      // solid background so the icon stays legible over the value's edge
+      return {
+        left: `${Math.max(0, width - COPY_BTN_PX - 2)}px`,
+        top: `${Math.max(cyLocal, COPY_BTN_PX / 2)}px`,
+        transform: "translateY(-50%)",
+        backgroundColor: (void isDark.value, chartColor("--color-surface-base")),
+        // eslint-disable-next-line local/no-hardcoded-px -- optical effect, not layout — scaling it with text makes elevation bloom
+        boxShadow: "0 0 3px rgba(0, 0, 0, 0.35)",
+      };
+    };
+    const hoveredMetricIdx = ref<number | null>(null);
+    const metricCopiedIdx = ref<number | null>(null);
+    const copyMetricItem = (m: any) => {
+      if (m?.text == null) return;
+      copyToClipboard(String(m.text), t, { silent: true }).then(() => {
+        metricCopiedIdx.value = m?.idx;
+        setTimeout(() => {
+          if (metricCopiedIdx.value === m.idx) metricCopiedIdx.value = null;
+        }, 3000);
+      });
     };
 
     // get refs from props
@@ -618,7 +888,10 @@ export default defineComponent({
       folderId,
       reportId,
       allowAnnotationsAdd,
+      allowAnnotationsAPI,
       allowAlertCreation,
+      allowDrilldown,
+      alertSource,
       runId,
       tabId,
       tabName,
@@ -627,9 +900,18 @@ export default defineComponent({
       searchResponse,
       is_ui_histogram,
       shouldRefreshWithoutCache,
-      showLegendsButton,
       regionClusterParams,
+      injectedPromqlData,
+      exemplarsOverride,
+      injectedExemplars,
     } = toRefs(props);
+
+    const textPanelVariablesData = computed(() =>
+      withTimeRangeVariables(
+        props.currentVariablesData || props.variablesData,
+        props.selectedTimeObj,
+      ),
+    );
     // calls the apis to get the data based on the panel config
     let {
       data,
@@ -637,12 +919,17 @@ export default defineComponent({
       errorDetail,
       metadata,
       resultMetaData,
+      sparklineData,
+      sparklineWarning,
       annotations,
       lastTriggeredAt,
       isCachedDataDifferWithCurrentTimeRange,
       searchRequestTraceIds,
       loadingProgressPercentage,
       isPartialData,
+      panelDiagnostics,
+      isFirstLoadSettled,
+      reloadAnnotations,
     } = usePanelDataLoader(
       panelSchema,
       selectedTimeObj,
@@ -662,7 +949,30 @@ export default defineComponent({
       folderName,
       shouldRefreshWithoutCache,
       regionClusterParams,
+      allowAnnotationsAPI,
+      injectedPromqlData,
     );
+
+    // Html, markdown and the alert list render without a query, so they never wait on one.
+    const isAwaitingFirstLoad = computed(
+      () =>
+        isFirstLoadSettled?.value === false &&
+        !["html", "markdown", "alert-list"].includes(panelSchema.value?.type),
+    );
+
+    // Dashboard-level annotation sources are queried once by the dashboard and merged after the panel's own.
+    const {
+      markers: sourceAnnotationMarkers,
+      failedSources: failedAnnotationSources,
+      truncatedSources: truncatedAnnotationSources,
+    } = usePanelAnnotationSources(
+      () => panelSchema.value?.id,
+      () => panelSchema.value?.type,
+    );
+    const panelAnnotations = computed(() => [
+      ...(annotations.value ?? []),
+      ...sourceAnnotationMarkers.value,
+    ]);
 
     const {
       isAddAnnotationMode,
@@ -680,36 +990,78 @@ export default defineComponent({
       dashboardId.value,
       panelSchema.value.id,
       folderId.value,
+      t,
     );
+
+    // Shifted results follow the primaries ([A, B, A', B']), so an array index is not a query index.
+    const isHiddenAt = (index: number) =>
+      hiddenQueries.value.includes(
+        panelSchema.value?.queryType === "promql"
+          ? (metadata.value?.queries?.[index]?.panelQueryIndex ?? index)
+          : index,
+      );
+
+    // SQL buffers hold one row array per query; PromQL buffers hold { result } objects.
+    const bufferHasRows = (buffer: any) =>
+      !!buffer?.length &&
+      buffer.some((q: any) => q?.result?.length > 0 || (Array.isArray(q) && q.length > 0));
+
+    // One rule for filteredData and the series mapping; null means data passes through untouched.
+    const keptDataIndexes = computed((): number[] | null => {
+      if (!data.value || !hiddenQueries.value?.length || !Array.isArray(data.value)) return null;
+      return data.value
+        .map((_: unknown, index: number) => index)
+        .filter((index: number) => !isHiddenAt(index));
+    });
 
     // Filter data based on hiddenQueries for PromQL panels
     const filteredData = computed(() => {
-      // If no data, return as is
-      if (!data.value) {
-        return data.value;
-      }
+      const kept = keptDataIndexes.value;
+      return kept === null ? data.value : kept.map((index: number) => data.value[index]);
+    });
 
-      // Only filter for PromQL queries
-      if (panelSchema.value.queryType !== "promql") {
-        return data.value;
-      }
+    // PromQL: metadata.queries and resultMetaData stay index-aligned with filteredData.
+    const filtersPromQLMeta = () =>
+      panelSchema.value?.queryType === "promql" && hiddenQueries.value?.length > 0;
+    const filteredMetadata = computed(() => {
+      const queries = metadata.value?.queries;
+      if (!filtersPromQLMeta() || !Array.isArray(queries)) return metadata.value;
+      return {
+        ...metadata.value,
+        queries: queries.filter((_: any, index: number) => !isHiddenAt(index)),
+      };
+    });
+    const filteredResultMetaData = computed(() => {
+      const rmd = resultMetaData.value;
+      if (!filtersPromQLMeta() || !Array.isArray(rmd)) return rmd;
+      return rmd.filter((_: any, index: number) => !isHiddenAt(index));
+    });
 
-      // If no hidden queries or empty array, return as is
+    // Keep metric sparkline hits index-aligned with filteredData (same filter).
+    const filteredSparklineData = computed(() => {
+      const sd = sparklineData?.value;
+      if (!Array.isArray(sd)) return sd;
+      if (!hiddenQueries.value || hiddenQueries.value.length === 0) return sd;
+      return sd.filter((_: any, index: number) => !hiddenQueries.value.includes(index));
+    });
+
+    // Also filter panelSchema.queries in sync with filteredData
+    // to keep data[i] aligned with queries[i] in convertMultiSQLData
+    const filteredPanelSchema = computed(() => {
       if (
-        !hiddenQueries.value ||
-        hiddenQueries.value.length === 0 ||
-        !Array.isArray(data.value)
+        panelSchema.value.queryType === "promql" ||
+        !hiddenQueries.value?.length ||
+        !Array.isArray(panelSchema.value.queries)
       ) {
-        return data.value;
+        return panelSchema.value;
       }
 
-      // Filter out hidden queries
-      const filtered = data.value.filter(
-        (_: any, index: number) => !hiddenQueries.value.includes(index),
-      );
-
-      // Return filtered data
-      return filtered;
+      return {
+        ...panelSchema.value,
+        queries: panelSchema.value.queries.filter(
+          (_: any, i: number) => !hiddenQueries.value.includes(i),
+        ),
+      };
     });
 
     // The latest metadata chunk's time_offset.start_time (┬╡s) marks the left boundary
@@ -754,18 +1106,273 @@ export default defineComponent({
       return { boundaryTime, queryStart, queryEnd, isLTR };
     });
 
+    const exemplarsEligible = computed(() => isExemplarEligible(panelSchema.value as any));
+    const exemplarsEnabled = computed(
+      () => exemplarsOverride.value ?? !!panelSchema.value?.config?.show_exemplars,
+    );
+    const exemplarRequestMeta = computed(() => ({
+      dashboard_id: dashboardId.value || undefined,
+      dashboard_name: dashboardName.value || undefined,
+      folder_id: folderId.value || undefined,
+      folder_name: folderName.value || undefined,
+      panel_id: panelSchema.value?.id,
+      panel_name: panelSchema.value?.title,
+      run_id: runId.value || undefined,
+      tab_id: tabId.value || undefined,
+      tab_name: tabName.value || undefined,
+    }));
+    const {
+      status: exemplarsStatus,
+      markers: exemplarMarkers,
+      errorMessage: exemplarsError,
+      retry: retryExemplars,
+    } = usePanelExemplars({
+      panelSchema: panelSchema as any,
+      metadata: metadata as any,
+      enabled: exemplarsEnabled,
+      hiddenQueries,
+      injected: injectedExemplars as any,
+      meta: exemplarRequestMeta,
+    });
+    const exemplarsCount = computed(() => exemplarMarkers.value.length);
+
+    const toExemplarChartX = (tsMs: number) => toChartTimeMs(tsMs, store.state.timezone);
+    const exemplarSeriesExtent = computed<[number, number]>(() =>
+      seriesValueExtent(
+        Array.isArray(filteredData.value) ? filteredData.value : [],
+        panelSchema.value?.config?.y_axis_min,
+        panelSchema.value?.config?.y_axis_max,
+      ),
+    );
+    const exemplarWindowMs = computed<[number, number]>(() => {
+      const first = metadata.value?.queries?.[0];
+      const start = Number(first?.startTime) / 1000;
+      const end = Number(first?.endTime) / 1000;
+      if (!Number.isFinite(start) || !Number.isFinite(end)) return [NaN, NaN];
+      return [toExemplarChartX(start), toExemplarChartX(end)];
+    });
+    const { locked: tracesLocked, lockedReason: tracesLockedReason } = useLicenseLock("traces");
+    const navigateToExemplarTrace = (marker: ExemplarMarker, verdict: TraceVerdict) => {
+      if (tracesLocked.value) return;
+      const target = buildExemplarTraceRoute(
+        marker,
+        verdict,
+        store.state.selectedOrganization?.identifier,
+      );
+      if (target) router.push(target).catch(() => {});
+    };
+    const exemplarQueryText = (index: number): string =>
+      String(
+        metadata.value?.queries?.[index]?.query ?? panelSchema.value?.queries?.[index]?.query ?? "",
+      );
+    const exemplarValueUnits = computed(() =>
+      (panelSchema.value?.queries ?? []).map((_: unknown, index: number) => {
+        const injected = injectedExemplars.value as InjectedExemplars | undefined;
+        if (injected?.valueUnit) {
+          return { unit: injected.valueUnit, unitCustom: injected.valueUnitCustom ?? null };
+        }
+        return exemplarBaseUnit(exemplarQueryText(index));
+      }),
+    );
+    const exemplarPlacements = computed(() =>
+      exemplarValueUnits.value.map((unit: { unit: string }, index: number) =>
+        exemplarPlacement(exemplarQueryText(index), panelSchema.value?.config?.unit, unit as any),
+      ),
+    );
+    const exemplarLineSeries = computed(() =>
+      (Array.isArray(filteredData.value) ? filteredData.value : []).map((query: any) =>
+        parseSeries(query?.result?.[0]?.values),
+      ),
+    );
+    // Every chart paint re-asks for each marker's y, so it is computed once per data or placement change.
+    const exemplarLineYs = computed(() => {
+      void exemplarLineSeries.value;
+      void exemplarPlacements.value;
+      return new Map<string, number | null>();
+    });
+    const placeExemplarY = (marker: ExemplarMarker): number | null => {
+      const queryIndex = marker.queryIndexes[0];
+      if (exemplarPlacements.value[queryIndex] !== "line") return null;
+      const cache = exemplarLineYs.value;
+      if (cache.has(marker.id)) return cache.get(marker.id) ?? null;
+      const series = exemplarLineSeries.value[visibleQueryIndexes.value.indexOf(queryIndex)];
+      const y = series ? interpolateParsed(series, marker.tsMs / 1000) : null;
+      cache.set(marker.id, y);
+      return y;
+    };
+    const exemplarUnitOf = (marker: ExemplarMarker | null | undefined) =>
+      exemplarValueUnits.value[marker?.queryIndexes[0] ?? 0] ?? { unit: "", unitCustom: null };
+    const formatExemplarValue = (point: { marker: ExemplarMarker }): string => {
+      const unit = exemplarUnitOf(point.marker);
+      return String(
+        formatUnitValue(
+          getUnitValue(
+            point.marker.value,
+            unit.unit,
+            unit.unitCustom ?? "",
+            panelSchema.value?.config?.decimals,
+          ),
+        ),
+      );
+    };
+
+    // A heatmap's markers sit on its cells, so they follow the converter's columns and rows.
+    const placeHeatmapCells = cachedHeatmapExemplarPlacement(toExemplarChartX);
+    const heatmapExemplarPlace = computed(() => {
+      const extras = panelData.value?.extras;
+      if (panelSchema.value?.type !== "heatmap" || !extras?.heatmapExemplarLayout) return null;
+      if (!extras.heatmapTimeAxis) return null;
+      return placeHeatmapCells(
+        extras.heatmapExemplarLayout,
+        extras.heatmapTimeAxis,
+        exemplarMarkers.value,
+      );
+    });
+    const exemplarInteraction = usePanelExemplarInteraction({
+      chartRendererRef,
+      markers: exemplarMarkers,
+      seriesExtent: exemplarSeriesExtent,
+      windowMs: exemplarWindowMs,
+      lookup: useExemplarTraceLookup(),
+      toChartX: toExemplarChartX,
+      navigate: navigateToExemplarTrace,
+      placeY: placeExemplarY,
+      gridPlacer: heatmapExemplarPlace,
+    });
+    const hoveredQueryAnnotation = ref<{
+      marker: QueryAnnotationMarker;
+      x: number;
+      y: number;
+    } | null>(null);
+
+    type ChartPointerEvent = Parameters<typeof exemplarInteraction.onMouseOver>[0] & {
+      componentType?: string;
+      data?: { annotationDetails?: Partial<QueryAnnotationMarker> };
+      event?: { event?: { clientX?: number; clientY?: number } };
+    };
+
+    // One tooltip at a time: the axis tooltip pauses while a query marker shows its own.
+    const setAxisTooltipPaused = (paused: boolean) => {
+      const chart = chartRendererRef.value?.chart;
+      if (paused) chart?.dispatchAction?.({ type: "hideTip" });
+      chart?.setOption?.({ tooltip: { triggerOn: paused ? "none" : "mousemove|click" } });
+    };
+
+    const onChartMouseOver = (params: ChartPointerEvent) => {
+      exemplarInteraction.onMouseOver(params);
+      const isMarker = params?.componentType === "markLine" || params?.componentType === "markArea";
+      const marker = params?.data?.annotationDetails;
+      if (!isMarker || !marker?.source) return;
+      if (!hoveredQueryAnnotation.value) setAxisTooltipPaused(true);
+      hoveredQueryAnnotation.value = {
+        marker: marker as QueryAnnotationMarker,
+        x: params?.event?.event?.clientX ?? 0,
+        y: params?.event?.event?.clientY ?? 0,
+      };
+    };
+
+    const onChartMouseOut = (params: ChartPointerEvent) => {
+      exemplarInteraction.onMouseOut(params);
+      if (!hoveredQueryAnnotation.value) return;
+      hoveredQueryAnnotation.value = null;
+      // An open exemplar card keeps the axis tooltip paused for itself.
+      if (!exemplarActiveMarker.value) setAxisTooltipPaused(false);
+    };
+
+    const {
+      points: exemplarPoints,
+      activeMarker: exemplarActiveMarker,
+      cardAnchor: exemplarCardAnchor,
+      verdict: exemplarVerdict,
+    } = exemplarInteraction;
+    const exemplarActiveUnit = computed(() => exemplarUnitOf(exemplarActiveMarker.value));
+    const exemplarActiveClamp = computed(
+      () =>
+        exemplarPoints.value.find((p) => p.marker.id === exemplarActiveMarker.value?.id)?.clamped ??
+        false,
+    );
+
+    const visibleQueryIndexes = computed(() =>
+      (panelSchema.value?.queries ?? [])
+        .map((_: unknown, i: number) => i)
+        .filter((i: number) => !hiddenQueries.value.includes(i)),
+    );
+    // First series per visible query, by panel query index.
+    const firstSeriesByQuery = (): Map<number, { series: any; seriesIndex: number }> => {
+      const out = new Map<number, { series: any; seriesIndex: number }>();
+      (panelData.value?.options?.series ?? []).forEach((series: any, seriesIndex: number) => {
+        if (typeof series?._queryIndex !== "number") return;
+        const queryIndex = visibleQueryIndexes.value[series._queryIndex];
+        if (queryIndex !== undefined && !out.has(queryIndex)) {
+          out.set(queryIndex, { series, seriesIndex });
+        }
+      });
+      return out;
+    };
+    // Configured colours are known before paint, so the first frame is already right in the common case.
+    const configuredQueryColors = computed(() => {
+      const colors: Record<number, string> = {};
+      firstSeriesByQuery().forEach(({ series }, queryIndex) => {
+        const color = series?.itemStyle?.color;
+        if (typeof color === "string") colors[queryIndex] = color;
+      });
+      return colors;
+    });
+    const paintedQueryColors = ref<Record<number, string>>({});
+    const exemplarQueryColors = computed(() => {
+      const fallback = (void isDark.value, chartColor("--color-accent"));
+      return visibleQueryIndexes.value.reduce((acc: string[], i: number) => {
+        acc[i] = paintedQueryColors.value[i] ?? configuredQueryColors.value[i] ?? fallback;
+        return acc;
+      }, []);
+    });
+    const readExemplarQueryColors = () => {
+      const chart = chartRendererRef.value?.chart;
+      const painted: Record<number, string> = {};
+      firstSeriesByQuery().forEach(({ seriesIndex }, queryIndex) => {
+        let color: unknown;
+        try {
+          color = chart?.getVisual?.({ seriesIndex }, "color");
+        } catch {
+          // The chart may not have painted this option yet; the configured colour stands in.
+        }
+        if (typeof color === "string" && color !== configuredQueryColors.value[queryIndex]) {
+          painted[queryIndex] = color;
+        }
+      });
+      if (JSON.stringify(painted) !== JSON.stringify(paintedQueryColors.value)) {
+        paintedQueryColors.value = painted;
+      }
+    };
+    const onChartFinished = () => {
+      if (!exemplarMarkers.value.length) return;
+      readExemplarQueryColors();
+      exemplarInteraction.onFinished();
+    };
+    const exemplarQueryLabels = computed(() => {
+      const injectedLabels: string[] | undefined = (injectedExemplars.value as any)?.queryLabels;
+      return (panelSchema.value?.queries ?? []).map((q: any, index: number) => ({
+        index,
+        name: injectedLabels?.[index]
+          ? raw(injectedLabels[index])
+          : t("dashboard.exemplars.query", { name: String.fromCharCode(65 + index) }),
+        query: String(metadata.value?.queries?.[index]?.query ?? q?.query ?? ""),
+      }));
+    });
+
     // need tableRendererRef to access downloadTableAsCSV method
     const tableRendererRef: any = ref(null);
 
     // Context menu state for alert creation (shared with usePanelAlertCreation)
     const contextMenuData = ref<any>(null);
+    const { locked: alertsLocked, lockedReason: alertsLockedReason } = useLicenseLock("alerts");
 
     const {
       contextMenuVisible,
       contextMenuPosition,
       contextMenuValue,
       onChartContextMenu,
-      onChartDomContextMenu,
+      onChartDomContextMenu: openAlertContextMenu,
       hideContextMenu,
       handleCreateAlert,
     } = usePanelAlertCreation({
@@ -777,7 +1384,51 @@ export default defineComponent({
       store,
       router,
       emit,
+      visibleQueryIndexes,
+      hideChartTooltip: () => chartRendererRef.value?.chart?.dispatchAction({ type: "hideTip" }),
+      alertSource,
     });
+    const alertableQueries = computed(() =>
+      alertableQueryIndexes(panelSchema.value?.queries ?? [], visibleQueryIndexes.value),
+    );
+    // Several alertable queries mean the alert has to learn which one a right-click meant.
+    const hasSeveralVisibleQueries = computed(() => alertableQueries.value.length > 1);
+    // A threshold needs the clicked line when there are several queries, or several y fields of one.
+    const findsLineOnContextMenu = computed(
+      () =>
+        hasSeveralVisibleQueries.value ||
+        (panelSchema.value?.queryType !== "promql" &&
+          (panelSchema.value?.queries?.[alertableQueries.value[0]]?.fields?.y?.length ?? 0) > 1),
+    );
+    // SQL drops hidden queries' data but not their metadata, so a series' position counts the kept entries only.
+    const sqlPanelQueryIndex = (position: number): number | undefined => {
+      const kept = keptDataIndexes.value;
+      const index = kept === null ? position : kept[position];
+      return index === undefined
+        ? undefined
+        : (metadata.value?.queries?.[index]?.panelQueryIndex ?? index);
+    };
+    // ECharts' seriesIndex is the position in the series we rendered, which carry their query.
+    const onChartDomContextMenu = (event: any) => {
+      const series =
+        typeof event?.seriesIndex === "number"
+          ? panelData.value?.options?.series?.[event.seriesIndex]
+          : undefined;
+      const panelQueryIndex =
+        panelSchema.value?.queryType !== "promql" && typeof series?._queryIndex === "number"
+          ? sqlPanelQueryIndex(series._queryIndex)
+          : series?._panelQueryIndex;
+      openAlertContextMenu({
+        ...event,
+        // A query plotting several y fields needs to know which one the clicked series drew.
+        ...(typeof series?.yAxisGroup === "number" ? { yField: series.yAxisGroup } : {}),
+        panelQueryIndex,
+        seriesRole: series?._seriesRole,
+        ...(series?._seriesRole === "forecast"
+          ? { forecastPoint: forecastPointOf(series, event.dataIndex) }
+          : {}),
+      });
+    };
 
     // hovered series state
     // used to show tooltip axis for all charts
@@ -793,26 +1444,19 @@ export default defineComponent({
 
       const currentXLabel =
         panelSchema?.value?.type == "table"
-          ? "First Column"
+          ? t("panel.firstColumn")
           : panelSchema?.value?.type == "h-bar"
-            ? "Y-Axis"
-            : "X-Axis";
+            ? t("panel.yAxisShort")
+            : t("panel.xAxisShort");
 
       const currentYLabel =
         panelSchema?.value?.type == "table"
-          ? "Other Columns"
+          ? t("panel.otherColumn")
           : panelSchema?.value?.type == "h-bar"
-            ? "X-Axis"
-            : "Y-Axis";
+            ? t("panel.xAxisShort")
+            : t("panel.yAxisShort");
 
-      validateSQLPanelFields(
-        panelSchema.value,
-        0,
-        currentXLabel,
-        currentYLabel,
-        errors,
-        true,
-      );
+      validateSQLPanelFields(t, panelSchema.value, 0, currentXLabel, currentYLabel, errors, true);
 
       return errors;
     });
@@ -821,10 +1465,11 @@ export default defineComponent({
 
     //inject variablesAndPanelsDataLoadingState from parent
     // default values will be empty object of panels and variablesData
-    const variablesAndPanelsDataLoadingState: any = inject(
-      "variablesAndPanelsDataLoadingState",
-      { panels: {}, variablesData: {}, searchRequestTraceIds: {} },
-    );
+    const variablesAndPanelsDataLoadingState: any = inject("variablesAndPanelsDataLoadingState", {
+      panels: {},
+      variablesData: {},
+      searchRequestTraceIds: {},
+    });
 
     // Watch loading state changes and emit them to parent
     watch(loading, (newLoadingState) => {
@@ -856,9 +1501,9 @@ export default defineComponent({
     // ======= [END] dashboard PrintMode =======
 
     onMounted(async () => {
-      // fetch all panels
+      // The panel list only feeds annotation editing; injected-data panels have no live dashboard to fetch.
+      if (injectedPromqlData?.value) return;
       await fetchAllPanels();
-      panelsList.value = panelsList.value;
     });
 
     // When switching of tab was done, reset the loading state of the panels in variablesAndPanelsDataLoadingState
@@ -881,24 +1526,46 @@ export default defineComponent({
       annotationPopupRef.value = null;
       tableRendererRef.value = null;
     });
+    // Conversions can resolve out of order; only the most recently started may land.
+    let conversionGeneration = 0;
+    let customChartRunSkipped = false;
     const convertPanelDataCommon = async (applyOverlay = false) => {
-      if (
-        !errorDetail?.value?.message &&
-        validatePanelData?.value?.length === 0
-      ) {
+      // Converting the empty pre-load buffer would publish an empty result to the header and curated tiles.
+      if (isAwaitingFirstLoad.value) return;
+      // Preserve the previously rendered chart during a reload. While loading,
+      // if the new data buffer has no rows yet but a chart is already rendered,
+      // skip conversion so non-streaming callers (the panelSchema deep watcher,
+      // resize observer, etc.) can't replace it with an empty 0-series result
+      // before the first streaming chunk arrives. The streaming overlay path
+      // (applyOverlay=true) and loading=false final renders are unaffected.
+      const hasRows = bufferHasRows(filteredData.value);
+      const hasOldChart = panelData.value?.options?.series?.length > 0;
+      if (!applyOverlay && loading.value && !hasRows && hasOldChart) {
+        return;
+      }
+
+      if (!errorDetail?.value?.message && validatePanelData?.value?.length === 0) {
+        const generation = ++conversionGeneration;
+        // A stream error set while awaiting is newer than this conversion's data.
+        const superseded = () =>
+          generation !== conversionGeneration || !!errorDetail?.value?.message;
         try {
           const result = await convertPanelData(
-            panelSchema.value,
+            filteredPanelSchema.value,
             filteredData.value,
             store,
             chartPanelRef,
             hoveredSeriesState,
-            resultMetaData,
-            metadata.value,
+            filteredResultMetaData,
+            filteredMetadata.value,
             chartPanelStyle.value,
-            annotations,
+            panelAnnotations,
             loading.value,
+            filteredSparklineData.value,
+            panelSchema.value?.type === "custom_chart" ? buildCustomChartContext() : undefined,
           );
+          // Superseded while awaiting: its data is older than what is coming.
+          if (superseded()) return;
 
           // Apply overlay BEFORE assigning to panelData.value.
           // This ensures a single watcher trigger with the overlaid options,
@@ -925,7 +1592,7 @@ export default defineComponent({
             // 2. localStorage saved color
             // 3. Org settings color
             // 4. Default theme color from store
-            const _themeMode = store.state.theme === "dark" ? "dark" : "light";
+            const _themeMode = isDark.value ? "dark" : "light";
             const primaryColor: string =
               (_themeMode === "dark"
                 ? store.state.tempThemeColors?.dark
@@ -934,10 +1601,8 @@ export default defineComponent({
                 _themeMode === "dark" ? "customDarkColor" : "customLightColor",
               ) ||
               (_themeMode === "dark"
-                ? store.state?.organizationData?.organizationSettings
-                    ?.dark_mode_theme_color
-                : store.state?.organizationData?.organizationSettings
-                    ?.light_mode_theme_color) ||
+                ? store.state?.organizationData?.organizationSettings?.dark_mode_theme_color
+                : store.state?.organizationData?.organizationSettings?.light_mode_theme_color) ||
               (_themeMode === "dark"
                 ? store.state.defaultThemeColors?.dark
                 : store.state.defaultThemeColors?.light) ||
@@ -956,14 +1621,10 @@ export default defineComponent({
             let { boundaryTime } = boundaryInfo;
             if (!boundaryTime && boundaryInfo.isLTR && result.options?.series) {
               for (const s of result.options.series) {
-                if (!s.name || !Array.isArray(s.data) || !s.data.length)
-                  continue;
+                if (!s.name || !Array.isArray(s.data) || !s.data.length) continue;
                 const lastPt = s.data[s.data.length - 1];
                 if (!Array.isArray(lastPt)) continue;
-                const t =
-                  typeof lastPt[0] === "number"
-                    ? lastPt[0]
-                    : new Date(lastPt[0]).getTime();
+                const t = typeof lastPt[0] === "number" ? lastPt[0] : new Date(lastPt[0]).getTime();
                 if (!isNaN(t) && t * 1000 > boundaryTime) {
                   boundaryTime = t * 1000; // ms → µs
                 }
@@ -978,11 +1639,8 @@ export default defineComponent({
               try {
                 const chartInstance = chartRendererRef.value?.chart;
                 if (chartInstance) {
-                  const gridModel = chartInstance
-                    ?.getModel()
-                    ?.getComponent("grid");
-                  const freshRect =
-                    gridModel?.coordinateSystem?.getRect();
+                  const gridModel = chartInstance?.getModel()?.getComponent("grid");
+                  const freshRect = gridModel?.coordinateSystem?.getRect();
                   if (freshRect) {
                     previousOptionsSnapshot._gridRect = {
                       x: freshRect.x,
@@ -1011,21 +1669,37 @@ export default defineComponent({
           }
 
           panelData.value = result;
+          customChartRunSkipped = false;
 
           limitNumberOfSeriesWarningMessage.value =
             panelData.value?.extras?.limitNumberOfSeriesWarningMessage ?? "";
+          seriesLimit.value = panelData.value?.extras?.seriesLimit ?? null;
+          regionJoin.value = panelData.value?.extras?.regionJoin ?? null;
+          sankeyNotice.value = panelData.value?.extras?.sankeyNotice ?? null;
+          treemapNotice.value = panelData.value?.extras?.treemapNotice ?? null;
 
           errorDetail.value = {
             message: "",
             code: "",
           };
         } catch (error: any) {
+          if (superseded()) return;
+          if (error instanceof CustomChartSkippedError) {
+            customChartRunSkipped = true;
+            return;
+          }
+          regionJoin.value = null;
+          sankeyNotice.value = null;
+          treemapNotice.value = null;
           errorDetail.value = {
             message: error?.message,
             code: error?.code || "",
           };
         }
       } else {
+        regionJoin.value = null;
+        sankeyNotice.value = null;
+        treemapNotice.value = null;
         // if no data is available, then show the default data
         // if there is an error config in the panel schema, then show the default data on error
         // if no default data on error is set, then show the custom error message
@@ -1033,9 +1707,7 @@ export default defineComponent({
           panelSchema.value?.error_config?.custom_error_handeling &&
           panelSchema.value?.error_config?.default_data_on_error
         ) {
-          data.value = JSON.parse(
-            panelSchema.value?.error_config?.default_data_on_error,
-          );
+          data.value = JSON.parse(panelSchema.value?.error_config?.default_data_on_error);
           errorDetail.value = {
             message: "",
             code: "",
@@ -1053,6 +1725,16 @@ export default defineComponent({
     // simultaneous data change. Both watch([data,...]) and watch(loading) fire
     // in the same tick — this ensures only the first one executes the render.
     let streamEndRenderPending = false;
+
+    // custom_chart JS errors are type-specific and would otherwise block every re-convert of the new type
+    watch(
+      () => panelSchema.value?.type,
+      (newType, oldType) => {
+        if (oldType === "custom_chart" && newType !== "custom_chart") {
+          errorDetail.value = { message: "", code: "" };
+        }
+      },
+    );
 
     // Watch for panel schema changes to re-convert panel data
     watch(
@@ -1079,6 +1761,27 @@ export default defineComponent({
       { deep: true },
     );
 
+    const rerunCustomChart = () => {
+      if (panelSchema.value?.type === "custom_chart" && data.value?.length && !loading.value) {
+        convertPanelDataCommon();
+      }
+    };
+
+    // Query-referenced and ad hoc variables reload the panel, which re-runs the code on the new data.
+    // Keyed on values only: option lists and loading flags change often and chart code cannot see them.
+    watch(
+      () =>
+        panelSchema.value?.type === "custom_chart"
+          ? JSON.stringify(customChartVariables(unreferencedVariables()))
+          : "",
+      rerunCustomChart,
+    );
+
+    // A run skipped during another panel's refresh would otherwise keep its stale render.
+    watch(panelRefreshEpoch, () => {
+      if (customChartRunSkipped) rerunCustomChart();
+    });
+
     // Watch for hiddenQueries changes to re-render the chart
     watch(
       hiddenQueries,
@@ -1096,31 +1799,51 @@ export default defineComponent({
         data,
         () => store?.state?.theme,
         () => store?.state?.timezone,
-        annotations,
+        panelAnnotations,
+        sparklineData,
       ],
       async () => {
-        // emit vrl function field list
-        if (data.value?.length && data.value[0] && data.value[0].length) {
-          // Find the index of the record with max attributes
-          const maxAttributesIndex = data.value[0].reduce(
-            (
-              maxIndex: string | number | any,
-              obj: {},
-              currentIndex: any,
-              array: Array<Record<string, unknown>>,
-            ) => {
-              const numAttributes = Object.keys(obj).length;
-              const maxNumAttributes = Object.keys(array[maxIndex]).length;
-              return numAttributes > maxNumAttributes ? currentIndex : maxIndex;
-            },
-            0,
-          );
-
-          const recordwithMaxAttribute = data.value[0][maxAttributesIndex];
-
-          const responseFields = Object.keys(recordwithMaxAttribute);
-
-          emit("updated:vrlFunctionFieldList", responseFields);
+        // emit vrl function field list per query index
+        if (data.value?.length) {
+          // data.value is in compacted/executor order (empty queries are
+          // skipped, time-shift queries expand into multiple entries), which
+          // does NOT line up with the panel query (tab) index. Re-key the
+          // detected fields by panelQueryIndex so downstream per-query field
+          // storage maps to the correct query tab. Build a DENSE array (one
+          // slot per panel query, default []) so the consumer's
+          // Array.isArray(fieldList[0]) format check and forEach both see every
+          // index even when a query returned no rows.
+          // Size the array to cover BOTH the panel's queries and the actual
+          // data results (data.value can have more entries than panel queries,
+          // e.g. time-shift expansion), so no query's fields are dropped.
+          const totalQueries = Math.max(panelSchema.value?.queries?.length ?? 0, data.value.length);
+          const perQueryFields: string[][] = Array.from({ length: totalQueries }, () => []);
+          for (let qi = 0; qi < data.value.length; qi++) {
+            const panelIdx = metadata.value?.queries?.[qi]?.panelQueryIndex ?? qi;
+            const queryData = data.value[qi];
+            if (
+              queryData &&
+              queryData.length &&
+              panelIdx >= 0 &&
+              panelIdx < perQueryFields.length
+            ) {
+              const maxAttributesIndex = queryData.reduce(
+                (
+                  maxIndex: string | number | any,
+                  obj: {},
+                  currentIndex: any,
+                  array: Array<Record<string, unknown>>,
+                ) => {
+                  const numAttributes = Object.keys(obj).length;
+                  const maxNumAttributes = Object.keys(array[maxIndex]).length;
+                  return numAttributes > maxNumAttributes ? currentIndex : maxIndex;
+                },
+                0,
+              );
+              perQueryFields[panelIdx] = Object.keys(queryData[maxAttributesIndex]);
+            }
+          }
+          emit("updated:vrlFunctionFieldList", perQueryFields);
         }
         if (panelData.value.chartType == "custom_chart")
           errorDetail.value = {
@@ -1129,12 +1852,9 @@ export default defineComponent({
           };
 
         // Check if this is the first chunk with actual data
-        // SQL queries have data.value[0] as an array of hits (not an object with .result)
-        // PromQL queries have data.value[0] as an object with .result property
-        const hasData =
-          data.value?.length > 0 &&
-          (data.value[0]?.result?.length > 0 ||
-            (Array.isArray(data.value[0]) && data.value[0].length > 0));
+        const hasData = bufferHasRows(filteredData.value);
+        // An emptied buffer is a new run: no conversion started before it may land.
+        if (!data.value?.length) conversionGeneration++;
 
         if (loading.value) {
           // ---- STREAMING (chunks arriving) ----
@@ -1187,12 +1907,9 @@ export default defineComponent({
       if (oldLoading === false && newLoading === true) {
         const hasOldChart = panelData.value?.options?.series?.length > 0;
         if (hasOldChart) {
-          previousOptionsSnapshot = JSON.parse(
-            JSON.stringify(panelData.value.options),
-          );
+          previousOptionsSnapshot = JSON.parse(JSON.stringify(panelData.value.options));
           previousOptionsSnapshot._chartType = panelSchema.value?.type;
-          previousOptionsSnapshot._queryCount =
-            panelSchema.value?.queries?.length;
+          previousOptionsSnapshot._queryCount = panelSchema.value?.queries?.length;
 
           // Capture actual grid pixel rect from the ECharts instance.
           // With containLabel: true, the actual plot area differs from raw grid config.
@@ -1254,7 +1971,7 @@ export default defineComponent({
 
     // ResizeObserver to detect chartPanelRef dimension changes
     let resizeObserver: ResizeObserver | null = null;
-    let resizeTimeout: ReturnType<typeof setTimeout> | null = null;
+    let resizeTimeout: number | null = null;
 
     onMounted(() => {
       if (chartPanelRef.value) {
@@ -1277,6 +1994,37 @@ export default defineComponent({
       }
     });
 
+    // Restore the cell drawer when navigating to a URL that already carries cell-explorer params.
+    onMounted(() => {
+      const query = route?.query;
+      if (!query || String(query.cell_panel) !== String(props.panelSchema.id)) return;
+      if (props.panelSchema.type !== "table" || props.panelSchema.queryType === "promql") return;
+      const field = String(query.cell_field ?? "");
+      const rawValue = String(query.cell_value ?? "");
+      const value: string | number =
+        String(query.cell_vtype) === "number" &&
+        rawValue !== "" &&
+        Number.isFinite(Number(rawValue))
+          ? Number(rawValue)
+          : rawValue;
+      const stream = String(query.cell_stream ?? "");
+      const stype = String(query.cell_stype ?? "logs");
+      const t0 = Number(query.cell_t0 ?? 0);
+      const t1 = Number(query.cell_t1 ?? 0);
+      const SQL_IDENT = /^[A-Za-z_][A-Za-z0-9_.]*$/;
+      if (!SQL_IDENT.test(field) || !SQL_IDENT.test(stream) || !t0 || !t1) return;
+      cellDrawer.value = {
+        open: true,
+        field,
+        value,
+        stream,
+        streamType: stype,
+        startTime: t0,
+        endTime: t1,
+        baseWhere: "",
+      };
+    });
+
     onUnmounted(() => {
       if (resizeObserver) {
         resizeObserver.disconnect();
@@ -1288,15 +2036,13 @@ export default defineComponent({
       }
     });
 
-    watch(
-      panelData,
-      () => {
-        emit("series-data-update", panelData.value);
-      },
-      { deep: true },
-    );
+    // panelData is a shallowRef replaced wholesale, so no deep watch needed —
+    // deep would traverse every data point of the chart options per update.
+    watch(panelData, () => {
+      emit("series-data-update", panelData.value);
+    });
 
-    // when we get the new limitNumberOfSeriesWarningMessage from the convertPanelData, emit the limitNumberOfSeriesWarningMessage
+    // Immediate, so a renderer remounted for a new chart type clears the previous type's series warning.
     watch(
       limitNumberOfSeriesWarningMessage,
       () => {
@@ -1305,7 +2051,47 @@ export default defineComponent({
           limitNumberOfSeriesWarningMessage.value,
         );
       },
-      { deep: true },
+      { immediate: true },
+    );
+
+    // Immediate, so a renderer remounted for a new chart type clears the previous type's series chip.
+    watch(
+      seriesLimit,
+      (value) => {
+        emit("series-limit-update", value);
+      },
+      { immediate: true },
+    );
+
+    // Immediate, so a renderer remounted for a new chart type clears the previous type's chips.
+    watch(
+      regionJoin,
+      (value) => {
+        emit("region-join-update", value);
+      },
+      { immediate: true },
+    );
+    watch(
+      sankeyNotice,
+      (value) => {
+        emit("sankey-notice-update", value);
+      },
+      { immediate: true },
+    );
+    watch(
+      treemapNotice,
+      (value) => {
+        emit("treemap-notice-update", value);
+      },
+      { immediate: true },
+    );
+
+    watch(
+      () => panelDiagnostics?.value,
+      (value) => {
+        emit("panel-diagnostics-update", value ?? null);
+      },
+      { immediate: true },
     );
 
     watch(lastTriggeredAt, () => {
@@ -1333,116 +2119,202 @@ export default defineComponent({
       }
     };
 
-    const handleNoData = (panelType: any) => {
-      const xAlias = panelSchema.value.queries[0].fields.x.map(
-        (it: any) => it.alias || [],
-      );
-      const yAlias = panelSchema.value.queries[0].fields.y.map(
-        (it: any) => it.alias || [],
-      );
-      const zAlias = panelSchema.value.queries[0].fields.z.map(
-        (it: any) => it.alias || [],
+    const hasGeoPoints = (): boolean =>
+      (panelData.value?.options?.series ?? []).some(
+        (series: { data?: unknown[] } | null) => (series?.data?.length ?? 0) > 0,
       );
 
-      const firstRow = data.value[0]?.[0];
+    // Compute the value of the 'noData' variable.
+    // Instead of re-scanning raw rows, this checks the conversion output
+    // (panelData) which the pipeline already computed — O(1) property access.
+    // Multi-SQL note: panelData is built from filteredData (visible queries only)
+    // by convertSQLData and friends, so the type-specific checks below
+    // already reflect the multi-query aggregate.
+    // A metric or SQL gauge that names its missing value draws that text instead of the No Data state.
+    const drawsMissingValue = computed(() => {
+      const { type, queryType, config } = panelSchema.value ?? {};
+      if (!panelData.value?.chartType) return false;
+      if (type === "metric") return showsMissingValue(config);
+      return (
+        type === "gauge" &&
+        queryType !== "promql" &&
+        String(config?.no_value_replacement ?? "") !== ""
+      );
+    });
 
-      switch (panelType) {
-        case "area":
-        case "area-stacked":
-        case "bar":
-        case "h-bar":
-        case "stacked":
-        case "h-stacked":
-        case "line":
-        case "scatter":
-        case "gauge": {
-          return (
-            data.value[0]?.length > 1 ||
-            (xAlias.every((x: any) => getDataValue(firstRow, x) != null) &&
-              yAlias.every((y: any) => getDataValue(firstRow, y) != null))
-          );
-        }
-        case "table": {
-          // For tables, simply check if there's any data in the array
-          return (
-            data.value[0]?.length > 1 ||
-            (data.value[0]?.length == 1 &&
-              (xAlias.some((x: any) => getDataValue(firstRow, x) != null) ||
-                yAlias.some((y: any) => getDataValue(firstRow, y) != null)))
-          );
-        }
-        case "metric": {
-          return (
-            data.value[0]?.length > 1 ||
-            yAlias.every((y: any) => getDataValue(firstRow, y) != null)
-          );
-        }
-        case "heatmap": {
-          return (
-            data.value[0]?.length > 1 ||
-            (xAlias.every((x: any) => getDataValue(firstRow, x) != null) &&
-              yAlias.every((y: any) => getDataValue(firstRow, y) != null) &&
-              zAlias.every((z: any) => getDataValue(firstRow, z) != null))
-          );
-        }
-        case "pie":
-        case "donut": {
-          return (
-            data.value[0]?.length > 1 ||
-            yAlias.every((y: any) => getDataValue(firstRow, y) != null)
-          );
-        }
-        case "maps":
-        case "geomap": {
-          return true;
-        }
-        case "sankey": {
-          const source = panelSchema.value.queries[0].fields.source.alias;
-          const target = panelSchema.value.queries[0].fields.target.alias;
-          const value = panelSchema.value.queries[0].fields.value.alias;
-          return (
-            data.value[0]?.length > 1 ||
-            source.every((s: any) => getDataValue(firstRow, s) != null) ||
-            target.every((t: any) => getDataValue(firstRow, t) != null) ||
-            value.every((v: any) => getDataValue(firstRow, v) != null)
-          );
-        }
-        default:
-          break;
+    const noData = computed(() => {
+      const type = panelSchema.value.type;
+
+      if (type === "html" || type === "markdown" || type === "alert-list") {
+        return "";
       }
+
+      if (drawsMissingValue.value) return "";
+
+      if (panelSchema.value?.queryType === "promql") {
+        const hasResults =
+          filteredData.value?.length &&
+          filteredData.value.some((item: any) => item?.result?.length);
+        // Series without the lat/lon labels convert to no points.
+        if (hasResults && type === "geomap" && panelData.value?.chartType === "geomap") {
+          return hasGeoPoints() ? "" : "No Data";
+        }
+        if (hasResults) return "";
+        // During a reload the executor clears state.data before the new results
+        // stream in. Keep showing the previously rendered chart while loading
+        // (matching the SQL branch below); only show "No Data" once the load
+        // completes with no results.
+        return loading.value && panelData.value?.options?.series?.length > 0 ? "" : "No Data";
+      }
+
+      const hasRawData = bufferHasRows(filteredData.value);
+
+      // During data buffer reset (executor clears state.data before reload),
+      // suppress "No Data" only while still loading to avoid flicker.
+      // Once loading completes with empty data, show "No Data".
+      if (!hasRawData) {
+        return loading.value && panelData.value?.chartType ? "" : "No Data";
+      }
+
+      // Custom chart output is user-defined ECharts options, so row presence is the only reliable signal.
+      if (type === "custom_chart") {
+        return "";
+      }
+
+      // Raw data exists but conversion hasn't produced output yet — wait.
+      if (!panelData.value?.chartType) {
+        return "";
+      }
+
+      if (type === "flame-graph") {
+        return panelData.value?.root ? "" : "No Data";
+      }
+
+      if (type === "logs") {
+        return panelData.value?.rows?.length > 0 ? "" : "No Data";
+      }
+
+      // Table renders raw rows; the conversion returns { rows, columns }.
+      if (type === "table") {
+        return panelData.value?.rows?.length > 0 ? "" : "No Data";
+      }
+
+      // Rows with null lat/lon are dropped, so raw rows can still mean no points.
+      if (type === "geomap") {
+        return hasGeoPoints() ? "" : "No Data";
+      }
+
+      // Maps handles its own empty state.
+      if (type === "maps") {
+        return "";
+      }
+
+      // Sankey returns { options: null } when data is invalid.
+      if (type === "sankey") {
+        return panelData.value?.options != null ? "" : "No Data";
+      }
+
+      // Metric/gauge series are always created by the converter
+      // (they use renderItem, not data arrays), so check the raw Y value.
+      if (type === "metric" || type === "gauge") {
+        const queries = filteredPanelSchema.value.queries ?? [];
+        const hasValue = (filteredData.value ?? []).some((rows: any, i: number) => {
+          if (!queries[i]) return false;
+          const yAlias = (queries[i].fields?.y ?? []).map((it: any) => it.alias || []);
+          return yAlias.every((y: any) => getDataValue(rows?.[0], y) != null);
+        });
+        return hasValue ? "" : "No Data";
+      }
+
+      // For all other chart types (line, area, bar, scatter, heatmap, etc.),
+      // the series filter in the conversion pipeline already excluded series
+      // whose data is entirely null. Just check what survived.
+      return panelData.value?.options?.series?.length > 0 ? "" : "No Data";
+    });
+
+    const customNoDataText = computed(() =>
+      resolveNoDataText(
+        panelSchema.value?.config,
+        props.currentVariablesData || variablesData.value,
+        { tabId: tabId.value, panelId: panelSchema.value?.id },
+      ),
+    );
+    const noDataTitle = computed(() =>
+      customNoDataText.value ? raw(customNoDataText.value) : t("panel.noData"),
+    );
+
+    // Determines what data to pass to ChartRenderer.
+    // noData check is evaluated first so promql panels with no results
+    // also get the transparent background instead of showing a skeleton.
+    // Reused until the data, markers or colours change, since a new object makes the chart redraw every cell.
+    const heatmapExemplarData = computed(
+      (previous?: { source: unknown; place: unknown; colors: string; data: unknown }) => {
+        const source = panelData.value;
+        const place = heatmapExemplarPlace.value;
+        const queryColors = exemplarQueryColors.value;
+        const haloColor = (void isDark.value, chartColor("--color-surface-base"));
+        const edgeColor = (void isDark.value, chartColor("--color-text-heading"));
+        const colors = [...queryColors, haloColor, edgeColor].join("|");
+        if (
+          previous &&
+          previous.source === source &&
+          previous.place === place &&
+          previous.colors === colors
+        ) {
+          return previous;
+        }
+        const data = place
+          ? {
+              ...source,
+              options: applyHeatmapExemplarSeries(source.options, exemplarMarkers.value, place, {
+                queryColors,
+                haloColor,
+                edgeColor,
+              }),
+            }
+          : source;
+        return { source, place, colors, data };
+      },
+    );
+    const withExemplars = (value: any) => {
+      if (!exemplarMarkers.value.length || !value?.options) return value;
+      if (!exemplarsEligible.value && !injectedExemplars.value) return value;
+      if (panelSchema.value?.type === "heatmap") return heatmapExemplarData.value.data;
+      return {
+        ...value,
+        options: applyExemplarSeries(value.options, exemplarMarkers.value, {
+          yExtent: exemplarInteraction.yExtent.value,
+          xExtent: exemplarInteraction.xExtent.value,
+          queryColors: exemplarQueryColors.value,
+          haloColor: (void isDark.value, chartColor("--color-surface-base")),
+          edgeColor: (void isDark.value, chartColor("--color-text-heading")),
+          toChartX: toExemplarChartX,
+          placeY: placeExemplarY,
+        }),
+      };
     };
 
-    // Compute the value of the 'noData' variable
-    const noData = computed(() => {
-      // if panel type is 'html' or 'markdown', return an empty string
+    // An empty layer list would still build a bare map, so it gets the placeholder too.
+    const geoMapRendererData = computed(() =>
+      panelData.value?.chartType === "geomap" && noData.value !== "No Data" && hasGeoPoints()
+        ? panelData.value
+        : { options: { backgroundColor: "transparent" } },
+    );
+
+    const chartRendererData = computed(() => {
+      if (noData.value === "No Data") {
+        return { options: { backgroundColor: "transparent" } };
+      }
       if (
-        panelSchema.value.type == "html" ||
-        panelSchema.value.type == "markdown" ||
-        panelSchema.value.type == "custom_chart"
+        panelSchema.value.queryType === "promql" ||
+        (panelData.value.chartType !== "geomap" &&
+          panelData.value.chartType !== "table" &&
+          panelData.value.chartType !== "maps" &&
+          loading.value)
       ) {
-        return "";
+        return withExemplars(panelData.value);
       }
-      // A rendered chart is already on screen — suppress "No Data" even if
-      // the raw data buffer is momentarily empty. This prevents a flicker on
-      // refresh where the executor resets state.data = [] before loading
-      // flips to true, transiently firing this computed with empty data.
-      if (panelData.value?.options?.series?.length > 0) {
-        return "";
-      }
-      // Check if the queryType is 'promql'
-      if (panelSchema.value?.queryType == "promql") {
-        // Check if the 'filteredData' array has elements and every item has a non-empty 'result' array
-        return filteredData.value?.length &&
-          filteredData.value.some((item: any) => item?.result?.length)
-          ? "" // Return an empty string if there is data
-          : "No Data"; // Return "No Data" if there is no data
-      }
-      // The queryType is not 'promql'
-      return data.value.length &&
-        data.value[0]?.length &&
-        handleNoData(panelSchema.value.type)
-        ? ""
-        : "No Data"; // Return "No Data" if the 'data' array is empty, otherwise return an empty string
+      return withExemplars(panelData.value);
     });
 
     // when the error changes, emit the error
@@ -1452,14 +2324,32 @@ export default defineComponent({
       emit("error", errorDetail.value);
     });
 
-    const { showErrorNotification, showPositiveNotification } =
-      useNotifications();
+    const { showErrorNotification, showPositiveNotification } = useNotifications();
+
+    const onFormatColumn = (field: string) => emit("format-column", field);
+
+    // A SQL table row is identified by its x and breakdown fields; the y values change on refresh.
+    const tableRowKeyFields = computed(() => {
+      const queries: { fields?: { x?: { alias?: string }[]; breakdown?: { alias?: string }[] } }[] =
+        panelSchema.value?.queries ?? [];
+      const aliases = queries.flatMap((query) =>
+        [...(query.fields?.x ?? []), ...(query.fields?.breakdown ?? [])].map((f) => f.alias ?? ""),
+      );
+      return [...new Set(aliases.filter(Boolean))];
+    });
 
     const {
       drilldownArray,
       onChartClick,
       openDrilldown,
+      drilldownLockedReason,
       hidePopupsAndOverlays,
+      drilldownColumnAliases,
+      drilldownAllColumns,
+      getCellDrilldownField,
+      panelBaseWhere,
+      panelWhereByStream,
+      ensureDrilldownSchema,
     } = usePanelDrilldown({
       panelSchema,
       variablesData,
@@ -1483,20 +2373,52 @@ export default defineComponent({
       selectedAnnotationData,
       isCursorOverPanel,
       showErrorNotification,
+      t,
+      onExemplarClick: exemplarInteraction.onExemplarClick,
+      hideChartTooltip: () => chartRendererRef.value?.chart?.dispatchAction?.({ type: "hideTip" }),
     });
 
-    const { downloadDataAsCSV, downloadDataAsJSON } = usePanelDownload({
+    // A chart or table click opens the drilldown menu, so it does nothing where drilldowns are off.
+    const onPanelClick = (...args: Parameters<typeof onChartClick>) =>
+      allowDrilldown.value && !store.state.kioskMode ? onChartClick(...args) : undefined;
+    // The copy hover zone covers its value, so a click there stands in for a click on that cell's series.
+    const onMetricZoneClick = (
+      m: { idx: number; layout?: { left?: number; top?: number } },
+      event: MouseEvent,
+    ) => {
+      if ((event.target as HTMLElement | null)?.closest("button")) return;
+      onPanelClick({
+        componentType: "series",
+        seriesType: "custom",
+        seriesIndex: m.idx,
+        event: {
+          offsetX: (m.layout?.left ?? 0) + event.offsetX,
+          offsetY: (m.layout?.top ?? 0) + event.offsetY,
+        },
+      });
+    };
+
+    const { downloadDataAsCSV, downloadDataAsJSON, getPanelCsvString } = usePanelDownload({
       panelSchema,
       data,
       filteredData,
       tableRendererRef,
       showErrorNotification,
       showPositiveNotification,
+      t,
     });
+
+    // Trellis only applies when EVERY query has a breakdown field (each
+    // breakdown value becomes a subplot). Mirrors the converter's isTrellis.
+    const allQueriesHaveBreakdown = computed(
+      () =>
+        (panelSchema.value?.queries?.length ?? 0) > 0 &&
+        panelSchema.value.queries.every((q: any) => (q?.fields?.breakdown?.length ?? 0) > 0),
+    );
 
     const chartPanelHeight = computed(() => {
       if (
-        panelSchema.value?.queries?.[0]?.fields?.breakdown?.length > 0 &&
+        allQueriesHaveBreakdown.value &&
         panelSchema.value.config?.trellis?.layout &&
         !loading.value
       ) {
@@ -1508,7 +2430,7 @@ export default defineComponent({
 
     const chartPanelClass = computed(() => {
       if (
-        panelSchema.value?.queries?.[0]?.fields?.breakdown?.length > 0 &&
+        allQueriesHaveBreakdown.value &&
         panelSchema.value.config?.trellis?.layout &&
         !loading.value
       ) {
@@ -1523,44 +2445,266 @@ export default defineComponent({
       emit("is-partial-data-update", newValue);
     });
 
-    // Computed property for table data with logging
+    // Surface the sparkline-unavailable warning (e.g. JOIN queries) on the header.
+    watch(sparklineWarning, (newValue) => {
+      emit("sparkline-warning-update", newValue);
+    });
+
     const tableRendererData = computed(() => {
       if (panelSchema.value.type === "table") {
-        let tableData;
-
+        // Once the underlying data is cleared (e.g. required columns removed
+        // after a successful run), convertPanelDataCommon bails on validation
+        // and never refreshes panelData — so guard on noData here to avoid
+        // rendering the stale converted rows behind the "No Data" state.
+        // Mirrors chartRendererData's noData guard for the chart path.
+        if (noData.value === "No Data") {
+          return { rows: [], columns: [] };
+        }
         if (panelSchema.value.queryType === "promql") {
           // For PromQL tables, the data is in panelData.options (same as pie/donut)
           // The TableConverter returns {columns, rows, ...} which gets placed in options
-          tableData = panelData.value?.options || { rows: [], columns: [] };
+          return panelData.value?.options || { rows: [], columns: [] };
         } else if (panelData.value?.chartType == "table") {
-          tableData = panelData.value;
-        } else {
-          tableData = { options: { backgroundColor: "transparent" } };
+          return panelData.value;
         }
-
-        return tableData;
+        return { options: { backgroundColor: "transparent" } };
       }
       return { options: { backgroundColor: "transparent" } };
     });
 
+    const cellDrawer = ref<{
+      open: boolean;
+      field: string;
+      value: string | number;
+      stream: string;
+      streamType: string;
+      startTime: number;
+      endTime: number;
+      baseWhere: string;
+    }>({
+      open: false,
+      field: "",
+      value: "",
+      stream: "",
+      streamType: "logs",
+      startTime: 0,
+      endTime: 0,
+      baseWhere: "",
+    });
+
+    function resolveAliasToColumn(alias: string, query: any, executedSql = ""): string {
+      // Field-config lookup (field-based panels).
+      const allConfigFields: any[] = [
+        ...(Array.isArray(query?.fields?.x) ? query.fields.x : []),
+        ...(Array.isArray(query?.fields?.y) ? query.fields.y : []),
+        ...(Array.isArray(query?.fields?.breakdown) ? query.fields.breakdown : []),
+      ];
+      const fromConfig = allConfigFields.find((f: any) => f.alias === alias && f.column);
+      if (fromConfig) return fromConfig.column;
+
+      // SQL fallback (custom SQL panels): aliases are double-quoted; column may carry a stream prefix.
+      const sql: string = executedSql || query?.query || "";
+      if (sql) {
+        const escaped = alias.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const re = new RegExp(
+          `([\\w.]+)\\s+(?:as\\s+)?"?${escaped}"?(?=\\s*,|\\s+from|\\s*\\)|\\s*$)`,
+          "i",
+        );
+        const m = re.exec(sql.replace(/\n/g, " "));
+        if (m?.[1]) {
+          const parts = m[1].split("."); // strip stream prefix
+          const col = parts[parts.length - 1];
+          if (col && col.toLowerCase() !== alias.toLowerCase()) return col;
+        }
+      }
+
+      return alias; // last resort — works when the alias IS the stream field name
+    }
+
+    // Dashboard timestamps are µs; Dates are built from µs so getTime() returns µs.
+    function toMicros(v: any): number {
+      if (v instanceof Date) return v.getTime();
+      const n = Number(v);
+      return Number.isFinite(n) && n > 0 ? n : 0;
+    }
+
+    function unreferencedVariables(): CustomChartVariable[] {
+      const values: CustomChartVariable[] = props.variablesData?.values ?? [];
+      const referenced = new Set(
+        (getVariablesReferencedInQueries(values, panelSchema.value?.queries) ?? []).map(
+          (v: CustomChartVariable) => v.name,
+        ),
+      );
+      return values.filter((v) => v?.type !== "dynamic_filters" && !referenced.has(v?.name));
+    }
+
+    // Uses the committed variables the query ran with, so context matches the data.
+    function customChartVariables(
+      values: CustomChartVariable[] = props.variablesData?.values ?? [],
+    ): Record<string, unknown> {
+      const variables: Record<string, unknown> = {};
+      for (const v of values) {
+        if (!v?.name) continue;
+        const isAll =
+          v.value === null ||
+          v.value === undefined ||
+          v.value === SELECT_ALL_VALUE ||
+          (Array.isArray(v.value) && (!v.value.length || v.value.includes(SELECT_ALL_VALUE)));
+        // Queries run an empty value or the All sentinel as All, so chart code gets null for both.
+        variables[v.name] = isAll ? null : v.value;
+      }
+      return variables;
+    }
+
+    function buildCustomChartContext(): CustomChartContext {
+      const time: { start_time?: unknown; end_time?: unknown } | undefined = props.selectedTimeObj;
+      return {
+        variables: customChartVariables(),
+        timeRange: {
+          start: toMicros(time?.start_time),
+          end: toMicros(time?.end_time),
+        },
+        timezone: store.state.timezone,
+        theme: isDark.value ? "dark" : "light",
+      };
+    }
+
+    function openCellDrawer(params: {
+      field: string;
+      value: string | number;
+      stream: string;
+      streamType: string;
+      startTime: number;
+      endTime: number;
+      baseWhere: string;
+    }) {
+      cellDrawer.value = { open: true, ...params };
+      // Sync to URL so the drawer state is shareable.
+      router.replace({
+        query: {
+          ...route.query,
+          cell_panel: props.panelSchema.id,
+          cell_field: params.field,
+          cell_value: String(params.value),
+          cell_vtype: typeof params.value,
+          cell_stream: params.stream,
+          cell_stype: params.streamType,
+          cell_t0: String(params.startTime),
+          cell_t1: String(params.endTime),
+        },
+      });
+    }
+
+    function onCellDrawerOpenChange(open: boolean) {
+      cellDrawer.value.open = open;
+      if (!open) {
+        // Clear cell-explorer URL params without touching other query params.
+        const q = { ...route.query };
+        for (const k of [
+          "cell_panel",
+          "cell_field",
+          "cell_value",
+          "cell_vtype",
+          "cell_stream",
+          "cell_stype",
+          "cell_t0",
+          "cell_t1",
+          "cell_where",
+          "cell_event_ts",
+        ]) {
+          delete (q as any)[k];
+        }
+        router.replace({ query: q });
+      }
+    }
+
+    // Opening the AI chat: close the cell explorer so the two panels don't overlap.
+    function onCellSendToAiChat(value: unknown, append?: boolean) {
+      onCellDrawerOpenChange(false);
+      emit("sendToAiChat", value, append);
+    }
+
+    // Called directly by the search icon so it works even with a panel drilldown config.
+    // Off with drilldowns, so the anonymous public page never opens the logs drawer.
+    async function exploreCellInLogs(alias: string, value: unknown, row: any) {
+      if (!allowDrilldown.value || store.state.kioskMode) return;
+      const queries = props.panelSchema.queries ?? [];
+      const qi = Number.isInteger(row?.__q) && queries[row.__q] ? row.__q : 0;
+      const query = queries[qi];
+      const executedSql = String(metadata.value?.queries?.[qi]?.query ?? query?.query ?? "");
+
+      // Panel WHERE is fetched lazily (not on panel render) — resolve it for THIS query
+      await ensureDrilldownSchema(qi);
+
+      const cell = getCellDrilldownField(qi, alias);
+      const stream = cell?.streamName ?? query?.fields?.stream ?? query?.stream ?? "";
+      const streamType =
+        cell?.streamType ?? query?.fields?.stream_type ?? query?.stream_type ?? "logs";
+      const realField = cell?.column ?? resolveAliasToColumn(alias, query, executedSql);
+      // Base WHERE is BE-only (result_schema); no FE fallback — if the BE gives none, use none.
+      const baseWhere = cell?.isJoin
+        ? (panelWhereByStream.value[cell.streamName] ?? "")
+        : panelBaseWhere.value;
+
+      const metaStartMicros = Number(metadata.value?.queries?.[qi]?.startTime ?? 0);
+      const metaEndMicros = Number(metadata.value?.queries?.[qi]?.endTime ?? 0);
+      const selStartMicros = toMicros((props.selectedTimeObj as any).start_time);
+      const selEndMicros = toMicros((props.selectedTimeObj as any).end_time);
+
+      openCellDrawer({
+        field: realField,
+        value: value as string | number,
+        stream,
+        streamType,
+        startTime: metaStartMicros || selStartMicros,
+        endTime: metaEndMicros || selEndMicros || Date.now() * 1000,
+        baseWhere,
+      });
+    }
+
     return {
+      hoveredQueryAnnotation,
+      onChartMouseOver,
+      onChartMouseOut,
+      failedAnnotationSources,
+      truncatedAnnotationSources,
+      panelTitle,
+      t,
+      raw,
       store,
+      textPanelVariablesData,
       chartPanelRef,
       chartRendererRef,
       data,
+      filteredData,
       loading,
       searchRequestTraceIds,
       errorDetail,
       panelData,
       noData,
+      noDataTitle,
+      customNoDataText,
+      geoMapRendererData,
+      isAwaitingFirstLoad,
+      chartRendererData,
       metadata,
       tableRendererRef,
       tableRendererData,
       onChartClick,
+      onPanelClick,
+      onFormatColumn,
       onDataZoom,
+      drilldownColumnAliases,
+      tableRowKeyFields,
+      drilldownAllColumns,
       drilldownArray,
       selectedAnnotationData,
       openDrilldown,
+      alertsLocked,
+      alertsLockedReason,
+      drilldownLockedReason,
+      tracesLocked,
+      tracesLockedReason,
       drilldownPopUpRef,
       annotationPopupRef,
       hidePopupsAndOverlays,
@@ -1569,6 +2713,7 @@ export default defineComponent({
       validatePanelData,
       isAddAnnotationDialogVisible,
       closeAddAnnotation,
+      reloadAnnotations,
       isAddAnnotationMode,
       toggleAddAnnotationMode,
       annotationToAddEdit,
@@ -1576,8 +2721,27 @@ export default defineComponent({
       panelsList,
       isCursorOverPanel,
       showPopupsAndOverlays,
+      metricItems,
+      metricZoneStyle,
+      metricIconStyle,
+      hoveredMetricIdx,
+      metricCopiedIdx,
+      copyMetricItem,
+      onMetricZoneClick,
       downloadDataAsCSV,
       downloadDataAsJSON,
+      getPanelCsvData: (title: string) => {
+        const csv = getPanelCsvString();
+        if (!csv) return null;
+        return {
+          title: title ?? panelTitle.value ?? "panel",
+          csv,
+        };
+      },
+      logDataAsJSON: (title: string) => {
+        console.group(`[oo] ${title ?? panelTitle.value ?? "panel"}`);
+        console.groupEnd();
+      },
       loadingProgressPercentage,
       isPartialData,
       contextMenuVisible,
@@ -1586,99 +2750,38 @@ export default defineComponent({
       contextMenuData,
       onChartContextMenu,
       onChartDomContextMenu,
+      findsLineOnContextMenu,
       hideContextMenu,
       handleCreateAlert,
+      cellDrawer,
+      onCellSendToAiChat,
+      exploreCellInLogs,
+      onCellDrawerOpenChange,
+      exemplarsEligible,
+      exemplarsEnabled,
+      exemplarsStatus,
+      exemplarsCount,
+      exemplarsError,
+      retryExemplars,
+      exemplarInteraction,
+      exemplarPoints,
+      exemplarActiveMarker,
+      exemplarCardAnchor,
+      exemplarVerdict,
+      exemplarActiveClamp,
+      exemplarQueryLabels,
+      exemplarActiveUnit,
+      formatExemplarValue,
+      onChartFinished,
     };
   },
 });
 </script>
-
-<style lang="scss" scoped>
-// Cross-link drilldown popup — matches AlertContextMenu.vue exactly
-.crosslink-drilldown-menu {
-  position: absolute;
-  z-index: 9999999;
-  background: white;
-  border: 1px solid #e0e0e0;
-  border-radius: 4px;
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.15);
-  min-width: 200px;
-  padding: 4px 0;
-  display: none;
-  white-space: nowrap;
-  top: 0;
-  left: 0;
-}
-
-.crosslink-drilldown-menu-item {
-  display: flex;
-  align-items: center;
-  padding: 8px 16px;
-  cursor: pointer;
-  transition: background-color 0.2s;
-  font-size: 14px;
-  color: #333;
-
-  &:hover {
-    background-color: #f5f5f5;
+<style scoped>
+/* keep(lib-override:o2-empty-state): container query hides OEmptyState's internally-rendered icon when the panel is too short — targets a deep descendant of the lib component, not expressible as a utility on this template */
+@container (max-height: 5rem) {
+  .noData :deep(.o2-empty-state__inline-icon) {
+    display: none;
   }
-
-  &:active {
-    background-color: #e0e0e0;
-  }
-
-  span {
-    user-select: none;
-  }
-}
-
-.crosslink-drilldown-menu--dark {
-  background: #2c2c2c;
-  border-color: #404040;
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.4);
-}
-
-.crosslink-drilldown-menu--dark .crosslink-drilldown-menu-item {
-  color: #e0e0e0;
-}
-
-.crosslink-drilldown-menu--dark .crosslink-drilldown-menu-item:hover {
-  background-color: #383838;
-}
-
-.crosslink-drilldown-menu--dark .crosslink-drilldown-menu-item:active {
-  background-color: #444444;
-}
-
-.drilldown-item:hover {
-  background-color: rgba(202, 201, 201, 0.908);
-}
-
-.errorMessage {
-  position: absolute;
-  top: 20%;
-  width: 100%;
-  height: 80%;
-  overflow: hidden;
-  text-align: center;
-  // color: rgba(255, 0, 0, 0.8);
-  text-overflow: ellipsis;
-}
-
-.customErrorMessage {
-  position: absolute;
-  top: 20%;
-  width: 100%;
-  height: 80%;
-  overflow: hidden;
-  text-align: center;
-  text-overflow: ellipsis;
-}
-
-.noData {
-  position: absolute;
-  top: 20%;
-  width: 100%;
-  text-align: center;
 }
 </style>

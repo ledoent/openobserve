@@ -16,235 +16,309 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 <!-- eslint-disable vue/no-unused-components -->
 <template>
-  <div style="overflow-y: auto" class="scroll">
-    <!-- Header Section -->
-    <div class="tw:px-[0.625rem] tw:mb-[0.625rem] q-pt-xs">
-      <div
-        class="flex items-center q-pa-sm card-container"
-        :class="!store.state.isAiChatEnabled ? 'justify-between' : ''"
-      >
-        <div
-          class="flex items-center q-table__title"
-          :class="!store.state.isAiChatEnabled ? 'q-mr-md' : 'q-mr-sm'"
+  <OPageLayout bleed>
+    <!-- The panel NAME is the page title (inline-edited in place) and the
+         mode is demoted to the subtitle, so the header answers "which panel"
+         first and "what am I doing to it" second. That means owning the
+         header: <OForm> has to be an ANCESTOR of OPageHeader for the title
+         field to inject the form context, and it cannot simply wrap the whole
+         page because the body renders AddSettingVariable, which owns a form of
+         its own (nested <form> elements). `contents` keeps the wrapper out of
+         the layout box model. The header's Save still submits by form id. -->
+    <template #header>
+      <OForm id="add-panel-form" :form="form" class="contents">
+        <OPageHeader
+          :back="{
+            label: currentDashboardData.data?.title || t('dashboard.header'),
+            onClick: goBack,
+            dataTest: 'dashboard-back-btn',
+          }"
+          :subtitle="editMode ? t('panel.editPanel') : t('panel.addPanel')"
+          title-overflow="visible"
         >
-          <span>
-            {{ editMode ? t("panel.editPanel") : t("panel.addPanel") }}
-          </span>
-          <div>
-            <q-input
+          <template #title>
+            <OFormInlineEdit
               data-test="dashboard-panel-name"
-              v-model="dashboardPanelData.data.title"
-              :label="t('panel.name') + '*'"
-              class="q-ml-xl dynamic-input"
-              dense
-              borderless
-              :style="inputStyle"
+              name="title"
+              :placeholder="t('panel.namePlaceholder')"
+              :aria-label="t('panel.name')"
+              :suggestions="titleSuggestions"
+              delimiter="dollar"
+              :edit-hint="
+                panelAutoName.isAuto.value ? t('common.inlineEdit.autoHint') : t('panel.renameHint')
+              "
+              @update:model-value="panelAutoName.markManual"
+              @commit="panelAutoName.onCommit"
+              @cancel="panelAutoName.onCommit"
             />
-          </div>
-        </div>
-        <div class="flex q-gutter-sm">
-          <q-btn
-            outline
-            padding="xs sm"
-            class="q-mr-sm tw:h-[36px] el-border"
-            no-caps
-            label="Dashboard Tutorial"
-            @click="showTutorial"
-            data-test="dashboard-panel-tutorial-btn"
-          ></q-btn>
-          <q-btn
-            v-if="
-              !['html', 'markdown', 'custom_chart'].includes(
-                dashboardPanelData.data.type,
-              )
-            "
-            outline
-            padding="sm"
-            class="q-mr-sm tw:h-[36px] el-border"
-            no-caps
-            icon="info_outline"
-            @click="showViewPanel = true"
-            data-test="dashboard-panel-data-view-query-inspector-btn"
-          >
-            <q-tooltip anchor="center left" self="center right"
-              >Query Inspector
-            </q-tooltip>
-          </q-btn>
-          <DateTimePickerDashboard
-            v-if="selectedDate"
-            v-model="selectedDate"
-            ref="dateTimePickerRef"
-            :disable="disable"
-            class="tw:h-[36px]"
-            @hide="setTimeForVariables"
-            data-test="dashboard-global-date-time-picker"
-          />
-          <q-btn
-            outline
-            color="red"
-            no-caps
-            flat
-            class="o2-secondary-button tw:h-[36px] q-ml-md"
-            style="color: red !important"
-            :class="
-              store.state.theme === 'dark'
-                ? 'o2-secondary-button-dark'
-                : 'o2-secondary-button-light'
-            "
-            :label="t('panel.discard')"
-            @click="goBackToDashboardList"
-            data-test="dashboard-panel-discard"
-          />
-          <q-btn
-            class="o2-secondary-button tw:h-[36px] q-ml-md"
-            :class="
-              store.state.theme === 'dark'
-                ? 'o2-secondary-button-dark'
-                : 'o2-secondary-button-light'
-            "
-            no-caps
-            flat
-            :label="t('panel.save')"
-            data-test="dashboard-panel-save"
-            @click.stop="savePanelData.execute()"
-            :loading="savePanelData.isLoading.value"
-          />
-          <template
-            v-if="!['html', 'markdown'].includes(dashboardPanelData.data.type)"
-          >
-            <q-btn
-              v-if="config.isEnterprise === 'false'"
-              data-test="dashboard-apply"
-              class="tw:h-[36px] q-ml-md o2-primary-button"
-              :class="
-                store.state.theme === 'dark'
-                  ? 'o2-primary-button-dark'
-                  : 'o2-primary-button-light'
-              "
-              no-caps
-              flat
-              dense
-              :loading="searchRequestTraceIds.length > 0"
-              :disable="searchRequestTraceIds.length > 0"
-              :label="t('panel.apply')"
-              @click="() => runQuery(false)"
-            />
-            <q-btn-group
-              v-if="config.isEnterprise === 'true'"
-              class="tw:h-[36px] q-ml-md o2-primary-button"
-              style="
-                padding-left: 0px !important ;
-                padding-right: 0px !important;
-                display: inline-flex;
-              "
-              :class="
-                store.state.theme === 'dark'
-                  ? searchRequestTraceIds.length > 0
-                    ? 'o2-negative-button-dark'
-                    : 'o2-secondary-button-dark'
-                  : searchRequestTraceIds.length > 0
-                    ? 'o2-negative-button-light'
-                    : 'o2-secondary-button-light'
-              "
-            >
-              <q-btn
-                :data-test="
-                  searchRequestTraceIds.length > 0
-                    ? 'dashboard-cancel'
-                    : 'dashboard-apply'
-                "
-                no-caps
-                :label="
-                  searchRequestTraceIds.length > 0
-                    ? t('panel.cancel')
-                    : t('panel.apply')
-                "
-                @click="onApplyBtnClick"
-              />
-
-              <q-btn-dropdown
-                class="text-bold no-border tw:px-0"
-                no-caps
-                flat
-                dense
-                auto-close
-                dropdown-icon="keyboard_arrow_down"
-                :disable="searchRequestTraceIds.length > 0"
-              >
-                <q-list>
-                  <q-item
-                    clickable
-                    @click="runQuery(true)"
-                    :disable="searchRequestTraceIds.length > 0"
-                  >
-                    <q-item-section avatar>
-                      <q-icon
-                        size="xs"
-                        name="refresh"
-                        style="align-items: baseline; padding: 0px"
-                      />
-                    </q-item-section>
-                    <q-item-section>
-                      <q-item-label
-                        style="
-                          font-size: 12px;
-                          align-items: baseline;
-                          padding: 0px;
-                        "
-                        >Refresh Cache & Apply</q-item-label
-                      >
-                    </q-item-section>
-                  </q-item>
-                </q-list>
-              </q-btn-dropdown>
-            </q-btn-group>
           </template>
-        </div>
-      </div>
-    </div>
+          <template #actions>
+            <template v-if="!isMobile">
+              <OButton
+                variant="outline"
+                size="sm"
+                @click="showTutorial"
+                data-test="dashboard-panel-tutorial-btn"
+                >{{ t("dashboard.addPanel.dashboardTutorial") }}</OButton
+              >
+              <OButton
+                v-if="
+                  !['html', 'markdown', 'custom_chart', 'alert-list'].includes(
+                    dashboardPanelData.data.type,
+                  )
+                "
+                variant="outline"
+                size="icon-sm"
+                @click="showViewPanel = true"
+                data-test="dashboard-panel-data-view-query-inspector-btn"
+                icon-left="info-outline"
+              >
+                <OTooltip
+                  side="left"
+                  align="center"
+                  :content="t('dashboard.addPanel.queryInspector')"
+                  shortcut-id="panelEditorQueryInspector"
+                />
+              </OButton>
+            </template>
+            <DateTimePickerDashboard
+              v-if="selectedDate"
+              v-model="selectedDate"
+              ref="dateTimePickerRef"
+              :disable="disable"
+              :auto-apply-dashboard="true"
+              calendar-presets
+              class="max-md:[&_.date-time-label]:hidden"
+              @hide="setTimeForVariables"
+              data-test="dashboard-global-date-time-picker"
+            />
+            <OButton
+              v-if="!isMobile"
+              variant="outline-destructive"
+              size="sm-action"
+              @click="goBackToDashboardList"
+              data-test="dashboard-panel-discard"
+              >{{ t("panel.discard") }}</OButton
+            >
+            <OButtonGroup radius="lg">
+              <OButton
+                variant="outline"
+                size="sm-action"
+                :class="{ 'border-e-button-group-divider': !isMobile }"
+                data-test="dashboard-panel-save"
+                type="submit"
+                form="add-panel-form"
+                :loading="isSavingPanel"
+                >{{ t("panel.save") }}</OButton
+              >
+              <ODropdown v-if="!isMobile" side="bottom" align="end">
+                <template #trigger>
+                  <OButton
+                    variant="outline"
+                    size="icon-sm"
+                    class="h-8.5!"
+                    :disabled="isSavingPanel"
+                    data-test="dashboard-panel-save-options-btn"
+                    :aria-label="t('dashboard.moreActions')"
+                    icon-left="keyboard-arrow-down"
+                  />
+                </template>
+                <ODropdownItem data-test="dashboard-panel-save-and-stay" @select="saveAndStay">
+                  {{ t("panel.saveAndStay") }}
+                </ODropdownItem>
+              </ODropdown>
+            </OButtonGroup>
+            <OButtonGroup
+              v-if="!['html', 'markdown'].includes(dashboardPanelData.data.type)"
+              radius="lg"
+            >
+              <OButton
+                v-if="config.isEnterprise === 'false'"
+                :variant="applyVariant"
+                size="sm-action"
+                :class="{
+                  'border-e-button-group-divider': showApplyMenu && applyVariant !== 'pending',
+                }"
+                :aria-description="applyVariant === 'pending' ? applyTooltip : undefined"
+                data-test="dashboard-apply"
+                :loading="searchRequestTraceIds.length > 0"
+                :disabled="searchRequestTraceIds.length > 0"
+                @click="() => runQuery(false)"
+                >{{ t("panel.apply") }}
+                <OTooltip :content="applyTooltip" shortcut-id="panelEditorRun" />
+              </OButton>
+              <OButton
+                v-else
+                :data-test="
+                  searchRequestTraceIds.length > 0 ? 'dashboard-cancel' : 'dashboard-apply'
+                "
+                :variant="applyVariant"
+                size="sm-action"
+                :class="{ 'border-e-button-group-divider': applyVariant !== 'pending' }"
+                :aria-description="applyVariant === 'pending' ? applyTooltip : undefined"
+                @click="onApplyBtnClick"
+              >
+                {{ searchRequestTraceIds.length > 0 ? t("panel.cancel") : t("panel.apply") }}
+                <OTooltip
+                  v-if="searchRequestTraceIds.length === 0"
+                  :content="applyTooltip"
+                  shortcut-id="panelEditorRun"
+                />
+              </OButton>
 
+              <ODropdown v-if="showApplyMenu" side="bottom" align="end">
+                <template #trigger>
+                  <OButton
+                    :variant="applyVariant"
+                    size="icon-sm"
+                    class="h-8.5!"
+                    :disabled="searchRequestTraceIds.length > 0"
+                    data-test="dashboard-apply-options-btn"
+                    :aria-label="t('dashboard.moreActions')"
+                    icon-left="keyboard-arrow-down"
+                  />
+                </template>
+                <ODropdownItem v-if="config.isEnterprise === 'true'" @select="runQuery(true)">
+                  <div class="flex items-center gap-2">
+                    <OIcon name="refresh" size="xs" />
+                    <span>{{ t("dashboard.addPanel.refreshCacheAndApply") }}</span>
+                  </div>
+                </ODropdownItem>
+                <template v-if="isAutoRunAvailable">
+                  <ODropdownSeparator v-if="config.isEnterprise === 'true'" />
+                  <ODropdownItem
+                    data-test="dashboard-panel-auto-run-toggle-btn"
+                    @select="toggleAutoRun"
+                  >
+                    <template #icon-left>
+                      <OIcon
+                        :name="isAutoRunOn ? 'autorenew' : 'sync-disabled'"
+                        size="sm"
+                        :class="isAutoRunOn ? 'text-accent' : ''"
+                      />
+                    </template>
+                    <span>
+                      <div class="font-medium">
+                        {{ isAutoRunOn ? t("search.turnOffLiveMode") : t("search.turnOnLiveMode") }}
+                      </div>
+                      <div class="text-text-secondary text-xs">
+                        {{ t("search.liveModeTooltip") }}
+                      </div>
+                    </span>
+                  </ODropdownItem>
+                </template>
+              </ODropdown>
+            </OButtonGroup>
+          </template>
+          <template #actions-overflow>
+            <template v-if="isMobile">
+              <OButton
+                variant="outline"
+                size="sm"
+                @click="showTutorial"
+                data-test="dashboard-panel-tutorial-btn"
+                >{{ t("dashboard.addPanel.dashboardTutorial") }}</OButton
+              >
+              <OButton
+                v-if="
+                  !['html', 'markdown', 'custom_chart', 'alert-list'].includes(
+                    dashboardPanelData.data.type,
+                  )
+                "
+                variant="outline"
+                size="sm"
+                icon-left="info-outline"
+                @click="showViewPanel = true"
+                data-test="dashboard-panel-data-view-query-inspector-btn"
+                >{{ t("dashboard.addPanel.queryInspector") }}</OButton
+              >
+              <OButton
+                variant="outline"
+                size="sm"
+                :loading="isSavingPanel"
+                @click="saveAndStay"
+                data-test="dashboard-panel-save-and-stay"
+                >{{ t("panel.saveAndStay") }}</OButton
+              >
+              <OButton
+                variant="outline-destructive"
+                size="sm"
+                @click="goBackToDashboardList"
+                data-test="dashboard-panel-discard"
+                >{{ t("panel.discard") }}</OButton
+              >
+            </template>
+          </template>
+        </OPageHeader>
+      </OForm>
+    </template>
     <!-- PanelEditor Content Area -->
     <PanelEditor
       ref="panelEditorRef"
       pageType="dashboard"
       :editMode="editMode"
+      :holdQueries="livePreview.isTypedPending.value"
       :dashboardData="dashboardDataForPanelEditor"
       :variablesData="updatedVariablesData"
-      :selectedDateTime="
-        dateTimeForVariables || dashboardPanelData.meta.dateTime
-      "
+      :selectedDateTime="dateTimeForVariables || dashboardPanelData.meta.dateTime"
       @variablesDataUpdated="variablesDataUpdated"
       @openAddVariable="handleOpenAddVariable"
       @chartApiError="handleChartApiError"
       @dataZoom="onDataZoom"
       @metaDataUpdated="metaDataValue"
+      @applyRequested="runQuery()"
+      @openQueryInspector="showViewPanel = true"
     />
 
     <!-- Query Inspector Dialog -->
-    <q-dialog v-model="showViewPanel">
-      <QueryInspector :metaData="metaData" :data="panelTitle"></QueryInspector>
-    </q-dialog>
+    <QueryInspector
+      v-model:open="showViewPanel"
+      :metaData="metaData"
+      :data="panelTitle"
+      :diagnostics="panelEditorRef?.panelDiagnostics"
+      :seriesLimit="panelEditorRef?.seriesLimit"
+      data-test="query-inspector-dialog"
+    />
+
+    <PanelDraftRestoreDialog
+      v-if="restoreDraft"
+      :open="restoreDialogOpen"
+      :saved-at="restoreDraft.savedAt"
+      :changed-on-server="restoreChangedOnServer"
+      @continue="onRestoreChoice('continue')"
+      @fresh="onRestoreChoice('fresh')"
+      @dismiss="onRestoreChoice('dismiss')"
+    />
+
+    <PanelLeaveDialog
+      :open="leaveDialogOpen"
+      :saving="leaveSaving"
+      :can-keep-draft="draftsEnabled && !draftSigningOut"
+      :signing-out="draftSigningOut"
+      :other-draft-count="signOutOtherDrafts"
+      :can-save="!draftSignOutDiscardOnly"
+      @choose="onLeaveChoice"
+    />
 
     <!-- Add Variable Drawer -->
     <div
       v-if="isAddVariableOpen"
-      class="add-variable-drawer-overlay"
-      :class="store.state.theme === 'dark' ? 'theme-dark' : 'theme-light'"
+      class="add-variable-drawer-overlay bg-overlay-scrim fixed top-0 right-0 bottom-0 left-0 z-6000 flex justify-end"
       @click.self="handleCloseAddVariable"
     >
-      <div class="add-variable-drawer-panel tw:px-4 tw:pt-4">
+      <div
+        class="add-variable-drawer-panel border-border-default bg-surface-base h-screen w-180 overflow-hidden rounded-none! border-s ps-2 pt-2 shadow-sm"
+      >
         <AddSettingVariable
           @save="handleSaveVariable"
           @close="handleCloseAddVariable"
-          :dashboardVariablesList="
-            currentDashboardData.data?.variables?.list || []
-          "
+          :dashboardVariablesList="currentDashboardData.data?.variables?.list || []"
           :variableName="selectedVariableToEdit"
           :isFromAddPanel="true"
         />
       </div>
     </div>
-  </div>
+  </OPageLayout>
 </template>
 
 <script lang="ts">
@@ -258,9 +332,17 @@ import {
   reactive,
   onUnmounted,
   onMounted,
+  onBeforeUnmount,
   defineAsyncComponent,
+  provide,
+  inject,
 } from "vue";
-import { useI18n } from "vue-i18n";
+import {
+  clearExemplarOverride,
+  exemplarOverrideKey,
+} from "@/composables/dashboard/useExemplarOverride";
+import { raw, useI18nTyped } from "@/types/i18n";
+import analytics from "@/services/product_analytics";
 import {
   addPanel,
   checkIfVariablesAreLoaded,
@@ -268,30 +350,89 @@ import {
   getPanel,
   updatePanel,
   updateDashboard,
-  deleteVariable,
 } from "../../../utils/commons";
 import { onBeforeRouteLeave, useRoute, useRouter } from "vue-router";
 import { useStore } from "vuex";
+import { useLicenseLock } from "@/composables/useFeatureLock";
 import useDashboardPanelData from "../../../composables/dashboard/useDashboardPanel";
 import DateTimePickerDashboard from "../../../components/DateTimePickerDashboard.vue";
 import AddSettingVariable from "../../../components/dashboards/settings/AddSettingVariable.vue";
-import { useLoading } from "@/composables/useLoading";
 import { debounce, isEqual } from "lodash-es";
-import { provide, inject } from "vue";
+import { rangesFromServerError, type SqlErrorRange } from "@/utils/query/sqlDiagnostics";
+import useBreakpoint from "@/composables/useBreakpoint";
 import useNotifications from "@/composables/useNotifications";
+import { useDashboardSaveConflict } from "@/composables/dashboard/useDashboardSaveConflict";
+import type { ConflictOutcome } from "@/composables/dashboard/dashboardSaveConflictState";
 import config from "@/aws-exports";
 import useCancelQuery from "@/composables/dashboard/useCancelQuery";
+import { isQueryVrlEnabled } from "@/composables/dashboard/useVrlFunction";
+import {
+  PANEL_EDITOR_FOCUS_PARAM,
+  parsePanelEditorFocus,
+  usePanelEditorFocus,
+  withoutFocusParam,
+} from "@/composables/dashboard/usePanelEditorFocus";
 import useAiChat from "@/composables/useAiChat";
 import useStreams from "@/composables/useStreams";
 import { checkIfConfigChangeRequiredApiCallOrNot } from "@/utils/dashboard/checkConfigChangeApiCall";
-import { panelIdToBeRefreshed } from "@/utils/dashboard/convertCustomChartData";
+import { usePanelLivePreview } from "@/composables/dashboard/usePanelLivePreview";
+import { useAutoRunToggle } from "@/composables/dashboard/useAutoRunToggle";
 import {
-  createDashboardsContextProvider,
-  contextRegistry,
-} from "@/composables/contextProviders";
-import { processQueryMetadataErrors } from "@/utils/zincutils";
+  validateConditions,
+  validateJoinFields,
+  validateSQLPanelFields,
+} from "@/utils/dashboard/panelValidation";
+import { restoreDashboardPanelStreamType, saveDashboardPanelStream } from "@/utils/streamPersist";
+import { findPanelById } from "@/utils/dashboard/findPanel";
+import { parseCalendarToken } from "@/utils/dashboard/calendarPeriods";
+import { getVariableSuggestions } from "@/utils/dashboard/variableSuggestions";
+import { panelRefreshTargets } from "@/utils/dashboard/convertCustomChartData";
+import { createDashboardsContextProvider, contextRegistry } from "@/composables/contextProviders";
 import { useVariablesManager } from "@/composables/dashboard/useVariablesManager";
 import { PanelEditor } from "@/components/dashboards/PanelEditor";
+import OButtonGroup from "@/lib/core/Button/OButtonGroup.vue";
+import OButton from "@/lib/core/Button/OButton.vue";
+import OTooltip from "@/lib/overlay/Tooltip/OTooltip.vue";
+import OIcon from "@/lib/core/Icon/OIcon.vue";
+import { useShortcuts } from "@/lib/vue-shortcut-manager";
+import { isInputFocused } from "@/utils/keyboardShortcuts";
+import OForm from "@/lib/forms/Form/OForm.vue";
+import OFormInlineEdit from "@/lib/forms/InlineEdit/OFormInlineEdit.vue";
+import { useOForm } from "@/lib/forms/Form/useOForm";
+import { useAutoName } from "@/composables/useAutoName";
+import { buildPanelAutoName } from "@/utils/autoName";
+import { makeAddPanelSchema, type AddPanelForm } from "./AddPanel.schema";
+import ODropdown from "@/lib/overlay/Dropdown/ODropdown.vue";
+import ODropdownItem from "@/lib/overlay/Dropdown/ODropdownItem.vue";
+import ODropdownSeparator from "@/lib/overlay/Dropdown/ODropdownSeparator.vue";
+import OPageLayout from "@/lib/core/PageLayout/OPageLayout.vue";
+import OPageHeader from "@/lib/core/PageHeader/OPageHeader.vue";
+import PanelDraftRestoreDialog from "@/components/dashboards/panelDraft/PanelDraftRestoreDialog.vue";
+import PanelLeaveDialog from "@/components/dashboards/panelDraft/PanelLeaveDialog.vue";
+import {
+  draftSigningOut,
+  draftSignOutDiscardOnly,
+  draftSignOutForced,
+  registerSignOutLeaveAsker,
+} from "@/utils/drafts/draftSession";
+import { countAllDraftsFor } from "@/utils/drafts/editorDraftStore";
+import type {
+  PanelDraftRestoreChoice,
+  PanelLeaveChoice,
+} from "@/components/dashboards/panelDraft/panelDraft.types";
+import {
+  cleanupPanelDrafts,
+  deletePanelDraft,
+  hasPanelDraft,
+  isPanelDraftStorageAvailable,
+  readPanelDraft,
+  usePanelDraftAutosave,
+  writePanelDraft,
+  type PanelDraft,
+  type PanelDraftScope,
+} from "@/composables/dashboard/usePanelDraft";
+
+type PanelSaveMode = "view" | "stay" | "none";
 
 const QueryInspector = defineAsyncComponent(() => {
   return import("@/components/dashboards/QueryInspector.vue");
@@ -299,16 +440,32 @@ const QueryInspector = defineAsyncComponent(() => {
 
 export default defineComponent({
   name: "AddPanel",
-  props: ["metaData"],
 
   components: {
+    OIcon,
+    OButtonGroup,
+    OButton,
+    OPageLayout,
+    OPageHeader,
+    OForm,
+    OFormInlineEdit,
+    ODropdown,
+    ODropdownItem,
+    ODropdownSeparator,
+    OTooltip,
     DateTimePickerDashboard,
     AddSettingVariable,
     QueryInspector,
     PanelEditor,
+    PanelDraftRestoreDialog,
+    PanelLeaveDialog,
   },
-  setup(props) {
+  setup() {
     provide("dashboardPanelDataPageKey", "dashboard");
+
+    // Server-error highlight ranges shared with the descendant query editor.
+    const dashboardSqlErrorRanges = ref<SqlErrorRange[]>([]);
+    provide("dashboardSqlErrorRanges", dashboardSqlErrorRanges);
 
     // PanelEditor ref for accessing exposed methods/properties
     const panelEditorRef = ref<InstanceType<typeof PanelEditor> | null>(null);
@@ -316,24 +473,24 @@ export default defineComponent({
     // This will be used to copy the chart data to the chart renderer component
     // This will deep copy the data object without reactivity and pass it on to the chart renderer
     const chartData = ref();
-    const { t } = useI18n();
+    const { t } = useI18nTyped();
+    const { isMobile } = useBreakpoint();
     const router = useRouter();
     const route = useRoute();
     const store = useStore();
+    const { locked: dashboardsLocked } = useLicenseLock("dashboards");
 
     // Initialize or inject variables manager
     const injectedManager = inject("variablesManager", null);
-    const variablesManager = injectedManager || useVariablesManager();
+    const variablesManager = injectedManager || useVariablesManager(t);
 
     // Provide to child components
     if (!injectedManager) {
       provide("variablesManager", variablesManager);
     }
-    const {
-      showErrorNotification,
-      showPositiveNotification,
-      showConfictErrorNotificationWithRefreshBtn,
-    } = useNotifications();
+    const { showErrorNotification, showPositiveNotification, showInfoNotification } =
+      useNotifications();
+    const saveConflict = useDashboardSaveConflict();
     const {
       dashboardPanelData,
       resetDashboardPanelData,
@@ -341,16 +498,81 @@ export default defineComponent({
       resetAggregationFunction,
       validatePanel,
       makeAutoSQLQuery,
-    } = useDashboardPanelData("dashboard");
-    const editMode = ref(false);
+    } = useDashboardPanelData("dashboard", t);
+    const editMode = ref(!!route.query.panelId);
     const selectedDate: any = ref(null);
     const dateTimePickerRef: any = ref(null);
     const errorData: any = reactive({
       errors: [],
     });
+
+    // ── Panel title OForm (header #tabs slot) ────────────────────────────────
+    // This component renders <OForm> in the header slot and reads the form's
+    // state via form.useStore. `title` is entangled with the editor's
+    // dashboardPanelData.data.title (read by the save flow + width preview +
+    // QueryInspector), so it's a name=-owned field synced both ways with guards:
+    // form → editor below (so the editor sees typing), and editor → form
+    // (external-source sync for async edit-prefill / import; dontUpdateMeta
+    // avoids a post-submit "required" flash). The header Save submits via
+    // `form="add-panel-form"`; loading is form-driven.
+    const addPanelSchema = makeAddPanelSchema(t);
+    const form = useOForm<AddPanelForm>({
+      defaultValues: { title: dashboardPanelData.data.title ?? "" },
+      schema: addPanelSchema,
+      // forward to the onSave defined below (avoids a TDZ ref at setup time)
+      onSubmit: (value) => onSave(value),
+    });
+
+    // Form-driven Save spinner for the header Save button (outside <OForm>).
+    const isSavingPanel = form.useStore((s: any) => s.isSubmitting);
+
+    // Project the form-owned title OUT to the editor state so the live width
+    // preview / QueryInspector / save see it as the user types.
+    const titleStore = form.useStore((s: any) => s.values?.title);
+    watch(titleStore, (v: any) => {
+      if (dashboardPanelData.data.title !== (v ?? "")) {
+        dashboardPanelData.data.title = v ?? "";
+      }
+    });
+
+    // Panel title arrives async in edit mode (getPanel → Object.assign in
+    // onMounted) + on import; re-seed the form-owned `title` when the editor
+    // state changes externally (the `!==` guard stops a loop with the projection
+    // above; dontUpdateMeta avoids a post-submit "required" flash).
+    watch(
+      () => dashboardPanelData.data.title,
+      (newTitle) => {
+        if (form.state.values.title !== newTitle) {
+          form.setFieldValue("title", newTitle ?? "", { dontUpdateMeta: true });
+        }
+      },
+    );
+
+    // ── Smart panel name ─────────────────────────────────────────────────────
+    // A new panel names itself after what it measures ("Avg of duration by
+    // service") and keeps re-deriving that as the query is built — until the
+    // first keystroke in the header, after which the name is the user's. Edit
+    // mode is excluded outright: a saved panel's title is never regenerated.
+    // dontUpdateMeta keeps a generated title from tripping the "required"
+    // error state before the user has done anything.
+    // The time column is deployment-configurable, so it has to be read from
+    // config rather than assumed to be `_timestamp` — the same value
+    // usePanelFields compares against when it builds the fields.
+    const panelNameSuggestion = computed(() =>
+      buildPanelAutoName(dashboardPanelData, t, {
+        timestampColumn: store.state.zoConfig?.timestamp_column,
+      }),
+    );
+    const panelAutoName = useAutoName({
+      suggestion: panelNameSuggestion,
+      currentValue: () => (form.state.values.title ?? "") as string,
+      apply: (name: string) => form.setFieldValue("title", name, { dontUpdateMeta: true }),
+      enabled: () => !editMode.value,
+    });
+
     let variablesData: any = reactive({});
     const { registerAiChatHandler, removeAiChatHandler } = useAiChat();
-    const { getStream } = useStreams();
+    const { getStream } = useStreams(t);
     const seriesData = ref([]);
     const shouldRefreshWithoutCache = ref(false);
 
@@ -399,17 +621,13 @@ export default defineComponent({
           currentTabId.value || "",
         );
 
-        updatedVariablesData.isVariablesLoading =
-          variablesManager.isLoading.value;
+        updatedVariablesData.isVariablesLoading = variablesManager.isLoading.value;
         // IMPORTANT: Deep copy to prevent reactive updates from live state
         updatedVariablesData.values = JSON.parse(JSON.stringify(mergedVars));
       } else {
         // Fallback: deep copy from variablesData
-        updatedVariablesData.isVariablesLoading =
-          variablesData.isVariablesLoading;
-        updatedVariablesData.values = JSON.parse(
-          JSON.stringify(variablesData.values),
-        );
+        updatedVariablesData.isVariablesLoading = variablesData.isVariablesLoading;
+        updatedVariablesData.values = JSON.parse(JSON.stringify(variablesData.values));
       }
     };
 
@@ -430,6 +648,27 @@ export default defineComponent({
     // this is used to again assign query params on discard or save
     let routeQueryParamsOnMount: any = {};
 
+    const { focusInEditor } = usePanelEditorFocus();
+    // A notice's "Use Top N" / "Edit function" link lands here; the param is dropped once used.
+    let focusParamUsed = false;
+    const dropFocusParam = () => router.replace({ query: withoutFocusParam({ ...route.query }) });
+    // A concurrent replace here (date, variables) can cancel ours or spread a stale query back in.
+    watch(
+      () => route.fullPath,
+      () => {
+        if (focusParamUsed && route.query[PANEL_EDITOR_FOCUS_PARAM] !== undefined) {
+          dropFocusParam();
+        }
+      },
+    );
+    const applyFocusFromRoute = () => {
+      const target = parsePanelEditorFocus(route.query[PANEL_EDITOR_FOCUS_PARAM]);
+      if (!target) return;
+      focusParamUsed = true;
+      dropFocusParam();
+      focusInEditor(dashboardPanelData.layout, target);
+    };
+
     // ======= [START] default variable values
 
     const initialVariableValues: any = { value: {} };
@@ -441,7 +680,7 @@ export default defineComponent({
     });
     // ======= [END] default variable values
 
-    const metaData = ref(null);
+    const metaData = ref<Record<string, any> | null>(null);
     const showViewPanel = ref(false);
     const metaDataValue = (metadata: any) => {
       metaData.value = metadata;
@@ -466,10 +705,10 @@ export default defineComponent({
           // Trigger chart update with loaded variables
           if (editMode.value || !isInitialDashboardPanelData()) {
             // Copy the panel data to trigger chart render with initial variables
-            chartData.value = JSON.parse(
-              JSON.stringify(dashboardPanelData.data),
-            );
-            panelEditorRef.value?.initChartData(dashboardPanelData.data);
+            chartData.value = JSON.parse(JSON.stringify(dashboardPanelData.data));
+            panelEditorRef.value?.initChartData(dashboardPanelData.data, {
+              keepQueries: livePreview.isTypedPending.value,
+            });
           }
         }
         // After initial load, don't return - we still need to update URL params below
@@ -529,13 +768,252 @@ export default defineComponent({
       panelId: currentPanelId.value,
     }));
 
-    // this is used to activate the watcher only after on mounted
-    let isPanelConfigWatcherActivated = false;
-    const isPanelConfigChanged = ref(false);
+    let isUnsavedTrackingActive = false;
+    let panelBaseline: unknown = null;
 
-    const savePanelData = useLoading(async () => {
-      const dashboardId = route.query.dashboard + "";
-      await savePanelChangesToDashboard(dashboardId);
+    // Mutations before the user's first input are the editor loading itself (defaults, stream auto-select), not edits.
+    const captureBaselineOnFirstInput = () => {
+      if (isUnsavedTrackingActive && panelBaseline === null) {
+        panelBaseline = JSON.parse(JSON.stringify(dashboardPanelData.data));
+      }
+      // A saved panel's load-time normalisation is not an edit, so it must not trigger a run.
+      if (isUnsavedTrackingActive) livePreview.arm();
+    };
+
+    const hasUnsavedChanges = () =>
+      isUnsavedTrackingActive &&
+      panelBaseline !== null &&
+      !isEqual(panelBaseline, JSON.parse(JSON.stringify(dashboardPanelData.data)));
+
+    // The form's submit handler takes no arguments, so the requested save mode is parked here.
+    let pendingSaveMode: PanelSaveMode = "view";
+    let lastSaveSucceeded = false;
+    // One save at a time across the Save button, its menu item, Ctrl/Cmd+S and the leave dialog.
+    let saveInFlight = false;
+    let submitOwnsSave = false;
+
+    // @submit fires only after the schema passes (title required+trim). Write
+    // the validated `value` into the editor state, then run the existing save
+    // (which reads dashboardPanelData + does the deeper validatePanel checks).
+    // OForm awaits this → the header Save button shows its spinner from the
+    // form's isSubmitting.
+    const onSave = async (value: AddPanelForm) => {
+      // A native submit (header Save, Enter in the title) claims the guard here; submitPanel already holds it.
+      const claim = !submitOwnsSave;
+      if (claim) {
+        if (saveInFlight) return;
+        saveInFlight = true;
+      }
+      try {
+        dashboardPanelData.data.title = value.title;
+        const dashboardId = route.query.dashboard + "";
+        lastSaveSucceeded = await savePanelChangesToDashboard(dashboardId, pendingSaveMode);
+      } finally {
+        if (claim) saveInFlight = false;
+      }
+    };
+
+    /** Runs the form's validation and save in the given mode; resolves true once the panel is saved. */
+    const submitPanel = async (mode: PanelSaveMode) => {
+      if (saveInFlight) return false;
+      saveInFlight = true;
+      submitOwnsSave = true;
+      pendingSaveMode = mode;
+      lastSaveSucceeded = false;
+      try {
+        await form.handleSubmit();
+      } finally {
+        saveInFlight = false;
+        submitOwnsSave = false;
+        pendingSaveMode = "view";
+      }
+      return lastSaveSucceeded;
+    };
+
+    const saveAndStay = () => submitPanel("stay");
+
+    // ── Panel drafts (localStorage, one per panel and one new-panel draft per dashboard) ──
+    const draftsEnabled = isPanelDraftStorageAvailable();
+    // Captured at mount, so an org switch still writes the draft under the org it was made in.
+    const draftUserEmail = String(store.state.userInfo?.email ?? "");
+    const draftOrg = String(store.state.selectedOrganization?.identifier ?? "");
+    const draftDashboardId = String(route.query.dashboard ?? "");
+    let draftPanelId: string | null = route.query.panelId ? String(route.query.panelId) : null;
+    let draftBasePanel: any = null;
+    let continuedDraft: PanelDraft | null = null;
+    // Set when Escape kept the stored draft: autosave leaves that draft alone until it is gone.
+    let keptDraftSavedAt: number | null = null;
+    // Set on unmount so an opening sequence still waiting on the restore dialog stops there.
+    let editorDisposed = false;
+
+    const draftScope = (): PanelDraftScope => ({
+      userEmail: draftUserEmail,
+      org: draftOrg,
+      dashboardId: draftDashboardId,
+      panelId: draftPanelId,
+    });
+
+    const buildDraftInput = () => {
+      const list = currentDashboardData.data?.variables?.list ?? [];
+      return {
+        tabId: String(currentTabId.value ?? ""),
+        data: JSON.parse(JSON.stringify(dashboardPanelData.data)),
+        layout: {
+          currentQueryIndex: dashboardPanelData.layout.currentQueryIndex ?? 0,
+          vrlFunctionToggle: !!dashboardPanelData.layout.vrlFunctionToggle,
+        },
+        sessionVariables: list.filter((v: any) => variablesCreatedInSession.value.includes(v.name)),
+        variablesWithCurrentPanel: [...variablesWithCurrentPanel.value],
+        ...(editMode.value && draftBasePanel ? { basePanel: draftBasePanel } : {}),
+      };
+    };
+
+    const keptDraftStillStored = () =>
+      keptDraftSavedAt !== null && readPanelDraft(draftScope())?.savedAt === keptDraftSavedAt;
+
+    /** Writes this session's draft; false when a kept draft is protected or storage refused it. */
+    const writeSessionDraft = (replaceKept = false) => {
+      if (!replaceKept && keptDraftStillStored()) return false;
+      keptDraftSavedAt = null;
+      return writePanelDraft(draftScope(), buildDraftInput());
+    };
+
+    const draftAutosave = usePanelDraftAutosave({
+      isReady: () => draftsEnabled && isUnsavedTrackingActive && panelBaseline !== null,
+      hasChanges: hasUnsavedChanges,
+      write: () => writeSessionDraft(),
+      remove: () => deletePanelDraft(draftScope()),
+    });
+
+    const scheduleDraftWrite = () => {
+      if (draftsEnabled) draftAutosave.schedule();
+    };
+
+    // A sign-out skips its own draft count when this panel's leave dialog will tell it.
+    onBeforeUnmount(
+      registerSignOutLeaveAsker(() => !forceSkipBeforeUnloadListener && hasUnsavedChanges()),
+    );
+    // This panel's own draft goes with the dialog's answer, so only the rest is counted.
+    const signOutOtherDrafts = computed(() =>
+      draftSigningOut.value
+        ? Math.max(0, countAllDraftsFor(draftUserEmail) - (hasPanelDraft(draftScope()) ? 1 : 0))
+        : 0,
+    );
+
+    // A draft kept by Escape belongs to an earlier session, so this session's save or discard leaves it.
+    const discardDraft = () => {
+      draftAutosave.release();
+      if (!keptDraftStillStored()) deletePanelDraft(draftScope());
+    };
+
+    watch(() => dashboardPanelData.data, scheduleDraftWrite, { deep: true });
+    watch(variablesCreatedInSession, scheduleDraftWrite, { deep: true });
+    // An org switch remounts the editor without a route leave, so the draft is written before the old org is gone.
+    watch(
+      () => store.state.selectedOrganization?.identifier,
+      (next, prev) => {
+        if (prev && next !== prev) draftAutosave.flush();
+      },
+      { flush: "sync" },
+    );
+
+    const restoreDraft = ref<PanelDraft | null>(null);
+    const restoreDialogOpen = ref(false);
+    const restoreChangedOnServer = ref(false);
+    let restoreResolver: ((choice: PanelDraftRestoreChoice) => void) | null = null;
+
+    const onRestoreChoice = (choice: PanelDraftRestoreChoice) => {
+      const resolve = restoreResolver;
+      restoreResolver = null;
+      restoreDialogOpen.value = false;
+      resolve?.(choice);
+    };
+
+    const askRestore = (draft: PanelDraft, changedOnServer: boolean) =>
+      new Promise<PanelDraftRestoreChoice>((resolve) => {
+        restoreResolver = resolve;
+        restoreChangedOnServer.value = changedOnServer;
+        restoreDraft.value = draft;
+        restoreDialogOpen.value = true;
+      });
+
+    const withoutGridLayout = (panel: any) => {
+      const copy = JSON.parse(JSON.stringify(panel ?? {}));
+      delete copy.layout;
+      return copy;
+    };
+
+    /** Edit mode passes the server panel (undefined once deleted); a new panel passes null. */
+    const findDraftToContinue = async (serverPanel: any): Promise<PanelDraft | null> => {
+      if (!draftsEnabled) return null;
+      cleanupPanelDrafts();
+      const scope = draftScope();
+      const draft = readPanelDraft(scope);
+      if (!draft) return null;
+      if (editMode.value && !serverPanel) {
+        deletePanelDraft(scope);
+        showInfoNotification(t("dashboard.panelDraft.panelDeleted"));
+        return null;
+      }
+      const changedOnServer =
+        editMode.value &&
+        !!draft.basePanel &&
+        !isEqual(withoutGridLayout(draft.basePanel), withoutGridLayout(serverPanel));
+      const choice = await askRestore(draft, changedOnServer);
+      if (editorDisposed) return null;
+      if (choice === "fresh") deletePanelDraft(scope);
+      if (choice === "dismiss") keptDraftSavedAt = draft.savedAt;
+      return choice === "continue" ? draft : null;
+    };
+
+    const applyDraft = (draft: PanelDraft) => {
+      // Snapshot first, so the restored work counts as unsaved against the state it replaces.
+      panelBaseline = JSON.parse(JSON.stringify(dashboardPanelData.data));
+      const gridLayout = dashboardPanelData.data.layout;
+      Object.assign(dashboardPanelData.data, withoutGridLayout(draft.data));
+      // The grid position is owned by the dashboard: a draft's copy would undo later moves and resizes.
+      if (gridLayout === undefined) delete dashboardPanelData.data.layout;
+      else dashboardPanelData.data.layout = gridLayout;
+      const queryCount = dashboardPanelData.data.queries?.length ?? 0;
+      dashboardPanelData.layout.currentQueryIndex = Math.max(
+        0,
+        Math.min(draft.layout?.currentQueryIndex ?? 0, queryCount - 1),
+      );
+      dashboardPanelData.layout.vrlFunctionToggle =
+        draft.layout?.vrlFunctionToggle ??
+        isQueryVrlEnabled(
+          dashboardPanelData.data.queries?.[dashboardPanelData.layout.currentQueryIndex],
+        );
+      // Written synchronously so the auto-namer meets a user title instead of an empty field to fill.
+      form.setFieldValue("title", dashboardPanelData.data.title ?? "", { dontUpdateMeta: true });
+      continuedDraft = draft;
+      draftAutosave.adopt();
+    };
+
+    const leaveDialogOpen = ref(false);
+    const leaveSaving = ref(false);
+    let leaveResolver: ((choice: PanelLeaveChoice) => void) | null = null;
+
+    const askLeave = () =>
+      new Promise<PanelLeaveChoice>((resolve) => {
+        leaveResolver = resolve;
+        leaveDialogOpen.value = true;
+      });
+
+    const onLeaveChoice = (choice: PanelLeaveChoice) => {
+      if (leaveSaving.value) return;
+      const resolve = leaveResolver;
+      leaveResolver = null;
+      // Save keeps the dialog up with its spinner until the save settles.
+      if (choice !== "save") leaveDialogOpen.value = false;
+      resolve?.(choice);
+    };
+
+    onBeforeUnmount(() => {
+      editorDisposed = true;
+      // Settles the opening sequence and any open leave guard, so nothing keeps this editor alive.
+      onRestoreChoice("dismiss");
+      onLeaveChoice("stay");
     });
 
     onUnmounted(async () => {
@@ -544,6 +1022,8 @@ export default defineComponent({
 
       // remove beforeUnloadHandler event listener
       window.removeEventListener("beforeunload", beforeUnloadHandler);
+      window.removeEventListener("pointerdown", captureBaselineOnFirstInput, true);
+      window.removeEventListener("keydown", captureBaselineOnFirstInput, true);
 
       removeAiContextHandler();
 
@@ -555,9 +1035,40 @@ export default defineComponent({
       dateTimePickerRef.value = null;
     });
 
+    const loadSavedPanel = (panelData: any) => {
+      try {
+        Object.assign(dashboardPanelData.data, JSON.parse(JSON.stringify(panelData ?? {})));
+
+        // For custom_chart panels, ensure customQuery flag is always true.
+        // This prevents the query from being lost due to watchers that fire during mount.
+        if (dashboardPanelData.data.type === "custom_chart") {
+          dashboardPanelData.data.queries.forEach((query: any) => {
+            if (query.query) {
+              // Only set customQuery=true if there's actually a query
+              query.customQuery = true;
+            }
+          });
+        }
+      } catch (e) {
+        console.error("Error while parsing panel data", e);
+      }
+
+      const queryCount = dashboardPanelData.data.queries?.length ?? 0;
+      if (dashboardPanelData.layout.currentQueryIndex >= queryCount) {
+        dashboardPanelData.layout.currentQueryIndex = queryCount > 0 ? queryCount - 1 : 0;
+      }
+
+      // Set the VRL toggle for the active query: on iff it has a VRL function.
+      dashboardPanelData.layout.vrlFunctionToggle = isQueryVrlEnabled(
+        dashboardPanelData.data.queries[dashboardPanelData.layout.currentQueryIndex],
+      );
+    };
+
     onMounted(async () => {
+      // The page is route-locked and the top bar explains it; loading would only 403.
+      if (dashboardsLocked.value) return;
       // assign the route query params
-      routeQueryParamsOnMount = JSON.parse(JSON.stringify(route?.query ?? {}));
+      routeQueryParamsOnMount = withoutFocusParam(JSON.parse(JSON.stringify(route?.query ?? {})));
 
       errorData.errors = [];
 
@@ -572,64 +1083,54 @@ export default defineComponent({
           route.query.folder,
           route.query.tab,
         );
-
-        try {
-          Object.assign(
-            dashboardPanelData.data,
-            JSON.parse(JSON.stringify(panelData ?? {})),
-          );
-
-          // FIX: For custom_chart panels, ensure customQuery flag is always true
-          // This prevents the query from being lost due to watchers that fire during mount
-          if (dashboardPanelData.data.type === "custom_chart") {
-            dashboardPanelData.data.queries.forEach((query: any) => {
-              if (query.query) {
-                // Only set customQuery=true if there's actually a query
-                query.customQuery = true;
-              }
-            });
-          }
-        } catch (e) {
-          console.error("Error while parsing panel data", e);
-        }
-
-        // check if vrl function exists
-        if (
-          dashboardPanelData.data.queries[
-            dashboardPanelData.layout.currentQueryIndex
-          ].vrlFunctionQuery
-        ) {
-          // enable vrl function editor
-          dashboardPanelData.layout.vrlFunctionToggle = true;
-        }
+        draftBasePanel = panelData ? JSON.parse(JSON.stringify(panelData)) : null;
+        loadSavedPanel(panelData);
+        // Nothing below may run (queries, variables) until the user has answered the restore dialog.
+        const draft = await findDraftToContinue(panelData);
+        if (editorDisposed) return;
+        if (draft) applyDraft(draft);
 
         await nextTick();
         // Initialize PanelEditor's chartData after loading panel data
         panelEditorRef.value?.initChartData(dashboardPanelData.data);
-        updateDateTime(selectedDate.value);
+        updateDateTime();
+        applyFocusFromRoute();
       } else {
         editMode.value = false;
         resetDashboardPanelDataAndAddTimeField();
-        // Initialize PanelEditor's chartData as empty for new panel
-        panelEditorRef.value?.initChartData({});
+        const lastStreamType = restoreDashboardPanelStreamType(
+          store.state.selectedOrganization.identifier,
+        );
+        if (lastStreamType) {
+          dashboardPanelData.data.queries[0].fields.stream_type = lastStreamType;
+        }
+        const draft = await findDraftToContinue(null);
+        if (editorDisposed) return;
+        if (draft) applyDraft(draft);
+        // A continued draft renders like a saved panel; a blank one starts empty.
+        panelEditorRef.value?.initChartData(draft ? dashboardPanelData.data : {});
+        livePreview.arm();
         // set the value of the date time after the reset
-        updateDateTime(selectedDate.value);
+        updateDateTime();
       }
-      // let it call the wathcers and then mark the panel config watcher as activated
       await nextTick();
-      isPanelConfigWatcherActivated = true;
+      isUnsavedTrackingActive = true;
+      window.addEventListener("pointerdown", captureBaselineOnFirstInput, true);
+      window.addEventListener("keydown", captureBaselineOnFirstInput, true);
 
       //event listener before unload and data is updated
       window.addEventListener("beforeunload", beforeUnloadHandler);
       await loadDashboard();
+      if (continuedDraft) {
+        await moveNewDraftToItsTab(continuedDraft);
+        await restoreSessionVariables(continuedDraft);
+      }
 
       // Call makeAutoSQLQuery after dashboard data is loaded
       // Only generate SQL if we're in auto query mode
       if (
         !editMode.value &&
-        !dashboardPanelData.data.queries[
-          dashboardPanelData.layout.currentQueryIndex
-        ].customQuery
+        !dashboardPanelData.data.queries[dashboardPanelData.layout.currentQueryIndex].customQuery
       ) {
         await makeAutoSQLQuery();
       }
@@ -650,9 +1151,8 @@ export default defineComponent({
     // Watch for stream or query type changes and update context provider
     watch(
       () => [
-        dashboardPanelData.data.queries[
-          dashboardPanelData.layout.currentQueryIndex
-        ]?.fields?.stream,
+        dashboardPanelData.data.queries[dashboardPanelData.layout.currentQueryIndex]?.fields
+          ?.stream,
         dashboardPanelData.data.queryType,
         dashboardPanelData.layout.currentQueryIndex,
       ],
@@ -678,24 +1178,16 @@ export default defineComponent({
      * Retrieves the selected date from the query parameters.
      */
     const getSelectedDateFromQueryParams = (params: any) => ({
-      valueType: params.period
-        ? "relative"
-        : params.from && params.to
-          ? "absolute"
-          : "relative",
+      valueType: params.period ? "relative" : params.from && params.to ? "absolute" : "relative",
       startTime: params.from ? params.from : null,
       endTime: params.to ? params.to : null,
       relativeTimePeriod: params.period ? params.period : "15m",
     });
 
-    const loadDashboard = async () => {
+    const loadDashboard = async ({ keepTime = false } = {}) => {
       let data = JSON.parse(
         JSON.stringify(
-          (await getDashboard(
-            store,
-            route.query.dashboard,
-            route.query.folder ?? "default",
-          )) ?? {},
+          (await getDashboard(store, route.query.dashboard, route.query.folder ?? "default")) ?? {},
         ),
       );
 
@@ -721,19 +1213,14 @@ export default defineComponent({
         );
 
         // Mark current tab and panel as visible so their variables can load
-        const tabId =
-          (route.query.tab as string) ??
-          currentDashboardData.data?.tabs?.[0]?.tabId;
+        const tabId = (route.query.tab as string) ?? currentDashboardData.data?.tabs?.[0]?.tabId;
         if (tabId) {
           variablesManager.setTabVisibility(tabId, true);
         }
 
         // In edit mode, mark the panel as visible
         if (route.query.panelId) {
-          variablesManager.setPanelVisibility(
-            route.query.panelId as string,
-            true,
-          );
+          variablesManager.setPanelVisibility(route.query.panelId as string, true);
         } else {
           // In add mode (new panel), mark "current_panel" as visible
           // This allows variables scoped to "current_panel" to load
@@ -753,12 +1240,9 @@ export default defineComponent({
       }
 
       // if variables data is null, set it to empty list
-      if (
-        !(
-          currentDashboardData.data?.variables &&
-          currentDashboardData.data?.variables?.list.length
-        )
-      ) {
+      if (!(
+        currentDashboardData.data?.variables && currentDashboardData.data?.variables?.list.length
+      )) {
         variablesData.isVariablesLoading = false;
         variablesData.values = [];
       }
@@ -766,32 +1250,32 @@ export default defineComponent({
       // Capture initial variable names on first load (only once during mount)
       if (initialVariableNames.value.length === 0) {
         initialVariableNames.value =
-          currentDashboardData.data?.variables?.list?.map((v: any) => v.name) ||
-          [];
+          currentDashboardData.data?.variables?.list?.map((v: any) => v.name) || [];
       }
 
+      // Save and keep editing reloads the dashboard without resetting the range the user is looking at.
+      if (!keepTime) applyInitialDateTime();
+    };
+
+    const applyInitialDateTime = () => {
       // check if route has time related query params
       // if not, take dashboard default time settings
       if (!((route.query.from && route.query.to) || route.query.period)) {
         // if dashboard has relative time settings
         if (
-          (currentDashboardData.data?.defaultDatetimeDuration?.type ??
-            "relative") === "relative"
+          (currentDashboardData.data?.defaultDatetimeDuration?.type ?? "relative") === "relative"
         ) {
           selectedDate.value = {
             valueType: "relative",
             relativeTimePeriod:
-              currentDashboardData.data?.defaultDatetimeDuration
-                ?.relativeTimePeriod ?? "15m",
+              currentDashboardData.data?.defaultDatetimeDuration?.relativeTimePeriod ?? "15m",
           };
         } else {
           // else, dashboard will have absolute time settings
           selectedDate.value = {
             valueType: "absolute",
-            startTime:
-              currentDashboardData.data?.defaultDatetimeDuration?.startTime,
-            endTime:
-              currentDashboardData.data?.defaultDatetimeDuration?.endTime,
+            startTime: currentDashboardData.data?.defaultDatetimeDuration?.startTime,
+            endTime: currentDashboardData.data?.defaultDatetimeDuration?.endTime,
           };
         }
       } else {
@@ -799,8 +1283,8 @@ export default defineComponent({
         selectedDate.value = getSelectedDateFromQueryParams(route.query);
       }
 
-      // v4.0: In edit mode, if panel has panel-specific time, pre-populate
-      // the date picker so the user sees the same time context as view mode
+      // In edit mode, if panel has panel-specific time, pre-populate the date
+      // picker so the user sees the same time context as view mode.
       // Priority: URL panel params > saved panel_time_range > global (already set above)
       if (editMode.value) {
         const panelId = route.query.panelId as string;
@@ -823,12 +1307,8 @@ export default defineComponent({
           };
         } else if (dashboardPanelData.data.config?.panel_time_range) {
           // Priority 2: Panel's saved config time
-          const panelTimeRange =
-            dashboardPanelData.data.config.panel_time_range;
-          if (
-            panelTimeRange.type === "relative" &&
-            panelTimeRange.relativeTimePeriod
-          ) {
+          const panelTimeRange = dashboardPanelData.data.config.panel_time_range;
+          if (panelTimeRange.type === "relative" && panelTimeRange.relativeTimePeriod) {
             selectedDate.value = {
               valueType: "relative",
               relativeTimePeriod: panelTimeRange.relativeTimePeriod,
@@ -858,83 +1338,26 @@ export default defineComponent({
         dashboardPanelData.data.queries[0].fields?.breakdown?.length == 0 &&
         dashboardPanelData.data.queries[0].fields.y.length == 0 &&
         dashboardPanelData.data.queries[0].fields.z.length == 0 &&
-        dashboardPanelData.data.queries[0].fields.filter.conditions.length ==
-          0 &&
+        dashboardPanelData.data.queries[0].fields.filter.conditions.length == 0 &&
         dashboardPanelData.data.queries.length == 1
       );
     };
-
-    const isOutDated = computed(() => {
-      //check that is it addpanel initial call
-      if (isInitialDashboardPanelData() && !editMode.value) return false;
-      //compare chartdata and dashboardpaneldata and variables data as well
-
-      const normalizeVariables = (obj: any) => {
-        const normalized = JSON.parse(JSON.stringify(obj));
-        // Sort arrays to ensure consistent ordering
-        if (normalized.values && Array.isArray(normalized.values)) {
-          normalized.values = normalized.values
-            .map((variable: any) => {
-              if (Array.isArray(variable.value)) {
-                variable.value.sort((a: any, b: any) =>
-                  JSON.stringify(a).localeCompare(JSON.stringify(b)),
-                );
-              }
-              return variable;
-            })
-            .sort((a: any, b: any) => a.name.localeCompare(b.name));
-        }
-        return normalized;
-      };
-
-      // Get LIVE variables from variablesManager
-      let liveVariables: any = { values: [] };
-      if (variablesManager && variablesManager.variablesData.isInitialized) {
-        const mergedVars = variablesManager.getVariablesForPanel(
-          currentPanelId.value,
-          currentTabId.value || "",
-        );
-        liveVariables = {
-          isVariablesLoading: variablesManager.isLoading.value,
-          values: mergedVars,
-        };
-      } else {
-        liveVariables = variablesData;
-      }
-
-      const normalizedCurrent = normalizeVariables(liveVariables);
-      const normalizedRefreshed = normalizeVariables(updatedVariablesData);
-      const variablesChanged = !isEqual(normalizedCurrent, normalizedRefreshed);
-
-      const configChanged = !isEqual(
-        JSON.parse(JSON.stringify(chartData.value ?? {})),
-        JSON.parse(JSON.stringify(dashboardPanelData.data ?? {})),
-      );
-      let configNeedsApiCall = false;
-
-      if (configChanged) {
-        configNeedsApiCall = checkIfConfigChangeRequiredApiCallOrNot(
-          chartData.value,
-          dashboardPanelData.data,
-        );
-      }
-
-      return configNeedsApiCall || variablesChanged;
-    });
-
-    watch(isOutDated, () => {
-      window.dispatchEvent(new Event("resize"));
-    });
 
     watch(
       () => dashboardPanelData.data.type,
       async () => {
         await nextTick();
         chartData.value = JSON.parse(JSON.stringify(dashboardPanelData.data));
-        panelEditorRef.value?.initChartData(dashboardPanelData.data);
+        panelEditorRef.value?.initChartData(dashboardPanelData.data, {
+          keepQueries: livePreview.isTypedPending.value,
+        });
+        refreshDateTime();
       },
     );
-    const dateTimeForVariables = ref(null);
+    const dateTimeForVariables = ref<{
+      start_time: Date;
+      end_time: Date;
+    } | null>(null);
 
     const setTimeForVariables = () => {
       const date = dateTimePickerRef.value?.getConsumableDateTime();
@@ -947,8 +1370,23 @@ export default defineComponent({
         end_time: endTime,
       };
     };
+    // A relative range is the same selection whatever "now" it ended at; a calendar one also keys on its zone-dependent start.
+    const dateSelectionKey = (date: any) =>
+      date?.valueType === "relative"
+        ? parseCalendarToken(date.relativeTimePeriod)
+          ? `relative:${date.relativeTimePeriod}:${date.startTime}`
+          : `relative:${date.relativeTimePeriod}`
+        : `absolute:${date?.startTime}:${date?.endTime}`;
+    const appliedDateKey = ref<string | null>(null);
+    const isTimeChangePending = computed(
+      () =>
+        appliedDateKey.value !== null &&
+        dateSelectionKey(selectedDate.value) !== appliedDateKey.value,
+    );
+
+    // With Auto Run off a picked range waits for Apply like any other edit; the first range always applies.
     watch(selectedDate, () => {
-      updateDateTime(selectedDate.value);
+      if (isAutoRunOn.value || appliedDateKey.value === null) updateDateTime();
     });
     // Watch for panel-level time configuration changes and update URL
     watch(
@@ -975,10 +1413,7 @@ export default defineComponent({
         // Update URL with panel time parameters
         const query = { ...route.query };
 
-        if (
-          newPanelTime.type === "relative" &&
-          newPanelTime.relativeTimePeriod
-        ) {
+        if (newPanelTime.type === "relative" && newPanelTime.relativeTimePeriod) {
           // Relative time: pt-period.{panelId}={relativeTimePeriod}
           query[`pt-period.${panelId}`] = newPanelTime.relativeTimePeriod;
           // Remove absolute time params if they exist
@@ -1017,8 +1452,7 @@ export default defineComponent({
           dashboardPanelData.layout.querySplitter = 41;
         } else {
           if (expandedSplitterHeight.value !== null) {
-            dashboardPanelData.layout.querySplitter =
-              expandedSplitterHeight.value;
+            dashboardPanelData.layout.querySplitter = expandedSplitterHeight.value;
           }
         }
       },
@@ -1026,13 +1460,19 @@ export default defineComponent({
 
     const runQuery = (withoutCache = false) => {
       try {
-        if (!isValid(true, true)) {
-          // do not return if query is not valid
-          // allow to fire query
+        // PanelEditor.runQuery shows the toast on Apply.
+        isValid(true, true, false);
+
+        // An incomplete builder tab must not run; typed queries run as before.
+        const builderErrors = collectBuilderTabErrors();
+        if (builderErrors.length) {
+          panelEditorRef.value?.reportValidationErrors(builderErrors);
+          return;
         }
 
         // should use cache flag
         shouldRefreshWithoutCache.value = withoutCache;
+        livePreview.markRunStarted();
 
         // Commit the current variable values to updatedVariablesData
         // This is what the chart will use for the query
@@ -1041,9 +1481,7 @@ export default defineComponent({
         // copy the data object excluding the reactivity
         chartData.value = JSON.parse(JSON.stringify(dashboardPanelData.data));
         panelEditorRef.value?.initChartData(dashboardPanelData.data);
-        // refresh the date time based on current time if relative date is selected
-        dateTimePickerRef.value && dateTimePickerRef.value.refresh();
-        updateDateTime(selectedDate.value);
+        refreshDateTime();
 
         // Call PanelEditor's runQuery if available
         if (panelEditorRef.value) {
@@ -1073,27 +1511,35 @@ export default defineComponent({
       }
     };
 
-    const updateDateTime = (value: object) => {
+    const updateDateTime = () => {
       if (selectedDate.value && dateTimePickerRef?.value) {
-        // CRITICAL: Clear panelIdToBeRefreshed to ensure panel refreshes
+        // CRITICAL: Clear panelRefreshTargets to ensure panel refreshes
         // In add/edit panel mode, when time changes, this panel should always refresh
-        panelIdToBeRefreshed.value = null;
+        panelRefreshTargets.clear();
 
-        // v4.0: In add/edit panel mode, ALWAYS use global date time picker for chart rendering
-        // Config date time (panel_time_range) is ONLY saved for view mode default
-        // Never use panel_time_range for chart rendering in edit mode
+        // In add/edit panel mode, ALWAYS use global date time picker for chart rendering.
+        // Config date time (panel_time_range) is ONLY saved for view mode default.
+        // Never use panel_time_range for chart rendering in edit mode.
         const date = dateTimePickerRef.value?.getConsumableDateTime();
         const effectiveTime = {
           start_time: new Date(date.startTime),
           end_time: new Date(date.endTime),
+          relativeTimePeriod: date.relativeTimePeriod,
         };
 
         // Set the effective time for chart rendering
         dashboardPanelData.meta.dateTime = effectiveTime;
+        // Keyed from the resolved window: selectedDate.value only gets its startTime backfilled after this call.
+        appliedDateKey.value = dateSelectionKey({
+          ...selectedDate.value,
+          startTime: date.startTime,
+        });
 
         // CRITICAL: Update chartData to trigger PanelSchemaRenderer to re-render
         chartData.value = JSON.parse(JSON.stringify(dashboardPanelData.data));
-        panelEditorRef.value?.initChartData(dashboardPanelData.data);
+        panelEditorRef.value?.initChartData(dashboardPanelData.data, {
+          keepQueries: livePreview.isTypedPending.value,
+        });
 
         // Variables also use the global time in add/edit mode
         dateTimeForVariables.value = {
@@ -1109,23 +1555,27 @@ export default defineComponent({
       }
     };
 
-    const goBack = async () => {
-      // Clean up variables created during this session (on discard)
-      // Remove variables that were created in this session from the dashboard data
+    // A relative range such as "Past 15 Minutes" must end now for every run, not only on Apply.
+    const refreshDateTime = () => {
+      dateTimePickerRef.value?.refresh();
+      updateDateTime();
+    };
+
+    const cleanupSessionVariables = () => {
       if (
         variablesCreatedInSession.value.length > 0 &&
         currentDashboardData.data?.variables?.list
       ) {
-        currentDashboardData.data.variables.list =
-          currentDashboardData.data.variables.list.filter(
-            (v: any) => !variablesCreatedInSession.value.includes(v.name),
-          );
+        currentDashboardData.data.variables.list = currentDashboardData.data.variables.list.filter(
+          (v: any) => !variablesCreatedInSession.value.includes(v.name),
+        );
       }
-
-      // Clear the tracking arrays
       variablesCreatedInSession.value = [];
       variablesWithCurrentPanel.value = [];
+    };
 
+    // Session variables are cleaned up by the leave guard, since its Save option still needs them.
+    const goBack = async () => {
       return router.push({
         path: "/dashboards/view",
         query: {
@@ -1138,20 +1588,9 @@ export default defineComponent({
       });
     };
 
-    //watch dashboardpaneldata when changes, isUpdated will be true
-    watch(
-      () => dashboardPanelData.data,
-      () => {
-        if (isPanelConfigWatcherActivated) {
-          isPanelConfigChanged.value = true;
-        }
-      },
-      { deep: true },
-    );
-
     const beforeUnloadHandler = (e: any) => {
       //check is data updated or not
-      if (isPanelConfigChanged.value) {
+      if (hasUnsavedChanges()) {
         // Display a confirmation message
         const confirmMessage = t("dashboard.unsavedMessage"); // Some browsers require a return statement to display the message
         e.returnValue = confirmMessage;
@@ -1164,67 +1603,88 @@ export default defineComponent({
     // in cases where org is changed, we need to force a nvaigation, without warning
     let forceSkipBeforeUnloadListener = false;
 
-    onBeforeRouteLeave((to, from, next) => {
+    /** Carries out the leave dialog's answer; resolves true when the navigation may continue. */
+    const resolveLeave = async (choice: PanelLeaveChoice): Promise<boolean> => {
+      if (choice === "stay") return false;
+      if (choice === "save") {
+        leaveSaving.value = true;
+        try {
+          return await submitPanel("none");
+        } finally {
+          leaveSaving.value = false;
+          leaveDialogOpen.value = false;
+        }
+      }
+      if (choice === "keep") {
+        // An explicit Keep draft replaces a kept older draft; a refused write must not lose the edits silently.
+        if (!writeSessionDraft(true)) {
+          showErrorNotification(t("dashboard.panelDraft.keepFailed"));
+          return false;
+        }
+        draftAutosave.release();
+      } else {
+        discardDraft();
+      }
+      // A guard redirect re-runs this guard, which must not ask again.
+      panelBaseline = JSON.parse(JSON.stringify(dashboardPanelData.data));
+      cleanupSessionVariables();
+      return true;
+    };
+
+    onBeforeRouteLeave(async (to, from, next) => {
       // check if it is a force navigation, then allow
       if (forceSkipBeforeUnloadListener) {
         next();
         return;
       }
-
-      // else continue to warn user
-      if (from.path === "/dashboards/add_panel" && isPanelConfigChanged.value) {
-        const confirmMessage = t("dashboard.unsavedMessage");
-        if (window.confirm(confirmMessage)) {
-          // User confirmed navigation - clean up variables created during this session
-          if (
-            variablesCreatedInSession.value.length > 0 &&
-            currentDashboardData.data?.variables?.list
-          ) {
-            currentDashboardData.data.variables.list =
-              currentDashboardData.data.variables.list.filter(
-                (v: any) => !variablesCreatedInSession.value.includes(v.name),
-              );
-          }
-          variablesCreatedInSession.value = [];
-          variablesWithCurrentPanel.value = [];
-          // User confirmed, allow navigation
-          next();
-        } else {
-          // User canceled, prevent navigation
-          next(false);
-        }
-      } else {
-        // No unsaved changes or not leaving the edit route, allow navigation
+      // The old session is already dead and its drafts stay, so the panel is kept as after an expired session.
+      if (draftSignOutForced.value) {
+        onLeaveChoice("stay");
+        draftAutosave.flush();
         next();
+        return;
       }
+
+      if (from.path !== "/dashboards/add_panel" || !hasUnsavedChanges()) {
+        // Edits that were undone must not leave their earlier draft behind.
+        draftAutosave.flush();
+        cleanupSessionVariables();
+        next();
+        return;
+      }
+
+      // A second navigation while the dialog is up must not stack another dialog.
+      if (leaveResolver) {
+        next(false);
+        return;
+      }
+
+      if (await resolveLeave(await askLeave())) next();
+      else next(false);
     });
     const panelTitle = computed(() => {
       return { title: dashboardPanelData.data.title };
     });
 
     //validate the data
-    const isValid = (onlyChart = false, isFieldsValidationRequired = true) => {
+    const isValid = (onlyChart = false, isFieldsValidationRequired = true, notify = true) => {
       const errors = errorData.errors;
       errors.splice(0);
       const dashboardData = dashboardPanelData;
 
       // check if name of panel is there
       if (!onlyChart) {
-        if (
-          dashboardData.data.title == null ||
-          dashboardData.data.title.trim() == ""
-        ) {
-          errors.push("Name of Panel is required");
+        if (dashboardData.data.title == null || dashboardData.data.title.trim() == "") {
+          errors.push(t("dashboard.addPanel.nameOfPanelRequired"));
         }
       }
 
       // will push errors in errors array
       validatePanel(errors, isFieldsValidationRequired);
 
-      if (errors.length) {
-        showErrorNotification(
-          "There are some errors, please fix them and try again",
-        );
+      if (errors.length && notify) {
+        // This view's `errorData` is rendered nowhere, so the toast is all the user gets.
+        showErrorNotification(raw(errors.join(", ")));
       }
 
       if (errors.length) {
@@ -1234,18 +1694,98 @@ export default defineComponent({
       }
     };
 
-    const savePanelChangesToDashboard = async (dashId: string) => {
-      if (
-        dashboardPanelData.data.type === "custom_chart" &&
-        errorData.errors.length > 0
-      ) {
-        showErrorNotification(
-          "There are some errors, please fix them and try again",
-        );
+    const rememberPanelStream = () => {
+      const fields = dashboardPanelData.data.queries?.find(
+        (query: any) => query?.fields?.stream,
+      )?.fields;
+      if (!fields) return;
+      saveDashboardPanelStream(
+        store.state.selectedOrganization.identifier,
+        fields.stream_type,
+        fields.stream,
+      );
+    };
+
+    const stayInEditor = async (wasNew: boolean) => {
+      if (wasNew) {
+        editMode.value = true;
+        draftPanelId = String(dashboardPanelData.data.id);
+        // A same-route replace runs no leave guard, so the new panel moves to edit mode without a prompt.
+        await router.replace({ query: { ...route.query, panelId: draftPanelId } });
+      }
+      // Reloaded so variables and the dashboard version used by the conflict check match the server.
+      await loadDashboard({ keepTime: true });
+      draftBasePanel = JSON.parse(JSON.stringify(dashboardPanelData.data));
+      panelBaseline = JSON.parse(JSON.stringify(dashboardPanelData.data));
+      showPositiveNotification(t("toastMessages.dashboard.panelSaved"));
+    };
+
+    const finishPanelSave = async (dashId: string, mode: PanelSaveMode = "view") => {
+      const wasNew = !editMode.value;
+      rememberPanelStream();
+      analytics.track("dashboard_panel_saved", {
+        chart_type: dashboardPanelData.data.type,
+        is_new: wasNew,
+        ...(mode === "stay" ? { stay: true } : {}),
+      });
+
+      discardDraft();
+      if (mode !== "stay") isUnsavedTrackingActive = false;
+
+      // The author sees the value just saved, not an older view-mode override of this panel.
+      clearExemplarOverride(
+        exemplarOverrideKey(
+          store.state.selectedOrganization.identifier,
+          dashId,
+          String(dashboardPanelData.data.id),
+        ),
+      );
+
+      // Clear variables created during session since panel is being saved
+      variablesCreatedInSession.value = [];
+      variablesWithCurrentPanel.value = [];
+
+      if (mode === "stay") return stayInEditor(wasNew);
+      // The leave dialog's own navigation continues once this resolves.
+      if (mode === "none") return;
+
+      await nextTick();
+      await router.push({
+        path: "/dashboards/view",
+        query: {
+          ...routeQueryParamsOnMount,
+          org_identifier: store.state.selectedOrganization.identifier,
+          dashboard: dashId,
+          folder: route.query.folder ?? "default",
+          tab: route.query.tab ?? currentDashboardData.data.tabs[0].tabId,
+        },
+      });
+    };
+
+    const onPanelConflictResolved = async (dashId: string, outcome: ConflictOutcome) => {
+      // Reload discards my edit, so the editor must not prompt; the view then shows exactly what is saved.
+      if (outcome === "reloaded") {
+        isUnsavedTrackingActive = false;
+        discardDraft();
+        await goBack();
         return;
       }
+      // Whatever mode started the save, a resolved conflict lands on the dashboard view.
+      await finishPanelSave(dashId);
+    };
+
+    /** Resolves true once the panel is saved; false on validation errors, failures and conflicts. */
+    const savePanelChangesToDashboard = async (
+      dashId: string,
+      mode: PanelSaveMode = "view",
+    ): Promise<boolean> => {
+      // Left generic: these errors are never cleared before this guard, so they can be stale.
+      if (dashboardPanelData.data.type === "custom_chart" && errorData.errors.length > 0) {
+        showErrorNotification(t("dashboard.addPanel.fixErrors"));
+        return false;
+      }
       if (!isValid(false, true)) {
-        return;
+        return false;
       }
 
       try {
@@ -1267,20 +1807,17 @@ export default defineComponent({
               }
             });
 
-            // Update the panel data in currentDashboardData
-            const tab = currentDashboardData.data.tabs.find(
-              (t: any) =>
-                t.tabId ===
-                (route.query.tab ?? currentDashboardData.data.tabs[0].tabId),
+            // Same any-tab lookup as loading: a panel moved to another tab must not save as variables only.
+            const found = findPanelById(
+              currentDashboardData.data,
+              dashboardPanelData.data.id,
+              route.query.tab ?? currentDashboardData.data.tabs[0].tabId,
             );
-            if (tab) {
-              const panelIndex = tab.panels.findIndex(
-                (p: any) => p.id === dashboardPanelData.data.id,
-              );
-              if (panelIndex !== -1) {
-                tab.panels[panelIndex] = dashboardPanelData.data;
-              }
+            if (!found) {
+              showErrorNotification(t("dashboard.panelDraft.panelMissingOnSave"));
+              return false;
             }
+            found.tab.panels[found.index] = dashboardPanelData.data;
 
             // Save the entire dashboard (including new variables and updated panel)
             const errorMessageOnSave = await updateDashboard(
@@ -1293,10 +1830,11 @@ export default defineComponent({
 
             if (errorMessageOnSave instanceof Error) {
               errorData.errors.push(
-                "Error saving panel configuration : " +
-                  errorMessageOnSave.message,
+                t("dashboard.addPanel.errorSavingPanelConfig", {
+                  message: errorMessageOnSave.message,
+                }),
               );
-              return;
+              return false;
             }
           } else {
             // No new variables, just update the panel
@@ -1309,15 +1847,15 @@ export default defineComponent({
             );
             if (errorMessageOnSave instanceof Error) {
               errorData.errors.push(
-                "Error saving panel configuration : " +
-                  errorMessageOnSave.message,
+                t("dashboard.addPanel.errorSavingPanelConfig", {
+                  message: errorMessageOnSave.message,
+                }),
               );
-              return;
+              return false;
             }
           }
         } else {
-          const panelId =
-            "Panel_ID" + Math.floor(Math.random() * (99999 - 10 + 1)) + 10;
+          const panelId = "Panel_ID" + Math.floor(Math.random() * (99999 - 10 + 1)) + 10;
 
           dashboardPanelData.data.id = panelId;
           chartData.value = JSON.parse(JSON.stringify(dashboardPanelData.data));
@@ -1351,9 +1889,7 @@ export default defineComponent({
             variablesCreatedInSession.value.length > 0
               ? variablesCreatedInSession.value
                   .map((name: string) =>
-                    currentDashboardData.data?.variables?.list?.find(
-                      (v: any) => v.name === name,
-                    ),
+                    currentDashboardData.data?.variables?.list?.find((v: any) => v.name === name),
                   )
                   .filter((v: any) => v !== undefined)
               : undefined;
@@ -1369,69 +1905,79 @@ export default defineComponent({
           );
           if (errorMessageOnSave instanceof Error) {
             errorData.errors.push(
-              "Error saving panel configuration  : " +
-                errorMessageOnSave.message,
+              t("dashboard.addPanel.errorSavingPanelConfig2", {
+                message: errorMessageOnSave.message,
+              }),
             );
-            return;
+            return false;
           }
         }
-
-        isPanelConfigWatcherActivated = false;
-        isPanelConfigChanged.value = false;
-
-        // Clear variables created during session since panel is being saved
-        variablesCreatedInSession.value = [];
-        variablesWithCurrentPanel.value = [];
-
-        await nextTick();
-        return router.push({
-          path: "/dashboards/view",
-          query: {
-            ...routeQueryParamsOnMount,
-            org_identifier: store.state.selectedOrganization.identifier,
-            dashboard: dashId,
-            folder: route.query.folder ?? "default",
-            tab: route.query.tab ?? currentDashboardData.data.tabs[0].tabId,
-          },
-        });
+        await finishPanelSave(dashId, mode);
+        return true;
       } catch (error: any) {
-        if (error?.response?.status === 409) {
-          showConfictErrorNotificationWithRefreshBtn(
-            error?.response?.data?.message ??
-              error?.message ??
-              (editMode.value
-                ? "Error while updating panel"
-                : "Error while creating panel"),
-          );
+        if (saveConflict.isConflict(error)) {
+          void saveConflict.openConflict({
+            dashboardId: dashId,
+            folderId: (route.query.folder as string) ?? "default",
+            mine:
+              editMode.value && variablesCreatedInSession.value.length > 0
+                ? currentDashboardData.data
+                : undefined,
+            panelId: String(dashboardPanelData.data.id),
+            change: t(
+              editMode.value
+                ? "dashboard.saveConflict.change.editedPanel"
+                : "dashboard.saveConflict.change.addedPanel",
+              {
+                name: dashboardPanelData.data.title,
+              },
+            ),
+            onResolved: (outcome) => onPanelConflictResolved(dashId, outcome),
+          });
         } else {
           showErrorNotification(
             error?.message ??
               (editMode.value
-                ? "Error while updating panel"
-                : "Error while creating panel"),
+                ? t("dashboard.addPanel.errorUpdatingPanel")
+                : t("dashboard.addPanel.errorCreatingPanel")),
             {
               timeout: 2000,
             },
           );
         }
+        return false;
       }
     };
 
     const expandedSplitterHeight = ref(null);
 
     const handleChartApiError = (errorMsg: any) => {
-      if (typeof errorMsg === "string") {
-        errorMessage.value = errorMsg;
+      const errorText = typeof errorMsg === "string" ? errorMsg : (errorMsg?.message ?? "");
+
+      if (errorText) {
+        errorMessage.value = errorText;
         const errorList = errorData.errors ?? [];
         errorList.splice(0);
-        errorList.push(errorMsg);
-      } else if (errorMsg?.message) {
-        errorMessage.value = errorMsg.message ?? "";
-        const errorList = errorData.errors ?? [];
-        errorList.splice(0);
-        errorList.push(errorMsg.message);
+        errorList.push(errorText);
       } else {
         errorMessage.value = "";
+      }
+
+      // Locate the offending token in the query and squiggle it in the editor
+      // (shares the central engine; message text carries the DataFusion detail).
+      if (!errorText) {
+        dashboardSqlErrorRanges.value = [];
+      } else {
+        const idx = dashboardPanelData.layout.currentQueryIndex;
+        const currentQuery = dashboardPanelData.data.queries?.[idx];
+        rangesFromServerError({
+          message: errorText,
+          sqlMode: dashboardPanelData.data.queryType === "sql",
+          query: currentQuery?.query,
+          streamName: currentQuery?.fields?.stream,
+        }).then((ranges) => {
+          dashboardSqlErrorRanges.value = ranges;
+        });
       }
     };
 
@@ -1464,10 +2010,7 @@ export default defineComponent({
     });
 
     // provide variablesAndPanelsDataLoadingState to share data between components
-    provide(
-      "variablesAndPanelsDataLoadingState",
-      variablesAndPanelsDataLoadingState,
-    );
+    provide("variablesAndPanelsDataLoadingState", variablesAndPanelsDataLoadingState);
 
     // provide runQuery to allow child components (like QueryEditor AI bar) to trigger query execution
     provide("runQuery", runQuery);
@@ -1479,7 +2022,7 @@ export default defineComponent({
 
       return searchIds.flat() as string[];
     });
-    const { traceIdRef, cancelQuery } = useCancelQuery();
+    const { traceIdRef, cancelQuery } = useCancelQuery(t);
 
     const cancelAddPanelQuery = () => {
       traceIdRef.value = searchRequestTraceIds.value;
@@ -1489,9 +2032,7 @@ export default defineComponent({
     const disable = ref(false);
 
     watch(variablesAndPanelsDataLoadingState, () => {
-      const panelsValues = Object.values(
-        variablesAndPanelsDataLoadingState.panels,
-      );
+      const panelsValues = Object.values(variablesAndPanelsDataLoadingState.panels);
       disable.value = panelsValues.some((item: any) => item === true);
     });
 
@@ -1505,28 +2046,15 @@ export default defineComponent({
 
     // [END] cancel running queries
 
-    const inputStyle = computed(() => {
-      if (!dashboardPanelData.data.title) {
-        return { width: "200px" };
-      }
-
-      const contentWidth = Math.min(
-        dashboardPanelData.data.title.length * 8 + 60,
-        400,
-      );
-      return { width: `${contentWidth}px` };
-    });
-
-    const debouncedUpdateChartConfig = debounce((newVal, oldVal) => {
+    const debouncedUpdateChartConfig = debounce((newVal) => {
       if (!isEqual(chartData.value, newVal)) {
-        const configNeedsApiCall = checkIfConfigChangeRequiredApiCallOrNot(
-          chartData.value,
-          newVal,
-        );
+        const configNeedsApiCall = checkIfConfigChangeRequiredApiCallOrNot(chartData.value, newVal);
 
         if (!configNeedsApiCall) {
           chartData.value = JSON.parse(JSON.stringify(newVal));
-          panelEditorRef.value?.initChartData(newVal);
+          panelEditorRef.value?.initChartData(newVal, {
+            keepQueries: livePreview.isTypedPending.value,
+          });
 
           window.dispatchEvent(new Event("resize"));
         }
@@ -1545,48 +2073,41 @@ export default defineComponent({
     };
 
     const getContext = async () => {
-      return new Promise(async (resolve, reject) => {
-        try {
-          const isAddPanelPage = router.currentRoute.value.name === "addPanel";
+      try {
+        const isAddPanelPage = router.currentRoute.value.name === "addPanel";
 
-          const isStreamSelectedInDashboardPage =
-            dashboardPanelData.data.queries[
-              dashboardPanelData.layout.currentQueryIndex
-            ].fields.stream;
+        const isStreamSelectedInDashboardPage =
+          dashboardPanelData.data.queries[dashboardPanelData.layout.currentQueryIndex].fields
+            .stream;
 
-          if (!isAddPanelPage || !isStreamSelectedInDashboardPage) {
-            resolve("");
-            return;
-          }
-
-          const payload = {};
-
-          const stream =
-            dashboardPanelData.data.queries[
-              dashboardPanelData.layout.currentQueryIndex
-            ].fields.stream;
-
-          const streamType =
-            dashboardPanelData.data.queries[
-              dashboardPanelData.layout.currentQueryIndex
-            ].fields.stream_type;
-
-          if (!streamType || !stream?.length) {
-            resolve("");
-            return;
-          }
-
-          const schema = await getStream(stream, streamType, true);
-
-          payload["stream_name"] = stream;
-          payload["schema"] = schema.uds_schema || schema.schema || [];
-
-          resolve(payload);
-        } catch (error) {
-          console.error("Error in getContext for add panel page", error);
-          resolve("");
+        if (!isAddPanelPage || !isStreamSelectedInDashboardPage) {
+          return "";
         }
-      });
+
+        const payload: Record<string, unknown> = {};
+
+        const stream =
+          dashboardPanelData.data.queries[dashboardPanelData.layout.currentQueryIndex].fields
+            .stream;
+
+        const streamType =
+          dashboardPanelData.data.queries[dashboardPanelData.layout.currentQueryIndex].fields
+            .stream_type;
+
+        if (!streamType || !stream?.length) {
+          return "";
+        }
+
+        const schema = await getStream(stream, streamType, true);
+
+        payload["stream_name"] = stream;
+        payload["schema"] = schema.uds_schema || schema.schema || [];
+
+        return payload;
+      } catch (error) {
+        console.error("Error in getContext for add panel page", error);
+        return "";
+      }
     };
 
     const removeAiContextHandler = () => {
@@ -1597,10 +2118,7 @@ export default defineComponent({
 
     // Computed properties for current tab and panel IDs
     const currentTabId = computed(() => {
-      return (
-        (route.query.tab as string) ??
-        currentDashboardData.data?.tabs?.[0]?.tabId
-      );
+      return (route.query.tab as string) ?? currentDashboardData.data?.tabs?.[0]?.tabId;
     });
 
     const currentPanelId = computed(() => {
@@ -1611,6 +2129,122 @@ export default defineComponent({
       // In add mode, use "current_panel" as the panel ID before the panel is saved
       // This allows variables scoped to "current_panel" to be visible
       return dashboardPanelData.data.id || "current_panel";
+    });
+
+    const titleSuggestions = computed(() =>
+      getVariableSuggestions(currentDashboardData.data?.variables?.list, t, {
+        tabId: currentTabId.value,
+        panelId: currentPanelId.value,
+      }),
+    );
+
+    const getLiveVariables = (): any[] => {
+      if (variablesManager && variablesManager.variablesData.isInitialized) {
+        return variablesManager.getVariablesForPanel(
+          currentPanelId.value,
+          currentTabId.value || "",
+        );
+      }
+      return variablesData.values ?? [];
+    };
+
+    // Only builder-mode tabs; typed SQL/PromQL keeps the toast-then-run behaviour of Apply.
+    const collectBuilderTabErrors = (): string[] => {
+      const errors: string[] = [];
+      const panel = dashboardPanelData.data;
+      // An alert list reads the alerts API, so its empty builder query is not a missing query.
+      if (panel.type === "alert-list") return errors;
+      panel.queries.forEach((query: any, index: number) => {
+        if (query?.customQuery) return;
+        validateSQLPanelFields(
+          t,
+          panel,
+          index,
+          t("panel.xAxisShort"),
+          t("panel.yAxisShort"),
+          errors,
+          true,
+          "dashboard",
+        );
+        if (panel.queryType !== "promql") validateJoinFields(t, query?.joins, errors);
+        if ((query?.query ?? "").trim() === "") {
+          errors.push(t("dashboard.utils.queryIsEmpty", { index: index + 1 }));
+        }
+      });
+      return errors;
+    };
+
+    // Collected locally so the live check never writes the shared error list or toasts.
+    const collectBuilderErrors = (): string[] => {
+      const errors: string[] = [];
+      validatePanel(errors, true);
+      // A half-built filter waits even when the SQL drops it, or the live run would show unfiltered data.
+      dashboardPanelData.data.queries.forEach((query: any) => {
+        if (query?.customQuery) return;
+        validateConditions(t, query?.fields?.filter?.conditions ?? [], errors);
+      });
+      return [...errors, ...collectBuilderTabErrors()];
+    };
+
+    const isBuilderValidSilently = () => collectBuilderErrors().length === 0;
+
+    const runLivePreview = () => {
+      updateCommittedVariables();
+      chartData.value = JSON.parse(JSON.stringify(dashboardPanelData.data));
+      panelEditorRef.value?.initChartData(dashboardPanelData.data);
+      refreshDateTime();
+      // The editor's own run records what was loaded (e.g. the sparkline), so Apply stops showing it as pending.
+      panelEditorRef.value?.runQuery();
+    };
+
+    // Same switch as the dashboard's Auto Run: ZO_AUTO_QUERY_ENABLED plus the user's on/off choice.
+    const { isAutoRunAvailable, isAutoRunOn, toggleAutoRun } = useAutoRunToggle();
+
+    const livePreview = usePanelLivePreview({
+      panel: () => dashboardPanelData.data,
+      applied: () => panelEditorRef.value?.chartData,
+      liveVariables: getLiveVariables,
+      committedVariables: () => updatedVariablesData.values,
+      isBuilderValid: isBuilderValidSilently,
+      isLoading: disable,
+      run: runLivePreview,
+      pendingApply: () =>
+        (panelEditorRef.value?.sparklinePendingApply ?? false) || isTimeChangePending.value,
+      autoRun: () => isAutoRunOn.value,
+    });
+
+    // Turning Auto Run back on applies a range picked while it was off.
+    watch(isAutoRunOn, (on) => {
+      if (on && isTimeChangePending.value) refreshDateTime();
+    });
+
+    const isOutDated = computed(() => livePreview.isPending.value);
+
+    const applyVariant = computed(() => {
+      // Only enterprise can cancel a query, so only there does Apply turn into a red Cancel.
+      if (config.isEnterprise === "true" && searchRequestTraceIds.value.length > 0) {
+        return "destructive";
+      }
+      return livePreview.isPending.value ? "pending" : "primary";
+    });
+
+    const showApplyMenu = computed(
+      () => config.isEnterprise === "true" || isAutoRunAvailable.value,
+    );
+
+    const applyTooltip = computed(() => {
+      switch (livePreview.applyState.value) {
+        case "typed":
+          return t("panel.applyTooltipTyped");
+        case "slow":
+          return t("panel.applyTooltipSlow");
+        case "pending":
+          return t("panel.applyTooltipPending");
+        case "incomplete":
+          return t("panel.applyTooltipIncomplete");
+        default:
+          return t("panel.applyTooltipRefresh");
+      }
     });
 
     /**
@@ -1649,9 +2283,7 @@ export default defineComponent({
 
       if (isEdit) {
         // Find and update
-        const index = variablesList.findIndex(
-          (v: any) => v.name === oldVariableName,
-        );
+        const index = variablesList.findIndex((v: any) => v.name === oldVariableName);
         if (index !== -1) {
           variablesList[index] = variableData;
           // Also update tracking
@@ -1659,16 +2291,14 @@ export default defineComponent({
             variablesCreatedInSession.value.includes(oldVariableName) &&
             oldVariableName !== variableData.name
           ) {
-            const trackIndex =
-              variablesCreatedInSession.value.indexOf(oldVariableName);
+            const trackIndex = variablesCreatedInSession.value.indexOf(oldVariableName);
             variablesCreatedInSession.value[trackIndex] = variableData.name;
           }
           if (
             variablesWithCurrentPanel.value.includes(oldVariableName) &&
             oldVariableName !== variableData.name
           ) {
-            const trackIndex =
-              variablesWithCurrentPanel.value.indexOf(oldVariableName);
+            const trackIndex = variablesWithCurrentPanel.value.indexOf(oldVariableName);
             variablesWithCurrentPanel.value[trackIndex] = variableData.name;
           }
         }
@@ -1684,8 +2314,7 @@ export default defineComponent({
       isAddVariableOpen.value = false;
 
       // Update variablesWithCurrentPanel tracking
-      const usesCurrentPanel =
-        variableData.panels && variableData.panels.includes("current_panel");
+      const usesCurrentPanel = variableData.panels && variableData.panels.includes("current_panel");
       if (usesCurrentPanel) {
         if (!variablesWithCurrentPanel.value.includes(variableData.name)) {
           variablesWithCurrentPanel.value.push(variableData.name);
@@ -1700,11 +2329,16 @@ export default defineComponent({
 
       selectedVariableToEdit.value = null;
 
+      await reinitializeVariables();
+
+      // The VariablesValueSelector components should automatically pick up
+      // the new variables from the manager through their computed properties
+    };
+
+    const reinitializeVariables = async () => {
+      const variablesList = currentDashboardData.data?.variables?.list ?? [];
       // Re-initialize manager with updated list
-      await variablesManager.initialize(
-        variablesList,
-        currentDashboardData.data,
-      );
+      await variablesManager.initialize(variablesList, currentDashboardData.data);
 
       // Restore visibility
       // 1. Tab visibility
@@ -1715,10 +2349,7 @@ export default defineComponent({
 
       // 2. Panel visibility (Edit Mode)
       if (editMode.value && route.query.panelId) {
-        variablesManager.setPanelVisibility(
-          route.query.panelId as string,
-          true,
-        );
+        variablesManager.setPanelVisibility(route.query.panelId as string, true);
       } else {
         // 3. Panel visibility (Add Mode - current_panel)
         // In add mode, mark "current_panel" as visible so variables can load
@@ -1733,31 +2364,74 @@ export default defineComponent({
       // 5. Trigger variable data reload to ensure new variables are displayed
       // Wait for Vue to process the manager updates
       await nextTick();
-
-      // The VariablesValueSelector components should automatically pick up
-      // the new variables from the manager through their computed properties
     };
 
-    const isPartialData = ref(false);
-    const isPanelLoading = ref(false);
-    const isCachedDataDifferWithCurrentTimeRange = ref(false);
-
-    const handleIsPartialDataUpdate = (data: boolean) => {
-      isPartialData.value = data;
+    /** A new-panel draft is saved into the tab it was written in, while that tab still exists. */
+    const moveNewDraftToItsTab = async (draft: PanelDraft) => {
+      const tabId = draft.tabId;
+      if (editMode.value || !tabId || tabId === currentTabId.value) return;
+      const tabs = currentDashboardData.data?.tabs ?? [];
+      if (!tabs.some((tab: any) => tab?.tabId == tabId)) return;
+      await router.replace({ query: { ...route.query, tab: tabId } });
+      variablesManager.setTabVisibility(tabId, true);
     };
 
-    const handleLoadingStateChange = (data: boolean) => {
-      isPanelLoading.value = data;
+    /** Adds back the draft's session variables whose names are still free on the dashboard. */
+    const restoreSessionVariables = async (draft: PanelDraft) => {
+      const stored = draft.sessionVariables ?? [];
+      if (!stored.length) return;
+      if (!currentDashboardData.data.variables) {
+        currentDashboardData.data.variables = { list: [] };
+      }
+      const list = currentDashboardData.data.variables.list;
+      let skipped = 0;
+      stored.forEach((variable: any) => {
+        if (list.some((v: any) => v.name === variable.name)) {
+          skipped++;
+          return;
+        }
+        list.push(JSON.parse(JSON.stringify(variable)));
+        variablesCreatedInSession.value.push(variable.name);
+      });
+      variablesWithCurrentPanel.value = (draft.variablesWithCurrentPanel ?? []).filter((name) =>
+        variablesCreatedInSession.value.includes(name),
+      );
+      if (skipped) {
+        showInfoNotification(
+          t("dashboard.panelDraft.variablesSkipped", { count: skipped }, skipped),
+        );
+      }
+      if (skipped < stored.length) await reinitializeVariables();
     };
 
-    const handleIsCachedDataDifferWithCurrentTimeRangeUpdate = (
-      data: boolean,
-    ) => {
-      isCachedDataDifferWithCurrentTimeRange.value = data;
-    };
+    // ── Keyboard shortcuts ────────────────────────
+    useShortcuts([
+      {
+        id: "panelEditorRun",
+        handler: () => runQuery(false),
+      },
+      {
+        id: "panelEditorSave",
+        // Form-driven like the header Save, but the editor stays open afterwards.
+        handler: () => saveAndStay(),
+      },
+      {
+        id: "panelEditorBack",
+        handler: () => goBack(),
+      },
+      {
+        id: "panelEditorQueryInspector",
+        handler: () => {
+          if (isInputFocused()) return;
+          showViewPanel.value = true;
+        },
+      },
+    ]);
 
     return {
       t,
+      titleSuggestions,
+      isMobile,
       updateDateTime,
       goBack,
       savePanelChangesToDashboard,
@@ -1769,6 +2443,8 @@ export default defineComponent({
       chartData,
       editMode,
       selectedDate,
+      appliedDateKey,
+      isTimeChangePending,
       errorData,
       handleChartApiError,
       variablesDataUpdated,
@@ -1776,7 +2452,9 @@ export default defineComponent({
       variablesData,
       liveVariablesData,
       updatedVariablesData,
-      savePanelData,
+      onSave,
+      form,
+      isSavingPanel,
       resetAggregationFunction,
       isOutDated,
       store,
@@ -1795,11 +2473,19 @@ export default defineComponent({
       cancelAddPanelQuery,
       disable,
       config,
-      inputStyle,
+      panelAutoName,
       setTimeForVariables,
       dateTimeForVariables,
       seriesData,
       onApplyBtnClick,
+      livePreview,
+      isBuilderValidSilently,
+      isAutoRunAvailable,
+      isAutoRunOn,
+      toggleAutoRun,
+      showApplyMenu,
+      applyVariant,
+      applyTooltip,
       shouldRefreshWithoutCache,
       maxQueryRangeWarning,
       limitNumberOfSeriesWarningMessage,
@@ -1813,61 +2499,25 @@ export default defineComponent({
       currentPanelId,
       panelEditorRef,
       dashboardDataForPanelEditor,
+      submitPanel,
+      saveAndStay,
+      draftsEnabled,
+      draftSigningOut,
+      draftSignOutDiscardOnly,
+      signOutOtherDrafts,
+      restoreDraft,
+      restoreDialogOpen,
+      restoreChangedOnServer,
+      onRestoreChoice,
+      leaveDialogOpen,
+      leaveSaving,
+      onLeaveChoice,
     };
   },
   methods: {
-    goBackToDashboardList(evt: any, row: any) {
+    goBackToDashboardList() {
       this.goBack();
     },
   },
 });
 </script>
-
-<style lang="scss" scoped>
-.dynamic-input {
-  min-width: 200px;
-  max-width: 500px;
-  transition: width 0.2s ease;
-}
-
-.add-variable-drawer-overlay {
-  position: fixed;
-  top: 0;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  background-color: rgba(0, 0, 0, 0.5);
-  z-index: 6000;
-  display: flex;
-  justify-content: flex-end;
-}
-
-.add-variable-drawer-panel {
-  width: 900px;
-  height: 100vh;
-  background-color: white;
-  box-shadow: -2px 0 8px rgba(0, 0, 0, 0.15);
-  overflow: hidden;
-  border-radius: 0 !important;
-
-  :deep(.column.full-height) {
-    height: 100%;
-    display: flex;
-    flex-direction: column;
-  }
-
-  :deep(.scrollable-content) {
-    max-height: calc(100vh - 140px);
-    overflow-y: auto;
-  }
-
-  :deep(.sticky-footer) {
-    padding: 6px 6px;
-    margin-top: auto;
-  }
-}
-
-.theme-dark .add-variable-drawer-panel {
-  background-color: #1a1a1a;
-}
-</style>

@@ -16,158 +16,186 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 <!-- eslint-disable vue/x-invalid-end-tag -->
 <template>
-  <q-page class="q-pa-none q-pt-xs" style="min-height: inherit;" >
-    <div class="tw:flex tw:justify-between tw:items-center q-pb-md card-container tw:h-[62px] tw:mb-2 tw:ml-2 tw:mr-3 tw:px-3 tw:py-4">
-    <div class="head q-table__title ">
-      {{ headerBasedOnRoute() }}
-    </div>
-    <div v-if="isUsageRoute" class="tw:flex tw:gap-2 tw:items-center ">
-      <div class="custom-usage-date-select">
-          <q-select
-            dense
-            borderless
-            v-model="usageDate"
-            :options="options"
-            emit-value
-            map-options
-            icon="schedule"
-            @update:model-value="(value: any) => selectUsageDate()"
-            class="q-pa-none q-mx-none tw:h-[40px] q-mt-xs"
-          >
-          <template v-slot:prepend>
-            <q-icon name="schedule" size="xs" class="tw:mr-2 tw:mt-1" @click.stop.prevent />
-          </template>
-          </q-select>
-        </div>
-        <div class="tw:flex tw:items-center ">
-          <div class="app-tabs-container tw:h-[36px] ">
-              <AppTabs class=" tabs-selection-container"  :tabs="tabs" :activeTab="usageDataType" @update:activeTab="(value: any) => updateActiveTab(value)" />
-
-          </div>
-        </div>
-    </div>
+  <OPageLayout :title="raw(headerBasedOnRoute())" icon="paid" bleed>
+    <template v-if="isUsageRoute" #title>
+      <span class="inline-flex items-center gap-2">
+        {{ raw(headerBasedOnRoute()) }}
+        <BetaBadge />
+      </span>
+    </template>
+    <template #actions>
+      <div v-if="isOrgGroupRoute" class="flex items-center gap-2">
+        <OButton
+          v-if="orgGroupInvite.canInvite"
+          variant="primary"
+          size="sm-action"
+          data-test="org-group-invite-org-btn"
+          @click="orgGroupInvite.trigger++"
+        >
+          {{ t("billing.billingGroup.inviteOrgButton") }}
+        </OButton>
       </div>
-    <q-splitter
+    </template>
+    <OSplitter
       v-model="splitterModel"
       unit="px"
-      class="logs-splitter-smooth"
+      :horizontal="false"
+      before-class="border-e border-border-default"
+      class="min-h-0 flex-1"
     >
       <template v-slot:before>
-        <div class="tw:w-full tw:pl-[0.625rem] tw:pb-[0.625rem] ">
-          <div class="card-container" style="min-height: calc(100vh - var(--navbar-height) - 87px);">
-            <q-tabs
-              v-model="billingtab"
-              indicator-color="transparent"
-              inline-label
-              vertical
-            >
-
-          <q-route-tab
-            exact
-            name="plans"
-            :to="
-              '/billings/plans?org_identifier=' +
-              store.state.selectedOrganization.identifier
-            "
-            :icon="'img:' + getImageURL('images/common/plan_icon.svg')"
-            :label="t('billing.plansLabel')"
-            content-class="tab_content"
-          />
-          <q-route-tab
-            exact
-            default
-            name="usage"
-            :to="
-              '/billings/usage?org_identifier=' +
-              store.state.selectedOrganization.identifier +
-              '&usage_date=' +
-              usageDate + 
-              '&data_type=' +
-              usageDataType
-            "
-            :icon="'img:' + getImageURL('images/common/usage_icon.svg')"
-            :label="t('billing.usageLabel')"
-            content-class="tab_content"
-          />
-          <q-route-tab
-            v-if="showInvoiceTab"
-            exact
-            name="invoice_history"
-            :to="
-              '/billings/invoice_history?org_identifier=' +
-              store.state.selectedOrganization.identifier
-            "
-            :icon="'img:' + getImageURL('images/common/invoice_icon.svg')"
-            :label="t('billing.invoiceHistoryLabel')"
-            content-class="tab_content"
-          />
-        </q-tabs>
-        <!-- <q-btn
+        <div class="h-full w-full ps-2.5 pt-2 pb-2.5">
+          <div class="h-full overflow-y-auto">
+            <OTabs v-model="billingtab" orientation="vertical">
+              <ORouteTab
+                exact
+                name="plans"
+                data-test="billing-tab-plans"
+                :to="
+                  '/billings/plans?org_identifier=' + store.state.selectedOrganization.identifier
+                "
+                :icon="'img:' + getImageURL('images/common/plan_icon.svg')"
+                :label="t('billing.plansLabel')"
+              />
+              <ORouteTab
+                exact
+                name="usage"
+                data-test="billing-tab-usage"
+                :to="
+                  '/billings/usage?org_identifier=' + store.state.selectedOrganization.identifier
+                "
+                :icon="'img:' + getImageURL('images/common/usage_icon.svg')"
+                :label="t('billing.usageLabel')"
+              />
+              <ORouteTab
+                v-if="showInvoiceTab"
+                exact
+                name="invoice_history"
+                data-test="billing-tab-invoices"
+                :to="
+                  '/billings/invoice_history?org_identifier=' +
+                  store.state.selectedOrganization.identifier
+                "
+                :icon="'img:' + getImageURL('images/common/invoice_icon.svg')"
+                :label="t('billing.invoiceHistoryLabel')"
+              />
+              <ORouteTab
+                v-if="config.isCloud == 'true'"
+                exact
+                name="billing_group"
+                data-test="billing-tab-group"
+                :to="
+                  '/billings/billing_group?org_identifier=' +
+                  store.state.selectedOrganization.identifier
+                "
+                icon="groups"
+                :label="t('billing.billingGroup.tabLabel')"
+              />
+            </OTabs>
+            <!-- <OButton
               data-test="logs-search-field-list-collapse-btn"
-              :icon="showSidebar ? 'chevron_left' : 'chevron_right'"
               :title="showSidebar ? 'Collapse Fields' : 'Open Fields'"
+              variant="ghost"
+              size="icon-sm"
               :class="showSidebar ? 'splitter-icon-collapse' : 'splitter-icon-expand'"
-              color="primary"
-              size="sm"
-              dense
-              round
               @click="collapseSidebar"
-            /> -->
+            >
+              <OIcon :name="showSidebar ? 'chevron-left' : 'chevron-right'" size="sm" />
+            </OButton> -->
           </div>
         </div>
-
       </template>
 
       <template v-slot:after>
-        <div class="tw:w-full tw:h-full tw:pr-[0.625rem] tw:pb-[0.625rem]">
-          <div class="card-container q-pb-md"  style="height: calc(100vh - var(--navbar-height) - 87px);">
-            <router-view title=""> </router-view>
+        <div class="flex h-full w-full flex-col pt-2">
+          <div class="flex min-h-0 flex-1 gap-2.5 pe-2.5 pb-2.5">
+            <div
+              class="h-full min-w-0 flex-1 overflow-y-auto"
+              :class="{ 'flex flex-col': isUsageRoute }"
+            >
+              <TrialPeriod
+                v-if="isUsageRoute && billingInfoLoaded"
+                current-page="usage"
+                :provider="billingProvider"
+                class="ms-2 me-3 mb-3 shrink-0"
+              />
+              <router-view title="" :class="{ 'min-h-0 flex-1': isUsageRoute }"> </router-view>
+            </div>
           </div>
         </div>
       </template>
-    </q-splitter>
-  </q-page>
+    </OSplitter>
+  </OPageLayout>
 </template>
 
 <script lang="ts">
+import ORouteTab from "@/lib/navigation/Tabs/ORouteTab.vue";
+import OTabs from "@/lib/navigation/Tabs/OTabs.vue";
+import OButton from "@/lib/core/Button/OButton.vue";
 // @ts-ignore
-import { defineComponent, ref, onBeforeMount, computed, onMounted } from "vue";
-import { useI18n } from "vue-i18n";
+import { defineComponent, ref, computed, onMounted, provide, reactive, watch } from "vue";
+import useBreakpoint from "@/composables/useBreakpoint";
+import { raw, useI18nTyped } from "@/types/i18n";
 import { useStore } from "vuex";
 import { useRouter } from "vue-router";
-import { useQuasar } from "quasar";
 import config from "@/aws-exports";
-import ConfirmDialog from "@/components/ConfirmDialog.vue";
-import Usage from "./usage.vue";
 import { getImageURL } from "@/utils/zincutils";
-import AppTabs from "@/components/common/AppTabs.vue";
+import { resolveTab } from "@/utils/routeTabMaps";
+import OPageLayout from "@/lib/core/PageLayout/OPageLayout.vue";
+
 import BillingService from "@/services/billings";
+import OSplitter from "@/lib/core/Splitter/OSplitter.vue";
+import TrialPeriod from "./TrialPeriod.vue";
+import BetaBadge from "@/components/common/BetaBadge.vue";
 
 export default defineComponent({
   name: "PageIngestion",
-  components: { ConfirmDialog, Usage, AppTabs },
+  components: {
+    OPageLayout,
+    OTabs,
+    ORouteTab,
+    OSplitter,
+    OButton,
+    TrialPeriod,
+    BetaBadge,
+  },
   setup() {
-    const { t } = useI18n();
+    const { t } = useI18nTyped();
     const store = useStore();
-    const q = useQuasar();
     const router: any = useRouter();
-    const billingtab = ref("usage");
-    const usageDataType = ref(router.currentRoute.value.query.data_type || "gb");
+    // Default/fallback tab is "plans" — that's where /billings redirects on
+    // mount, so falling back to "usage" made the Usage tab flash-highlight
+    // first before the redirect settled.
+    const billingtab = ref(
+      resolveTab("billings", router.currentRoute.value.name as string, "plans"),
+    );
     const showSidebar = ref(true);
     const lastSplitterPosition = ref(200);
     const splitterModel = ref(220);
     const billingProvider = ref(""); // empty until loaded
+    const isPaidUser = ref(false);
     const billingInfoLoaded = ref(false);
+    // Same rule TrialPeriod uses to show its strip.
+    const isTrialOrg = computed(() => {
+      const expiry = store.state.organizationData?.organizationSettings?.free_trial_expiry;
+      return (
+        expiry !== undefined && expiry !== null && expiry !== "" && billingProvider.value !== "aws"
+      );
+    });
 
     // Fetch billing info to determine provider
     const fetchBillingInfo = async () => {
       try {
         const res = await BillingService.list_subscription(
-          store.state.selectedOrganization.identifier
+          store.state.selectedOrganization.identifier,
         );
         billingProvider.value = res.data?.provider || "";
-      } catch (e) {
-        console.error("Failed to fetch billing info:", e);
+        isPaidUser.value = (res.data?.customer_id?.length ?? 0) > 0;
+      } catch (e: any) {
+        // 401 is handled globally (http.ts logs out); 403 means the user has no billing access.
+        if (e?.response?.status !== 401 && e?.response?.status !== 403) {
+          console.error("Failed to fetch billing info:", e);
+        }
         billingProvider.value = "";
       } finally {
         billingInfoLoaded.value = true;
@@ -188,17 +216,35 @@ export default defineComponent({
       }
     };
 
+    const { isMobile } = useBreakpoint();
+    watch(
+      isMobile,
+      (mobile) => {
+        if (mobile && showSidebar.value) collapseSidebar();
+      },
+      { immediate: true },
+    );
+
     onMounted(async () => {
       // Fetch billing info to determine provider type
       await fetchBillingInfo();
-      if (router.currentRoute.value.name == "billings" || router.currentRoute.value.name == "plans") {
+
+      if (router.currentRoute.value.name == "billings" && isTrialOrg.value) {
+        billingtab.value = "usage";
+        router.push({
+          path: "/billings/usage",
+          query: { org_identifier: store.state.selectedOrganization.identifier },
+        });
+      } else if (
+        router.currentRoute.value.name == "billings" ||
+        router.currentRoute.value.name == "plans"
+      ) {
         billingtab.value = "plans";
-        router.push({ path: "/billings/plans", query: { org_identifier: store.state.selectedOrganization.identifier } });
+        router.push({
+          path: "/billings/plans",
+          query: { org_identifier: store.state.selectedOrganization.identifier },
+        });
       }
-      // else {
-      //   billingtab.value = router.currentRoute.value.name;
-      //   router.push({ path: "/billings/" + router.currentRoute.value.name });
-      // }
     });
 
     const headerBasedOnRoute = () => {
@@ -208,41 +254,26 @@ export default defineComponent({
         return t("billing.plansLabel");
       } else if (router.currentRoute.value.name == "invoice_history") {
         return t("billing.invoiceHistoryLabel");
+      } else if (router.currentRoute.value.name == "billing_group") {
+        return t("billing.billingGroup.tabLabel");
       }
       return "";
     };
-    const usageDate = ref(router.currentRoute.value.query.usage_date || "30days");
-
     const isUsageRoute = computed(() => {
       return router.currentRoute.value.name == "usage";
-    })
-    const selectUsageDate = () => {
-      router.push({
-        path: '/billings/usage',
-        query: {
-          org_identifier: store.state.selectedOrganization.identifier,
-          usage_date: usageDate.value,
-          data_type: usageDataType.value
-        }
-      })
-      
-    }
-    const updateActiveTab = (value: any) => {
-      usageDataType.value = value;
-      selectUsageDate();
-    }
-    const tabs = [
-    {
-        label: 'Gb',
-        value: "gb",
-      },
-      {
-        label: 'Mb',
-        value: "mb",
-      }
-    ]
-
+    });
+    const isOrgGroupRoute = computed(() => {
+      return router.currentRoute.value.name == "billing_group";
+    });
+    // Shared with the BillingGroup route component (via inject): the child sets
+    // canInvite based on the org's role and we bump trigger to open its invite panel.
+    const orgGroupInvite = reactive({
+      trigger: 0,
+      canInvite: false,
+    });
+    provide("orgGroupInvite", orgGroupInvite);
     return {
+      raw,
       t,
       store,
       router,
@@ -251,45 +282,17 @@ export default defineComponent({
       getImageURL,
       splitterModel,
       headerBasedOnRoute,
-      options: [
-        {label: "30 Days", value: "30days"},
-        {label: "60 Days", value: "60days"},
-        {label: "3 Months", value: "3months"},
-        {label: "6 Months", value: "6months"}],
-      usageDate,
-      selectUsageDate,
       isUsageRoute,
-      tabs,
-      usageDataType,
-      updateActiveTab,
+      isOrgGroupRoute,
+      orgGroupInvite,
       collapseSidebar,
       showSidebar,
       lastSplitterPosition,
       showInvoiceTab,
+      billingInfoLoaded,
       billingProvider,
+      isPaidUser,
     };
   },
 });
 </script>
-
-<style scoped lang="scss">
-
-.card-container {
-  overflow-y: auto;
-}
-
-.custom-usage-date-select{
-  ::v-deep(.q-field--auto-height.q-field--dense .q-field__control) {
-  min-height: 32px !important;
-  height: 40px !important;
-  padding-top: 0 !important;
-  padding-bottom: 0 !important;
-  align-items: center !important;
-}
-
-::v-deep(.q-field--auto-height.q-field--dense .q-field__native) {
-  min-height: 42px !important;
-  height: 42px !important;
-}
-}
-</style>

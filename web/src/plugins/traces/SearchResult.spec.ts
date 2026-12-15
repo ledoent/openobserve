@@ -13,25 +13,13 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-import {
-  describe,
-  expect,
-  it,
-  beforeEach,
-  afterEach,
-  vi,
-} from "vitest";
+import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
 import { mount, flushPromises } from "@vue/test-utils";
-import { installQuasar } from "@/test/unit/helpers/install-quasar-plugin";
-import * as quasar from "quasar";
+import { defineComponent, h, KeepAlive, reactive, ref } from "vue";
 import SearchResult from "@/plugins/traces/SearchResult.vue";
 import i18n from "@/locales";
 import router from "@/test/unit/helpers/router";
 import { createStore } from "vuex";
-
-installQuasar({
-  plugins: [quasar.Dialog, quasar.Notify],
-});
 
 const mockStore = createStore({
   state: {
@@ -44,7 +32,7 @@ const mockStore = createStore({
   },
 });
 
-const mockSearchObj = {
+const mockSearchObj = reactive({
   data: {
     queryResults: {
       hits: [
@@ -124,20 +112,31 @@ const mockSearchObj = {
     showHistogram: true,
     resultGrid: {
       rowsPerPage: 10,
+      // Mirrors `useTraces`, which seeds this false. Omitting it made the
+      // wrap binding start `undefined` and hid the reactivity problem below.
+      wrapCells: false,
       navigation: {
-        currentRowIndex: 0,
+        currentRowIndex: 0 as number | null,
+        selectionActive: false,
+        pendingPageSelection: null as any,
+        lastOpenedId: null as string | null,
       },
     },
   },
   loading: false,
   searchApplied: true,
   organizationIdentifier: "test-org",
-};
+});
+
+const { mockPatchUrlViewState } = vi.hoisted(() => ({
+  mockPatchUrlViewState: vi.fn(() => Promise.resolve()),
+}));
 
 vi.mock("@/composables/useTraces", () => ({
   default: () => ({
     searchObj: mockSearchObj,
     updatedLocalLogFilterField: vi.fn(),
+    patchUrlViewState: mockPatchUrlViewState,
   }),
 }));
 
@@ -151,16 +150,15 @@ const globalOptions = {
     store: mockStore,
   },
   stubs: {
-    "q-resize-observer": true,
     TracesSearchResultList: {
       name: "TracesSearchResultList",
-      template: '<div data-test="traces-search-result-list" class="search-list tw:w-full"></div>',
-      props: ["hits", "loading", "searchPerformed", "showHeader"],
+      template: '<div data-test="traces-search-result-list" class="search-list w-full"></div>',
+      props: ["hits", "loading", "searchPerformed", "showHeader", "wrap", "showPagination"],
       emits: ["row-click", "load-more"],
     },
     TracesMetricsDashboard: {
       template: '<div data-test="traces-metrics-dashboard"></div>',
-      props: ["streamName", "timeRange", "filter", "show"],
+      props: ["streamName", "timeRange", "filter", "show", "aiEnabled"],
       methods: {
         loadDashboard: vi.fn(),
       },
@@ -176,11 +174,58 @@ describe("SearchResult", () => {
     await flushPromises();
   });
 
+  // A long operation name is often the widest thing on a trace or span row,
+  // and clipping it hides exactly the part that tells two entries apart. The
+  // logs table has this affordance; traces and spans need it too.
+  describe("wrap toggle", () => {
+    it("renders a wrap button", () => {
+      expect(wrapper.find('[data-test="traces-search-result-wrap-btn"]').exists()).toBe(true);
+    });
+
+    it("toggles the shared wrap flag and passes it to the list", async () => {
+      const before = mockSearchObj.meta.resultGrid.wrapCells;
+
+      await wrapper.find('[data-test="traces-search-result-wrap-btn"]').trigger("click");
+      expect(mockSearchObj.meta.resultGrid.wrapCells).toBe(!before);
+
+      const list = wrapper.findComponent({ name: "TracesSearchResultList" });
+      expect(list.props("wrap")).toBe(!before);
+
+      await wrapper.find('[data-test="traces-search-result-wrap-btn"]').trigger("click");
+      expect(mockSearchObj.meta.resultGrid.wrapCells).toBe(before);
+    });
+  });
+
   afterEach(() => {
     if (wrapper) {
       wrapper.unmount();
     }
     vi.clearAllMocks();
+  });
+
+  describe("result count header", () => {
+    const countText = () => wrapper.find('[data-test="traces-count-badge"]').text();
+
+    afterEach(() => {
+      mockSearchObj.data.queryResults.total = 2;
+      (mockSearchObj.meta as any).searchMode = undefined;
+    });
+
+    it("names the unit as traces with a matching span", () => {
+      expect(countText()).toBe("2 traces with a matching span");
+    });
+
+    it("uses the singular for one trace", async () => {
+      mockSearchObj.data.queryResults.total = 1;
+      await flushPromises();
+      expect(countText()).toBe("1 trace with a matching span");
+    });
+
+    it("keeps the spans wording in the Spans view", async () => {
+      (mockSearchObj.meta as any).searchMode = "spans";
+      await flushPromises();
+      expect(countText()).toContain("Spans Found");
+    });
   });
 
   it("should mount SearchResult component", () => {
@@ -197,12 +242,17 @@ describe("SearchResult", () => {
     const searchList = wrapper.find('[data-test="traces-search-result-list"]');
     expect(searchList.exists()).toBe(true);
     expect(searchList.classes()).toContain("search-list");
-    expect(searchList.classes()).toContain("tw:w-full");
+    expect(searchList.classes()).toContain("w-full");
   });
 
   it("should render TracesMetricsDashboard component", () => {
     const metricsDashboard = wrapper.find('[data-test="traces-metrics-dashboard"]');
     expect(metricsDashboard.exists()).toBe(true);
+  });
+
+  it("pins the RED charts to the scroller's start edge so a sideways table scroll keeps them in view", () => {
+    const metricsDashboard = wrapper.find('[data-test="traces-metrics-dashboard"]');
+    expect(metricsDashboard.classes()).toEqual(expect.arrayContaining(["sticky", "start-0"]));
   });
 
   it("should pass hits as a prop to TracesSearchResultList", () => {
@@ -220,6 +270,46 @@ describe("SearchResult", () => {
 
       expect(wrapper.emitted("update:datetime")).toBeTruthy();
       expect(wrapper.emitted("update:datetime")[0]).toEqual([{ start, end }]);
+    });
+
+    it("should relay the heatmap's editor-filter-set as metrics:editor-filter-set", async () => {
+      const dashboard = wrapper.findComponent('[data-test="traces-metrics-dashboard"]');
+      await dashboard.vm.$emit("editor-filter-set", "(a = '1') and duration < '1ms'");
+
+      expect(wrapper.emitted("metrics:editor-filter-set")).toEqual([
+        ["(a = '1') and duration < '1ms'"],
+      ]);
+    });
+  });
+
+  describe("heatmap Ask AI relay", () => {
+    it("hands the AI gate to the metrics dashboard", async () => {
+      const dashboard = () => wrapper.findComponent('[data-test="traces-metrics-dashboard"]');
+      expect(dashboard().props("aiEnabled")).toBe(false);
+      await wrapper.setProps({ aiEnabled: true });
+      expect(dashboard().props("aiEnabled")).toBe(true);
+    });
+
+    it("relays the dashboard's send-to-ai-chat payload unchanged", async () => {
+      const payload = { query: "q", chipName: "c", newChat: true, autoSend: false, context: {} };
+      const dashboard = wrapper.findComponent('[data-test="traces-metrics-dashboard"]');
+      await dashboard.vm.$emit("send-to-ai-chat", payload);
+      expect(wrapper.emitted("send-to-ai-chat")).toEqual([[payload]]);
+    });
+  });
+
+  describe("comparison relays", () => {
+    it("should relay the comparison's editor-filter-run as metrics:editor-filter-run", async () => {
+      const dashboard = wrapper.findComponent('[data-test="traces-metrics-dashboard"]');
+      await dashboard.vm.$emit("editor-filter-run", "(a = '1') and b = '2'");
+      expect(wrapper.emitted("metrics:editor-filter-run")).toEqual([["(a = '1') and b = '2'"]]);
+    });
+
+    it("should open the comparison through the metrics dashboard", () => {
+      const openComparison = vi.fn();
+      wrapper.vm.metricsDashboardRef = { openComparison };
+      wrapper.vm.openComparison();
+      expect(openComparison).toHaveBeenCalledTimes(1);
     });
   });
 
@@ -248,7 +338,6 @@ describe("SearchResult", () => {
       expect(wrapper.emitted("update:scroll")).toBeTruthy();
 
       expect(mockSearchObj.data.resultGrid.currentPage).toBe(2);
-
     });
 
     it("should not emit update:scroll when loading is true", async () => {
@@ -267,6 +356,79 @@ describe("SearchResult", () => {
     it("should have expandRowDetail method for handling trace clicks", () => {
       expect(wrapper.vm.expandRowDetail).toBeDefined();
       expect(typeof wrapper.vm.expandRowDetail).toBe("function");
+    });
+
+    it("writes the list's pending URL state before opening a trace, so Back returns to it", async () => {
+      const order: string[] = [];
+      mockPatchUrlViewState.mockImplementationOnce(() => {
+        order.push("patch");
+        return Promise.resolve();
+      });
+      const push = vi.spyOn(router, "push").mockImplementation(async () => {
+        order.push("push");
+        return undefined as any;
+      });
+
+      await wrapper.vm.expandRowDetail(mockSearchObj.data.queryResults.hits[0]);
+
+      expect(order).toEqual(["patch", "push"]);
+      push.mockRestore();
+    });
+
+    it("uses the exact aggregated trace range without padding", async () => {
+      const push = vi.spyOn(router, "push").mockResolvedValue(undefined as any);
+      const trace = mockSearchObj.data.queryResults.hits[0];
+
+      await wrapper.vm.expandRowDetail(trace);
+
+      expect(push).toHaveBeenCalledWith(
+        expect.objectContaining({
+          query: expect.objectContaining({
+            from: trace.trace_start_time,
+            to: trace.trace_end_time,
+          }),
+        }),
+      );
+      push.mockRestore();
+    });
+  });
+
+  describe("Open trace in a new tab", () => {
+    const openFrom = async (row: any) => {
+      const open = vi.spyOn(window, "open").mockReturnValue(null);
+      const list = wrapper.findComponent({ name: "TracesSearchResultList" });
+      await list.vm.$emit("open-in-new-tab", row);
+      const call = open.mock.calls[0];
+      open.mockRestore();
+      return call;
+    };
+
+    afterEach(() => {
+      mockSearchObj.meta.searchMode = "traces";
+    });
+
+    it("opens the trace details with the row window and org in a noopener tab", async () => {
+      mockSearchObj.meta.searchMode = "traces";
+      const trace = { trace_id: "t-1", trace_start_time: 111, trace_end_time: 222 };
+      const [href, target, features] = await openFrom(trace);
+      const url = new URL(href as string, "http://localhost");
+      expect(url.searchParams.get("trace_id")).toBe("t-1");
+      expect(url.searchParams.get("from")).toBe("111");
+      expect(url.searchParams.get("to")).toBe("222");
+      expect(url.searchParams.get("org_identifier")).toBe("test-org");
+      expect(url.searchParams.has("span_id")).toBe(false);
+      expect(target).toBe("_blank");
+      expect(features).toBe("noopener");
+    });
+
+    it("includes span_id and the padded span window in spans mode", async () => {
+      mockSearchObj.meta.searchMode = "spans";
+      const span = { trace_id: "t-2", span_id: "s-9", start_time: 5_000_000, end_time: 6_000_000 };
+      const [href] = await openFrom(span);
+      const url = new URL(href as string, "http://localhost");
+      expect(url.searchParams.get("span_id")).toBe("s-9");
+      expect(url.searchParams.get("from")).toBe(String(5_000 - 60_000_000));
+      expect(url.searchParams.get("to")).toBe(String(6_000 + 3_600_000_000));
     });
   });
 
@@ -340,8 +502,15 @@ describe("SearchResult", () => {
         "remove:searchTerm",
         "search:timeboxed",
         "get:traceDetails",
-        "metrics:filters-updated",
+        "metrics:editor-filter-set",
+        "metrics:editor-filter-run",
         "run-query",
+        "remove-filter",
+        "jump-to-stream-data",
+        "error-only-toggled",
+        "ask-ai",
+        "send-to-ai-chat",
+        "open-mobile-fields",
       ];
 
       expect(wrapper.vm.$options.emits).toEqual(expectedEmits);
@@ -356,5 +525,244 @@ describe("SearchResult", () => {
     it("should include TracesSearchResultList component", () => {
       expect(wrapper.vm.$options.components).toHaveProperty("TracesSearchResultList");
     });
+  });
+
+  describe("J/K selection across pages (4a §3.4)", () => {
+    const navigation = () => mockSearchObj.meta.resultGrid.navigation;
+    const select = (index: number) => {
+      navigation().selectionActive = true;
+      navigation().currentRowIndex = index;
+    };
+
+    beforeEach(() => {
+      mockSearchObj.loading = false;
+      navigation().pendingPageSelection = null;
+    });
+
+    it("a paginator change clears the selection, so page 2 row 7 never inherits page 1's (AC6.4)", () => {
+      select(7);
+      wrapper.vm.changePage(2);
+      expect(navigation().selectionActive).toBe(false);
+      expect(navigation().currentRowIndex).toBeNull();
+      expect(mockSearchObj.data.resultGrid.currentPage).toBe(1);
+      expect(wrapper.emitted("update:scroll")).toBeTruthy();
+    });
+
+    it("a J/K crossing keeps its pending selection", () => {
+      select(9);
+      navigation().pendingPageSelection = { page: 2, position: "first", requestId: null };
+      wrapper.findComponent({ name: "TracesSearchResultList" }).vm.$emit("cross-page", 2);
+      expect(navigation().pendingPageSelection?.page).toBe(2);
+      expect(navigation().selectionActive).toBe(true);
+      expect(mockSearchObj.data.resultGrid.currentPage).toBe(1);
+    });
+
+    it("rows-per-page and sort changes clear the selection", () => {
+      select(3);
+      wrapper.vm.changeRowsPerPage(25);
+      expect(navigation().selectionActive).toBe(false);
+      select(3);
+      wrapper.vm.changeSortBy("duration", "asc");
+      expect(navigation().currentRowIndex).toBeNull();
+    });
+
+    it("remembers the opened trace for the Back restore", () => {
+      mockSearchObj.meta.searchMode = "traces";
+      wrapper.vm.expandRowDetail({ trace_id: "abc", trace_start_time: 1, trace_end_time: 2 });
+      expect(navigation().lastOpenedId).toBe("abc");
+    });
+  });
+});
+
+describe("SearchResult count chip", () => {
+  let wrapper: any;
+  const badge = () => wrapper.find('[data-test="traces-count-badge"]');
+
+  afterEach(() => {
+    wrapper?.unmount();
+    mockSearchObj.data.queryResults.total = 2;
+    delete (mockSearchObj.data.queryResults as any).countPending;
+  });
+
+  it("shows a skeleton instead of a number while the first count runs", async () => {
+    Object.assign(mockSearchObj.data.queryResults, { total: null, countPending: true });
+    wrapper = mount(SearchResult, { global: globalOptions });
+    await flushPromises();
+
+    expect(badge().findComponent({ name: "OSkeleton" }).exists()).toBe(true);
+    expect(badge().findComponent({ name: "OSpinner" }).exists()).toBe(false);
+    expect(badge().attributes("aria-busy")).toBe("true");
+    expect(badge().text()).not.toMatch(/\d/);
+    expect(badge().text()).not.toContain("—");
+    expect(badge().text()).toContain("traces with a matching span");
+  });
+
+  it("shows the counted total once the count settles", async () => {
+    Object.assign(mockSearchObj.data.queryResults, { total: 662900, countPending: false });
+    wrapper = mount(SearchResult, { global: globalOptions });
+    await flushPromises();
+
+    expect(badge().find('[data-test="traces-count-pending"]').exists()).toBe(false);
+    expect(badge().text()).toContain("662.9K");
+  });
+
+  it("falls back to the rows on the page when the count gave no total", async () => {
+    Object.assign(mockSearchObj.data.queryResults, { total: null, countPending: false });
+    wrapper = mount(SearchResult, { global: globalOptions });
+    await flushPromises();
+
+    expect(badge().text()).toMatch(/^2\s/);
+  });
+});
+
+describe("SearchResult toolbar controls while a query runs", () => {
+  let wrapper: any;
+  const errorChip = () => wrapper.find('[data-test="traces-error-count-badge"]');
+  const pager = () => wrapper.findComponent({ name: "OPagination" });
+  const pageSize = () => wrapper.find('[data-test="traces-search-result-records-per-page"]');
+
+  const mountWith = async (results: Record<string, unknown>) => {
+    Object.assign(mockSearchObj.data.queryResults, results);
+    (mockSearchObj.meta.resultGrid as any).showPagination = true;
+    mockSearchObj.meta.resultGrid.rowsPerPage = 10;
+    wrapper = mount(SearchResult, { global: globalOptions });
+    await flushPromises();
+  };
+
+  afterEach(() => {
+    wrapper?.unmount();
+    mockSearchObj.loading = false;
+    mockSearchObj.data.queryResults.total = 2;
+    delete (mockSearchObj.data.queryResults as any).countPending;
+    delete (mockSearchObj.data.queryResults as any).errorCount;
+    delete (mockSearchObj.meta.resultGrid as any).showPagination;
+  });
+
+  it("keeps both last counts in a dimmed row with one labelled spinner until the new count lands", async () => {
+    const countChip = () => wrapper.find('[data-test="traces-count-badge"]');
+    const chips = () => wrapper.find('[data-test="traces-count-chips"]');
+    await mountWith({ total: 50, countPending: false, errorCount: 7 });
+    expect(chips().classes()).not.toContain("opacity-60");
+    expect(wrapper.find('[data-test="traces-count-pending"]').exists()).toBe(false);
+
+    Object.assign(mockSearchObj.data.queryResults, { total: null, countPending: true });
+    await flushPromises();
+
+    expect(countChip().text()).toMatch(/^50\s/);
+    expect(countChip().findComponent({ name: "OSkeleton" }).exists()).toBe(false);
+    expect(errorChip().text()).toContain("7");
+    expect(countChip().classes()).toContain("tabular-nums");
+    expect(errorChip().classes()).toContain("tabular-nums");
+    expect(countChip().findComponent({ name: "OSpinner" }).exists()).toBe(false);
+    expect(errorChip().findComponent({ name: "OSpinner" }).exists()).toBe(false);
+    const spinners = chips().findAll('[role="status"]');
+    expect(spinners).toHaveLength(1);
+    expect(spinners[0].attributes("data-test")).toBe("traces-count-pending");
+    expect(spinners[0].attributes("aria-label")).toBe("Updating results");
+    expect(chips().classes()).toEqual(expect.arrayContaining(["opacity-60", "transition-opacity"]));
+    expect(errorChip().attributes("aria-disabled")).toBe("true");
+    expect(errorChip().attributes("disabled")).toBeDefined();
+    expect(errorChip().classes()).toContain("opacity-100!");
+
+    Object.assign(mockSearchObj.data.queryResults, {
+      total: 40,
+      countPending: false,
+      errorCount: 3,
+    });
+    await flushPromises();
+    expect(countChip().text()).toMatch(/^40\s/);
+    expect(errorChip().text()).toContain("3");
+    expect(wrapper.find('[data-test="traces-count-pending"]').exists()).toBe(false);
+    expect(chips().classes()).not.toContain("opacity-60");
+    expect(errorChip().attributes("aria-disabled")).toBeUndefined();
+  });
+
+  it("shows a skeleton, not the old count, when a run over another dataset drops the kept count", async () => {
+    const countChip = () => wrapper.find('[data-test="traces-count-badge"]');
+    await mountWith({ total: 50, countPending: false, errorCount: 7 });
+
+    Object.assign(mockSearchObj.data.queryResults, {
+      total: null,
+      countPending: true,
+      errorCount: undefined,
+    });
+    await flushPromises();
+
+    expect(countChip().findComponent({ name: "OSkeleton" }).exists()).toBe(true);
+    expect(countChip().text()).not.toMatch(/\d/);
+  });
+
+  it("keeps the last page count, disabled, while the new count is pending", async () => {
+    await mountWith({ total: 50, countPending: false });
+    expect(pager().props("max")).toBe(5);
+
+    mockSearchObj.loading = true;
+    Object.assign(mockSearchObj.data.queryResults, { total: null, countPending: true });
+    await flushPromises();
+    expect(pager().props("max")).toBe(5);
+    expect(pager().props("disable")).toBe(true);
+    expect(pageSize().exists()).toBe(true);
+
+    mockSearchObj.loading = false;
+    await flushPromises();
+    expect(pager().props("disable")).toBe(true);
+
+    Object.assign(mockSearchObj.data.queryResults, { total: 20, countPending: false });
+    await flushPromises();
+    expect(pager().props("max")).toBe(2);
+    expect(pager().props("disable")).toBe(false);
+  });
+
+  it("stops keyboard row navigation crossing pages while the new count is pending", async () => {
+    const list = () => wrapper.findComponent({ name: "TracesSearchResultList" });
+    await mountWith({ total: 50, countPending: false });
+    expect(list().props("showPagination")).toBe(true);
+
+    Object.assign(mockSearchObj.data.queryResults, { total: null, countPending: true });
+    await flushPromises();
+    expect(list().props("showPagination")).toBe(false);
+  });
+});
+
+describe("SearchResult in a kept-alive page", () => {
+  it("restores the results scroll position when the page returns from the cache", async () => {
+    const show = ref(true);
+    const Parent = defineComponent({
+      setup: () => () =>
+        h(KeepAlive, null, { default: () => (show.value ? h(SearchResult) : h("div")) }),
+    });
+    // Spied before mount: the first activation queues a restore frame too, and a real one can land after re-attach.
+    const frames: FrameRequestCallback[] = [];
+    const raf = vi
+      .spyOn(window, "requestAnimationFrame")
+      .mockImplementation((callback: FrameRequestCallback) => frames.push(callback));
+    const parent = mount(Parent, { global: globalOptions, attachTo: document.body });
+    await flushPromises();
+    frames.splice(0).forEach((callback) => callback(0));
+    const scroller = parent.find('[data-test="traces-search-result"] .overflow-auto')
+      .element as HTMLElement;
+    // Like a browser: a detached element reads 0 and comes back scrolled to the top.
+    let offset = 0;
+    Object.defineProperty(scroller, "scrollTop", {
+      configurable: true,
+      get: () => (scroller.isConnected ? offset : (offset = 0)),
+      set: (value: number) => {
+        if (scroller.isConnected) offset = value;
+      },
+    });
+    scroller.scrollTop = 480;
+    scroller.dispatchEvent(new Event("scroll"));
+
+    show.value = false;
+    await flushPromises();
+    expect(scroller.scrollTop).toBe(0);
+    show.value = true;
+    await flushPromises();
+    expect(scroller.scrollTop).toBe(0);
+    frames.splice(0).forEach((callback) => callback(0));
+
+    expect(scroller.scrollTop).toBe(480);
+    raf.mockRestore();
+    parent.unmount();
   });
 });

@@ -14,606 +14,608 @@ You should have received a copy of the GNU Affero General Public License
 along with this program.  If not, see <http://www.gnu.org/licenses/>.
 -->
 <template>
-  <q-page class="q-pa-none" style="min-height: inherit;">
-    <!-- Header -->
-    <div class="row items-center no-wrap q-mx-md q-pt-sm">
-      <div class="flex items-center tw:py-2">
-        <div
-          class="el-border tw:w-6 tw:h-6 flex items-center justify-center cursor-pointer el-border-radius q-mr-sm"
-          :title="t('common.goBack')"
-          @click="$emit('cancel:hideform')"
-        >
-          <q-icon name="arrow_back_ios_new" size="14px" />
-        </div>
-        <div class="col">
-          <div class="text-h6">
-            {{ isEditing ? t("aiToolset.update") : t("aiToolset.add") }}
-          </div>
-        </div>
-      </div>
-    </div>
-    <q-separator />
-
-    <q-form
-      ref="formRef"
-      @submit="onSubmit"
-      style="height: calc(100vh - 120px); overflow: auto;"
-    >
-      <div class="tw:max-w-2xl tw:mx-4 tw:mt-4">
-        <!-- Name -->
-        <div class="o2-input tw:mb-4">
-          <q-input
-            data-test="ai-toolset-name-input"
-            v-model="form.name"
-            :label="t('aiToolset.name') + ' *'"
-            class="showLabelOnTop full-width"
-            stack-label
-            borderless
-            dense
-            :readonly="isEditing"
-            :disable="isEditing"
-            :rules="[
-              (val: string) => !!val || t('aiToolset.nameRequired'),
-              (val: string) =>
-                /^[a-zA-Z0-9_-]+$/.test(val) ||
-                t('aiToolset.nameInvalid'),
-              (val: string) => val.length <= 256 || t('aiToolset.nameTooLong'),
-            ]"
-          />
-        </div>
-
-        <!-- Kind -->
-        <div class="o2-input tw:mb-4">
-          <q-select
-            data-test="ai-toolset-kind-select"
-            v-model="form.kind"
-            :label="t('aiToolset.kind') + ' *'"
-            :options="kindOptions"
-            class="showLabelOnTop full-width"
-            stack-label
-            borderless
-            dense
-            emit-value
-            map-options
-            :readonly="isEditing"
-            :disable="isEditing"
-            :rules="[(val: string) => !!val || t('aiToolset.kindRequired')]"
-          />
-        </div>
-
-        <!-- Description -->
-        <div class="o2-input tw:mb-4">
-          <q-input
-            data-test="ai-toolset-description-input"
-            v-model="form.description"
-            :label="t('aiToolset.description')"
-            class="showLabelOnTop full-width"
-            stack-label
-            borderless
-            dense
-            autogrow
-          />
-        </div>
-
-        <!-- MCP fields -->
-        <template v-if="form.kind === 'mcp'">
-          <div class="text-subtitle1 tw:font-semibold tw:mb-3">{{ t("aiToolset.mcpConfig") }}</div>
-          <div class="o2-input tw:mb-4">
-            <q-input
-              data-test="ai-toolset-mcp-url"
-              v-model="mcpData.url"
-              :label="t('aiToolset.mcpUrl') + ' *'"
-              class="showLabelOnTop full-width"
-              stack-label
-              borderless
-              dense
-              placeholder="https://api.example.com/mcp/"
-              :rules="[(val: string) => !!val || t('aiToolset.mcpUrlRequired')]"
+  <OPageLayout
+    class="min-h-[inherit]"
+    :title="isEditing ? t('aiToolset.update') : t('aiToolset.add')"
+    :back="{
+      label: t('aiToolset.header'),
+      onClick: closeEditor,
+      dataTest: 'ai-toolset-back-btn',
+    }"
+    bleed
+  >
+    <!-- Inline page form. The form is created in setup() via useOForm (headless)
+         so this owner can read `kind`/arrays/skill content reactively to drive
+         the v-if/v-for below; it's handed to <OForm :form="form">. The Save
+         button lives inside <OForm> as type="submit", so Enter + click both
+         submit natively (no form-id). -->
+    <OForm id="add-ai-toolset-form" :form="form" v-slot="{ isSubmitting }">
+      <!-- eslint-disable-next-line local/no-hardcoded-px -- mixed with vh/vw — vh tracks the window while rem tracks font-size; keep the expression unit-consistent -->
+      <div style="height: calc(100vh - 120px)" class="overflow-auto">
+        <div class="mx-4 mt-4 max-w-2xl">
+          <!-- Name -->
+          <div class="o2-input mb-4">
+            <OFormInput
+              data-test="ai-toolset-name-input"
+              name="name"
+              :label="t('aiToolset.name')"
+              required
+              class="showLabelOnTop w-full"
+              :readonly="isEditing"
+              :disabled="isEditing"
             />
           </div>
-          <div class="o2-input tw:mb-4">
-            <q-input
-              data-test="ai-toolset-mcp-timeout"
-              v-model.number="mcpData.timeout_seconds"
-              :label="t('aiToolset.timeoutSeconds')"
-              class="showLabelOnTop full-width"
-              stack-label
-              borderless
-              dense
-              type="number"
-              min="1"
-            />
-          </div>
-          <!-- Headers -->
-          <div class="tw:mb-2 text-subtitle2">{{ t("aiToolset.headers") }}</div>
-          <div
-            v-for="(header, idx) in mcpHeaders"
-            :key="idx"
-            class="tw:flex tw:gap-2 tw:mb-2"
-          >
-            <q-input
-              v-model="header.key"
-              :label="t('aiToolset.headerKey')"
-              borderless dense class="o2-input tw:flex-1"
-            />
-            <q-input
-              v-model="header.value"
-              :label="t('aiToolset.headerValue')"
-              borderless dense class="o2-input tw:flex-1"
-              :type="header.visible ? 'text' : 'password'"
-            >
-              <template #append>
-                <q-icon
-                  :name="header.visible ? 'visibility_off' : 'visibility'"
-                  class="cursor-pointer"
-                  @click="header.visible = !header.visible"
-                />
-              </template>
-            </q-input>
-            <q-btn flat round dense icon="delete" size="sm" @click="removeHeader(idx)" />
-          </div>
-          <q-btn
-            flat no-caps size="sm"
-            icon="add" :label="t('aiToolset.addHeader')"
-            class="tw:mb-4"
-            @click="addHeader"
-          />
-        </template>
 
-        <!-- CLI fields -->
-        <template v-if="form.kind === 'cli'">
-          <div class="tw:flex tw:items-center tw:gap-3 tw:mb-4">
-            <div class="text-subtitle1 tw:font-semibold">{{ t("aiToolset.cliConfig") }}</div>
-            <div class="tw:flex tw:items-center tw:gap-1">
-              <span class="text-caption text-grey-6">{{ t("aiToolset.presets") }}:</span>
-              <q-chip
-                v-for="preset in CLI_PRESETS"
-                :key="preset.id"
-                clickable
-                dense
-                color="blue-1"
-                text-color="blue-9"
-                class="tw:cursor-pointer"
-                :data-test="`cli-preset-${preset.id}`"
-                @click="applyPreset(preset)"
-              >
-                {{ preset.label }}
-              </q-chip>
+          <!-- Kind -->
+          <div class="o2-input mb-4">
+            <OFormSelect
+              data-test="ai-toolset-kind-select"
+              name="kind"
+              :label="t('aiToolset.kind')"
+              required
+              :options="kindOptions"
+              labelKey="label"
+              valueKey="value"
+              class="showLabelOnTop w-full"
+              :disabled="isEditing"
+            />
+          </div>
+
+          <!-- Description -->
+          <div class="o2-input mb-4">
+            <OFormTextarea
+              data-test="ai-toolset-description-input"
+              name="description"
+              :label="t('aiToolset.description')"
+              class="showLabelOnTop w-full"
+            />
+          </div>
+
+          <!-- MCP fields -->
+          <template v-if="selectedKind === 'mcp'">
+            <div class="mb-3 text-base font-medium font-semibold">
+              {{ t("aiToolset.mcpConfig") }}
             </div>
-          </div>
-          <div class="o2-input tw:mb-4">
-            <q-input
-              data-test="ai-toolset-cli-command"
-              v-model="cliData.command"
-              :label="t('aiToolset.cliCommand') + ' *'"
-              class="showLabelOnTop full-width"
-              stack-label
-              borderless
-              dense
-              placeholder="kubectl"
-              :rules="[(val: string) => !!val || t('aiToolset.cliCommandRequired')]"
-            />
-          </div>
-          <div class="o2-input tw:mb-4">
-            <q-input
-              v-model="cliData.allowed_subcommands_raw"
-              :label="t('aiToolset.allowedSubcommands')"
-              :hint="t('aiToolset.subcommandsHint')"
-              class="showLabelOnTop full-width"
-              stack-label
-              borderless
-              dense
-              placeholder="get, describe, logs"
-            />
-          </div>
-          <div class="tw:flex tw:gap-4 tw:mb-4">
-            <div class="o2-input tw:flex-1">
-              <q-input
-                v-model.number="cliData.timeout_seconds"
+            <div class="o2-input mb-4">
+              <OFormInput
+                :placeholder="raw('https://api.example.com/mcp/')"
+                data-test="ai-toolset-mcp-url"
+                name="mcp.url"
+                :label="t('aiToolset.mcpUrl')"
+                required
+                class="showLabelOnTop w-full"
+              />
+            </div>
+            <div class="o2-input mb-4">
+              <OFormInput
+                data-test="ai-toolset-mcp-timeout"
+                name="mcp.timeout_seconds"
                 :label="t('aiToolset.timeoutSeconds')"
-                class="showLabelOnTop full-width"
-                stack-label borderless dense type="number" min="1"
+                class="showLabelOnTop w-full"
+                type="number"
+                min="1"
               />
             </div>
-            <div class="o2-input tw:flex-1">
-              <q-input
-                v-model.number="cliData.max_output_bytes"
-                :label="t('aiToolset.maxOutputBytes')"
-                class="showLabelOnTop full-width"
-                stack-label borderless dense type="number" min="1"
+            <!-- Headers — form-owned dynamic array-field (mcp.headers[i].*) -->
+            <div class="mb-2 text-sm font-medium">{{ t("aiToolset.headers") }}</div>
+            <div v-for="(header, idx) in mcpHeaders" :key="idx" class="mb-2 flex items-end gap-2">
+              <OFormInput
+                :name="`mcp.headers[${idx}].key`"
+                :label="t('aiToolset.headerKey')"
+                class="o2-input flex-1"
               />
+              <OFormInput
+                :name="`mcp.headers[${idx}].value`"
+                :label="t('aiToolset.headerValue')"
+                class="o2-input flex-1"
+                :type="header.visible ? 'text' : 'password'"
+              >
+                <template #icon-right>
+                  <OIcon
+                    :name="header.visible ? 'visibility-off' : 'visibility'"
+                    size="sm"
+                    class="cursor-pointer"
+                    @click="toggleHeaderVisible(idx)"
+                  />
+                </template>
+              </OFormInput>
+              <OButton
+                :aria-label="t('common.delete')"
+                variant="ghost-destructive"
+                size="icon-xs-sq"
+                @click="removeHeader(idx)"
+              >
+                <OIcon name="delete" size="xs" />
+              </OButton>
             </div>
-          </div>
-          <div class="tw:mb-4">
-            <q-toggle
-              v-model="cliData.requires_confirmation"
-              :label="t('aiToolset.requiresConfirmation')"
-              dense
+            <OButton variant="outline" size="sm" class="mb-4" @click="addHeader" icon-left="add">
+              {{ t("aiToolset.addHeader") }}
+            </OButton>
+          </template>
+
+          <!-- Skill fields — the Monaco editor (no OForm* equivalent) is bridged
+               into the form (skill.content); its required rule lives in the
+               schema and the error shows after the first submit (R3). -->
+          <template v-if="selectedKind === 'skill'">
+            <div class="mb-2 text-base font-medium font-semibold">
+              {{ t("aiToolset.skillConfig") }}
+            </div>
+            <div class="text-text-muted mb-1 text-xs">{{ t("aiToolset.skillContent") }} *</div>
+            <QueryEditor
+              data-test="ai-toolset-skill-content"
+              editor-id="skill-content-editor"
+              class="rounded-default border-card-glass-border mb-3 min-h-100! w-full resize-y overflow-auto border"
+              language="markdown"
+              :query="skillContent"
+              @update:query="(v: string) => setSkillContent(v)"
             />
-          </div>
-          <!-- Env vars -->
-          <div class="tw:mb-2 text-subtitle2">{{ t("aiToolset.envVars") }}</div>
-          <div
-            v-for="(env, idx) in cliEnvVars"
-            :key="'env-' + idx"
-            class="tw:flex tw:gap-2 tw:mb-2"
-          >
-            <q-input v-model="env.key" :label="t('aiToolset.envKey')" borderless dense class="o2-input tw:flex-1" />
-            <q-input
-              v-model="env.value"
-              :label="t('aiToolset.envValue')"
-              borderless dense class="o2-input tw:flex-1"
-              :type="env.visible ? 'text' : 'password'"
-            >
-              <template #append>
-                <q-icon
-                  :name="env.visible ? 'visibility_off' : 'visibility'"
-                  class="cursor-pointer"
-                  @click="env.visible = !env.visible"
-                />
-              </template>
-            </q-input>
-            <q-btn flat round dense icon="delete" size="sm" @click="removeEnvVar(idx)" />
-          </div>
-          <q-btn flat no-caps size="sm" icon="add" :label="t('aiToolset.addEnvVar')" class="tw:mb-4" @click="addEnvVar" />
-
-          <!-- Credential files -->
-          <div class="tw:mb-2 text-subtitle2">{{ t("aiToolset.credentialFiles") }}</div>
-          <div
-            v-for="(cred, idx) in cliCredFiles"
-            :key="'cred-' + idx"
-            class="tw:mb-4"
-          >
-            <div class="tw:flex tw:items-center tw:gap-2 tw:mb-1">
-              <q-input
-                v-model="cred.key"
-                :label="t('aiToolset.credEnvVar')"
-                hint="e.g. KUBECONFIG"
-                borderless dense class="o2-input tw:w-48"
-              />
-              <q-btn flat round dense icon="delete" size="sm" :title="t('common.delete')" @click="removeCredFile(idx)" />
+            <div v-if="skillContentError" class="text-error-500 -mt-3 mb-4 text-xs">
+              {{ t("aiToolset.skillContentRequired") }}
             </div>
-            <div class="tw:text-xs tw:text-gray-500 tw:mb-1">{{ t("aiToolset.credContentHint") }}</div>
-            <query-editor
-              :editor-id="`cred-file-editor-${idx}`"
-              class="monaco-editor-cred"
-              language="yaml"
-              v-model:query="cred.value"
-            />
-          </div>
-          <q-btn flat no-caps size="sm" icon="add" :label="t('aiToolset.addCredFile')" class="tw:mb-4" @click="addCredFile" />
-        </template>
+          </template>
+        </div>
 
-        <!-- Skill fields -->
-        <template v-if="form.kind === 'skill'">
-          <div class="text-subtitle1 tw:font-semibold tw:mb-2">{{ t("aiToolset.skillConfig") }}</div>
-          <div class="tw:mb-1 text-caption text-grey-7">
-            {{ t("aiToolset.skillContent") }} *
-          </div>
-          <query-editor
-            data-test="ai-toolset-skill-content"
-            editor-id="skill-content-editor"
-            class="monaco-editor q-mb-md"
-            language="markdown"
-            v-model:query="skillData.content"
-          />
-          <div
-            v-if="skillContentError"
-            class="text-negative text-caption tw:mt-[-12px] tw:mb-4"
+        <!-- Footer -->
+        <div
+          class="border-border-default sticky bottom-0 flex items-center gap-2 border-t px-4 py-3"
+          :class="'bg-surface-base'"
+        >
+          <OButton
+            data-test="ai-toolset-save-btn"
+            variant="primary"
+            size="sm-action"
+            type="submit"
+            :loading="isSubmitting"
           >
-            {{ t("aiToolset.skillContentRequired") }}
-          </div>
-        </template>
+            {{ isEditing ? t("common.update") : t("common.save") }}
+          </OButton>
+          <OButton
+            data-test="ai-toolset-cancel-btn"
+            variant="outline"
+            size="sm-action"
+            :disabled="isSubmitting"
+            @click="closeEditor"
+          >
+            {{ t("common.cancel") }}
+          </OButton>
+        </div>
       </div>
-
-      <!-- Footer -->
-      <div
-        class="tw:flex tw:items-center tw:gap-2 tw:px-4 tw:py-3 tw:border-t-[1px] tw:sticky tw:bottom-0 tw:bg-white dark:tw:bg-[#1a1a1a]"
-      >
-        <q-btn
-          data-test="ai-toolset-save-btn"
-          :label="isEditing ? t('common.update') : t('common.save')"
-          class="o2-primary-button tw:h-[36px]"
-          no-caps
-          flat
-          type="submit"
-          :loading="saving"
-        />
-        <q-btn
-          data-test="ai-toolset-cancel-btn"
-          :label="t('common.cancel')"
-          class="o2-secondary-button tw:h-[36px]"
-          :class="store.state.theme === 'dark' ? 'o2-secondary-button-dark' : 'o2-secondary-button-light'"
-          no-caps
-          flat
-          @click="$emit('cancel:hideform')"
-        />
-      </div>
-    </q-form>
-  </q-page>
+    </OForm>
+    <EditorDraftDialogs :draft="toolsetDraft" />
+  </OPageLayout>
 </template>
 
 <script lang="ts">
-import { defineAsyncComponent, defineComponent, ref, watch, onMounted } from "vue";
+import {
+  defineAsyncComponent,
+  defineComponent,
+  ref,
+  computed,
+  onMounted,
+  nextTick,
+  shallowRef,
+} from "vue";
 import { useStore } from "vuex";
 import { useRouter } from "vue-router";
-import { useQuasar } from "quasar";
-import { useI18n } from "vue-i18n";
+import { raw, useI18nTyped, type I18nText } from "@/types/i18n";
 import aiToolsetsService from "@/services/ai_toolsets";
+import OButton from "@/lib/core/Button/OButton.vue";
+import OIcon from "@/lib/core/Icon/OIcon.vue";
+import OForm from "@/lib/forms/Form/OForm.vue";
+import OFormInput from "@/lib/forms/Input/OFormInput.vue";
+import OFormTextarea from "@/lib/forms/Input/OFormTextarea.vue";
+import OFormSelect from "@/lib/forms/Select/OFormSelect.vue";
+import OPageLayout from "@/lib/core/PageLayout/OPageLayout.vue";
+import { useOForm, type FormFieldPath } from "@/lib/forms/Form/useOForm";
 import type { ToolsetKind } from "@/services/ai_toolsets";
+import { toast } from "@/lib/feedback/Toast/useToast";
+import { useEditorDraft, useEditorDraftIds } from "@/composables/useEditorDraft";
+import { urlCarriesCredential } from "@/utils/drafts/urlCredentials";
+import EditorDraftDialogs from "@/components/common/drafts/EditorDraftDialogs.vue";
+import {
+  makeAddAiToolsetSchema,
+  addAiToolsetDefaults,
+  type AddAiToolsetForm,
+} from "./AddAiToolset.schema";
 
-const QueryEditor = defineAsyncComponent(
-  () => import("@/components/CodeQueryEditor.vue"),
-);
+const QueryEditor = defineAsyncComponent(() => import("@/components/CodeQueryEditor.vue"));
+
+type SecretPair = { key: string; value: string };
+
+interface AiToolsetDraftData extends Omit<AddAiToolsetForm, "mcp"> {
+  mcp: Omit<AddAiToolsetForm["mcp"], "headers"> & { headers: SecretPair[] };
+}
 
 export default defineComponent({
   name: "AddAiToolset",
-  components: { QueryEditor },
-  emits: ["cancel:hideform"],
+  components: {
+    OPageLayout,
+    OButton,
+    OIcon,
+    OForm,
+    OFormInput,
+    OFormTextarea,
+    OFormSelect,
+    QueryEditor,
+    EditorDraftDialogs,
+  },
+  emits: ["cancel:hideform", "update:list"],
   setup(_, { emit }) {
     const store = useStore();
     const router = useRouter();
-    const { t } = useI18n();
-    const $q = useQuasar();
-    const formRef = ref<any>(null);
-    const saving = ref(false);
+    const { t } = useI18nTyped();
+
+    // Co-located Zod schema (factory keeps the messages i18n-driven).
+    const addAiToolsetSchema = makeAddAiToolsetSchema(t);
 
     const editingId = ref<string | null>(null);
     const isEditing = ref(false);
 
-    // -----------------------------------------------------------------------
-    // Form model
-    // -----------------------------------------------------------------------
-    const form = ref({
-      name: "",
-      kind: "mcp" as ToolsetKind,
-      description: "",
-    });
-
     const kindOptions = [
-      { label: "MCP Server", value: "mcp" },
-      { label: "CLI Tool", value: "cli" },
-      { label: "Skill", value: "skill" },
+      { label: t("aiToolset.kindMcp"), value: "mcp" },
+      { label: t("aiToolset.kindSkill"), value: "skill" },
     ];
 
     // -----------------------------------------------------------------------
-    // Built-in CLI presets
+    // Build the API payload from the validated submit value (single source of
+    // truth — incl. the form-owned arrays and the bridged Monaco values).
     // -----------------------------------------------------------------------
-    const CLI_PRESETS = [
-      {
-        id: "kubectl",
-        label: "kubectl",
-        command: "kubectl",
-        allowed_subcommands: "get, describe, logs, top",
-        env: [] as Array<{ key: string; value: string; visible: boolean }>,
-        credential_files: [{ key: "KUBECONFIG", value: "" }],
-      },
-      {
-        id: "gh",
-        label: "gh",
-        command: "gh",
-        allowed_subcommands: "*",
-        env: [{ key: "GH_TOKEN", value: "", visible: false }],
-        credential_files: [] as Array<{ key: string; value: string }>,
-      },
-    ];
-
-    const applyPreset = (preset: (typeof CLI_PRESETS)[number]) => {
-      cliData.value.command = preset.command;
-      cliData.value.allowed_subcommands_raw = preset.allowed_subcommands;
-      // Replace env and cred arrays — keep empty placeholders so the user
-      // can see exactly which fields to fill in.
-      cliEnvVars.value = preset.env.map((e) => ({ ...e }));
-      cliCredFiles.value = preset.credential_files.map((c) => ({ ...c }));
-    };
-
-    // MCP
-    const mcpData = ref({ url: "", timeout_seconds: 30 });
-    const mcpHeaders = ref<Array<{ key: string; value: string; visible: boolean }>>([]);
-    const addHeader = () => mcpHeaders.value.push({ key: "", value: "", visible: false });
-    const removeHeader = (i: number) => mcpHeaders.value.splice(i, 1);
-
-    // CLI
-    const cliData = ref({
-      command: "",
-      allowed_subcommands_raw: "",
-      timeout_seconds: 30,
-      max_output_bytes: 100000,
-      requires_confirmation: false,
-    });
-    const cliEnvVars = ref<Array<{ key: string; value: string; visible: boolean }>>([]);
-    const cliCredFiles = ref<Array<{ key: string; value: string }>>([]);
-    const addEnvVar = () => cliEnvVars.value.push({ key: "", value: "", visible: false });
-    const removeEnvVar = (i: number) => cliEnvVars.value.splice(i, 1);
-    const addCredFile = () => cliCredFiles.value.push({ key: "", value: "" });
-    const removeCredFile = (i: number) => cliCredFiles.value.splice(i, 1);
-
-    // Skill
-    const skillData = ref({ content: "" });
-    const skillContentError = ref(false);
-
-    // -----------------------------------------------------------------------
-    // Load existing toolset when editing
-    // -----------------------------------------------------------------------
-    const loadForEdit = async (id: string) => {
-      const org = store.state.selectedOrganization.identifier;
-      try {
-        const res = await aiToolsetsService.get(org, id);
-        const t = res.data;
-        form.value.name = t.name;
-        form.value.kind = t.kind;
-        form.value.description = t.description || "";
-        editingId.value = t.id;
-        isEditing.value = true;
-
-        const data = t.data || {};
-        if (t.kind === "mcp") {
-          mcpData.value.url = data.url || "";
-          mcpData.value.timeout_seconds = data.timeout_seconds ?? 30;
-          mcpHeaders.value = Object.entries(data.headers || {}).map(
-            ([k, v]) => ({ key: k, value: v as string, visible: false })
-          );
-        } else if (t.kind === "cli") {
-          cliData.value.command = data.command || "";
-          cliData.value.allowed_subcommands_raw = (data.allowed_subcommands || []).join(", ");
-          cliData.value.timeout_seconds = data.timeout_seconds ?? 30;
-          cliData.value.max_output_bytes = data.max_output_bytes ?? 100000;
-          cliData.value.requires_confirmation = data.requires_confirmation ?? false;
-          cliEnvVars.value = Object.entries(data.env || {}).map(
-            ([k, v]) => ({ key: k, value: v as string, visible: false })
-          );
-          cliCredFiles.value = Object.entries(data.credential_files || {}).map(
-            ([k, v]) => ({ key: k, value: v as string })
-          );
-        } else if (t.kind === "skill") {
-          skillData.value.content = data.content || "";
-        }
-      } catch {
-        $q.notify({ type: "negative", message: "Failed to load toolset" });
-      }
-    };
-
-    onMounted(() => {
-      const query = router.currentRoute.value.query;
-      if (query.action === "edit" && query.id) {
-        loadForEdit(query.id as string);
-      }
-    });
-
-    // -----------------------------------------------------------------------
-    // Build data payload
-    // -----------------------------------------------------------------------
-    const buildData = () => {
-      const kind = form.value.kind;
+    const buildData = (value: AddAiToolsetForm) => {
+      const kind = value.kind;
       if (kind === "mcp") {
         const headers: Record<string, string> = {};
-        mcpHeaders.value
-          .filter((h) => h.key.trim())
-          .forEach((h) => { headers[h.key.trim()] = h.value; });
+        (value.mcp.headers ?? [])
+          .filter((h) => (h.key ?? "").trim())
+          .forEach((h) => {
+            headers[(h.key ?? "").trim()] = h.value ?? "";
+          });
         return {
-          url: mcpData.value.url,
+          url: value.mcp.url ?? "",
           headers,
-          timeout_seconds: mcpData.value.timeout_seconds,
-        };
-      }
-      if (kind === "cli") {
-        const allowed = cliData.value.allowed_subcommands_raw
-          .split(",")
-          .map((s) => s.trim())
-          .filter(Boolean);
-        const env: Record<string, string> = {};
-        cliEnvVars.value.filter((e) => e.key.trim()).forEach((e) => { env[e.key.trim()] = e.value; });
-        const credential_files: Record<string, string> = {};
-        cliCredFiles.value.filter((c) => c.key.trim()).forEach((c) => { credential_files[c.key.trim()] = c.value; });
-        return {
-          command: cliData.value.command,
-          ...(allowed.length ? { allowed_subcommands: allowed } : {}),
-          timeout_seconds: cliData.value.timeout_seconds,
-          max_output_bytes: cliData.value.max_output_bytes,
-          requires_confirmation: cliData.value.requires_confirmation,
-          env,
-          credential_files,
+          timeout_seconds: Number(value.mcp.timeout_seconds),
         };
       }
       if (kind === "skill") {
-        return { content: skillData.value.content };
+        return { content: value.skill.content ?? "" };
       }
       return {};
     };
 
-    // -----------------------------------------------------------------------
-    // Submit
-    // -----------------------------------------------------------------------
-    const onSubmit = async () => {
-      const valid = await formRef.value?.validate();
-      // Monaco editor is outside q-form validation — check skill content manually.
-      if (form.value.kind === "skill") {
-        skillContentError.value = !skillData.value.content.trim();
-        if (skillContentError.value) return;
-      }
-      if (!valid) return;
-
-      saving.value = true;
+    // Awaited save handler — baked into useOForm below, so OForm only calls it
+    // once the whole schema passes (no manual gate). OForm awaits it → auto Save
+    // spinner. `value` is the validated payload and the single source of truth.
+    const saveToolset = async (value: AddAiToolsetForm) => {
+      if (blockOnPendingReentries()) return;
       const org = store.state.selectedOrganization.identifier;
-      const data = buildData();
+      const data = buildData(value);
 
       try {
         if (isEditing.value && editingId.value) {
           await aiToolsetsService.update(org, editingId.value, {
-            description: form.value.description || undefined,
+            description: value.description ? raw(value.description) : undefined,
             data,
           });
-          $q.notify({ type: "positive", message: t("aiToolset.updatedSuccessfully"), timeout: 2000 });
+          toast({
+            variant: "success",
+            message: t("aiToolset.updatedSuccessfully"),
+          });
         } else {
           await aiToolsetsService.create(org, {
-            name: form.value.name,
-            kind: form.value.kind,
-            description: form.value.description || undefined,
+            name: value.name,
+            kind: value.kind as ToolsetKind,
+            description: value.description ? raw(value.description) : undefined,
             data,
           });
-          $q.notify({ type: "positive", message: t("aiToolset.createdSuccessfully"), timeout: 2000 });
+          toast({
+            variant: "success",
+            message: t("aiToolset.createdSuccessfully"),
+          });
         }
+        if (leaveSave) {
+          leaveSave.saved = true;
+          emit("update:list");
+          return;
+        }
+        toolsetDraft.markSaved();
         emit("cancel:hideform");
       } catch (err: any) {
         const msg =
           err?.response?.data?.message ||
-          (isEditing.value ? t("aiToolset.updateFailed") : t("aiToolset.createFailed"));
-        $q.notify({ type: "negative", message: msg, timeout: 4000 });
-      } finally {
-        saving.value = false;
+          (isEditing.value
+            ? t("aiToolset.updateFailed", { product: raw("AI Toolset") })
+            : t("aiToolset.createFailed", { product: raw("AI Toolset") }));
+        toast({ variant: "error", message: msg });
       }
     };
 
+    // ── Headless form (Rule ③ fix) ────────────────────────────────────────────
+    // The form is created HERE in the owner's setup (not inside <OForm>), so it
+    // exists synchronously and this component can read it reactively with
+    // `form.useStore` to drive the v-if/v-for below — no template ref, no store
+    // subscription, no mirror. It is handed to <OForm :form="form">.
+    const form = useOForm<AddAiToolsetForm>({
+      defaultValues: addAiToolsetDefaults(),
+      schema: addAiToolsetSchema,
+      onSubmit: saveToolset,
+    });
+
+    // ── Reactive reads (REPLACE the old mirror) ───────────────────────────────
+    // `form.useStore(selector)` returns a reactive Ref that re-tracks on every
+    // form change — used for the section toggle, the array v-for rows, the
+    // Monaco editor value, and the submit-attempt-driven skill error.
+    const selectedKind = form.useStore((s: any) => s.values.kind);
+    // Selector returns are annotated as arrays so the template v-for index is `number`.
+    const mcpHeaders = form.useStore(
+      (s: any): AddAiToolsetForm["mcp"]["headers"] => s.values.mcp?.headers ?? [],
+    );
+    const skillContent = form.useStore((s: any) => s.values.skill?.content ?? "");
+    const submitted = form.useStore((s: any) => (s.submissionAttempts ?? 0) > 0);
+
+    // Mirror the schema's skill.content required rule for display: shown only
+    // after the first submit (R3 timing), cleared live as content is typed.
+    // (Monaco isn't an OForm* field that auto-renders its error.)
+    const skillContentError = computed(
+      () => submitted.value && selectedKind.value === "skill" && !(skillContent.value ?? "").trim(),
+    );
+
+    // -----------------------------------------------------------------------
+    // Dynamic array-fields — FORM-OWNED (mcp.headers).
+    // The form is the single source of truth; add/remove/toggle mutate it via
+    // the form API directly, and the `form.useStore` reads above re-render the
+    // v-for rows (playbook §2).
+    // -----------------------------------------------------------------------
+    // MCP headers. (useOForm erases the form generic to Record<string, unknown>,
+    // so TanStack's array-field paths collapse to `never` — hence the casts.)
+    const addHeader = () =>
+      form.pushFieldValue("mcp.headers", { key: "", value: "", visible: false });
+    const removeHeader = (i: number) => form.removeFieldValue("mcp.headers", i);
+    const toggleHeaderVisible = (i: number) => {
+      const cur = !!(form.state.values as AddAiToolsetForm).mcp?.headers?.[i]?.visible;
+      form.setFieldValue(`mcp.headers[${i}].visible`, !cur, {
+        dontUpdateMeta: true,
+      });
+    };
+
+    // Skill content (Monaco editor — no OForm* equivalent) bridged into the form.
+    const setSkillContent = (value: string) =>
+      form.setFieldValue("skill.content", value, { dontUpdateMeta: true });
+
+    // -----------------------------------------------------------------------
+    // Load existing toolset when editing — seed via form.reset (the record
+    // arrives async; `:default-values` was read once at creation).
+    // -----------------------------------------------------------------------
+    const toolsetDrafts = useEditorDraftIds("ai_toolset");
+    const loadForEdit = async (id: string): Promise<"loaded" | "gone" | "failed"> => {
+      const org = store.state.selectedOrganization.identifier;
+      try {
+        const res = await aiToolsetsService.get(org, id);
+        const toolset = res.data;
+        editingId.value = toolset.id;
+        isEditing.value = true;
+
+        const data = toolset.data || {};
+        const record: AddAiToolsetForm = {
+          ...addAiToolsetDefaults(),
+          name: toolset.name,
+          kind: toolset.kind,
+          description: toolset.description || "",
+        };
+        if (toolset.kind === "mcp") {
+          record.mcp = {
+            url: data.url || "",
+            timeout_seconds: data.timeout_seconds ?? 30,
+            headers: Object.entries(data.headers || {}).map(([k, v]) => ({
+              key: k,
+              value: v as string,
+              visible: false,
+            })),
+          };
+        } else if (toolset.kind === "skill") {
+          record.skill = { content: data.content || "" };
+        }
+
+        // Async-loaded record → form.reset (NOT per-field setFieldValue). The
+        // `form.useStore` reads above re-render automatically.
+        form.reset(record);
+        serverToolset = toolsetSnapshot();
+        return "loaded";
+      } catch (err: unknown) {
+        const gone = (err as { response?: { status?: number } } | null)?.response?.status === 404;
+        // The draft's own notice replaces the load error for a deleted toolset that has one.
+        if (!gone || !toolsetDrafts.ids.has(id)) {
+          toast({ variant: "error", message: t("toastMessages.aitoolsets.failedToLoadToolset") });
+        }
+        return gone ? "gone" : "failed";
+      }
+    };
+
+    const formValues = form.useStore((s: { values: AddAiToolsetForm }) => s.values);
+    const editId = (): string | null => {
+      const query = router.currentRoute.value.query;
+      return query.action === "edit" && query.id ? String(query.id) : null;
+    };
+    // The toolset in the form's shape, so the base hash ignores what the form never shows.
+    let serverToolset: AiToolsetDraftData | null = null;
+    // Set while the leave dialog's Save runs, so a successful save does not close the editor itself.
+    let leaveSave: { saved: boolean } | null = null;
+
+    // The password-visibility toggles are view state, so they are neither drafted nor counted as edits.
+    const toolsetSnapshot = (): AiToolsetDraftData => {
+      const values = formValues.value;
+      const pairs = (rows: { key?: string; value?: string }[] | undefined) =>
+        (rows ?? []).map((row) => ({ key: row.key ?? "", value: row.value ?? "" }));
+      return {
+        ...values,
+        mcp: { ...values.mcp, headers: pairs(values.mcp?.headers) },
+        skill: { ...values.skill },
+      };
+    };
+
+    const SECRET_PATH = /^\/mcp\/headers\/(\d+)\/value$/;
+    const MCP_URL_PATH = "/mcp/url";
+
+    // Header values carry auth and a URL can embed a token, so neither is drafted.
+    const redactToolsetDraft = (data: AiToolsetDraftData) => {
+      const copy = JSON.parse(JSON.stringify(data)) as AiToolsetDraftData;
+      const paths: string[] = [];
+      if (copy.mcp?.url && urlCarriesCredential(copy.mcp.url)) {
+        copy.mcp.url = "";
+        paths.push(MCP_URL_PATH);
+      }
+      (copy.mcp?.headers ?? []).forEach((row, index) => {
+        if (!row.value) return;
+        row.value = "";
+        paths.push(`/mcp/headers/${index}/value`);
+      });
+      return { data: copy, paths };
+    };
+
+    const headerKeyOf = (path: string, data: AiToolsetDraftData): string | null => {
+      const match = SECRET_PATH.exec(path);
+      return match ? (data.mcp?.headers?.[Number(match[1])]?.key ?? "") : null;
+    };
+
+    const describeRedactedToolset = (paths: string[], data: AiToolsetDraftData): I18nText[] => {
+      const fields = paths.flatMap((path): I18nText[] => {
+        if (path === MCP_URL_PATH) return [t("aiToolset.mcpUrl")];
+        const key = headerKeyOf(path, data);
+        if (key === null) return [];
+        return [
+          key
+            ? t("common.editorDraft.headerField", { name: key })
+            : t("common.editorDraft.headersField"),
+        ];
+      });
+      return [...new Set(fields)];
+    };
+
+    // A not-kept header is found again by its key, since rows may have moved since the draft was written.
+    const notKeptRows = shallowRef(new Map<string, string>());
+
+    const fieldNameFor = (path: string): FormFieldPath<AddAiToolsetForm> | null => {
+      if (path === MCP_URL_PATH) return "mcp.url";
+      const key = notKeptRows.value.get(path);
+      if (key === undefined) return null;
+      const index = (formValues.value.mcp?.headers ?? []).findIndex((r) => r.key === key);
+      return index < 0 ? null : (`mcp.headers[${index}].value` as FormFieldPath<AddAiToolsetForm>);
+    };
+
+    const flagReentries = (paths: string[]) => {
+      for (const path of paths) {
+        const name = fieldNameFor(path);
+        const meta = name ? form.getFieldMeta(name) : undefined;
+        if (!name || !meta) continue;
+        form.setFieldMeta(name, {
+          ...meta,
+          errorMap: { ...meta.errorMap, onSubmit: t("common.editorDraft.reenterField") },
+        });
+      }
+    };
+
+    // A secret of a kind the user switched away from is never sent, so it is not asked for.
+    const activePendingReentries = (): string[] =>
+      toolsetDraft
+        .pendingReentries()
+        .filter((path) => path.startsWith(`/${String(selectedKind.value)}/`));
+
+    /** A changed secret the draft could not keep must be typed again before saving. */
+    const blockOnPendingReentries = (): boolean => {
+      const pending = activePendingReentries();
+      if (!pending.length) return false;
+      flagReentries(pending);
+      toast({ variant: "error", message: t("common.editorDraft.reenterBeforeSave") });
+      return true;
+    };
+
+    const toolsetDraft = useEditorDraft<AiToolsetDraftData>({
+      kind: "ai_toolset",
+      entityLabel: () => t("common.editorDraft.entities.ai_toolset"),
+      entityId: editId,
+      snapshot: toolsetSnapshot,
+      apply: async (draft, { notKeptPaths: draftNotKeptPaths }) => {
+        // A draft saved while the CLI kind existed restores as the default kind, without its CLI fields.
+        const data = { ...draft } as AiToolsetDraftData & { cli?: unknown };
+        delete data.cli;
+        if (!kindOptions.some((option) => option.value === data.kind)) {
+          data.kind = addAiToolsetDefaults().kind;
+        }
+        const notKeptPaths = draftNotKeptPaths.filter((path) => !path.startsWith("/cli/"));
+        const withHidden = (rows: SecretPair[]) => rows.map((row) => ({ ...row, visible: false }));
+        // A saved toolset's name and kind are locked, so the draft can never change them.
+        const locked = isEditing.value
+          ? { name: form.state.values.name, kind: form.state.values.kind }
+          : {};
+        form.reset({
+          ...data,
+          ...locked,
+          mcp: { ...data.mcp, headers: withHidden(data.mcp.headers) },
+        } as AddAiToolsetForm);
+        notKeptRows.value = new Map(
+          notKeptPaths.flatMap((path) => {
+            const key = headerKeyOf(path, data);
+            return key === null ? [] : [[path, key] as const];
+          }),
+        );
+        // After the form's own error sweep, which runs on the reset values.
+        await nextTick();
+        flagReentries(notKeptPaths);
+      },
+      base: () => (editId() ? serverToolset : undefined),
+      redactBase: (base) => redactToolsetDraft(base as AiToolsetDraftData).data,
+      save: async () => {
+        const run = { saved: false };
+        leaveSave = run;
+        try {
+          await form.handleSubmit();
+        } finally {
+          leaveSave = null;
+        }
+        return run.saved;
+      },
+      redact: redactToolsetDraft,
+      describeRedacted: describeRedactedToolset,
+      leaveOnRouteUpdate: (to, from) =>
+        to.path !== from.path ||
+        to.query.action !== from.query.action ||
+        to.query.id !== from.query.id,
+    });
+
+    const closeEditor = async () => {
+      if (await toolsetDraft.confirmLeave()) emit("cancel:hideform");
+    };
+
+    onMounted(async () => {
+      const id = editId();
+      const loaded = id ? await loadForEdit(id) : "loaded";
+      if (loaded === "failed") return;
+      // A deleted toolset still starts the draft, so a draft left for it is dropped with a notice.
+      await toolsetDraft.start();
+      if (loaded === "gone") emit("cancel:hideform");
+    });
+
     return {
+      raw,
       t,
+      // Exposed for the theme-aware footer background (`store.state.theme`).
       store,
-      formRef,
+      // 🔑 Options-API: the form MUST be returned so `:form` resolves in the
+      // template (else <OForm> gets no form and validation silently no-ops).
       form,
       isEditing,
-      saving,
+      selectedKind,
       kindOptions,
-      // MCP
-      mcpData,
+      // MCP headers (form-owned array-field)
       mcpHeaders,
       addHeader,
       removeHeader,
-      // CLI
-      cliData,
-      cliEnvVars,
-      cliCredFiles,
-      addEnvVar,
-      removeEnvVar,
-      addCredFile,
-      removeCredFile,
-      CLI_PRESETS,
-      applyPreset,
-      // Skill
-      skillData,
+      toggleHeaderVisible,
+      // Skill (Monaco content bridged into the form)
+      skillContent,
+      setSkillContent,
       skillContentError,
-      onSubmit,
+      toolsetDraft,
+      closeEditor,
     };
   },
 });
 </script>
-
-<style lang="scss" scoped>
-/* Skill definition editor — full-height markdown area */
-.monaco-editor {
-  width: 100%;
-  min-height: 400px !important;
-  border-radius: 5px;
-  border: 1px solid var(--o2-border-color);
-  resize: vertical;
-  overflow: auto;
-}
-
-/* Credential file editor — generous but shorter than skill */
-.monaco-editor-cred {
-  width: 100%;
-  min-height: 200px !important;
-  border-radius: 5px;
-  border: 1px solid var(--o2-border-color);
-  resize: vertical;
-  overflow: auto;
-}
-</style>

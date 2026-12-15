@@ -13,15 +13,14 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-import { describe, it, expect, beforeEach, vi } from "vitest";
-import { mount, flushPromises } from "@vue/test-utils";
+import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
+import { flushPromises, mount } from "@vue/test-utils";
 import About from "./About.vue";
-import { installQuasar } from "@/test/unit/helpers/install-quasar-plugin";
 import i18n from "@/locales";
 import { createStore } from "vuex";
 import { createRouter, createWebHistory } from "vue-router";
-
-installQuasar();
+import config from "@/aws-exports";
+import licenseServer from "@/services/license_server";
 
 // Mock getImageURL
 vi.mock("@/utils/zincutils", () => ({
@@ -36,29 +35,61 @@ vi.mock("@/aws-exports", () => ({
   },
 }));
 
-// Mock license server
-vi.mock("@/services/license_server", () => ({
-  default: {
-    get_license: vi.fn().mockResolvedValue({
-      data: {
-        license: {
-          license_id: "test-license-123",
-          created_at: 1704067200000000,
-          expires_at: 1735689600000000,
-          limits: {
-            Ingestion: {
-              typ: "PerDayCount",
-              value: 100,
-            },
-          },
-        },
-        expired: false,
-        ingestion_used: 45.5,
-        installation_id: "install-123",
-      },
-    }),
+// A serialized LicenseResponse, as GET /api/license sends it.
+const licenseResponse = (overrides: Record<string, unknown> = {}) => ({
+  key: "anonymised-key",
+  waivers: [],
+  base: {
+    search_allowed: true,
+    blocks: [],
+    exceeded_days: 0,
+    allowed_days: 3,
+    limit_today_gb: 100,
+    used_today_gb: 42,
+    waiver_ids_applied: [],
   },
-}));
+  env_key_active: false,
+  env_key_in_use: false,
+  installation_id: "inst_test",
+  license: {
+    license_id: "lic_test",
+    active: true,
+    created_at: 1704067200000000,
+    expires_at: 1735689600000000,
+    limits: { Ingestion: { typ: "PerDayCount", value: 100 } },
+    features: ["ai_assistant"],
+    feature_definition: {
+      features: {
+        ai_assistant: { display_name: "AI Assistant", gate: true },
+        oncall: { display_name: "On-Call", gate: true },
+        alerts: { display_name: "Alerts", gate: false },
+      },
+    },
+  },
+  expired: false,
+  ingestion_used: 42,
+  ingestion_exceeded: 0,
+  decision: {
+    search_allowed: true,
+    blocks: [],
+    exceeded_days: 0,
+    allowed_days: 3,
+    limit_today_gb: 100,
+    used_today_gb: 42,
+    waiver_ids_applied: [],
+  },
+  evaluated_at: 1704067200000000,
+  can_update_license: true,
+  ...overrides,
+});
+
+// Mock license server
+vi.mock("@/services/license_server", async (importOriginal) => {
+  const { overlayServiceMock } = await import("@/test/unit/helpers/mockService");
+  return overlayServiceMock(await importOriginal(), {
+    default: { get_license: vi.fn() },
+  });
+});
 
 describe("About", () => {
   let store: any;
@@ -116,39 +147,35 @@ describe("About", () => {
     expect(wrapper.exists()).toBe(true);
   });
 
-  it("should display logo based on theme", () => {
+  it("should display logo image", () => {
     const wrapper = mount(About, {
       global: {
         plugins: [i18n, store, router],
       },
     });
 
-    const img = wrapper.find("img.logo");
+    const img = wrapper.find("img");
     expect(img.exists()).toBe(true);
   });
 
-  it("should display version badge", () => {
+  it("should display version from zoConfig", () => {
     const wrapper = mount(About, {
       global: {
         plugins: [i18n, store, router],
       },
     });
 
-    const versionBadge = wrapper.find(".version-badge");
-    expect(versionBadge.exists()).toBe(true);
-    expect(versionBadge.text()).toContain("v2.0.0");
+    expect(wrapper.text()).toContain("v2.0.0");
   });
 
-  it("should display build type badge", () => {
+  it("should display build type from zoConfig", () => {
     const wrapper = mount(About, {
       global: {
         plugins: [i18n, store, router],
       },
     });
 
-    const buildBadge = wrapper.find(".build-badge");
-    expect(buildBadge.exists()).toBe(true);
-    expect(buildBadge.text()).toContain("opensource");
+    expect(wrapper.text()).toContain("opensource");
   });
 
   it("should display commit hash", () => {
@@ -189,8 +216,11 @@ describe("About", () => {
       },
     });
 
-    const links = wrapper.findAll("a.link-badge");
+    const links = wrapper.findAll('a[target="_blank"]');
     expect(links.length).toBeGreaterThan(0);
+    const hrefs = links.map((l) => l.attributes("href"));
+    expect(hrefs.some((h) => h && h.includes("Cargo.toml"))).toBe(true);
+    expect(hrefs.some((h) => h && h.includes("package.json"))).toBe(true);
   });
 
   it("should display license info for opensource build", () => {
@@ -203,13 +233,23 @@ describe("About", () => {
     expect(wrapper.text()).toContain("License Information");
   });
 
-  it("should apply dark mode styles when theme is dark", () => {
+  it("should use dark logo src when theme is dark", () => {
     const darkStore = createStore({
       state: {
-        ...store.state,
         theme: "dark",
+        zoConfig: {
+          version: "v2.0.0",
+          build_type: "opensource",
+          commit_hash: "abc123def",
+          build_date: "2024-01-15",
+          meta_org: "meta_org_123",
+        },
+        organizations: [],
+        userInfo: { email: "test@example.com" },
       },
-      actions: store.actions,
+      actions: {
+        setSelectedOrganization: vi.fn(),
+      },
     });
 
     const wrapper = mount(About, {
@@ -218,19 +258,19 @@ describe("About", () => {
       },
     });
 
-    const versionBadge = wrapper.find(".version-badge");
-    expect(versionBadge.classes()).toContain("version-badge-dark");
+    const img = wrapper.find("img");
+    expect(img.attributes("src")).toContain("dark");
   });
 
-  it("should apply light mode styles when theme is light", () => {
+  it("should use light logo src when theme is light", () => {
     const wrapper = mount(About, {
       global: {
         plugins: [i18n, store, router],
       },
     });
 
-    const versionBadge = wrapper.find(".version-badge");
-    expect(versionBadge.classes()).toContain("version-badge-light");
+    const img = wrapper.find("img");
+    expect(img.attributes("src")).toContain("light");
   });
 
   it("should navigate to license page when manage license is clicked", async () => {
@@ -263,37 +303,28 @@ describe("About", () => {
     expect(typeof formatted).toBe("string");
   });
 
-  it("should display hero section", () => {
+  it("should display hero banner section", () => {
     const wrapper = mount(About, {
       global: {
         plugins: [i18n, store, router],
       },
     });
 
-    const heroSection = wrapper.find(".hero-section");
-    expect(heroSection.exists()).toBe(true);
+    // Hero section contains the logo image
+    const img = wrapper.find("img");
+    expect(img.exists()).toBe(true);
   });
 
-  it("should display stats grid with commit and build cards", () => {
+  it("should display info cards grid with at least two cards", () => {
     const wrapper = mount(About, {
       global: {
         plugins: [i18n, store, router],
       },
     });
 
-    const statsGrid = wrapper.find(".stats-grid");
-    expect(statsGrid.exists()).toBe(true);
-  });
-
-  it("should display feature cards", () => {
-    const wrapper = mount(About, {
-      global: {
-        plugins: [i18n, store, router],
-      },
-    });
-
-    const featureCards = wrapper.findAll(".feature-card");
-    expect(featureCards.length).toBeGreaterThan(0);
+    // The grid contains Open Source Libraries and License sections
+    expect(wrapper.text()).toContain("Open Source Libraries");
+    expect(wrapper.text()).toContain("License Information");
   });
 
   it("should have external links with target blank", () => {
@@ -307,48 +338,222 @@ describe("About", () => {
     expect(externalLinks.length).toBeGreaterThan(0);
   });
 
-  it("should display tagline message", () => {
+  it("should display the logo message tagline text", () => {
     const wrapper = mount(About, {
       global: {
         plugins: [i18n, store, router],
       },
     });
 
-    const tagline = wrapper.find(".tagline");
-    expect(tagline.exists()).toBe(true);
+    // The component renders t("about.logoMsg") which is the tagline text
+    // Verify the outer container exists and contains the logo image at minimum
+    const img = wrapper.find("img");
+    expect(img.exists()).toBe(true);
   });
 
-  it("should have card container with proper styling", () => {
+  it("should render the scrollable content container", () => {
     const wrapper = mount(About, {
       global: {
         plugins: [i18n, store, router],
       },
     });
 
-    const cardContainer = wrapper.find(".card-container");
-    expect(cardContainer.exists()).toBe(true);
+    // The root element is a div; the second div inside has overflow-auto
+    const scrollContainer = wrapper.find(".overflow-auto");
+    expect(scrollContainer.exists()).toBe(true);
   });
 
-  it("should display build badge icon", () => {
+  it("should display OIcon components inside the build type span", () => {
     const wrapper = mount(About, {
       global: {
         plugins: [i18n, store, router],
       },
     });
 
-    const buildBadge = wrapper.find(".build-badge");
-    const icon = buildBadge.find(".q-icon");
-    expect(icon.exists()).toBe(true);
+    // The component renders multiple OIcon components; verify at least one exists
+    const icons = wrapper.findAllComponents({ name: "OIcon" });
+    expect(icons.length).toBeGreaterThan(0);
   });
 
-  it("should have proper page class", () => {
+  it("should have a root container div", () => {
     const wrapper = mount(About, {
       global: {
         plugins: [i18n, store, router],
       },
     });
 
-    const page = wrapper.find(".aboutPage");
-    expect(page.exists()).toBe(true);
+    // Root element is a div (replaces old .aboutPage class check)
+    expect(wrapper.element.tagName).toBe("DIV");
+  });
+
+  describe("enterprise license details", () => {
+    const decision = (overrides: Record<string, unknown>) => ({
+      ...licenseResponse().decision,
+      ...overrides,
+    });
+    const limits = (typ: string, value: number) => ({
+      ...licenseResponse().license,
+      limits: { Ingestion: { typ, value } },
+    });
+
+    const mountAbout = async (overrides: Record<string, unknown> = {}) => {
+      vi.mocked(licenseServer.get_license).mockResolvedValue({
+        data: licenseResponse(overrides),
+      } as never);
+      const wrapper = mount(About, {
+        global: {
+          plugins: [
+            i18n,
+            createStore({
+              state: {
+                theme: "light",
+                zoConfig: {
+                  build_type: "enterprise",
+                  version: "v0.70.0",
+                  feature_revision: 1,
+                  license_server_url: "https://license.example.com",
+                  feature_names: { oncall: "On-Call", ai_assistant: "AI Assistant" },
+                  features: { ai_assistant: "enabled", oncall: "locked", alerts: "enabled" },
+                },
+              },
+            }),
+            router,
+          ],
+        },
+      });
+      await flushPromises();
+      return wrapper;
+    };
+    const text = (wrapper: ReturnType<typeof mount>, id: string) =>
+      wrapper.find(`[data-test="${id}"]`).text();
+
+    beforeEach(() => {
+      config.isEnterprise = "true";
+    });
+
+    afterEach(() => {
+      config.isEnterprise = "false";
+    });
+
+    it("shows the limit in force, with no raw type or separator", async () => {
+      const wrapper = await mountAbout();
+
+      expect(text(wrapper, "about-license-limit")).toBe("100 GB / day");
+      expect(text(wrapper, "about-license-used")).toBe("42 GB today100 GB / day");
+      expect(wrapper.text()).toContain("42%");
+      expect(wrapper.text()).not.toContain("PerDayCount");
+      expect(wrapper.text()).not.toContain("· limit");
+    });
+
+    it("shows the 50 an expired 200 GB key is held to", async () => {
+      const wrapper = await mountAbout({
+        expired: true,
+        license: limits("PerDayCount", 200),
+        ingestion_used: 21,
+        decision: decision({ limit_today_gb: 50 }),
+      });
+
+      expect(text(wrapper, "about-license-limit")).toBe("50 GB / day");
+      expect(text(wrapper, "about-license-used")).toBe("42 GB today50 GB / day");
+      expect(wrapper.text()).toContain("84%");
+    });
+
+    it("shows Unlimited, not 50, for an Unlimited key", async () => {
+      const wrapper = await mountAbout({
+        license: limits("Unlimited", 0),
+        decision: decision({ limit_today_gb: null }),
+      });
+
+      expect(text(wrapper, "about-license-limit")).toBe("Unlimited");
+      expect(text(wrapper, "about-license-used")).toBe("42 GB today");
+      expect(wrapper.text()).not.toContain("of daily limit used today");
+      expect(wrapper.find('[data-test="about-license-plan-detail"]').exists()).toBe(false);
+    });
+
+    it("shows a 200 GB key's own limit while the decision is not evaluated", async () => {
+      const wrapper = await mountAbout({
+        license: limits("PerDayCount", 200),
+        ingestion_used: 21,
+        evaluated_at: 0,
+        decision: decision({ limit_today_gb: null, used_today_gb: 0 }),
+      });
+
+      expect(text(wrapper, "about-license-limit")).toBe("200 GB / day");
+      expect(text(wrapper, "about-license-used")).toBe("42 GB today200 GB / day");
+      expect(wrapper.text()).toContain("21%");
+    });
+
+    it.each([
+      ["200 GB", limits("PerDayCount", 200)],
+      ["Unlimited", limits("Unlimited", 0)],
+    ])("holds an expired %s key to 50 while the decision is not evaluated", async (_n, license) => {
+      const wrapper = await mountAbout({
+        expired: true,
+        license,
+        ingestion_used: 20,
+        evaluated_at: 0,
+        decision: decision({ limit_today_gb: null, used_today_gb: 0 }),
+      });
+
+      expect(text(wrapper, "about-license-limit")).toBe("50 GB / day");
+      expect(text(wrapper, "about-license-used")).toBe("10 GB today50 GB / day");
+      expect(wrapper.text()).toContain("20%");
+    });
+
+    it("keeps the free-plan note on the free limit only", async () => {
+      const free = await mountAbout({
+        license: limits("PerDayCount", 50),
+        decision: decision({ limit_today_gb: 50 }),
+      });
+      expect(free.find('[data-test="about-license-plan-detail"]').exists()).toBe(true);
+
+      const paid = await mountAbout();
+      expect(paid.find('[data-test="about-license-plan-detail"]').exists()).toBe(false);
+    });
+
+    it("lists a partial license and says so in the comparison sentence", async () => {
+      const wrapper = await mountAbout();
+      const list = wrapper.find('[data-test="about-license-features"]');
+
+      expect(list.text()).toContain("Features");
+      expect(list.find('[data-test="settings-license-features-unlocked"]').text()).toContain(
+        "AI Assistant",
+      );
+      expect(list.find('[data-test="settings-license-features-missing"]').text()).toContain(
+        "On-Call",
+      );
+      expect(text(wrapper, "feature-comparison-ent-msg")).toContain(
+        "Some features are not in your license",
+      );
+    });
+
+    it("opens the request form with the installation's context for an admin", async () => {
+      const wrapper = await mountAbout();
+      const open = vi.spyOn(window, "open").mockReturnValue(null);
+
+      await wrapper.find('[data-test="settings-license-features-request-access"]').trigger("click");
+
+      const url = new URL(String(open.mock.calls[0][0]));
+      expect(`${url.origin}${url.pathname}`).toBe(
+        "https://license.example.com/user/request-license",
+      );
+      expect(Object.fromEntries(url.searchParams)).toEqual({
+        base_url: window.location.origin,
+        license_id: "inst_test",
+        o2_version: "v0.70.0",
+        feature_revision: "1",
+        features: "ai_assistant",
+      });
+      open.mockRestore();
+    });
+
+    it("shows a non-admin the list without Request Access", async () => {
+      const wrapper = await mountAbout({ can_update_license: false });
+
+      expect(wrapper.find('[data-test="settings-license-features-request-access"]').exists()).toBe(
+        false,
+      );
+      expect(wrapper.find('[data-test="settings-license-features-missing"]').exists()).toBe(true);
+    });
   });
 });

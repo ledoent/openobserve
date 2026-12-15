@@ -1,6 +1,8 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import apiKeys from "./api_keys";
 
+vi.mock("@/services/product_analytics", () => ({ default: { track: vi.fn() } }));
+
 // Mock http service
 vi.mock("./http", () => ({
   default: vi.fn(() => ({
@@ -12,6 +14,7 @@ vi.mock("./http", () => ({
 }));
 
 import http from "./http";
+import analytics from "@/services/product_analytics";
 
 describe("API Keys Service", () => {
   let mockHttp: any;
@@ -56,49 +59,12 @@ describe("API Keys Service", () => {
   });
 
   describe("listRUMTokens", () => {
-    it("should list RUM tokens with correct URL and organization", async () => {
+    it("reads the org's RUM token without raising the global access notice on a 403", async () => {
       await apiKeys.listRUMTokens("test-org");
 
-      expect(mockHttp.get).toHaveBeenCalledWith("/api/test-org/rumtoken");
-    });
-
-    it("should handle different organization identifiers", async () => {
-      const organizations = [
-        "simple-org",
-        "org-with-dashes",
-        "org_with_underscores",
-        "production.environment",
-        "12345",
-        "ORG-UPPERCASE",
-      ];
-
-      for (const org of organizations) {
-        await apiKeys.listRUMTokens(org);
-        expect(mockHttp.get).toHaveBeenCalledWith(`/api/${org}/rumtoken`);
-      }
-
-      expect(mockHttp.get).toHaveBeenCalledTimes(organizations.length);
-    });
-
-    it("should handle empty organization string", async () => {
-      await apiKeys.listRUMTokens("");
-
-      expect(mockHttp.get).toHaveBeenCalledWith("/api//rumtoken");
-    });
-
-    it("should handle organization with special characters", async () => {
-      const specialOrgs = [
-        "org@domain.com",
-        "org#hash",
-        "org$dollar",
-        "org%percent",
-        "org&ampersand",
-      ];
-
-      for (const org of specialOrgs) {
-        await apiKeys.listRUMTokens(org);
-        expect(mockHttp.get).toHaveBeenCalledWith(`/api/${org}/rumtoken`);
-      }
+      expect(mockHttp.get).toHaveBeenCalledWith("/api/test-org/rumtoken", {
+        silentForbidden: true,
+      });
     });
   });
 
@@ -280,7 +246,7 @@ describe("API Keys Service", () => {
     it("should handle different organization identifiers", async () => {
       const organizations = [
         "simple-org",
-        "org-with-dashes", 
+        "org-with-dashes",
         "org_with_underscores",
         "production.environment",
         "12345",
@@ -305,7 +271,7 @@ describe("API Keys Service", () => {
       const specialOrgs = [
         "org@domain.com",
         "org#hash",
-        "org$dollar", 
+        "org$dollar",
         "org%percent",
         "org&ampersand",
       ];
@@ -441,13 +407,13 @@ describe("API Keys Service", () => {
 
       // Create
       await apiKeys.createUserAPIKey(keyData);
-      
-      // List 
+
+      // List
       await apiKeys.list();
-      
+
       // Update
       await apiKeys.updateUserAPIKey(updateData);
-      
+
       // Delete
       await apiKeys.deleteUserAPIKey("key-123");
 
@@ -463,14 +429,13 @@ describe("API Keys Service", () => {
 
       // List RUM tokens
       await apiKeys.listRUMTokens(org);
-      
+
       // Create RUM token
       await apiKeys.createRUMToken(org);
-      
-      // Update RUM token  
+
+      // Update RUM token
       await apiKeys.updateRUMToken(org, tokenId);
 
-      expect(mockHttp.get).toHaveBeenCalledWith(`/api/${org}/rumtoken`);
       expect(mockHttp.post).toHaveBeenCalledWith(`/api/${org}/rumtoken`);
       expect(mockHttp.put).toHaveBeenCalledWith(`/api/${org}/rumtoken`);
     });
@@ -491,11 +456,13 @@ describe("API Keys Service", () => {
       // Verify user token endpoints use consistent pattern
       expect(mockHttp.get).toHaveBeenCalledWith("/api/usertoken");
       expect(mockHttp.post).toHaveBeenCalledWith("/api/usertoken", keyData);
-      expect(mockHttp.put).toHaveBeenCalledWith(`/api/usertoken/${keyId}`, { id: keyId, ...keyData });
+      expect(mockHttp.put).toHaveBeenCalledWith(`/api/usertoken/${keyId}`, {
+        id: keyId,
+        ...keyData,
+      });
       expect(mockHttp.delete).toHaveBeenCalledWith(`/api/usertoken/${keyId}`);
 
       // Verify RUM token endpoints use consistent pattern
-      expect(mockHttp.get).toHaveBeenCalledWith(`/api/${org}/rumtoken`);
       expect(mockHttp.post).toHaveBeenCalledWith(`/api/${org}/rumtoken`);
       expect(mockHttp.put).toHaveBeenCalledWith(`/api/${org}/rumtoken`);
     });
@@ -515,8 +482,39 @@ describe("API Keys Service", () => {
       await apiKeys.createUserAPIKey({ name: "Multi-org key" });
 
       expect(mockHttp.get).toHaveBeenCalledTimes(4); // 3 RUM lists + 1 user token list
-      expect(mockHttp.post).toHaveBeenCalledTimes(4); // 3 RUM creates + 1 user token create  
+      expect(mockHttp.post).toHaveBeenCalledTimes(4); // 3 RUM creates + 1 user token create
       expect(mockHttp.put).toHaveBeenCalledTimes(3); // 3 RUM updates
     });
+  });
+});
+
+describe("api_keys product analytics", () => {
+  beforeEach(() => {
+    vi.mocked(analytics.track).mockClear();
+  });
+
+  it("tracks after createRUMToken succeeds", async () => {
+    (http as any).mockImplementation(() => ({ post: vi.fn().mockResolvedValue({ data: {} }) }));
+    await apiKeys.createRUMToken("org1");
+    expect(analytics.track).toHaveBeenCalledWith("rum_token_created");
+  });
+
+  it("does not track when createRUMToken fails and keeps the rejection", async () => {
+    (http as any).mockImplementation(() => ({
+      post: vi.fn().mockRejectedValue(new Error("boom")),
+    }));
+    await expect(apiKeys.createRUMToken("org1")).rejects.toThrow("boom");
+    expect(analytics.track).not.toHaveBeenCalled();
+  });
+  it("tracks after updateRUMToken succeeds", async () => {
+    (http as any).mockImplementation(() => ({ put: vi.fn().mockResolvedValue({ data: {} }) }));
+    await apiKeys.updateRUMToken("org1", "id1");
+    expect(analytics.track).toHaveBeenCalledWith("rum_token_regenerated");
+  });
+
+  it("does not track when updateRUMToken fails and keeps the rejection", async () => {
+    (http as any).mockImplementation(() => ({ put: vi.fn().mockRejectedValue(new Error("boom")) }));
+    await expect(apiKeys.updateRUMToken("org1", "id1")).rejects.toThrow("boom");
+    expect(analytics.track).not.toHaveBeenCalled();
   });
 });

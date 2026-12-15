@@ -21,13 +21,20 @@ use std::{
 use arc_swap::ArcSwap;
 use chrono::Utc;
 use config::{
-    ALL_VALUES_COL_NAME, BLOOM_FILTER_DEFAULT_FIELDS, ORIGINAL_DATA_COL_NAME, RwAHashMap,
-    RwHashMap, RwHashSet, SQL_FULL_TEXT_SEARCH_FIELDS, SQL_SECONDARY_INDEX_SEARCH_FIELDS,
-    get_config,
+    ALL_VALUES_COL_NAME, BLOOM_FILTER_DEFAULT_FIELDS, COMPACT_DYNAMIC_MERGE_STREAM_TYPES,
+    ORIGINAL_DATA_COL_NAME, RwAHashMap, RwHashMap, RwHashSet, SQL_FULL_TEXT_SEARCH_FIELDS,
+    SQL_SECONDARY_INDEX_SEARCH_FIELDS, TIMESTAMP_COL_NAME, get_config,
     ider::SnowflakeIdGenerator,
-    meta::stream::{PartitionTimeLevel, StreamSettings, StreamType},
+    meta::{
+        self_reporting::usage::INTERNAL_STREAM_NAMES,
+        stream::{PartitionTimeLevel, StreamSettings, StreamType},
+    },
     stats::MemorySize,
-    utils::{json, schema_ext::SchemaExt, time::now_micros},
+    utils::{
+        json,
+        schema_ext::SchemaExt,
+        time::{BASE_TIME, now_micros},
+    },
 };
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
 use serde::Serialize;
@@ -43,7 +50,8 @@ pub static STREAM_SCHEMAS: Lazy<RwAHashMap<String, Vec<(i64, Schema)>>> =
     Lazy::new(Default::default);
 pub static STREAM_SCHEMAS_LATEST: Lazy<RwAHashMap<String, SchemaCache>> =
     Lazy::new(Default::default);
-pub static STREAM_SETTINGS: Lazy<RwAHashMap<String, StreamSettings>> = Lazy::new(Default::default);
+pub static ORG_USER_STREAMS: Lazy<RwHashMap<String, u32>> = Lazy::new(Default::default);
+static STREAM_SETTINGS: Lazy<RwAHashMap<String, Arc<StreamSettings>>> = Lazy::new(Default::default);
 /// Used for filtering records when a stream is configured to store original unflattened records
 /// use a RwHashMap instead of RwAHashMap because of high write ratio as
 /// SnowflakeIdGenerator::generate() requires a &mut
@@ -52,8 +60,9 @@ pub static STREAM_RECORD_ID_GENERATOR: Lazy<RwHashMap<String, SnowflakeIdGenerat
 /// Cache if the stream stats exist, used for calculating stats
 pub static STREAM_STATS_EXISTS: Lazy<RwHashSet<String>> = Lazy::new(Default::default);
 
-// atomic version of cache
-type StreamSettingsCache = hashbrown::HashMap<String, StreamSettings>;
+// atomic version of cache, values shared with STREAM_SETTINGS via Arc so the
+// snapshot republish below is a shallow clone
+type StreamSettingsCache = hashbrown::HashMap<String, Arc<StreamSettings>>;
 static STREAM_SETTINGS_ATOMIC: Lazy<ArcSwap<StreamSettingsCache>> =
     Lazy::new(|| ArcSwap::from(Arc::new(hashbrown::HashMap::new())));
 
@@ -64,12 +73,55 @@ pub async fn init() -> Result<()> {
     Ok(())
 }
 
-pub fn get_stream_settings_atomic(key: &str) -> Option<StreamSettings> {
+/// Lock-free point read of the settings cache snapshot. Unlike
+/// [`get_settings`] this never falls back to the DB, so it also serves as an
+/// exact "is this stream cached" check.
+pub fn get_stream_settings_atomic(key: &str) -> Option<Arc<StreamSettings>> {
     STREAM_SETTINGS_ATOMIC.load().get(key).cloned()
 }
 
-pub fn set_stream_settings_atomic(settings: StreamSettingsCache) {
-    STREAM_SETTINGS_ATOMIC.store(Arc::new(settings));
+/// Republish the atomic snapshot from the locked map. Called with the write
+/// lock held so concurrent mutations cannot publish snapshots out of order;
+/// the clone is shallow (String keys + Arc refcount bumps).
+fn publish_stream_settings(settings: &StreamSettingsCache) {
+    STREAM_SETTINGS_ATOMIC.store(Arc::new(settings.clone()));
+}
+
+/// Insert or replace one stream's settings and republish the read snapshot.
+///
+/// All mutations of the settings cache must go through this function,
+/// [`put_stream_settings_batch`] or [`remove_stream_settings`]; callers must
+/// never rebuild the snapshot themselves.
+pub async fn put_stream_settings(key: String, settings: Arc<StreamSettings>) {
+    let mut w = STREAM_SETTINGS.write().await;
+    w.insert(key, settings);
+    publish_stream_settings(&w);
+}
+
+/// Insert many streams' settings and republish the read snapshot once.
+pub async fn put_stream_settings_batch(items: Vec<(String, Arc<StreamSettings>)>) {
+    if items.is_empty() {
+        return;
+    }
+    let mut w = STREAM_SETTINGS.write().await;
+    for (key, settings) in items {
+        w.insert(key, settings);
+    }
+    publish_stream_settings(&w);
+}
+
+/// Remove one stream's settings; republishes only if the key existed.
+pub async fn remove_stream_settings(key: &str) {
+    let mut w = STREAM_SETTINGS.write().await;
+    if w.remove(key).is_some() {
+        publish_stream_settings(&w);
+    }
+}
+
+/// (len, capacity, memory size) of the settings cache, for the status API.
+pub async fn get_stream_settings_stats() -> (usize, usize, usize) {
+    use config::stats::CacheStatsAsync;
+    STREAM_SETTINGS.stats().await
 }
 
 pub async fn get_stream_schema_from_cache(
@@ -127,9 +179,36 @@ pub async fn get_cache(
     if let Some(schema) = write_guard.get(cache_key) {
         Ok(schema.clone())
     } else {
-        write_guard.insert(cache_key.to_string(), schema.clone());
+        insert_latest(&mut write_guard, cache_key.to_string(), schema.clone());
         Ok(schema)
     }
+}
+
+/// Inserts into the `STREAM_SCHEMAS_LATEST` map behind its write guard, keeping `ORG_USER_STREAMS`.
+pub fn insert_latest(
+    map: &mut hashbrown::HashMap<String, SchemaCache>,
+    key: String,
+    schema: SchemaCache,
+) {
+    insert_counted(map, &ORG_USER_STREAMS, key, schema);
+}
+
+/// Removes from the `STREAM_SCHEMAS_LATEST` map behind its write guard, keeping `ORG_USER_STREAMS`.
+pub fn remove_latest(map: &mut hashbrown::HashMap<String, SchemaCache>, key: &str) {
+    remove_counted(map, &ORG_USER_STREAMS, key);
+}
+
+/// Whether the org has a logs, metrics, traces or profiles stream outside the internal ones; O(1).
+pub fn org_has_user_stream(org_id: &str) -> bool {
+    ORG_USER_STREAMS.contains_key(org_id)
+}
+
+pub fn is_user_data_stream(stream_type: StreamType, stream_name: &str) -> bool {
+    matches!(
+        stream_type,
+        StreamType::Logs | StreamType::Metrics | StreamType::Traces | StreamType::Profiles
+    ) && !INTERNAL_STREAM_NAMES.contains(&stream_name)
+        && !stream_name.starts_with("_o2_")
 }
 
 pub async fn get_from_db(
@@ -251,10 +330,10 @@ pub async fn get_settings(
     org_id: &str,
     stream_name: &str,
     stream_type: StreamType,
-) -> Option<StreamSettings> {
+) -> Option<Arc<StreamSettings>> {
     let key = format!("{org_id}/{stream_type}/{stream_name}");
 
-    // Try to get from read lock first
+    // Try to get from the lock-free snapshot first
     if let Some(settings) = get_stream_settings_atomic(&key) {
         return Some(settings);
     }
@@ -264,7 +343,8 @@ pub async fn get_settings(
         .await
         .ok()
         .as_ref()
-        .and_then(unwrap_stream_settings);
+        .and_then(unwrap_stream_settings)
+        .map(Arc::new);
 
     // Only acquire write lock if we have settings to update
     if let Some(ref s) = settings {
@@ -272,8 +352,8 @@ pub async fn get_settings(
         let mut w = STREAM_SETTINGS.write().await;
         if !w.contains_key(&key) {
             w.insert(key, s.clone());
+            publish_stream_settings(&w);
         }
-        set_stream_settings_atomic(w.clone());
         drop(w);
     }
 
@@ -295,6 +375,12 @@ pub async fn get_is_llm_stream(org_id: &str, stream_name: &str, stream_type: Str
         return settings.is_llm_stream;
     }
     false
+}
+
+/// Whether the compactor merges this stream's closed days across hours.
+pub async fn get_dynamic_merge(org_id: &str, stream_name: &str, stream_type: StreamType) -> bool {
+    let settings = get_settings(org_id, stream_name, stream_type).await;
+    get_stream_setting_dynamic_merge(stream_type, &settings)
 }
 
 pub fn unwrap_stream_settings(schema: &Schema) -> Option<StreamSettings> {
@@ -330,25 +416,46 @@ pub fn unwrap_stream_is_derived(schema: &Schema) -> Option<bool> {
 
 pub fn get_partition_time_level(stream_type: StreamType) -> PartitionTimeLevel {
     match stream_type {
-        // file retention is always hourly for logs, metrics, and traces
-        StreamType::Logs | StreamType::Metrics | StreamType::Traces => PartitionTimeLevel::Hourly,
-        // for file list dump streams, we want to compact by day
+        // file retention is always hourly for logs, metrics, traces, and profiles
+        StreamType::Logs | StreamType::Metrics | StreamType::Traces | StreamType::Profiles => {
+            PartitionTimeLevel::Hourly
+        }
+        // for file list dump streams, we want to compact by daily
         StreamType::Filelist => PartitionTimeLevel::Daily,
         _ => PartitionTimeLevel::default(),
     }
 }
 
-pub fn get_stream_setting_defined_schema_fields(settings: &Option<StreamSettings>) -> Vec<String> {
+/// The stream setting `dynamic_merge` when set, else the type's presence in the env list.
+pub fn get_stream_setting_dynamic_merge<T: std::borrow::Borrow<StreamSettings>>(
+    stream_type: StreamType,
+    settings: &Option<T>,
+) -> bool {
     settings
         .as_ref()
-        .map(|settings| settings.defined_schema_fields.clone())
+        .and_then(|settings| settings.borrow().dynamic_merge)
+        .unwrap_or_else(|| COMPACT_DYNAMIC_MERGE_STREAM_TYPES.contains(&stream_type))
+}
+
+pub fn get_stream_setting_defined_schema_fields<T: std::borrow::Borrow<StreamSettings>>(
+    settings: &Option<T>,
+) -> Vec<String> {
+    settings
+        .as_ref()
+        .map(|settings| settings.borrow().defined_schema_fields.clone())
         .unwrap_or_default()
 }
 
-pub fn get_stream_setting_fts_fields(settings: &Option<StreamSettings>) -> Vec<String> {
+// The setting helpers here are generic over `Borrow<StreamSettings>` so
+// callers can pass either `&Option<StreamSettings>` or the
+// `Option<Arc<StreamSettings>>` returned by [`get_settings`].
+pub fn get_stream_setting_fts_fields<T: std::borrow::Borrow<StreamSettings>>(
+    settings: &Option<T>,
+) -> Vec<String> {
     let default_fields = SQL_FULL_TEXT_SEARCH_FIELDS.clone();
     match settings {
         Some(settings) => {
+            let settings = settings.borrow();
             let mut fields = settings.full_text_search_keys.clone();
             fields.extend(default_fields);
             if settings.index_original_data {
@@ -365,24 +472,70 @@ pub fn get_stream_setting_fts_fields(settings: &Option<StreamSettings>) -> Vec<S
     }
 }
 
-pub fn get_stream_setting_index_fields(settings: &Option<StreamSettings>) -> Vec<String> {
-    let default_fields = SQL_SECONDARY_INDEX_SEARCH_FIELDS.clone();
-    match settings {
+pub fn get_stream_setting_index_fields<T: std::borrow::Borrow<StreamSettings>>(
+    settings: &Option<T>,
+    stream_type: StreamType,
+) -> Vec<String> {
+    // Bloom filter is built on top of the secondary index, so every bloom
+    // field must also be a secondary-index field. Fold the default bloom
+    // fields into the index defaults here; the per-stream configured bloom
+    // fields are unioned in the `Some` branch below (defensive for settings
+    // persisted before bloom fields were merged into index_fields on update).
+    // metrics streams only index the fields their own stream settings ask for
+    let default_fields = if stream_type == StreamType::Metrics {
+        Vec::new()
+    } else {
+        let mut fields = SQL_SECONDARY_INDEX_SEARCH_FIELDS.clone();
+        fields.extend(BLOOM_FILTER_DEFAULT_FIELDS.clone());
+        fields
+    };
+    let mut fields = match settings {
         Some(settings) => {
+            let settings = settings.borrow();
             let mut fields = settings.index_fields.clone();
             fields.extend(default_fields);
-            fields.sort();
-            fields.dedup();
+            fields.extend(settings.bloom_filter_fields.clone());
+            // distinct value fields are secondary index fields while enabled;
+            // fields that cannot be indexed (fts / partition keys / reserved) are skipped
+            if settings.enable_distinct_fields && !settings.distinct_value_fields.is_empty() {
+                let cfg = get_config();
+                let reserved = [
+                    TIMESTAMP_COL_NAME,
+                    cfg.common.column_all.as_str(),
+                    ALL_VALUES_COL_NAME,
+                    ORIGINAL_DATA_COL_NAME,
+                ];
+                fields.extend(
+                    settings
+                        .distinct_value_fields
+                        .iter()
+                        .map(|field| field.name.clone())
+                        .filter(|field| {
+                            !settings.full_text_search_keys.contains(field)
+                                && !settings
+                                    .partition_keys
+                                    .iter()
+                                    .any(|partition| partition.field == *field)
+                                && !reserved.contains(&field.as_str())
+                        }),
+                );
+            }
             fields
         }
         None => default_fields,
-    }
+    };
+    fields.sort();
+    fields.dedup();
+    fields
 }
 
-pub fn get_stream_setting_bloom_filter_fields(settings: &Option<StreamSettings>) -> Vec<String> {
+pub fn get_stream_setting_bloom_filter_fields<T: std::borrow::Borrow<StreamSettings>>(
+    settings: &Option<T>,
+) -> Vec<String> {
     let default_fields = BLOOM_FILTER_DEFAULT_FIELDS.clone();
     match settings {
         Some(settings) => {
+            let settings = settings.borrow();
             let mut fields = settings.bloom_filter_fields.clone();
             fields.extend(default_fields);
             fields.sort();
@@ -393,10 +546,16 @@ pub fn get_stream_setting_bloom_filter_fields(settings: &Option<StreamSettings>)
     }
 }
 
-pub fn get_stream_setting_index_updated_at(
-    settings: &Option<StreamSettings>,
+pub fn get_stream_setting_index_updated_at_for_fields<T: std::borrow::Borrow<StreamSettings>>(
+    settings: &Option<T>,
+    stream_type: StreamType,
     created_at: Option<i64>,
+    fields: &[String],
+    distinct_fields_updated_at: i64,
 ) -> i64 {
+    if fields.is_empty() {
+        return 0;
+    }
     let created_at = match created_at {
         Some(created_at) => created_at,
         None => {
@@ -404,16 +563,42 @@ pub fn get_stream_setting_index_updated_at(
             Utc::now().timestamp_micros()
         }
     };
-    match settings {
-        Some(settings) => {
-            if settings.index_updated_at > 0 {
-                settings.index_updated_at
-            } else {
-                created_at
-            }
+    let default_updated_at = match settings {
+        Some(settings) if settings.borrow().index_updated_at > 0 => {
+            settings.borrow().index_updated_at
         }
-        None => created_at,
-    }
+        _ => created_at,
+    };
+    fields
+        .iter()
+        .map(|f| {
+            // metrics files only carry the built-in defaults when a stream setting asked for them
+            if stream_type != StreamType::Metrics && SQL_SECONDARY_INDEX_SEARCH_FIELDS.contains(f) {
+                BASE_TIME.timestamp_micros()
+            } else if let Some(updated_at) = settings
+                .as_ref()
+                .and_then(|s| s.borrow().index_fields_updated_at.get(f))
+                .copied()
+            {
+                updated_at
+            } else if let Some(added_ts) = settings.as_ref().and_then(|s| {
+                let s = s.borrow();
+                if s.enable_distinct_fields && !s.index_fields.contains(f) {
+                    s.distinct_value_fields
+                        .iter()
+                        .find(|field| field.name == *f)
+                        .map(|field| field.added_ts.max(distinct_fields_updated_at))
+                } else {
+                    None
+                }
+            }) {
+                added_ts
+            } else {
+                default_updated_at
+            }
+        })
+        .max()
+        .unwrap_or(default_updated_at)
 }
 
 pub async fn merge(
@@ -428,6 +613,10 @@ pub async fn merge(
         return Ok(None);
     }
     let start_dt = min_ts;
+    // build_key drops a zero start_dt, so a new schema row must get a real one
+    let create_start_dt = min_ts
+        .filter(|min_ts| *min_ts > 0)
+        .unwrap_or_else(|| Utc::now().timestamp_micros());
     let key = mk_key(org_id, stream_type, stream_name);
     let inferred_schema = schema.clone();
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -450,16 +639,18 @@ pub async fn merge(
                             {
                                 inferred_schema
                             } else {
-                                let start_dt =
-                                    start_dt.unwrap_or_else(|| Utc::now().timestamp_micros());
                                 let mut schema_metadata = inferred_schema.metadata().clone();
                                 if !schema_metadata.contains_key("created_at") {
-                                    schema_metadata
-                                        .insert("created_at".to_string(), start_dt.to_string());
+                                    schema_metadata.insert(
+                                        "created_at".to_string(),
+                                        create_start_dt.to_string(),
+                                    );
                                 }
                                 if !schema_metadata.contains_key("start_dt") {
-                                    schema_metadata
-                                        .insert("start_dt".to_string(), start_dt.to_string());
+                                    schema_metadata.insert(
+                                        "start_dt".to_string(),
+                                        create_start_dt.to_string(),
+                                    );
                                 }
                                 inferred_schema.with_metadata(schema_metadata)
                             };
@@ -468,7 +659,7 @@ pub async fn merge(
                         }])
                         .unwrap()
                         .into(),
-                        start_dt,
+                        Some(create_start_dt),
                     )),
                 ))),
                 Some(value) => {
@@ -503,7 +694,9 @@ pub async fn merge(
                         .collect::<Vec<_>>();
                     let need_new_version = !schema_version_changes.is_empty();
 
-                    if need_new_version && let Some(start_dt) = start_dt {
+                    if need_new_version
+                        && let Some(start_dt) = start_dt.filter(|start_dt| *start_dt > 0)
+                    {
                         // update old version end_dt
                         let mut metadata = latest_schema.metadata().clone();
                         metadata.insert("end_dt".to_string(), start_dt.to_string());
@@ -569,10 +762,11 @@ pub async fn update_setting(
             for (k, v) in metadata.iter() {
                 schema_metadata.insert(k.clone(), v.clone());
             }
-            let start_dt = match schema_metadata.get("created_at") {
-                Some(v) => v.parse().unwrap(),
-                None => Utc::now().timestamp_micros(),
-            };
+            let start_dt = schema_metadata
+                .get("created_at")
+                .and_then(|created_at| created_at.parse::<i64>().ok())
+                .filter(|created_at| *created_at > 0)
+                .unwrap_or_else(|| Utc::now().timestamp_micros());
             if !schema_metadata.contains_key("created_at") {
                 schema_metadata.insert("created_at".to_string(), start_dt.to_string());
             }
@@ -740,7 +934,9 @@ pub fn get_merge_schema_changes(
 #[derive(Clone, Debug, Serialize)]
 pub struct SchemaCache {
     schema: SchemaRef,
-    fields_map: HashMap<String, usize>,
+    // Arc so cloning a cached entry does not deep-copy the field index,
+    // which can hold thousands of entries for wide streams
+    fields_map: Arc<HashMap<String, usize>>,
     hash_key: String,
     is_derived: bool,
 }
@@ -752,12 +948,14 @@ impl SchemaCache {
 
     pub fn new_from_arc(schema: Arc<Schema>) -> Self {
         let hash_key = schema.hash_key();
-        let fields_map = schema
-            .fields()
-            .iter()
-            .enumerate()
-            .map(|(i, f)| (f.name().to_owned(), i))
-            .collect();
+        let fields_map = Arc::new(
+            schema
+                .fields()
+                .iter()
+                .enumerate()
+                .map(|(i, f)| (f.name().to_owned(), i))
+                .collect(),
+        );
         Self {
             schema,
             fields_map,
@@ -791,7 +989,7 @@ impl SchemaCache {
     pub fn size(&self) -> usize {
         let mut size = std::mem::size_of::<SchemaRef>() + self.schema.size();
         size += std::mem::size_of::<HashMap<String, usize>>();
-        for (key, _val) in self.fields_map.iter() {
+        for key in self.fields_map.keys() {
             size += std::mem::size_of::<String>() + key.len();
             size += std::mem::size_of::<usize>();
         }
@@ -890,13 +1088,107 @@ pub fn is_widening_conversion(from: &DataType, to: &DataType) -> bool {
     allowed_type.contains(to)
 }
 
+fn insert_counted(
+    map: &mut hashbrown::HashMap<String, SchemaCache>,
+    index: &RwHashMap<String, u32>,
+    key: String,
+    schema: SchemaCache,
+) {
+    match map.entry(key) {
+        hashbrown::hash_map::Entry::Occupied(mut entry) => {
+            entry.insert(schema);
+        }
+        hashbrown::hash_map::Entry::Vacant(entry) => {
+            if let Some(org_id) = user_data_org(entry.key()) {
+                match index.get_mut(org_id) {
+                    Some(mut count) => *count += 1,
+                    None => {
+                        index.insert(org_id.to_string(), 1);
+                    }
+                }
+            }
+            entry.insert(schema);
+        }
+    }
+}
+
+fn remove_counted(
+    map: &mut hashbrown::HashMap<String, SchemaCache>,
+    index: &RwHashMap<String, u32>,
+    key: &str,
+) {
+    if map.remove(key).is_none() {
+        return;
+    }
+    let Some(org_id) = user_data_org(key) else {
+        return;
+    };
+    let emptied = index.get_mut(org_id).is_some_and(|mut count| {
+        *count = count.saturating_sub(1);
+        *count == 0
+    });
+    if emptied {
+        index.remove_if(org_id, |_, count| *count == 0);
+    }
+}
+
+/// The org of an `org/type/name` cache key when it names a user-data stream.
+fn user_data_org(key: &str) -> Option<&str> {
+    let mut parts = key.splitn(3, '/');
+    let (org_id, stream_type, stream_name) = (parts.next()?, parts.next()?, parts.next()?);
+    let stream_type = match stream_type {
+        "logs" => StreamType::Logs,
+        "metrics" => StreamType::Metrics,
+        "traces" => StreamType::Traces,
+        "profiles" => StreamType::Profiles,
+        _ => return None,
+    };
+    is_user_data_stream(stream_type, stream_name).then_some(org_id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_is_widening_conversion() {
-        assert!(is_widening_conversion(&DataType::Int8, &DataType::Int32));
+    #[tokio::test]
+    async fn test_stream_settings_mutation_api() {
+        // unique org prefix so the shared global caches can host parallel tests
+        let key1 = "settings_api_test_org/logs/s1".to_string();
+        let key2 = "settings_api_test_org/logs/s2".to_string();
+
+        let s1 = Arc::new(StreamSettings {
+            data_retention: 7,
+            ..Default::default()
+        });
+        put_stream_settings(key1.clone(), s1.clone()).await;
+        let got = get_stream_settings_atomic(&key1).unwrap();
+        assert_eq!(got.data_retention, 7);
+        // the snapshot shares the value, it does not deep-copy it
+        assert!(Arc::ptr_eq(&got, &s1));
+
+        put_stream_settings_batch(vec![
+            (
+                key1.clone(),
+                Arc::new(StreamSettings {
+                    data_retention: 30,
+                    ..Default::default()
+                }),
+            ),
+            (key2.clone(), Arc::new(StreamSettings::default())),
+        ])
+        .await;
+        assert_eq!(
+            get_stream_settings_atomic(&key1).unwrap().data_retention,
+            30
+        );
+        assert!(get_stream_settings_atomic(&key2).is_some());
+
+        remove_stream_settings(&key1).await;
+        assert!(get_stream_settings_atomic(&key1).is_none());
+        // removing one key republishes without dropping the others
+        assert!(get_stream_settings_atomic(&key2).is_some());
+        remove_stream_settings(&key2).await;
+        assert!(get_stream_settings_atomic(&key2).is_none());
     }
 
     #[test]
@@ -1025,12 +1317,14 @@ mod tests {
     #[test]
     fn test_get_stream_setting_defined_schema_fields() {
         // Test with None
-        let fields = get_stream_setting_defined_schema_fields(&None);
+        let fields = get_stream_setting_defined_schema_fields(&None::<StreamSettings>);
         assert!(fields.is_empty());
 
         // Test with Some settings
-        let mut settings = StreamSettings::default();
-        settings.defined_schema_fields = vec!["field1".to_string(), "field2".to_string()];
+        let settings = StreamSettings {
+            defined_schema_fields: vec!["field1".to_string(), "field2".to_string()],
+            ..Default::default()
+        };
         let fields = get_stream_setting_defined_schema_fields(&Some(settings));
         assert_eq!(fields.len(), 2);
         assert!(fields.contains(&"field1".to_string()));
@@ -1040,10 +1334,12 @@ mod tests {
     #[test]
     fn test_get_stream_setting_fts_fields_with_settings() {
         // Test with custom FTS fields
-        let mut settings = StreamSettings::default();
-        settings.full_text_search_keys = vec!["custom_field".to_string()];
-        settings.index_original_data = true;
-        settings.index_all_values = true;
+        let settings = StreamSettings {
+            full_text_search_keys: vec!["custom_field".to_string()],
+            index_original_data: true,
+            index_all_values: true,
+            ..Default::default()
+        };
 
         let fields = get_stream_setting_fts_fields(&Some(settings));
         assert!(fields.contains(&"custom_field".to_string()));
@@ -1058,13 +1354,15 @@ mod tests {
     #[test]
     fn test_get_stream_setting_index_fields() {
         // Test with None
-        let fields = get_stream_setting_index_fields(&None);
+        let fields = get_stream_setting_index_fields(&None::<StreamSettings>, StreamType::Logs);
         assert!(!fields.is_empty()); // Should have default fields
 
         // Test with custom index fields
-        let mut settings = StreamSettings::default();
-        settings.index_fields = vec!["index_field1".to_string(), "index_field2".to_string()];
-        let fields = get_stream_setting_index_fields(&Some(settings));
+        let settings = StreamSettings {
+            index_fields: vec!["index_field1".to_string(), "index_field2".to_string()],
+            ..Default::default()
+        };
+        let fields = get_stream_setting_index_fields(&Some(settings), StreamType::Logs);
         assert!(fields.contains(&"index_field1".to_string()));
         assert!(fields.contains(&"index_field2".to_string()));
 
@@ -1074,14 +1372,33 @@ mod tests {
     }
 
     #[test]
+    fn test_get_stream_setting_index_fields_metrics_skip_defaults() {
+        let fields = get_stream_setting_index_fields(&None::<StreamSettings>, StreamType::Metrics);
+        assert!(fields.is_empty());
+
+        // explicit per-stream settings still apply to metrics
+        let settings = StreamSettings {
+            index_fields: vec!["service_name".to_string()],
+            bloom_filter_fields: vec!["trace_id".to_string()],
+            ..Default::default()
+        };
+        let fields = get_stream_setting_index_fields(&Some(settings), StreamType::Metrics);
+        assert!(fields.contains(&"service_name".to_string()));
+        assert!(fields.contains(&"trace_id".to_string()));
+    }
+
+    #[test]
     fn test_get_stream_setting_bloom_filter_fields() {
-        // Test with None
-        let fields = get_stream_setting_bloom_filter_fields(&None);
-        assert!(!fields.is_empty()); // Should have default fields
+        // Test with None: returns the configured default fields (empty unless
+        // ZO_BLOOM_FILTER_DEFAULT_FIELDS is set)
+        let fields = get_stream_setting_bloom_filter_fields(&None::<StreamSettings>);
+        assert_eq!(fields, BLOOM_FILTER_DEFAULT_FIELDS.clone());
 
         // Test with custom bloom filter fields
-        let mut settings = StreamSettings::default();
-        settings.bloom_filter_fields = vec!["bloom_field".to_string()];
+        let settings = StreamSettings {
+            bloom_filter_fields: vec!["bloom_field".to_string()],
+            ..Default::default()
+        };
         let fields = get_stream_setting_bloom_filter_fields(&Some(settings));
         assert!(fields.contains(&"bloom_field".to_string()));
 
@@ -1091,27 +1408,227 @@ mod tests {
     }
 
     #[test]
-    fn test_get_stream_setting_index_updated_at() {
-        // Test with None settings and created_at
-        let created_at = 1234567890;
-        let result = get_stream_setting_index_updated_at(&None, Some(created_at));
+    fn test_get_stream_setting_index_fields_includes_distinct_fields() {
+        use config::meta::stream::{DistinctField, StreamPartition};
+
+        let make_distinct = |name: &str| DistinctField {
+            name: name.to_string(),
+            added_ts: 1,
+        };
+        let settings = StreamSettings {
+            index_fields: vec!["index_field".to_string()],
+            full_text_search_keys: vec!["fts".to_string()],
+            partition_keys: vec![StreamPartition::new("pk")],
+            distinct_value_fields: vec![
+                make_distinct("svc"),
+                // full text search keys cannot be secondary index fields
+                make_distinct("fts"),
+                // partition keys cannot be secondary index fields
+                make_distinct("pk"),
+                // reserved columns cannot be secondary index fields
+                make_distinct(TIMESTAMP_COL_NAME),
+            ],
+            ..Default::default()
+        };
+
+        let fields = get_stream_setting_index_fields(&Some(settings.clone()), StreamType::Logs);
+        assert!(fields.contains(&"index_field".to_string()));
+        assert!(fields.contains(&"svc".to_string()));
+        assert!(!fields.contains(&"fts".to_string()));
+        assert!(!fields.contains(&"pk".to_string()));
+        assert!(!fields.contains(&TIMESTAMP_COL_NAME.to_string()));
+        let unique_count = fields.iter().collect::<hashbrown::HashSet<_>>().len();
+        assert_eq!(unique_count, fields.len());
+
+        // distinct fields are not index fields when the feature is disabled
+        let settings = StreamSettings {
+            enable_distinct_fields: false,
+            ..settings
+        };
+        let fields = get_stream_setting_index_fields(&Some(settings), StreamType::Logs);
+        assert!(fields.contains(&"index_field".to_string()));
+        assert!(!fields.contains(&"svc".to_string()));
+    }
+
+    #[test]
+    fn test_get_stream_setting_index_updated_at_for_distinct_fields() {
+        use config::meta::stream::DistinctField;
+
+        let created_at = 1_700_000_000_000_000;
+        let added_ts = 1_755_000_000_000_000;
+        let settings = StreamSettings {
+            index_updated_at: 1_750_000_000_000_000,
+            distinct_value_fields: vec![DistinctField {
+                name: "svc".to_string(),
+                added_ts,
+            }],
+            ..Default::default()
+        };
+
+        // a distinct-only field is indexed since its added_ts
+        let fields = vec!["svc".to_string()];
+        let result = get_stream_setting_index_updated_at_for_fields(
+            &Some(settings.clone()),
+            StreamType::Logs,
+            Some(created_at),
+            &fields,
+            0,
+        );
+        assert_eq!(result, added_ts);
+
+        // but never before the release-wide distinct fields cutoff
+        let cutoff = added_ts + 1_000_000;
+        let result = get_stream_setting_index_updated_at_for_fields(
+            &Some(settings.clone()),
+            StreamType::Logs,
+            Some(created_at),
+            &fields,
+            cutoff,
+        );
+        assert_eq!(result, cutoff);
+
+        // a field also present in index_fields keeps the index semantics
+        let settings_both = StreamSettings {
+            index_fields: vec!["svc".to_string()],
+            ..settings.clone()
+        };
+        let result = get_stream_setting_index_updated_at_for_fields(
+            &Some(settings_both),
+            StreamType::Logs,
+            Some(created_at),
+            &fields,
+            0,
+        );
+        assert_eq!(result, 1_750_000_000_000_000);
+
+        // disabled distinct fields fall back to the stream-level value
+        let settings_disabled = StreamSettings {
+            enable_distinct_fields: false,
+            ..settings
+        };
+        let result = get_stream_setting_index_updated_at_for_fields(
+            &Some(settings_disabled),
+            StreamType::Logs,
+            Some(created_at),
+            &fields,
+            0,
+        );
+        assert_eq!(result, 1_750_000_000_000_000);
+    }
+
+    #[test]
+    fn test_get_stream_setting_index_updated_at_for_fields() {
+        let base_time = BASE_TIME.timestamp_micros();
+        let created_at = 1_700_000_000_000_000;
+        let mut stream_settings = StreamSettings {
+            index_updated_at: 1_750_000_000_000_000,
+            ..Default::default()
+        };
+        stream_settings
+            .index_fields_updated_at
+            .insert("user_id".to_string(), 1_760_000_000_000_000);
+        let settings = Some(stream_settings.clone());
+
+        // no referenced fields -> no cutoff
+        let fields = Vec::new();
+        let result = get_stream_setting_index_updated_at_for_fields(
+            &settings,
+            StreamType::Logs,
+            Some(created_at),
+            &fields,
+            0,
+        );
+        assert_eq!(result, 0);
+
+        // a field with its own entry uses it
+        let fields = vec!["user_id".to_string()];
+        let result = get_stream_setting_index_updated_at_for_fields(
+            &settings,
+            StreamType::Logs,
+            Some(created_at),
+            &fields,
+            0,
+        );
+        assert_eq!(result, 1_760_000_000_000_000);
+
+        // a field without an entry falls back to the stream-level value
+        let fields = vec!["level".to_string()];
+        let result = get_stream_setting_index_updated_at_for_fields(
+            &settings,
+            StreamType::Logs,
+            Some(created_at),
+            &fields,
+            0,
+        );
+        assert_eq!(result, 1_750_000_000_000_000);
+
+        // multiple fields use the max
+        let fields = vec!["user_id".to_string(), "level".to_string()];
+        let result = get_stream_setting_index_updated_at_for_fields(
+            &settings,
+            StreamType::Logs,
+            Some(created_at),
+            &fields,
+            0,
+        );
+        assert_eq!(result, 1_760_000_000_000_000);
+
+        // None settings falls back to created_at
+        let fields = vec!["user_id".to_string()];
+        let result = get_stream_setting_index_updated_at_for_fields(
+            &None::<StreamSettings>,
+            StreamType::Logs,
+            Some(created_at),
+            &fields,
+            0,
+        );
         assert_eq!(result, created_at);
 
-        // Test with None settings and None created_at
-        let result = get_stream_setting_index_updated_at(&None, None);
-        assert!(result > 0); // Should return current time
+        // default-enabled index fields always resolve to BASE_TIME, even with an entry
+        stream_settings
+            .index_fields_updated_at
+            .insert("trace_id".to_string(), 1_760_000_000_000_000);
+        let settings = Some(stream_settings);
+        let fields = vec!["trace_id".to_string()];
+        let result = get_stream_setting_index_updated_at_for_fields(
+            &settings,
+            StreamType::Logs,
+            Some(created_at),
+            &fields,
+            0,
+        );
+        assert_eq!(result, base_time);
+        let fields = vec!["service_name".to_string()];
+        let result = get_stream_setting_index_updated_at_for_fields(
+            &None::<StreamSettings>,
+            StreamType::Logs,
+            Some(created_at),
+            &fields,
+            0,
+        );
+        assert_eq!(result, base_time);
 
-        // Test with settings that have index_updated_at
-        let mut settings = StreamSettings::default();
-        settings.index_updated_at = 9999999999;
-        let result = get_stream_setting_index_updated_at(&Some(settings), Some(created_at));
-        assert_eq!(result, 9999999999);
+        // a default field combined with a configured field still uses the max
+        let fields = vec!["trace_id".to_string(), "user_id".to_string()];
+        let result = get_stream_setting_index_updated_at_for_fields(
+            &settings,
+            StreamType::Logs,
+            Some(created_at),
+            &fields,
+            0,
+        );
+        assert_eq!(result, 1_760_000_000_000_000);
 
-        // Test with settings that have index_updated_at = 0
-        let mut settings = StreamSettings::default();
-        settings.index_updated_at = 0;
-        let result = get_stream_setting_index_updated_at(&Some(settings), Some(created_at));
-        assert_eq!(result, created_at);
+        // metrics streams have no built-in default index fields, so the field's own entry wins
+        let fields = vec!["trace_id".to_string()];
+        let result = get_stream_setting_index_updated_at_for_fields(
+            &settings,
+            StreamType::Metrics,
+            Some(created_at),
+            &fields,
+            0,
+        );
+        assert_eq!(result, 1_760_000_000_000_000);
     }
 
     #[test]
@@ -1341,5 +1858,220 @@ mod tests {
         let schema = Schema::new(vec![Field::new("f1", DataType::Int32, false)]);
         let cache = SchemaCache::new(schema);
         assert_eq!(cache.schema().fields().len(), 1);
+    }
+
+    #[test]
+    fn test_get_stream_setting_dynamic_merge() {
+        // the env list is empty in tests, so only the stream setting can enable it
+        let unset = Some(StreamSettings::default());
+        assert!(!get_stream_setting_dynamic_merge(
+            StreamType::Metrics,
+            &unset
+        ));
+        let on = Some(StreamSettings {
+            dynamic_merge: Some(true),
+            ..Default::default()
+        });
+        assert!(get_stream_setting_dynamic_merge(StreamType::Traces, &on));
+        let off = Some(Arc::new(StreamSettings {
+            dynamic_merge: Some(false),
+            ..Default::default()
+        }));
+        assert!(!get_stream_setting_dynamic_merge(StreamType::Logs, &off));
+    }
+
+    fn empty_cache() -> SchemaCache {
+        SchemaCache::new(Schema::empty())
+    }
+
+    fn recount(map: &hashbrown::HashMap<String, SchemaCache>) -> hashbrown::HashMap<String, u32> {
+        let mut counts = hashbrown::HashMap::new();
+        for key in map.keys() {
+            if let Some(org_id) = user_data_org(key) {
+                *counts.entry(org_id.to_string()).or_insert(0) += 1;
+            }
+        }
+        counts
+    }
+
+    #[test]
+    fn test_user_stream_index_counts_new_keys_once_and_drops_the_org_at_zero() {
+        let mut map = hashbrown::HashMap::new();
+        let index = RwHashMap::default();
+        insert_counted(&mut map, &index, "acme/logs/app".to_string(), empty_cache());
+        assert_eq!(index.get("acme").map(|c| *c), Some(1));
+        insert_counted(&mut map, &index, "acme/logs/app".to_string(), empty_cache());
+        assert_eq!(
+            index.get("acme").map(|c| *c),
+            Some(1),
+            "a re-insert is not new"
+        );
+        insert_counted(
+            &mut map,
+            &index,
+            "acme/traces/default".to_string(),
+            empty_cache(),
+        );
+        assert_eq!(index.get("acme").map(|c| *c), Some(2));
+
+        remove_counted(&mut map, &index, "acme/logs/app");
+        remove_counted(&mut map, &index, "acme/logs/app");
+        assert_eq!(
+            index.get("acme").map(|c| *c),
+            Some(1),
+            "a missing key lowers nothing"
+        );
+        remove_counted(&mut map, &index, "acme/traces/default");
+        assert!(!index.contains_key("acme"), "the org leaves at zero");
+    }
+
+    #[test]
+    fn test_internal_names_o2_prefix_and_non_user_types_never_count() {
+        let mut map = hashbrown::HashMap::new();
+        let index = RwHashMap::default();
+        let mut keys = INTERNAL_STREAM_NAMES
+            .iter()
+            .map(|name| format!("acme/logs/{name}"))
+            .collect::<Vec<_>>();
+        keys.extend([
+            "acme/logs/_o2_pipeline".to_string(),
+            "acme/metrics/_o2_x".to_string(),
+            "acme/enrichment_tables/lookup".to_string(),
+            "acme/metadata/meta".to_string(),
+            "acme/index/idx".to_string(),
+            "acme/filelist/dump".to_string(),
+            "acme/logs".to_string(),
+        ]);
+        for key in keys {
+            insert_counted(&mut map, &index, key, empty_cache());
+        }
+        assert!(index.is_empty());
+        assert!(is_user_data_stream(StreamType::Metrics, "cpu_usage"));
+        assert!(is_user_data_stream(StreamType::Profiles, "default"));
+        assert!(!is_user_data_stream(StreamType::Logs, "usage"));
+        assert!(!is_user_data_stream(StreamType::EnrichmentTables, "app"));
+        assert_eq!(user_data_org("acme/metrics/up/with/slash"), Some("acme"));
+        assert_eq!(user_data_org("acme/profiles/default"), Some("acme"));
+    }
+
+    #[test]
+    fn test_user_stream_index_equals_a_recount_after_10k_random_inserts_and_removes() {
+        let mut map = hashbrown::HashMap::new();
+        let index = RwHashMap::default();
+        let types = ["logs", "metrics", "traces", "profiles", "metadata"];
+        let names = ["app", "usage", "_o2_x", "default", "cpu"];
+        let mut seed: u64 = 0x5eed;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) as usize
+        };
+        for _ in 0..10_000 {
+            let key = format!(
+                "org{}/{}/{}",
+                next() % 20,
+                types[next() % types.len()],
+                names[next() % names.len()]
+            );
+            if next() % 3 == 0 {
+                remove_counted(&mut map, &index, &key);
+            } else {
+                insert_counted(&mut map, &index, key, empty_cache());
+            }
+        }
+        let indexed = index
+            .iter()
+            .map(|item| (item.key().clone(), *item.value()))
+            .collect::<hashbrown::HashMap<_, _>>();
+        assert_eq!(indexed, recount(&map));
+        assert!(index.iter().all(|item| *item.value() > 0));
+    }
+
+    #[test]
+    fn test_org_has_user_stream_reads_the_live_index() {
+        let org = "infra_schema_live_index_org";
+        let key = format!("{org}/logs/app");
+        let mut map = hashbrown::HashMap::new();
+        insert_latest(&mut map, key.clone(), empty_cache());
+        assert!(org_has_user_stream(org));
+        remove_latest(&mut map, &key);
+        assert!(!org_has_user_stream(org));
+    }
+
+    /// Fails on any non-test write of `STREAM_SCHEMAS_LATEST` that bypasses the user-stream index.
+    #[test]
+    fn test_every_latest_cache_write_keeps_the_user_stream_index() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let mut files = Vec::new();
+        collect_rust_files(&src, &mut files);
+        assert!(files.len() > 100, "scanned {} files", files.len());
+        let mut sites = 0;
+        let mut offenders = Vec::new();
+        for file in files {
+            let text = std::fs::read_to_string(&file).unwrap();
+            let code = text
+                .find("\n#[cfg(test)]\nmod tests")
+                .map_or(text.as_str(), |end| &text[..end]);
+            let lines = code.lines().collect::<Vec<_>>();
+            for (at, line) in lines.iter().enumerate() {
+                if !line.contains("STREAM_SCHEMAS_LATEST.write()") {
+                    continue;
+                }
+                sites += 1;
+                if !latest_write_keeps_index(&lines[at..lines.len().min(at + 12)]) {
+                    offenders.push(format!("{}:{}", file.display(), at + 1));
+                }
+            }
+        }
+        assert!(sites >= 9, "found {sites} write sites");
+        assert!(offenders.is_empty(), "bypass the index: {offenders:?}");
+    }
+
+    fn latest_write_keeps_index(window: &[&str]) -> bool {
+        let guard = window[0]
+            .split("let mut ")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .unwrap_or("");
+        if guard.is_empty() {
+            return false;
+        }
+        let mut uses_index = false;
+        for line in window {
+            for method in [
+                "insert", "remove", "retain", "clear", "extend", "entry", "drain",
+            ] {
+                if line.contains(&format!("{guard}.{method}(")) {
+                    return false;
+                }
+            }
+            uses_index |= line.contains("insert_latest(") || line.contains("remove_latest(");
+            if line.contains(&format!("drop({guard})")) {
+                break;
+            }
+        }
+        uses_index
+    }
+
+    fn collect_rust_files(dir: &std::path::Path, files: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            if path.is_dir() {
+                if !matches!(name.as_str(), "target" | "tests" | "data" | "generated") {
+                    collect_rust_files(&path, files);
+                }
+            } else if name.ends_with(".rs")
+                && !name.starts_with("tests")
+                && !name.ends_with("_test.rs")
+                && !name.ends_with("_tests.rs")
+            {
+                files.push(path);
+            }
+        }
     }
 }

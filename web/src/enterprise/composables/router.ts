@@ -13,14 +13,24 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-import Billing from "@/enterprise/components/billings/Billing.vue";
-import Plans from "@/enterprise/components/billings/plans.vue";
-import InvoiceHistory from "@/enterprise/components/billings/invoiceHistory.vue";
-import Usage from "@/enterprise/components/billings/usage.vue";
-import AzureMarketplaceSetup from "@/views/AzureMarketplaceSetup.vue";
-import AwsMarketplaceSetup from "@/views/AwsMarketplaceSetup.vue";
-import EvalTemplateList from "@/enterprise/components/EvalTemplateList.vue";
-import EvalTemplateEditor from "@/enterprise/components/EvalTemplateEditor.vue";
+import type { RouteLocationNormalized } from "vue-router";
+import {
+  useAIObservabilityShellRoute,
+  useAIObservabilityExtraRoutes,
+} from "@/composables/shared/useAIObservabilityRoutes";
+import { withLicenseFeature } from "@/utils/featureGate";
+
+const Billing = () => import("@/enterprise/components/billings/Billing.vue");
+const Plans = () => import("@/enterprise/components/billings/plans.vue");
+const InvoiceHistory = () => import("@/enterprise/components/billings/invoiceHistory.vue");
+const Usage = () => import("@/enterprise/components/billings/usage/UsageView.vue");
+const BillingGroup = () => import("@/enterprise/components/billings/BillingGroup.vue");
+const AzureMarketplaceSetup = () => import("@/views/AzureMarketplaceSetup.vue");
+const AwsMarketplaceSetup = () => import("@/views/AwsMarketplaceSetup.vue");
+
+// Only this router tags the license feature: OSS's Monitor half works without a license.
+const licensedAIObservabilityShellRoute = () =>
+  withLicenseFeature("ai_observability", useAIObservabilityShellRoute());
 
 const useEnvRoutes = () => {
   // Note: AWS Marketplace registration is handled by backend at POST /api/aws-marketplace/register
@@ -32,7 +42,7 @@ const useEnvRoutes = () => {
       name: "awsMarketplaceSetup",
       component: AwsMarketplaceSetup,
       meta: {
-        title: "AWS Marketplace Setup",
+        titleKey: "routeTitles.awsMarketplaceSetup",
         requiresAuth: true,
       },
     },
@@ -53,12 +63,17 @@ const useEnvRoutes = () => {
   ];
 
   const homeChildRoutes = [
+    licensedAIObservabilityShellRoute(),
+    ...useAIObservabilityExtraRoutes().map((route) =>
+      withLicenseFeature("ai_observability", route),
+    ),
     {
       path: "billings",
       name: "billings",
       component: Billing,
       meta: {
         keepAlive: false,
+        allowOnEmptyData: true,
       },
       children: [
         {
@@ -76,42 +91,21 @@ const useEnvRoutes = () => {
           name: "invoice_history",
           component: InvoiceHistory,
         },
+        {
+          path: "billing_group",
+          name: "billing_group",
+          component: BillingGroup,
+        },
+        // The Paid Usage page moved onto the Plans AI credits card; keep its old links working.
+        {
+          path: "paid_usage",
+          redirect: (to: RouteLocationNormalized) => ({ name: "plans", query: to.query }),
+        },
       ],
     },
   ];
 
-  // Child routes to merge under pipeline/pipelines path
-  const pipelineChildren = [
-    {
-      path: "eval-templates",
-      name: "evalTemplates",
-      component: EvalTemplateList,
-      meta: {
-        title: "Evaluation Templates",
-        keepAlive: false,
-      },
-    },
-    {
-      path: "eval-templates/add",
-      name: "evalTemplatesAdd",
-      component: EvalTemplateEditor,
-      meta: {
-        title: "Create Evaluation Template",
-        keepAlive: false,
-      },
-    },
-    {
-      path: "eval-templates/:id/edit",
-      name: "evalTemplatesEdit",
-      component: EvalTemplateEditor,
-      meta: {
-        title: "Edit Evaluation Template",
-        keepAlive: false,
-      },
-    },
-  ];
-
-  return { parentRoutes, homeChildRoutes, pipelineChildren };
+  return { parentRoutes, homeChildRoutes };
 };
 
 export default useEnvRoutes;

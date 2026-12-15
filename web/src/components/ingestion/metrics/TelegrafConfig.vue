@@ -15,17 +15,18 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 -->
 
 <template>
-  <div class="q-pa-sm">
-    <CopyContent :content="content" />
-  </div>
+  <IngestionContent snippet-kind="config" config-tool="Telegraf">
+    <CredentialCodeBlock slug="telegraf" :content="content" />
+  </IngestionContent>
 </template>
 
 <script lang="ts">
-import { defineComponent, ref, type Ref } from "vue";
+import { defineComponent, ref } from "vue";
 import config from "../../../aws-exports";
 import { useStore } from "vuex";
 import { getEndPoint, getImageURL, getIngestionURL } from "../../../utils/zincutils";
-import CopyContent from "@/components/CopyContent.vue";
+import CredentialCodeBlock from "@/components/ingestion/CredentialCodeBlock.vue";
+import IngestionContent from "@/components/ingestion/IngestionContent.vue";
 
 export default defineComponent({
   name: "traces-otlp",
@@ -37,8 +38,8 @@ export default defineComponent({
       type: String,
     },
   },
-  components: { CopyContent },
-  setup(props) {
+  components: { CredentialCodeBlock, IngestionContent },
+  setup() {
     const store = useStore();
     const endpoint: any = ref({
       url: "",

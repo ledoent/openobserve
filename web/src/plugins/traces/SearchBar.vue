@@ -15,170 +15,293 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 -->
 
 <template>
-  <div class="search-bar-component tw:h-full" id="searchBarComponent">
-    <div class="row tw:m-0! tw:p-[0.375rem]">
-      <div class="float-right col flex items-center">
-        <!-- Unified View Toggle: Service Graph / Traces / Spans -->
+  <div class="search-bar-component flex h-full flex-col pb-px" id="searchBarComponent">
+    <div
+      class="border-border-default m-0! flex w-full items-center justify-between border-b p-1.5 max-lg:flex-wrap max-lg:gap-y-1"
+    >
+      <div
+        ref="toolbarLeftRef"
+        class="flex min-w-0 flex-1 flex-row items-center gap-1.5 max-lg:w-full max-lg:flex-none max-lg:flex-wrap max-lg:gap-y-1"
+      >
+        <!-- Clips its overflow so More, a shrink-0 sibling, is never clipped. -->
         <div
-          class="button-group logs-visualize-toggle element-box-shadow tw:mr-[0.375rem]"
+          class="flex min-w-0 flex-initial flex-row items-center gap-1.5 overflow-hidden max-lg:flex-wrap max-lg:gap-y-1 max-lg:overflow-visible"
         >
-          <div class="row">
-            <div>
-              <q-btn
-                data-test="traces-search-mode-spans-btn"
-                :class="[
-                  'button button-left tw:w-[5.5rem]! tw:flex tw:justify-center tw:items-center no-border no-outline tw:rounded-r-none! q-px-sm tw:h-[1.94rem]! tw:text-[0.7rem]! tw:tracking-[0.03rem]!',
-                  searchObj.meta.searchMode === 'spans' ? 'selected' : '',
-                ]"
-                @click="$emit('update:searchMode', 'spans')"
-                no-caps
-                size="sm"
-              >
-                Spans
-                <q-tooltip>Spans</q-tooltip>
-              </q-btn>
-            </div>
-            <div>
-              <q-btn
-                data-test="traces-search-mode-traces-btn"
-                :class="[
-                  'button button-center tw:rounded-none! tw:w-[5.5rem]! tw:flex tw:justify-center tw:items-center no-border no-outline q-px-sm tw:h-[1.94rem]! tw:text-[0.7rem]! tw:tracking-[0.03rem]!',
-                  searchObj.meta.searchMode === 'traces' ? 'selected' : '',
-                ]"
-                @click="$emit('update:searchMode', 'traces')"
-                no-caps
-                size="sm"
-              >
-                Traces
-                <q-tooltip>Traces</q-tooltip>
-              </q-btn>
-            </div>
-            <div v-if="config.isEnterprise == 'true'">
-              <q-btn
-                data-test="traces-service-graph-toggle"
-                :class="[
-                  'button button-center tw:rounded-none! tw:w-[6.1rem]! tw:flex tw:justify-center tw:items-center no-border no-outline q-px-sm tw:h-[1.94rem]! tw:text-[0.7rem]! tw:tracking-[0.03rem]!',
-                  searchObj.meta.searchMode === 'service-graph'
-                    ? 'selected'
-                    : '',
-                ]"
-                @click="$emit('update:searchMode', 'service-graph')"
-                no-caps
-                size="sm"
-              >
-                Service Graph
-                <q-tooltip>Service Graph</q-tooltip>
-              </q-btn>
-            </div>
-            <div>
-              <q-btn
-                data-test="traces-search-mode-services-catalog-btn"
-                :class="[
-                  'button button-right tw:w-[7.5rem]! tw:flex tw:justify-center tw:items-center no-border no-outline tw:rounded-l-none! q-px-sm tw:h-[1.94rem]! tw:text-[0.7rem]! tw:tracking-[0.03rem]!',
-                  searchObj.meta.searchMode === 'services-catalog'
-                    ? 'selected'
-                    : '',
-                ]"
-                @click="$emit('update:searchMode', 'services-catalog')"
-                no-caps
-                size="sm"
-              >
-                {{ t("traces.servicesCatalog.tabLabel") }}
-                <q-tooltip>{{ t("traces.servicesCatalog.tabLabel") }}</q-tooltip>
-              </q-btn>
-            </div>
-          </div>
+          <!-- Unified View Toggle: Service Graph / Traces / Spans -->
+          <OToggleGroup
+            :model-value="searchObj.meta.searchMode"
+            @update:model-value="onSearchModeChange"
+          >
+            <OToggleGroupItem
+              data-test="traces-search-mode-spans-btn"
+              value="spans"
+              size="sm"
+              :tooltip="toolbarToggleIconOnly ? t('traces.spansTab') : undefined"
+            >
+              <template #icon-left><OIcon name="layers" size="sm" class="shrink-0" /></template>
+              <span v-if="!toolbarToggleIconOnly">{{ t("traces.spansTab") }}</span>
+            </OToggleGroupItem>
+            <OToggleGroupItem
+              data-test="traces-search-mode-traces-btn"
+              value="traces"
+              size="sm"
+              :tooltip="toolbarToggleIconOnly ? t('traces.tracesTab') : undefined"
+            >
+              <template #icon-left
+                ><OIcon name="account-tree" size="sm" class="shrink-0"
+              /></template>
+              <span v-if="!toolbarToggleIconOnly">{{ t("traces.tracesTab") }}</span>
+            </OToggleGroupItem>
+            <OToggleGroupItem
+              v-if="serviceGraphAccess.visible"
+              data-test="traces-service-graph-toggle"
+              value="service-graph"
+              size="sm"
+              :icon-right="!serviceGraphAccess.allowed ? 'lock' : undefined"
+              :tooltip="
+                serviceGraphAccess.allowed && toolbarToggleIconOnly
+                  ? t('traces.serviceGraphTab')
+                  : undefined
+              "
+            >
+              <template #icon-left><OIcon name="share" size="sm" class="shrink-0" /></template>
+              <span v-if="!toolbarToggleIconOnly">{{ t("traces.serviceGraphTab") }}</span>
+            </OToggleGroupItem>
+            <OToggleGroupItem
+              data-test="traces-search-mode-services-catalog-btn"
+              value="services-catalog"
+              size="sm"
+              :tooltip="toolbarToggleIconOnly ? t('traces.servicesCatalog.tabLabel') : undefined"
+            >
+              <template #icon-left><OIcon name="menu-book" size="sm" class="shrink-0" /></template>
+              <span v-if="!toolbarToggleIconOnly">{{ t("traces.servicesCatalog.tabLabel") }}</span>
+            </OToggleGroupItem>
+          </OToggleGroup>
+
+          <OButton
+            v-if="showDrillDown"
+            data-test="insights-button"
+            variant="outline"
+            size="xs"
+            :disabled="searchObj.loading"
+            @click="$emit('drill-down')"
+          >
+            <template #icon-left>
+              <OIcon name="timeline" size="sm" class="shrink-0" />
+            </template>
+            <span v-if="!shouldHideToolbarButtonText">{{ t("traces.drillDown") }}</span>
+            <OTooltip :content="t('volumeInsights.analyzeTooltipTraces')" />
+          </OButton>
+
+          <!-- Show search controls only when not on Service Graph or Services Catalog -->
+          <template
+            v-if="
+              searchObj.meta.searchMode !== 'service-graph' &&
+              searchObj.meta.searchMode !== 'services-catalog'
+            "
+          >
+            <OButton
+              v-if="!toolbarMoveResetToMenu"
+              data-test="traces-search-bar-reset-filters-btn"
+              variant="outline"
+              size="xs"
+              @click="resetFilters"
+            >
+              <template #icon-left>
+                <OIcon name="restart-alt" size="sm" class="shrink-0" />
+              </template>
+              <span v-if="!shouldHideToolbarButtonText">{{ t("common.reset") }}</span>
+            </OButton>
+          </template>
+
+          <OButton
+            v-if="showPinnedMetrics"
+            data-test="traces-search-bar-metrics-pinned-btn"
+            size="xs"
+            variant="outline"
+            class="gap-1.5"
+            @click="searchObj.meta.showHistogram = !searchObj.meta.showHistogram"
+          >
+            <OSwitch v-model="searchObj.meta.showHistogram" size="md" @click.stop />
+            <OIcon name="bar-chart" size="sm" class="shrink-0" />
+            <OTooltip :content="t('traces.redMetrics')" />
+          </OButton>
+
+          <OButtonGroup
+            v-if="showPinnedSavedViews"
+            data-test="traces-search-bar-saved-views"
+            class="border-button-outline-border shrink-0 border p-0"
+          >
+            <ODropdown
+              :open="savedViewsDropdownOpen"
+              side="bottom"
+              align="start"
+              @update:open="onSavedViewsDropdownOpenChange"
+            >
+              <template #trigger>
+                <OButton
+                  data-test="traces-search-bar-saved-views-btn"
+                  variant="ghost"
+                  size="xs-grouped"
+                >
+                  <OIcon name="saved-search" size="sm" />
+                  <OIcon name="arrow-drop-down" size="sm" />
+                  <OTooltip :content="t('search.listSavedViews')" :side-offset="2" />
+                </OButton>
+              </template>
+              <SavedViewsMenu
+                :views="tracesSavedViews"
+                :favorite-ids="favoriteIds"
+                :applied-view-id="appliedSavedViewId"
+                :loading="savedViewsLoading"
+                data-test-prefix="traces-saved-view"
+                @apply="applySavedView"
+                @update="requestUpdateSavedView"
+                @toggle-favorite="toggleFavorite"
+                @create="openSaveViewDialog"
+                @delete="deleteTracesSavedView"
+              />
+            </ODropdown>
+            <OSeparator vertical />
+            <OButton
+              data-test="traces-search-bar-saved-views-create-btn"
+              variant="ghost"
+              size="icon-panel"
+              @click="openSaveViewDialog"
+            >
+              <OIcon name="save" size="sm" />
+              <OTooltip :content="t('search.createSavedView')" :side-offset="6" />
+            </OButton>
+          </OButtonGroup>
         </div>
 
-        <!-- Show search controls only when not on Service Graph or Services Catalog -->
-        <template
+        <ODropdown
+          :open="moreMenuOpen"
+          side="bottom"
+          align="start"
+          @update:open="moreMenuOpen = $event"
+        >
+          <template #trigger>
+            <OButton
+              data-test="traces-search-bar-more-menu-btn"
+              variant="outline"
+              size="xs"
+              icon-left="more-horiz"
+              class="shrink-0 max-lg:ms-auto"
+            >
+              {{ t("search.menuMore") }}
+            </OButton>
+          </template>
+
+          <ODropdownItem
+            v-if="isSearchMode && toolbarMoveResetToMenu"
+            data-test="traces-search-bar-menu-reset-filters-btn"
+            @select="resetFilters"
+          >
+            <template #icon-left>
+              <span
+                class="rounded-default bg-section-header-bg text-text-secondary inline-flex h-7 w-7 shrink-0 items-center justify-center"
+              >
+                <OIcon name="restart-alt" size="sm" />
+              </span>
+            </template>
+            {{ t("search.resetFilters") }}
+          </ODropdownItem>
+
+          <ODropdownItem
+            v-if="isSearchMode"
+            data-test="traces-search-bar-menu-metrics-btn"
+            @select.prevent="searchObj.meta.showHistogram = !searchObj.meta.showHistogram"
+          >
+            <template #icon-left>
+              <span
+                class="rounded-default bg-section-header-bg text-text-secondary inline-flex h-7 w-7 shrink-0 items-center justify-center"
+              >
+                <OIcon name="bar-chart" size="sm" />
+              </span>
+            </template>
+            {{ t("traces.redMetrics") }}
+            <template #icon-right>
+              <span class="ms-auto flex items-center gap-1">
+                <OSwitch
+                  v-model="searchObj.meta.showHistogram"
+                  size="md"
+                  data-test="traces-search-bar-show-metrics-toggle-btn"
+                  @click.stop
+                />
+                <OButton
+                  data-test="traces-search-bar-menu-pin-metrics-btn"
+                  variant="ghost-neutral"
+                  size="icon-sm"
+                  :title="
+                    isPinned('histogram') ? t('search.unpinFromToolbar') : t('search.pinToToolbar')
+                  "
+                  @click.stop="togglePin('histogram')"
+                >
+                  <OIcon :name="isPinned('histogram') ? 'keep' : 'keep-outline'" size="sm" />
+                </OButton>
+              </span>
+            </template>
+          </ODropdownItem>
+
+          <template v-if="isSearchMode">
+            <ODropdownSeparator />
+            <SavedViewsSubmenu
+              :views="tracesSavedViews"
+              :favorite-ids="favoriteIds"
+              :applied-view-id="appliedSavedViewId"
+              :loading="savedViewsLoading"
+              data-test-prefix="traces-search-bar-menu-saved-views"
+              trigger-test-id="traces-search-bar-menu-list-saved-views-btn"
+              create-test-id="traces-search-bar-menu-create-saved-view-btn"
+              @open="refreshSavedViews"
+              @apply="applySavedView"
+              @update="requestUpdateSavedView"
+              @toggle-favorite="toggleFavorite"
+              @create="openSaveViewDialog"
+              @delete="deleteTracesSavedView"
+            >
+              <template #actions>
+                <OButton
+                  data-test="traces-search-bar-menu-pin-saved-views-btn"
+                  variant="ghost-neutral"
+                  size="icon-sm"
+                  :title="
+                    isPinned('savedViews') ? t('search.unpinFromToolbar') : t('search.pinToToolbar')
+                  "
+                  @click.stop="togglePin('savedViews')"
+                >
+                  <OIcon :name="isPinned('savedViews') ? 'keep' : 'keep-outline'" size="sm" />
+                </OButton>
+              </template>
+            </SavedViewsSubmenu>
+            <ODropdownSeparator />
+          </template>
+
+          <SyntaxGuide
+            :sqlmode="searchObj.meta.sqlMode"
+            :menuItem="true"
+            data-test="traces-search-bar-syntax-guide-btn"
+          />
+        </ODropdown>
+      </div>
+      <!-- Right toolbar — persistent wrapper so toolbarRightRef is always observable -->
+      <div
+        ref="toolbarRightRef"
+        class="flex flex-shrink-0 items-center max-lg:w-full max-lg:justify-end"
+      >
+        <div
           v-if="
             searchObj.meta.searchMode !== 'service-graph' &&
             searchObj.meta.searchMode !== 'services-catalog'
           "
+          class="flex items-center gap-1.5 max-lg:w-full max-lg:flex-wrap max-lg:justify-end max-lg:gap-y-1"
         >
-          <div
-            class="q-pr-xs tw:mr-[0.375rem] tw:flex tw:items-center tw:justify-center tw:border-solid tw:border tw:border-[var(--o2-border-color)] tw:rounded-[0.375rem]"
-          >
-            <q-toggle
-              data-test="traces-search-bar-show-metrics-toggle-btn"
-              v-model="searchObj.meta.showHistogram"
-              class="o2-toggle-button-xs tw:flex tw:items-center tw:justify-center"
-              size="xs"
-              flat
-              :class="
-                store.state.theme === 'dark'
-                  ? 'o2-toggle-button-xs-dark'
-                  : 'o2-toggle-button-xs-light'
-              "
-            >
-            </q-toggle>
-            <img
-              :src="metricsIcon"
-              alt="Metrics"
-              style="width: 20px; height: 20px"
-            />
-            <q-tooltip>
-              {{ t("traces.RedMetrics") }}
-            </q-tooltip>
-          </div>
-          <q-btn
-            data-test="traces-search-bar-reset-filters-btn"
-            no-caps
-            size="13px"
-            icon="restart_alt"
-            class="tw:flex tw:justify-center tw:items-center tw:w-[2rem] tw:min-h-[2rem]! tw:h-[2rem]! tw:mr-[0.375rem] tw:rounded-[0.375rem] el-border q-mr-sm"
-            @click="resetFilters"
-          >
-            <q-tooltip>
-              {{ t("search.resetFilters") }}
-            </q-tooltip>
-          </q-btn>
-          <!-- Error Only Toggle -->
-          <div
-            class="q-pr-xs tw:mr-[0.375rem] tw:flex tw:items-center tw:justify-center tw:border-solid tw:border tw:border-[var(--o2-border-color)] tw:rounded-[0.375rem]"
-          >
-            <q-toggle
-              data-test="traces-search-bar-error-only-toggle-btn"
-              v-model="searchObj.meta.showErrorOnly"
-              class="o2-toggle-button-xs tw:flex tw:items-center tw:justify-center"
-              size="xs"
-              flat
-              :class="
-                store.state.theme === 'dark'
-                  ? 'o2-toggle-button-xs-dark'
-                  : 'o2-toggle-button-xs-light'
-              "
-              @update:model-value="onErrorOnlyToggle"
-            >
-            </q-toggle>
-            <q-icon
-              name="error"
-              size="1.1rem"
-              class="tw:mx-1 tw:text-red-500"
-            />
-            <q-tooltip>
-              {{ t("traces.showErrorOnly") }}
-            </q-tooltip>
-          </div>
-          <syntax-guide
-            data-test="logs-search-bar-sql-mode-toggle-btn"
-            :sqlmode="searchObj.meta.sqlMode"
-            class="tw:border! tw:border-[var(--o2-border-color)]! tw:h-[2rem]! tw:w-[2.25rem]!"
-          />
-        </template>
-      </div>
-      <div
-        v-if="
-          searchObj.meta.searchMode !== 'service-graph' &&
-          searchObj.meta.searchMode !== 'services-catalog'
-        "
-        class="float-right col-auto"
-      >
-        <div class="float-left tw:mr-[0.375rem]">
-          <date-time
+          <OPageHeaderStatus />
+          <DateTime
             ref="dateTimeRef"
             auto-apply
+            menu-align="end"
             :default-type="searchObj.data.datetime.type"
             :default-absolute-time="{
               startTime: searchObj.data.datetime.startTime,
@@ -186,236 +309,288 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
             }"
             :default-relative-time="searchObj.data.datetime.relativeTimePeriod"
             data-test="logs-search-bar-date-time-dropdown"
-            :queryRangeRestrictionInHour="
-              searchObj.data.datetime.queryRangeRestrictionInHour
-            "
-            :queryRangeRestrictionMsg="
-              searchObj.data.datetime.queryRangeRestrictionMsg
-            "
-            class="tw:h-[2rem]"
+            calendar-presets
+            :queryRangeRestrictionInHour="searchObj.data.datetime.queryRangeRestrictionInHour"
+            :queryRangeRestrictionMsg="searchObj.data.datetime.queryRangeRestrictionMsg"
+            class="h-8 max-lg:me-auto max-md:[&_.date-time-label]:hidden"
             @on:date-change="updateDateTime"
             @on:timezone-change="updateTimezone"
           />
-        </div>
-        <div class="search-time tw:mr-[0.375rem] float-left tw:flex">
-          <q-btn
-            v-if="config.isEnterprise == 'true' && isLoading"
-            data-test="traces-search-bar-cancel-btn"
-            dense
-            :title="t('search.cancel')"
-            class="q-pa-none o2-run-query-button o2-color-primary tw:bg-[var(--o2-cancel-query-bg)]! tw:h-[30px] element-box-shadow tw:leading-8!"
-            :class="
-              store.state.zoConfig.auto_query_enabled
-                ? 'search-button-enterprise-border-radius'
-                : ''
-            "
-            @click="cancelQueryData"
-            >{{ t("search.cancel") }}</q-btn
-          >
-          <q-btn
-            v-else
-            data-test="logs-search-bar-refresh-btn"
-            data-cy="search-bar-refresh-button"
-            dense
-            flat
-            :title="t('search.runQuery')"
-            class="q-pa-none o2-run-query-button o2-color-primary tw:h-[30px] element-box-shadow tw:leading-8!"
-            :class="
-              store.state.zoConfig.auto_query_enabled
-                ? 'search-button-enterprise-border-radius'
-                : ''
-            "
-            @click="searchData"
-            :loading="isLoading"
-            :disable="isLoading"
-          >
-            <q-tooltip
-              v-if="
-                searchObj.meta.liveMode &&
-                store.state.zoConfig.auto_query_enabled
-              "
-              >{{ t("search.autoRunEnabled") }}</q-tooltip
-            >
-            <q-icon
-              v-if="
-                searchObj.meta.liveMode &&
-                store.state.zoConfig.auto_query_enabled
-              "
-              name="autorenew"
-              size="14px"
-              class="q-mr-xs"
-            />
-            {{ t("search.runQuery") }}
-          </q-btn>
-          <!-- Dropdown: shown when live mode feature is enabled -->
-          <q-separator
-            v-if="store.state.zoConfig.auto_query_enabled && !isLoading"
-            class="tw:h-[29px] tw:w-[1px]"
+          <RecentSearchesButton
+            data-test="traces-search-bar-recent-searches-btn"
+            @view-all="openRecentSearches"
           />
-          <q-btn-dropdown
-            v-if="store.state.zoConfig.auto_query_enabled && !isLoading"
-            flat
-            class="tw:h-[29px] search-button-dropdown o2-color-primary search-button-dropdown-enterprise-border-radius"
-            unelevated
-            dense
-          >
-            <q-list class="tw:min-w-[200px] tw:py-1">
-              <q-item
-                data-test="traces-search-bar-live-mode-toggle-btn"
-                clickable
-                v-close-popup
-                @click="toggleLiveMode"
-                class="tw:text-[12px] tw:rounded-md tw:mx-1"
+          <div>
+            <div class="flex items-center">
+              <OButton
+                v-if="config.isEnterprise == 'true' && isLoading"
+                variant="ghost"
+                data-test="traces-search-bar-cancel-btn"
+                :title="t('search.cancel')"
+                class="bg-cancel-query-bg! text-button-primary-foreground! h-[1.875rem]! w-[5.875rem]! ![border-radius:0.375rem_0_0_0.375rem] p-0 px-1! py-0! text-center text-xs! leading-4! font-medium! break-words whitespace-normal [transition:box-shadow_0.3s_ease,_opacity_0.2s_ease]"
+                @click="cancelQueryData"
+                >{{ t("search.cancel") }}</OButton
               >
-                <q-item-section avatar class="tw:min-w-0 tw:pr-2">
-                  <q-icon
-                    :name="
-                      searchObj.meta.liveMode ? 'autorenew' : 'sync_disabled'
-                    "
-                    size="16px"
-                    :color="searchObj.meta.liveMode ? 'primary' : ''"
-                  />
-                </q-item-section>
-                <q-item-section>
-                  <q-item-label class="tw:font-medium">
-                    {{
-                      searchObj.meta.liveMode
-                        ? t("search.turnOffLiveMode")
-                        : t("search.turnOnLiveMode")
-                    }}
-                  </q-item-label>
-                  <q-item-label caption class="tw:text-[11px]">
-                    {{ t("search.liveModeTooltip") }}
-                  </q-item-label>
-                </q-item-section>
-              </q-item>
-            </q-list>
-          </q-btn-dropdown>
-        </div>
-        <q-btn
-          class="tw:mr-[0.375rem] float-left download-logs-btn q-pa-sm tw:min-h-[2rem] el-border q-mr-sm"
-          size="sm"
-          :disable="!searchObj.data.queryResults?.hits?.length"
-          icon="download"
-          title="Export Traces"
-          @click="downloadLogs"
-        />
-        <share-button
-          data-test="logs-search-bar-share-link-btn"
-          :url="tracesShareURL"
-          button-class="tw:mr-0 download-logs-btn q-px-sm tw:min-h-[2rem] el-border"
-          button-size="sm"
-        />
-      </div>
-
-      <!-- Service Graph right toolbar: DateTime, Refresh, Tree/Graph tabs, Layout -->
-      <div
-        v-if="searchObj.meta.searchMode === 'service-graph'"
-        class="float-right col-auto o2-input-full"
-      >
-        <div class="tw:flex tw:items-center tw:gap-[0.5rem]">
-          <date-time
-            ref="dateTimeRef"
-            auto-apply
-            :default-type="searchObj.data.datetime.type"
-            :default-absolute-time="{
-              startTime: searchObj.data.datetime.startTime,
-              endTime: searchObj.data.datetime.endTime,
-            }"
-            :default-relative-time="searchObj.data.datetime.relativeTimePeriod"
-            data-test="service-graph-date-time-picker"
-            class="tw:h-[2rem]!"
-            @on:date-change="updateDateTime"
-          />
-          <q-btn
-            data-test="service-graph-refresh-btn"
-            class="tw:mr-[0.375rem] tw:w-[1rem]! tw:min-h-[1.9rem]! tw:h-[1.9rem]! el-border"
-            icon="refresh"
-            @click="$emit('service-graph-refresh')"
-          >
-            <q-tooltip>{{ t("common.refresh") }}</q-tooltip>
-          </q-btn>
-          <div class="button-group logs-visualize-toggle element-box-shadow">
-            <div class="row">
-              <div>
-                <q-btn
-                  data-test="service-graph-tree-view-btn"
-                  :class="[
-                    'button button-left tw:flex tw:justify-center tw:items-center no-border no-outline tw:rounded-r-none! q-px-sm tw:h-[1.875rem]! tw:text-[0.7rem]! tw:tracking-[0.03rem]!',
-                    searchObj.meta.serviceGraphVisualizationType === 'tree'
-                      ? 'selected'
-                      : '',
-                  ]"
-                  @click="onServiceGraphVisualizationChange('tree')"
-                  no-caps
-                  size="sm"
+              <OButton
+                v-else
+                :variant="showRunQueryPending ? 'pending' : 'ghost'"
+                data-test="logs-search-bar-refresh-btn"
+                data-cy="search-bar-refresh-button"
+                :data-run-pending="showRunQueryPending ? 'true' : undefined"
+                :aria-label="showRunQueryPending ? t('search.runQueryPendingLabel') : undefined"
+                :title="t('search.runQuery')"
+                class="h-[1.875rem]! w-[5.875rem]! p-0 px-1! py-0! text-center text-xs! leading-4! font-medium! break-words whitespace-normal [transition:box-shadow_0.3s_ease,_opacity_0.2s_ease]"
+                :class="[
+                  store.state.zoConfig.auto_query_enabled
+                    ? '![border-radius:0.375rem_0_0_0.375rem]'
+                    : 'rounded-default',
+                  showRunQueryPending
+                    ? ''
+                    : 'bg-button-primary! text-button-primary-foreground! hover:ring-button-primary/70 hover:opacity-90 hover:ring-2',
+                ]"
+                @click="searchData"
+                :loading="isLoading"
+                :disabled="isLoading"
+              >
+                <OTooltip
+                  v-if="
+                    (searchObj.meta.liveMode && store.state.zoConfig.auto_query_enabled) ||
+                    showRunQueryPending
+                  "
+                  :content="
+                    showRunQueryPending ? t('search.autoRunPendingDot') : t('search.autoRunEnabled')
+                  "
+                />
+                <OIcon
+                  v-if="searchObj.meta.liveMode && store.state.zoConfig.auto_query_enabled"
+                  name="autorenew"
+                  size="xs"
+                />
+                {{ t("search.runQuery") }}
+              </OButton>
+              <OSeparator v-if="!showRunQueryPending" class="h-[1.875rem]! w-px" vertical />
+              <ODropdown v-if="store.state.zoConfig.auto_query_enabled" side="bottom" align="end">
+                <template #trigger>
+                  <OButton
+                    :aria-label="t('common.moreOptions')"
+                    :variant="showRunQueryPending && !isLoading ? 'pending' : 'ghost'"
+                    size="icon-xs"
+                    :disabled="isLoading"
+                    :class="[
+                      config.isEnterprise == 'true' && isLoading
+                        ? 'bg-cancel-query-bg! text-button-primary-foreground!'
+                        : showRunQueryPending
+                          ? 'border-s-0'
+                          : 'bg-button-primary! text-button-primary-foreground! hover:ring-button-primary/70 hover:opacity-90 hover:ring-2',
+                      '![border-radius:0_0.375rem_0.375rem_0]',
+                    ]"
+                  >
+                    <OIcon name="arrow-drop-down" size="sm" />
+                  </OButton>
+                </template>
+                <ODropdownItem
+                  data-test="traces-search-bar-live-mode-toggle-btn"
+                  @select="toggleLiveMode"
                 >
-                  Tree View
-                  <q-tooltip>Tree View</q-tooltip>
-                </q-btn>
-              </div>
-              <div>
-                <q-btn
-                  data-test="service-graph-graph-view-btn"
-                  :class="[
-                    'button button-right tw:flex tw:justify-center tw:items-center no-border no-outline tw:rounded-l-none! q-px-sm tw:h-[1.875rem]! tw:text-[0.7rem]! tw:tracking-[0.03rem]!',
-                    searchObj.meta.serviceGraphVisualizationType === 'graph'
-                      ? 'selected'
-                      : '',
-                  ]"
-                  @click="onServiceGraphVisualizationChange('graph')"
-                  no-caps
-                  size="sm"
-                >
-                  Graph View
-                  <q-tooltip>Graph View</q-tooltip>
-                </q-btn>
-              </div>
+                  <template #icon-left>
+                    <OIcon
+                      :name="searchObj.meta.liveMode ? 'autorenew' : 'sync-disabled'"
+                      size="sm"
+                      :class="searchObj.meta.liveMode ? 'text-accent' : ''"
+                    />
+                  </template>
+                  <span>
+                    <div class="text-xs font-medium">
+                      {{
+                        searchObj.meta.liveMode
+                          ? t("search.turnOffLiveMode")
+                          : t("search.turnOnLiveMode")
+                      }}
+                    </div>
+                    <div class="text-2xs text-muted-foreground">
+                      {{ t("search.liveModeTooltip") }}
+                    </div>
+                    <div class="text-2xs text-muted-foreground">
+                      {{ t("search.autoRunAppliesTo") }}
+                    </div>
+                  </span>
+                </ODropdownItem>
+              </ODropdown>
             </div>
           </div>
-          <q-select
-            v-model="searchObj.meta.serviceGraphLayoutType"
-            :options="serviceGraphLayoutOptions"
-            dense
-            borderless
-            class="tw:w-[7.5rem] tw:min-h-[2rem]! tw:h-[2rem]!"
-            emit-value
-            map-options
-            :disable="searchObj.meta.serviceGraphVisualizationType === 'graph'"
-            @update:model-value="onServiceGraphLayoutChange"
+          <ShareButton
+            data-test="logs-search-bar-share-link-btn"
+            :url="tracesShareURL"
+            variant="outline"
+            size="icon-toolbar"
+            shortcut-id="tracesCopyUrl"
+            :disabled="!!shareReason"
+            :tooltip="shareReason || undefined"
           />
-        </div>
-      </div>
+          <ODropdown side="bottom" align="end">
+            <template #trigger>
+              <OButton
+                data-test="traces-search-bar-more-actions-btn"
+                class="hover:bg-interactive-hover-bg! size-[2.125rem]!"
+                variant="outline"
+                size="icon-toolbar"
+              >
+                <OIcon name="menu" size="sm" />
+                <OTooltip max-width="7rem" :content="t('search.moreActions')" />
+              </OButton>
+            </template>
 
-      <!-- Services Catalog right toolbar: DateTime, Refresh -->
-      <div
-        v-if="searchObj.meta.searchMode === 'services-catalog'"
-        class="float-right col-auto o2-input-full"
-      >
-        <div class="tw:flex tw:items-center tw:gap-[0.5rem]">
-          <date-time
-            ref="dateTimeRef"
-            auto-apply
-            :default-type="searchObj.data.datetime.type"
-            :default-absolute-time="{
-              startTime: searchObj.data.datetime.startTime,
-              endTime: searchObj.data.datetime.endTime,
-            }"
-            :default-relative-time="searchObj.data.datetime.relativeTimePeriod"
-            data-test="services-catalog-date-time-picker"
-            class="tw:h-[2rem]!"
-            @on:date-change="updateDateTime"
+            <ODropdownGroup :label="t('search.menuGroupDownloads')">
+              <ODropdownItem
+                data-test="traces-search-bar-export-btn"
+                :disabled="!searchObj.data.queryResults?.hits?.length"
+                @select="downloadLogs"
+              >
+                <template #icon-left>
+                  <span
+                    class="rounded-default bg-section-header-bg text-text-secondary inline-flex h-7 w-7 shrink-0 items-center justify-center"
+                  >
+                    <OIcon name="download" size="sm" />
+                  </span>
+                </template>
+                {{ t("traces.exportTraces") }}
+              </ODropdownItem>
+            </ODropdownGroup>
+
+            <ODropdownSeparator />
+
+            <ODropdownGroup :label="t('search.menuGroupAlerts')">
+              <ODropdownItem
+                data-test="traces-create-alert-btn"
+                :disabled="!!createAlertDisabledReason"
+                focusable-unavailable
+                :description="createAlertDisabledReason || createAlertNote"
+                @select="onCreateAlert"
+              >
+                <template #icon-left>
+                  <span
+                    class="rounded-default bg-section-header-bg text-text-secondary inline-flex h-7 w-7 shrink-0 items-center justify-center"
+                  >
+                    <OIcon :name="createAlertIcon" size="sm" />
+                  </span>
+                </template>
+                {{ t("alerts.prefill.sources.traces.label") }}
+              </ODropdownItem>
+            </ODropdownGroup>
+
+            <ODropdownSeparator />
+
+            <ODropdownGroup :label="t('traces.redActions.menuGroupDashboards')">
+              <ODropdownItem
+                data-test="traces-add-red-to-dashboard-btn"
+                :disabled="!!redDashboardDisabledReason"
+                focusable-unavailable
+                :description="redDashboardDisabledReason"
+                @select="openRedDashboardDialog"
+              >
+                <template #icon-left>
+                  <span
+                    class="rounded-default bg-section-header-bg text-text-secondary inline-flex h-7 w-7 shrink-0 items-center justify-center"
+                  >
+                    <OIcon name="dashboard" size="sm" />
+                  </span>
+                </template>
+                {{ t("traces.redActions.addRedToDashboard") }}
+              </ODropdownItem>
+            </ODropdownGroup>
+          </ODropdown>
+          <AddToDashboard
+            v-if="redDashboardOpen"
+            v-model:open="redDashboardOpen"
+            :dashboard-panel-data="{ data: {} }"
+            :panels="redDashboardPanels"
+            :notice="redDashboardNotice"
           />
-          <q-btn
-            data-test="services-catalog-refresh-btn"
-            class="tw:mr-[0.375rem] tw:w-[1rem]! tw:min-h-[1.9rem]! tw:h-[1.9rem]! el-border"
-            icon="refresh"
-            @click="$emit('services-catalog-refresh')"
-          >
-            <q-tooltip>{{ t("common.refresh") }}</q-tooltip>
-          </q-btn>
+        </div>
+
+        <!-- Service Graph right toolbar: DateTime, Refresh, Tree/Graph tabs, Layout -->
+        <div v-if="searchObj.meta.searchMode === 'service-graph'" class="ms-auto max-lg:ms-0">
+          <div class="flex items-center gap-2 max-lg:w-full max-lg:justify-end max-lg:gap-1.5">
+            <OPageHeaderStatus />
+            <DateTime
+              ref="dateTimeRef"
+              auto-apply
+              :default-type="searchObj.data.datetime.type"
+              :default-absolute-time="{
+                startTime: searchObj.data.datetime.startTime,
+                endTime: searchObj.data.datetime.endTime,
+              }"
+              :default-relative-time="searchObj.data.datetime.relativeTimePeriod"
+              data-test="service-graph-date-time-picker"
+              calendar-presets
+              class="h-8!"
+              @on:date-change="updateDateTime"
+            />
+            <ORefreshButton
+              data-test="service-graph-refresh-btn"
+              layout="inline"
+              variant="outline"
+              :loading="refreshLoading"
+              :last-run-at="refreshLastRunAt"
+              @click="$emit('service-graph-refresh')"
+            />
+            <OToggleGroup
+              :model-value="searchObj.meta.serviceGraphVisualizationType"
+              @update:model-value="onServiceGraphVisualizationChange($event)"
+            >
+              <OToggleGroupItem data-test="service-graph-tree-view-btn" value="tree" size="sm">
+                <template #icon-left>
+                  <OIcon name="git-branch" size="sm" />
+                </template>
+                <span class="max-lg:hidden">{{ t("traces.treeView") }}</span>
+              </OToggleGroupItem>
+              <OToggleGroupItem data-test="service-graph-graph-view-btn" value="graph" size="sm">
+                <template #icon-left><OIcon name="share" size="sm" class="shrink-0" /></template>
+                <span class="max-lg:hidden">{{ t("traces.graphView") }}</span>
+              </OToggleGroupItem>
+            </OToggleGroup>
+            <OSelect
+              v-model="searchObj.meta.serviceGraphLayoutType"
+              :options="serviceGraphLayoutOptions"
+              :searchable="false"
+              class="h-8! min-h-8! w-[7.5rem] max-lg:w-24!"
+              :disabled="searchObj.meta.serviceGraphVisualizationType === 'graph'"
+              @update:model-value="onServiceGraphLayoutChange"
+            />
+          </div>
+        </div>
+
+        <!-- Services Catalog right toolbar: DateTime, Refresh -->
+        <div v-if="searchObj.meta.searchMode === 'services-catalog'" class="ms-auto">
+          <div class="flex items-center gap-2">
+            <OPageHeaderStatus />
+            <DateTime
+              ref="dateTimeRef"
+              auto-apply
+              menu-align="end"
+              :default-type="searchObj.data.datetime.type"
+              :default-absolute-time="{
+                startTime: searchObj.data.datetime.startTime,
+                endTime: searchObj.data.datetime.endTime,
+              }"
+              :default-relative-time="searchObj.data.datetime.relativeTimePeriod"
+              data-test="services-catalog-date-time-picker"
+              calendar-presets
+              class="me-1.5 h-8!"
+              @on:date-change="updateDateTime"
+            />
+            <ORefreshButton
+              data-test="services-catalog-refresh-btn"
+              layout="inline"
+              variant="outline"
+              :loading="refreshLoading"
+              :last-run-at="refreshLastRunAt"
+              @click="$emit('services-catalog-refresh')"
+            />
+          </div>
         </div>
       </div>
+      <!-- /toolbarRightRef wrapper -->
     </div>
     <div
       v-if="
@@ -423,31 +598,82 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
         searchObj.meta.searchMode !== 'services-catalog' &&
         searchObj.meta.showQuery
       "
-      class="row tw:h-[calc(100%-3.1rem)]!"
+      class="border-border-default flex min-h-0 flex-1 border-b"
     >
       <div
-        class="col tw:border tw:solid tw:border-[var(--o2-border-color)] tw:mx-[0.375rem] tw:mb-[0.375rem] tw:rounded-[0.375rem] tw:overflow-hidden tw:h-full!"
+        ref="queryEditorBoxRef"
+        class="relative flex h-full w-full flex-col overflow-hidden"
+        @keydown.capture="onRecentEditorKeydown"
       >
-        <code-query-editor
+        <UnifiedQueryEditor
           ref="queryEditorRef"
           editor-id="traces-query-editor"
-          class="monaco-editor tw:px-[0.325rem] tw:py-[0.125rem]"
+          data-test-prefix="traces-search-bar"
           v-model:query="searchObj.data.editorValue"
+          v-model:nlp-mode="nlpMode"
           :keywords="effectiveKeywords"
-          :class="
-            searchObj.data.editorValue == '' &&
-            searchObj.meta.queryEditorPlaceholderFlag
-              ? 'empty-query'
-              : ''
-          "
-          language="sql"
+          :suggestions="effectiveSuggestions"
+          :field-value-resolver="resolveFieldValues"
+          :recent-queries="recentQueries"
+          :values-time-range="valuesWindow"
+          :debounce-time="100"
+          :filter-mode="!searchObj.meta.sqlMode"
+          :hide-nl-toggle="!isAiEnabled"
+          :transform-generated-query="toTracesFilter"
+          editor-height="100%"
           @update:query="updateQueryValue"
+          @user-edit="onRecentEditorEdit"
           @run-query="searchData"
-          @focus="searchObj.meta.queryEditorPlaceholderFlag = false"
-          @blur="searchObj.meta.queryEditorPlaceholderFlag = true"
+          @focus="onQueryEditorFocus"
+          @blur="onQueryEditorBlur"
         />
+        <RecentSearchesFocusDropdown
+          ref="recentFocusRef"
+          v-model:open="recentFocusOpen"
+          source="traces"
+          :anchor="queryEditorBoxRef"
+          :examples="recentExamples"
+          @run="(entry, when) => emit('recent-restore', entry, when, true)"
+          @load="(entry, when) => emit('recent-restore', entry, when, false)"
+          @view-all="openRecentSearches"
+          @example="applyRecentExample"
+          @dismiss="dismissRecentFocus"
+        />
+        <div
+          v-if="
+            searchObj.data.editorValue === '' &&
+            searchObj.meta.queryEditorPlaceholderFlag &&
+            !recentFocusOpen &&
+            !nlpMode
+          "
+          class="query-editor-placeholder-overlay pointer-events-none absolute top-0 right-0 bottom-0 left-0 z-1 flex items-start [padding:0.1875rem_0.5rem_0_2.15rem] select-none"
+        >
+          <span class="query-editor-placeholder-typewriter">{{ traceEditorPlaceholder }}</span>
+        </div>
       </div>
     </div>
+    <RecentSearchesDrawer
+      ref="recentDrawerRef"
+      source="traces"
+      @restore="(entry, when, run) => emit('recent-restore', entry, when, run)"
+    />
+    <ODialog
+      v-model:open="saveViewDialogOpen"
+      size="xs"
+      :title="t('search.createSavedView')"
+      :primary-button-label="t('common.save')"
+      :secondary-button-label="t('common.cancel')"
+      :primary-button-loading="isSavingView"
+      @click:primary="saveAsNewView"
+      @click:secondary="saveViewDialogOpen = false"
+    >
+      <OInput
+        v-model="newViewName"
+        :label="t('search.savedViewName')"
+        autofocus
+        data-test="traces-saved-view-name-input"
+      />
+    </ODialog>
   </div>
 </template>
 
@@ -459,43 +685,127 @@ import {
   watch,
   nextTick,
   defineAsyncComponent,
-  onBeforeUnmount,
   onActivated,
   computed,
+  toRef,
+  shallowRef,
+  type PropType,
 } from "vue";
-import { useI18n } from "vue-i18n";
+import { useQueryPlaceholder } from "@/components/logs/useQueryPlaceholder";
+import { useTracesAlertAction } from "@/plugins/traces/composables/useTracesAlertAction";
+import { getAlertSource } from "@/utils/alerts/alertSourceRegistry";
+import { resolveTracesFilter } from "@/utils/traces/resolveTracesFilter";
+import { nlSqlToTracesFilter } from "@/plugins/traces/utils/nlSqlToTracesFilter";
+import { chartInterval } from "./metrics/latencyHeatmap";
+import { buildTracesRedPanels, tracesBucketNotice } from "./metrics/tracesRedPanels";
+import { useI18nTyped } from "@/types/i18n";
 import { useRouter } from "vue-router";
-import { useQuasar } from "quasar";
 import { useStore } from "vuex";
 
 import DateTime from "@/components/DateTime.vue";
 import ShareButton from "@/components/common/ShareButton.vue";
-import AppTabs from "@/components/common/AppTabs.vue";
+import OToggleGroup from "@/lib/core/ToggleGroup/OToggleGroup.vue";
+import OToggleGroupItem from "@/lib/core/ToggleGroup/OToggleGroupItem.vue";
+import OButton from "@/lib/core/Button/OButton.vue";
+import ORefreshButton from "@/lib/core/RefreshButton/ORefreshButton.vue";
+import OPageHeaderStatus from "@/lib/core/PageHeader/OPageHeaderStatus.vue";
+import OButtonGroup from "@/lib/core/Button/OButtonGroup.vue";
+import OIcon from "@/lib/core/Icon/OIcon.vue";
+import ODropdown from "@/lib/overlay/Dropdown/ODropdown.vue";
+import ODropdownItem from "@/lib/overlay/Dropdown/ODropdownItem.vue";
+import ODropdownSeparator from "@/lib/overlay/Dropdown/ODropdownSeparator.vue";
+import ODropdownGroup from "@/lib/overlay/Dropdown/ODropdownGroup.vue";
+import ODialog from "@/lib/overlay/Dialog/ODialog.vue";
+import OInput from "@/lib/forms/Input/OInput.vue";
+import OSwitch from "@/lib/forms/Switch/OSwitch.vue";
+import OSelect from "@/lib/forms/Select/OSelect.vue";
+import OTooltip from "@/lib/overlay/Tooltip/OTooltip.vue";
+import OSeparator from "@/lib/core/Separator/OSeparator.vue";
+import { useEnterpriseUpgradeDialog } from "@/composables/useEnterpriseUpgradeDialog";
+import { useLockedAffordance } from "@/composables/useLockedAffordance";
 import useTraces from "@/composables/useTraces";
+import { useSqlEditorDiagnostics } from "@/composables/useSqlEditorDiagnostics";
 import SyntaxGuide from "./SyntaxGuide.vue";
+import SavedViewsMenu from "@/components/savedViews/SavedViewsMenu.vue";
+import SavedViewsSubmenu from "@/components/savedViews/SavedViewsSubmenu.vue";
+import { useFavoriteSavedViews } from "@/composables/useFavoriteSavedViews";
 
 import { debounce } from "lodash-es";
-import segment from "@/services/segment_analytics";
+import analytics from "@/services/product_analytics";
 import config from "@/aws-exports";
+import { useToolbarResponsive } from "@/composables/useToolbarResponsive";
+import { useToolbarPins } from "@/composables/useToolbarPins";
+import useBreakpoint from "@/composables/useBreakpoint";
 import useSqlSuggestions from "@/composables/useSuggestions";
+import { pageValuesSetting, pageValuesWindow } from "@/composables/fieldValueStore";
 import useStreams from "@/composables/useStreams";
-import { getImageURL } from "@/utils/zincutils";
+import { applyFilterTerm, removeFieldCondition } from "@/utils/traces/filterUtils";
 import {
-  applyFilterTerm,
-  replaceExistingFieldCondition,
-  removeFieldCondition,
-} from "@/utils/traces/filterUtils";
+  isDatetimeChanged,
+  tracesQueryNotRun,
+  tracesRunIsStaged,
+  tracesToolbarLayout,
+  TRACES_TOOLBAR_WIDTHS,
+} from "./tracesSearchBar.utils";
+import { toast } from "@/lib/feedback/Toast/useToast";
+import { downloadFile } from "@/utils/dom";
+import { toCsv } from "@/utils/csv";
+import { useMutation, useQuery } from "@tanstack/vue-query";
+import { getConsumableRelativeTime } from "@/utils/date";
+import { useOrgId } from "@/composables/query/useOrgId";
+import { useConfirmDialog } from "@/composables/useConfirmDialog";
+import savedViewsService from "@/services/saved_views";
+import RecentSearchesButton from "@/components/queryHistory/RecentSearchesButton.vue";
+import RecentSearchesDrawer from "@/components/queryHistory/RecentSearchesDrawer.vue";
+import RecentSearchesFocusDropdown from "@/components/queryHistory/RecentSearchesFocusDropdown.vue";
+import {
+  useRecentSearches,
+  useRecentSearchesList,
+} from "@/composables/queryHistory/useRecentSearches";
+import {
+  recentQueryList,
+  recentsOpenAfterEdit,
+  routeEditorKeyToRecents,
+} from "@/utils/queryHistory/recentSearches";
+import { TRACES_EXAMPLE_QUERIES } from "@/utils/queryHistory/traces";
+import type { HistoryStatus } from "@/services/query_history";
+import {
+  savedViewsQuery,
+  createSavedViewMutation,
+  updateSavedViewMutation,
+  deleteSavedViewMutation,
+} from "@/services/saved_views.queries";
 
 export default defineComponent({
   name: "ComponentSearchSearchBar",
   components: {
+    OPageHeaderStatus,
+    OSeparator,
     DateTime,
     ShareButton,
-    AppTabs,
-    CodeQueryEditor: defineAsyncComponent(
-      () => import("@/components/CodeQueryEditor.vue"),
-    ),
+    OToggleGroup,
+    OToggleGroupItem,
+    OButton,
+    OButtonGroup,
+    ORefreshButton,
+    OIcon,
+    ODropdown,
+    ODropdownItem,
+    ODropdownSeparator,
+    ODropdownGroup,
+    AddToDashboard: defineAsyncComponent(() => import("@/plugins/metrics/AddToDashboard.vue")),
+    ODialog,
+    OInput,
+    OSwitch,
+    OSelect,
+    OTooltip,
+    UnifiedQueryEditor: defineAsyncComponent(() => import("@/components/QueryEditor.vue")),
     SyntaxGuide,
+    RecentSearchesButton,
+    RecentSearchesDrawer,
+    RecentSearchesFocusDropdown,
+    SavedViewsMenu,
+    SavedViewsSubmenu,
   },
   emits: [
     "searchdata",
@@ -506,6 +816,9 @@ export default defineComponent({
     "onChangeTimezone",
     "service-graph-refresh",
     "services-catalog-refresh",
+    "apply-saved-view",
+    "drill-down",
+    "recent-restore",
   ],
   props: {
     fieldValues: {
@@ -518,6 +831,15 @@ export default defineComponent({
     isLoading: {
       type: Boolean,
       default: false,
+    },
+    // The active Service Graph / Services Catalog tab's own load state, for the shared refresh button.
+    refreshLoading: {
+      type: Boolean,
+      default: false,
+    },
+    refreshLastRunAt: {
+      type: Number as PropType<number | null>,
+      default: null,
     },
   },
   methods: {
@@ -533,45 +855,143 @@ export default defineComponent({
   },
   setup(props, { emit }) {
     const router = useRouter();
-    const { t } = useI18n();
-    const $q = useQuasar();
+    const { t } = useI18nTyped();
     const store = useStore();
-    const btnRefreshInterval = ref(null);
 
-    const { searchObj, tracesShareURL } = useTraces();
+    const { searchObj, tracesShareURL, tracesParser } = useTraces();
     const queryEditorRef = ref(null);
 
-    let parser: any;
+    const nlpMode = ref(false);
+    const isAiEnabled = computed(
+      () => config.isEnterprise === "true" && Boolean(store.state.zoConfig.ai_enabled),
+    );
+    const toTracesFilter = (sql: string): string | null => {
+      const filter = nlSqlToTracesFilter(sql, tracesParser.value);
+      if (filter === null) toast({ message: t("traces.nlNeedsSql"), variant: "warning" });
+      return filter;
+    };
+
+    const {
+      onFocus: _sqlOnFocus,
+      onBlur: _sqlOnBlur,
+      onQueryChange: _sqlOnQueryChange,
+    } = useSqlEditorDiagnostics({
+      queryEditorRef,
+      sqlMode: computed(() => searchObj.meta.sqlMode),
+      query: computed(() => searchObj.data.editorValue ?? ""),
+      streamName: computed(() => searchObj.data.stream.selectedStream?.value),
+      externalErrors: toRef(searchObj.data, "sqlSyntaxErrorRanges"),
+    });
+
+    const queryEditorBoxRef = ref<HTMLElement | null>(null);
+    const recentFocusRef = ref<InstanceType<typeof RecentSearchesFocusDropdown> | null>(null);
+    const recentDrawerRef = ref<InstanceType<typeof RecentSearchesDrawer> | null>(null);
+    const recentFocusOpen = ref(false);
+    // Pending when auto-run is off and the state differs from the last Run, or the editor differs from the last applied query.
+    const showRunQueryPending = computed(() => {
+      if (tracesRunIsStaged(searchObj, store.state.zoConfig?.auto_query_enabled)) return true;
+      const applied: unknown = searchObj.data.appliedEditorValue;
+      if (typeof applied !== "string") return false;
+      return String(searchObj.data.editorValue ?? "").trim() !== applied.trim();
+    });
+    // The URL already carries the staged edit, so a link before Run would share a query nobody ran.
+    const shareReason = computed(() =>
+      tracesQueryNotRun(searchObj) ? t("search.autoRunPersistNeedsRun") : null,
+    );
+    const recentListActive = ref(false);
+    const { enabled: recentSearchesEnabled } = useRecentSearches();
+    const recentList = useRecentSearchesList("traces", recentListActive);
+    const recentQueries = computed(() =>
+      recentSearchesEnabled.value ? recentQueryList(recentList.data.value ?? []) : [],
+    );
+    const recentExamples = computed(() =>
+      searchObj.data.stream.selectedStream?.value ? TRACES_EXAMPLE_QUERIES : [],
+    );
+
+    // Escape in the list hands focus back to the editor, and that focus must not reopen the list.
+    let recentFocusDismissed = false;
+    const dismissRecentFocus = () => {
+      recentFocusDismissed = true;
+      focusEditor();
+    };
+
+    const onRecentEditorEdit = (isBlank = false, wasBlank = false) => {
+      recentFocusDismissed = false;
+      recentFocusOpen.value = recentsOpenAfterEdit(
+        recentFocusOpen.value,
+        wasBlank,
+        recentSearchesEnabled.value && isBlank,
+      );
+    };
+
+    const onQueryEditorFocus = () => {
+      searchObj.meta.queryEditorPlaceholderFlag = false;
+      _sqlOnFocus();
+      if (recentFocusDismissed) {
+        recentFocusDismissed = false;
+        return;
+      }
+      if (!recentSearchesEnabled.value) return;
+      recentListActive.value = true;
+      if (!String(searchObj.data.editorValue ?? "").trim()) recentFocusOpen.value = true;
+    };
+
+    const focusEditor = () => queryEditorRef.value?.focus?.();
+
+    // Capture phase: the editor's Escape binding stops the event, and that binding must still run.
+    const onRecentEditorKeydown = (e: KeyboardEvent) => {
+      if (!recentFocusOpen.value) return;
+      routeEditorKeyToRecents(e, recentFocusRef.value, () => (recentFocusOpen.value = false));
+    };
+
+    const openRecentSearches = (status: HistoryStatus | null = null) => {
+      if (!recentSearchesEnabled.value) return false;
+      recentDrawerRef.value?.show(status);
+      return true;
+    };
+
+    const applyRecentExample = (query: string) => {
+      searchObj.data.editorValue = query;
+      setEditorValue(query);
+      focusEditor();
+    };
+    const onQueryEditorBlur = async () => {
+      searchObj.meta.queryEditorPlaceholderFlag = true;
+      await _sqlOnBlur();
+    };
+
     let streamName = "";
     const dateTimeRef = ref(null);
 
-    const { getStream } = useStreams();
+    const { getStream } = useStreams(t);
 
     const {
       autoCompleteData,
       autoCompleteKeywords,
       effectiveKeywords,
+      effectiveSuggestions,
       getSuggestions,
       updateFieldKeywords,
       updateStreamKeywords,
+      resolveFieldValues,
+      setValuesTimeRange,
     } = useSqlSuggestions();
 
-    const importSqlParser = async () => {
-      const useSqlParser: any = await import("@/composables/useParser");
-      const { sqlParser }: any = useSqlParser.default();
-      parser = await sqlParser();
-    };
-
-    onBeforeUnmount(async () => {
-      await importSqlParser();
-    });
+    const currentValuesWindow = () =>
+      pageValuesWindow(searchObj.data.datetime ?? {}, getConsumableRelativeTime);
+    setValuesTimeRange(currentValuesWindow);
+    // A lookup keeps the function it began with, so a new one tells a lookup in flight the range changed.
+    watch(
+      () => pageValuesSetting(searchObj.data.datetime ?? {}),
+      () => setValuesTimeRange(() => currentValuesWindow()),
+    );
+    // The editor reads only whether a range is set and whether it was cut, so the clock need not refresh this.
+    const valuesWindow = computed(currentValuesWindow);
 
     onActivated(async () => {
       await nextTick();
       if (searchObj.data.datetime.type === "relative") {
-        dateTimeRef.value.setRelativeTime(
-          searchObj.data.datetime.relativeTimePeriod,
-        );
+        dateTimeRef.value.setRelativeTime(searchObj.data.datetime.relativeTimePeriod);
 
         dateTimeRef.value.refresh();
       } else {
@@ -581,12 +1001,6 @@ export default defineComponent({
         );
       }
     });
-
-    const refreshTimeChange = (item) => {
-      searchObj.meta.refreshInterval = item.value;
-      searchObj.meta.refreshIntervalLabel = item.label;
-      btnRefreshInterval.value = false;
-    };
 
     watch(
       () => searchObj.data.stream.selectedStreamFields,
@@ -607,28 +1021,41 @@ export default defineComponent({
       { immediate: true },
     );
 
+    // Set as soon as the stream is chosen, so a value lookup on the first keystroke is not left without one.
+    const syncSuggestStreamContext = () => {
+      autoCompleteData.value.org = store.state.selectedOrganization?.identifier ?? "";
+      autoCompleteData.value.streamType = "traces";
+      autoCompleteData.value.streamName = searchObj.data.stream.selectedStream?.value ?? "";
+      autoCompleteData.value.fieldValues = props.fieldValues;
+    };
+    watch(
+      () => [
+        store.state.selectedOrganization?.identifier,
+        searchObj.data.stream.selectedStream?.value,
+        props.fieldValues,
+      ],
+      syncSuggestStreamContext,
+      { immediate: true },
+    );
+
     const updateAutoComplete = (value) => {
       autoCompleteData.value.query = value;
-      autoCompleteData.value.cursorIndex =
-        queryEditorRef.value.getCursorIndex();
-      autoCompleteData.value.fieldValues = props.fieldValues;
-      autoCompleteData.value.popup.open =
-        queryEditorRef.value.triggerAutoComplete;
-      // [NEW] Set stream context so getSuggestions can read stored values from
-      // IndexedDB. Traces field expansion already writes to IDB via
-      // captureFromValuesApi (useFieldValuesStream) with stream_type="traces",
-      // so values are already being captured — this just enables the read side.
-      autoCompleteData.value.org = store.state.selectedOrganization.identifier;
-      autoCompleteData.value.streamType = "traces";
-      autoCompleteData.value.streamName =
-        searchObj.data.stream.selectedStream.value ?? "";
+      autoCompleteData.value.cursorIndex = queryEditorRef.value?.getCursorIndex();
+      autoCompleteData.value.popup.open = queryEditorRef.value?.triggerAutoComplete;
+      syncSuggestStreamContext();
       getSuggestions();
     };
 
-    const updateQueryValue = async (value: string, event?: any) => {
+    const updateQueryValue = async (value: string) => {
+      _sqlOnQueryChange();
       updateAutoComplete(value);
       if (searchObj.meta.sqlMode == true) {
-        searchObj.data.parsedQuery = parser.astify(value);
+        try {
+          searchObj.data.parsedQuery = tracesParser.value?.astify(value);
+        } catch {
+          // Half-typed SQL does not parse; keep the last good parse until it does.
+          return;
+        }
         if (searchObj.data.parsedQuery?.from?.length > 0) {
           if (
             searchObj.data.parsedQuery.from[0].table !==
@@ -637,30 +1064,26 @@ export default defineComponent({
           ) {
             let streamFound = false;
             streamName = searchObj.data.parsedQuery.from[0].table;
-            await getStream(streamName, "traces", true).then(
-              (streamResponse) => {
-                streamFound = true;
-                let itemObj = {
-                  label: streamResponse.name,
-                  value: streamResponse.name,
-                };
-                searchObj.data.stream.selectedStream = itemObj;
-                streamResponse.schema.forEach((field) => {
-                  searchObj.data.stream.selectedStreamFields.push({
-                    name: field.name,
-                  });
+            await getStream(streamName, "traces", true).then((streamResponse) => {
+              streamFound = true;
+              let itemObj = {
+                label: streamResponse.name,
+                value: streamResponse.name,
+              };
+              searchObj.data.stream.selectedStream = itemObj;
+              streamResponse.schema.forEach((field) => {
+                searchObj.data.stream.selectedStreamFields.push({
+                  name: field.name,
                 });
-              },
-            );
+              });
+            });
 
             if (streamFound == false) {
               searchObj.data.stream.selectedStream = { label: "", value: "" };
               searchObj.data.stream.selectedStreamFields = [];
-              $q.notify({
-                message: "Stream not found",
-                color: "negative",
-                position: "top",
-                timeout: 2000,
+              toast({
+                message: t("traces.searchBar.streamNotFound"),
+                variant: "warning",
               });
             }
           }
@@ -671,13 +1094,11 @@ export default defineComponent({
     // Debounced query trigger for absolute time when auto-run is enabled.
     // Gives the user 2.5s to finish typing start/end time before firing.
     const triggerAbsoluteQueryDebounced = debounce((value: object) => {
-      if (config.isCloud == "true" && value.userChangedValue) {
-        segment.track("Button Click", {
-          button: "Date Change",
-          tab: value.tab,
-          value: value,
+      if (value.userChangedValue) {
+        analytics.track("traces_time_range_changed", {
           stream_name: searchObj.data.stream.selectedStream.value,
-          page: "Search Logs",
+          value_type: value.valueType,
+          relative_period: value.relativeTimePeriod,
         });
       }
 
@@ -692,18 +1113,15 @@ export default defineComponent({
         value.valueType == "absolute" &&
         searchObj.data.stream.selectedStream.length > 0 &&
         searchObj.data.datetime.queryRangeRestrictionInHour > 0 &&
-        value.hasOwnProperty("selectedDate") &&
-        value.hasOwnProperty("selectedTime") &&
-        value.selectedDate.hasOwnProperty("from") &&
-        value.selectedTime.hasOwnProperty("startTime")
+        Object.prototype.hasOwnProperty.call(value, "selectedDate") &&
+        Object.prototype.hasOwnProperty.call(value, "selectedTime") &&
+        Object.prototype.hasOwnProperty.call(value.selectedDate, "from") &&
+        Object.prototype.hasOwnProperty.call(value.selectedTime, "startTime")
       ) {
         // Convert hours to microseconds
         let newStartTime =
           parseInt(value.endTime) -
-          searchObj.data.datetime.queryRangeRestrictionInHour *
-            60 *
-            60 *
-            1000000;
+          searchObj.data.datetime.queryRangeRestrictionInHour * 60 * 60 * 1000000;
 
         if (parseInt(newStartTime) > parseInt(value.startTime)) {
           value.startTime = newStartTime;
@@ -724,6 +1142,11 @@ export default defineComponent({
         }
       }
 
+      // See `tracesSearchBar.utils.ts → isDatetimeChanged` for the
+      // mount-replay filter rationale (relative ranges compare by period,
+      // absolute by raw start/end).
+      const datetimeChanged = isDatetimeChanged(searchObj.data.datetime, value);
+
       searchObj.data.datetime = {
         startTime: value.startTime,
         endTime: value.endTime,
@@ -731,10 +1154,8 @@ export default defineComponent({
           ? value.relativeTimePeriod
           : searchObj.data.datetime.relativeTimePeriod,
         type: value.relativeTimePeriod ? "relative" : "absolute",
-        queryRangeRestrictionMsg:
-          searchObj.data.datetime?.queryRangeRestrictionMsg || "",
-        queryRangeRestrictionInHour:
-          searchObj.data.datetime?.queryRangeRestrictionInHour || 0,
+        queryRangeRestrictionMsg: searchObj.data.datetime?.queryRangeRestrictionMsg || "",
+        queryRangeRestrictionInHour: searchObj.data.datetime?.queryRangeRestrictionInHour || 0,
       };
 
       await nextTick();
@@ -744,43 +1165,43 @@ export default defineComponent({
 
       if (
         value.valueType === "absolute" &&
-        store.state.zoConfig?.auto_query_enabled
+        searchObj.meta.liveMode &&
+        store.state.zoConfig?.auto_query_enabled &&
+        value.userChangedValue === true &&
+        datetimeChanged
       ) {
         // Debounce query trigger so user can finish typing the full time value
         triggerAbsoluteQueryDebounced(value);
         return;
       }
 
-      if (config.isCloud == "true" && value.userChangedValue) {
-        segment.track("Button Click", {
-          button: "Date Change",
-          tab: value.tab,
-          value: value,
-          //user_org: this.store.state.selectedOrganization.identifier,
-          //user_id: this.store.state.userInfo.email,
-          stream_name: searchObj.data.stream.selectedStream.value,
-          page: "Search Logs",
-        });
+      // Live mode: auto-trigger search ONLY on a genuine user-driven time-range
+      // change. `userChangedValue` (stamped by DateTime.vue) is the authoritative
+      // signal — programmatic sets (redirect, metrics brush, mount replay) emit
+      // `false` and must never auto-run, since they are owned by an explicit
+      // trigger elsewhere. `datetimeChanged` additionally filters a user toggling
+      // the type tab without actually changing the range.
+      if (
+        store.state.zoConfig?.auto_query_enabled &&
+        searchObj.meta.liveMode &&
+        value.userChangedValue === true &&
+        datetimeChanged
+      ) {
+        emit("searchdata");
       }
 
-      // Live mode: auto-trigger search on any time range change
-      if (store.state.zoConfig?.auto_query_enabled && searchObj.meta.liveMode) {
-        emit("searchdata");
+      if (value.userChangedValue) {
+        analytics.track("traces_time_range_changed", {
+          stream_name: searchObj.data.stream.selectedStream.value,
+          value_type: value.valueType,
+          relative_period: value.relativeTimePeriod,
+        });
       }
     };
 
     const toggleLiveMode = () => {
       searchObj.meta.liveMode = !searchObj.meta.liveMode;
-      localStorage.setItem(
-        "oo_toggle_auto_run",
-        String(searchObj.meta.liveMode),
-      );
-    };
-
-    const updateQuery = () => {
-      // alert(searchObj.data.query);
-      if (queryEditorRef.value?.setValue)
-        queryEditorRef.value.setValue(searchObj.data.query);
+      localStorage.setItem("oo_toggle_auto_run", String(searchObj.meta.liveMode));
     };
 
     // This method is used in parent component using ref
@@ -790,73 +1211,75 @@ export default defineComponent({
 
     // Apply multiple filter terms independently (replace-or-append per field).
     // Used by parent (Index.vue) for metrics brush selections and error toggle.
-    const applyFilters = (terms: string[]) => {
+    const applyFilters = (terms: string[], skipSearch = false) => {
       let current = searchObj.data.editorValue;
       for (const term of terms) {
         current = applyFilterTerm(term, current);
       }
       searchObj.data.editorValue = current;
-      if (queryEditorRef.value?.setValue)
-        queryEditorRef.value.setValue(current);
-      if (store.state.zoConfig?.auto_query_enabled && searchObj.meta.liveMode) {
+      if (queryEditorRef.value?.setValue) queryEditorRef.value.setValue(current);
+      // Only trigger search if not explicitly skipped
+      if (!skipSearch && store.state.zoConfig?.auto_query_enabled && searchObj.meta.liveMode) {
         emit("searchdata");
       }
-    };
-
-    // Remove all conditions for a given field from the editor value.
-    // Used by parent (Index.vue) to clear the error-only filter on toggle-off.
-    const removeFilterByField = (fieldName: string) => {
-      const value = searchObj.data.editorValue;
-      const parts = value.split("|");
-      const target = parts.length > 1 ? 1 : 0;
-      const replaced = replaceExistingFieldCondition(
-        parts[target] as string,
-        fieldName,
-        "",
-      );
-      parts[target] = replaced
-        .replace(/\s*\band\b\s*$/i, "")
-        .replace(/^\s*\band\b\s*/i, "")
-        .replace(/\s+and\s+and\s+/gi, " and ")
-        .trim();
-      const newValue = parts.length > 1 ? parts.join("| ") : parts[0];
-      searchObj.data.editorValue = newValue as string;
-      if (queryEditorRef.value?.setValue)
-        queryEditorRef.value.setValue(newValue);
-      if (store.state.zoConfig?.auto_query_enabled && searchObj.meta.liveMode) {
-        emit("searchdata");
-      }
-    };
-
-    const jsonToCsv = (jsonData) => {
-      const replacer = (key, value) => (value === null ? "" : value);
-      const header = Object.keys(jsonData[0]);
-      let csv = header.join(",") + "\r\n";
-
-      for (let i = 0; i < jsonData.length; i++) {
-        const row = header
-          .map((fieldName) => JSON.stringify(jsonData[i][fieldName], replacer))
-          .join(",");
-        csv += row + "\r\n";
-      }
-
-      return csv;
     };
 
     const downloadLogs = () => {
-      const filename = "traces-data.csv";
-      const data = jsonToCsv(searchObj.data.queryResults.hits);
-      const file = new File([data], filename, {
-        type: "text/csv",
+      const hits = searchObj.data.queryResults.hits;
+      if (!hits?.length) return;
+      let downloaded = false;
+      try {
+        downloaded = downloadFile("traces-data.csv", toCsv(hits), "text/csv");
+      } catch (e) {
+        console.error("Error exporting traces:", e);
+      }
+      if (!downloaded) {
+        toast({ message: t("traces.exportTracesFailed"), variant: "error" });
+      }
+    };
+
+    const {
+      createAlert,
+      disabledReason: createAlertDisabledReason,
+      queryNotRun,
+    } = useTracesAlertAction();
+    const createAlertIcon = getAlertSource("traces").icon;
+    const createAlertNote = computed(() =>
+      queryNotRun.value ? t("search.queryActions.usesUnrunQuery") : null,
+    );
+    const onCreateAlert = () => {
+      if (!createAlertDisabledReason.value) createAlert("matches");
+    };
+
+    const redDashboardOpen = ref(false);
+    const redDashboardPanels = shallowRef([]);
+    const redDashboardNotice = ref(undefined);
+    const redDashboardDisabledReason = computed(() =>
+      searchObj.data.stream.selectedStream?.value
+        ? null
+        : t("alerts.prefill.sources.traces.noStream"),
+    );
+    const openRedDashboardDialog = () => {
+      const stream = searchObj.data.stream.selectedStream?.value;
+      if (!stream) return;
+      const view = searchObj.meta.searchMode === "spans" ? "spans" : "traces";
+      // Same bucket the RED charts compute for this range.
+      const interval = chartInterval(
+        searchObj.data.datetime.startTime,
+        searchObj.data.datetime.endTime,
+      );
+      const editorText = searchObj.data.editorValue ?? "";
+      redDashboardPanels.value = buildTracesRedPanels({
+        streamName: stream,
+        filter: resolveTracesFilter(editorText, tracesParser.value, stream),
+        filterText: editorText,
+        view,
+        interval,
+        rateUnit: t(`traces.metrics.perSecond.${view}`),
       });
-      const url = URL.createObjectURL(file);
-      const link = document.createElement("a");
-      link.href = url;
-      link.download = filename;
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
-      URL.revokeObjectURL(url);
+      const { unit, count } = tracesBucketNotice(interval.seconds);
+      redDashboardNotice.value = t(`traces.redActions.bucketNotice.${unit}`, { count });
+      redDashboardOpen.value = true;
     };
 
     const updateTimezone = () => {
@@ -864,6 +1287,7 @@ export default defineComponent({
     };
 
     const resetFilters = () => {
+      appliedSavedView.value = null;
       searchObj.data.editorValue = "";
       searchObj.data.advanceFiltersQuery = "";
       Object.values(searchObj.data.stream.fieldValues).forEach((field) => {
@@ -903,25 +1327,19 @@ export default defineComponent({
       dateTimeRef.value?.setDateType("absolute");
     };
 
-    const metricsIcon = computed(() => {
-      return store.state.theme === "dark"
-        ? getImageURL("images/common/bar_chart_histogram_light.svg")
-        : getImageURL("images/common/bar_chart_histogram.svg");
-    });
-
     // Service Graph toolbar controls
     const serviceGraphVisualizationTabs = [
-      { label: "Tree View", value: "tree" },
-      { label: "Graph View", value: "graph" },
+      { label: t("traces.treeView"), value: "tree" },
+      { label: t("traces.graphView"), value: "graph" },
     ];
 
     const serviceGraphLayoutOptions = computed(() => {
       if (searchObj.meta.serviceGraphVisualizationType === "graph") {
-        return [{ label: "Force Layout", value: "force" }];
+        return [{ label: t("traces.layoutForce"), value: "force" }];
       }
       return [
-        { label: "Horizontal", value: "horizontal" },
-        { label: "Vertical", value: "vertical" },
+        { label: t("traces.layoutHorizontal"), value: "horizontal" },
+        { label: t("traces.layoutVertical"), value: "vertical" },
       ];
     });
 
@@ -938,37 +1356,353 @@ export default defineComponent({
       localStorage.setItem("serviceGraph_layoutType", type);
     };
 
+    const _traceStreamFields = computed(() => searchObj.data.stream.selectedStreamFields ?? []);
+    const _traceFieldValues = computed(() => props.fieldValues ?? {});
+    const _traceSqlMode = computed(() => false);
+    const _traceNoStream = computed(() => !searchObj.data.stream.selectedStream?.value);
+    const { placeholder: traceEditorPlaceholder } = useQueryPlaceholder(
+      _traceStreamFields,
+      _traceFieldValues,
+      _traceSqlMode,
+      _traceNoStream,
+      t,
+      { excludeMatchAll: true },
+    );
+
+    const orgId = useOrgId();
+    const savedViewsList = useQuery(() => ({
+      ...savedViewsQuery(orgId.value),
+      enabled: !!orgId.value,
+    }));
+    const tracesSavedViews = computed(() =>
+      (savedViewsList.data.value ?? []).filter((view) => view.view_type === "traces"),
+    );
+    const savedViewsLoading = computed(() => savedViewsList.isLoading.value);
+    const { favoriteIds, toggleFavorite, removeFavorite, pruneFavorites } =
+      useFavoriteSavedViews("traces");
+    // Only a successful fetch is the complete list; pruning on error would drop every favourite.
+    watch(
+      () => savedViewsList.data.value,
+      (views) => {
+        if (savedViewsList.isSuccess.value && views) {
+          pruneFavorites(views.map((view) => view.view_id));
+        }
+      },
+      { immediate: true },
+    );
+    const appliedSavedView = ref<{ id: string; editorValue: string; streamValue: string } | null>(
+      null,
+    );
+    // Derived from the live state so any later edit, stream switch or reset drops the check.
+    const appliedSavedViewId = computed(() => {
+      const applied = appliedSavedView.value;
+      if (!applied) return null;
+      const matches =
+        searchObj.data.editorValue === applied.editorValue &&
+        searchObj.data.stream.selectedStream?.value === applied.streamValue;
+      return matches ? applied.id : null;
+    });
+    const markSavedViewApplied = (id: string, data: any) => {
+      appliedSavedView.value = {
+        id,
+        editorValue: data?.editorValue ?? "",
+        streamValue: data?.stream?.value ?? "",
+      };
+    };
+    const createSavedView = useMutation(() => createSavedViewMutation(orgId.value));
+    const updateSavedView = useMutation(() => updateSavedViewMutation(orgId.value));
+    const deleteSavedView = useMutation(() => deleteSavedViewMutation(orgId.value));
+    const isSavingView = createSavedView.isPending;
+    const saveViewDialogOpen = ref(false);
+    const newViewName = ref("");
+    const { confirm } = useConfirmDialog();
+
+    const buildSavedViewData = () => {
+      const { datetime, stream } = searchObj.data;
+      return {
+        version: 1,
+        stream: { label: stream.selectedStream.label, value: stream.selectedStream.value },
+        editorValue: searchObj.data.editorValue,
+        datetime: {
+          type: datetime.type,
+          relativeTimePeriod: datetime.relativeTimePeriod,
+          startTime: datetime.startTime,
+          endTime: datetime.endTime,
+        },
+        searchMode: searchObj.meta.searchMode,
+        sortBy: searchObj.meta.resultGrid.sortBy,
+        sortOrder: searchObj.meta.resultGrid.sortOrder,
+        selectedFields: [...stream.selectedFields],
+      };
+    };
+
+    const errorDetail = (err) => err?.response?.data?.message ?? err?.message ?? "";
+
+    const openSaveViewDialog = () => {
+      newViewName.value = "";
+      saveViewDialogOpen.value = true;
+    };
+
+    const saveAsNewView = async () => {
+      const viewName = newViewName.value.trim();
+      if (!viewName) {
+        toast({ message: t("logs.searchBar.provideValidViewName"), variant: "warning" });
+        return;
+      }
+      try {
+        const viewData = buildSavedViewData();
+        const res = await createSavedView.mutateAsync({
+          view_name: viewName,
+          view_type: "traces",
+          data: viewData,
+        });
+        if (res?.data?.view_id) markSavedViewApplied(res.data.view_id, viewData);
+        saveViewDialogOpen.value = false;
+        toast({ message: t("search.viewCreatedSuccessfully"), variant: "success" });
+      } catch (err) {
+        toast({
+          message: t("search.errorCreatingSavedViewDetail", { detail: errorDetail(err) }),
+          variant: "error",
+        });
+      }
+    };
+
+    const updateSavedViewFromCurrent = async (view) => {
+      try {
+        const viewData = buildSavedViewData();
+        await updateSavedView.mutateAsync({
+          viewId: view.view_id,
+          view: { view_name: view.view_name, data: viewData },
+        });
+        markSavedViewApplied(view.view_id, viewData);
+        toast({ message: t("search.viewUpdatedSuccessfully"), variant: "success" });
+      } catch (err) {
+        toast({
+          message: t("search.errorUpdatingSavedViewDetail", { detail: errorDetail(err) }),
+          variant: "error",
+        });
+      }
+    };
+
+    const savedViewsDropdownOpen = ref(false);
+    const moreMenuOpen = ref(false);
+    const refreshSavedViews = () => savedViewsList.refetch();
+    const onSavedViewsDropdownOpenChange = (open: boolean) => {
+      savedViewsDropdownOpen.value = open;
+      if (open) refreshSavedViews();
+    };
+    const requestUpdateSavedView = async (view) => {
+      savedViewsDropdownOpen.value = false;
+      moreMenuOpen.value = false;
+      const confirmed = await confirm({
+        title: t("search.overwriteSavedView"),
+        messageKeypath: "search.overwriteSavedViewConfirm",
+        messageName: view.view_name,
+        confirmLabel: t("search.overwriteSavedViewOk"),
+        focusCancel: true,
+      });
+      if (!confirmed) return;
+      await updateSavedViewFromCurrent(view);
+    };
+
+    const deleteTracesSavedView = async (view) => {
+      savedViewsDropdownOpen.value = false;
+      moreMenuOpen.value = false;
+      const confirmed = await confirm({
+        title: t("search.deleteSavedView"),
+        messageKeypath: "search.deleteSavedViewConfirm",
+        messageName: view.view_name,
+        confirmVariant: "destructive",
+      });
+      if (!confirmed) return;
+      try {
+        await deleteSavedView.mutateAsync(view.view_id);
+        removeFavorite(view.view_id);
+        if (appliedSavedView.value?.id === view.view_id) appliedSavedView.value = null;
+        toast({ message: t("search.viewDeletedSuccessfully"), variant: "success" });
+      } catch (err) {
+        toast({
+          message: t("search.errorDeletingSavedViewDetail", { detail: errorDetail(err) }),
+          variant: "error",
+        });
+      }
+    };
+
+    let applySavedViewSeq = 0;
+    const applySavedView = async (view) => {
+      const seq = ++applySavedViewSeq;
+      try {
+        // Uncached on purpose, as in logs: applying must use the server's current copy.
+        const res = await savedViewsService.getViewDetail(orgId.value, view.view_id);
+        if (seq !== applySavedViewSeq) return;
+        markSavedViewApplied(view.view_id, res.data.data);
+        emit("apply-saved-view", res.data.data);
+      } catch (err) {
+        if (seq !== applySavedViewSeq) return;
+        toast({ message: t("search.errorWhileApplyingSavedView"), variant: "error" });
+      }
+    };
+
+    // Responsive toolbar — shared composable tracks available left-section width
+    const { toolbarLeftRef, toolbarRightRef, availableLeftWidth } = useToolbarResponsive();
+    const { lgUp } = useBreakpoint();
+    const { isPinned, togglePin } = useToolbarPins("traces");
+
+    const isSearchMode = computed(
+      () =>
+        searchObj.meta.searchMode !== "service-graph" &&
+        searchObj.meta.searchMode !== "services-catalog",
+    );
+
+    const metricsPinned = computed(() => isSearchMode.value && isPinned("histogram"));
+    const savedViewsPinned = computed(() => isSearchMode.value && isPinned("savedViews"));
+    const pinnedGroupWidth = computed(
+      () =>
+        (metricsPinned.value ? TRACES_TOOLBAR_WIDTHS.metricsPinned : 0) +
+        (savedViewsPinned.value ? TRACES_TOOLBAR_WIDTHS.savedViewsPinned : 0),
+    );
+
+    // Only while Index renders SearchResult with its header, since the click is routed to it.
+    const showDrillDown = computed(
+      () =>
+        isSearchMode.value &&
+        !searchObj.loadingStream &&
+        searchObj.data.stream.streamLists.length > 0 &&
+        !!searchObj.data.stream.selectedStream?.value &&
+        !searchObj.data.errorMsg?.trim()?.length &&
+        !!searchObj.searchApplied,
+    );
+    const serviceGraphAccess = useLockedAffordance("enterprise");
+    const { open: openUpgradeDialog } = useEnterpriseUpgradeDialog();
+
+    // OToggleGroup is controlled, so refusing to emit here keeps a locked Service Graph from switching.
+    const onSearchModeChange = (value: unknown) => {
+      if (value === "service-graph" && !serviceGraphAccess.value.allowed) {
+        openUpgradeDialog();
+        return;
+      }
+      emit("update:searchMode", value);
+    };
+
+    const toolbarLayout = computed(() =>
+      tracesToolbarLayout({
+        available: availableLeftWidth.value,
+        serviceGraph: serviceGraphAccess.value.visible,
+        drillDown: showDrillDown.value,
+        reset: isSearchMode.value,
+        pinnedWidth: pinnedGroupWidth.value,
+      }),
+    );
+    // Below lg the bar wraps and availableLeftWidth reads ~0, so the stage and pinned items need no budget there.
+    const toolbarStage = computed(() => (lgUp.value ? toolbarLayout.value.stage : "iconToggle"));
+    const shouldHideToolbarButtonText = computed(() => toolbarStage.value !== "full");
+    const toolbarToggleIconOnly = computed(
+      () => toolbarStage.value === "iconToggle" || toolbarStage.value === "resetInMenu",
+    );
+    const toolbarMoveResetToMenu = computed(() => toolbarStage.value === "resetInMenu");
+
+    const pinnedFit = computed(() => {
+      if (!lgUp.value) return { metrics: metricsPinned.value, savedViews: savedViewsPinned.value };
+      let budget = toolbarLayout.value.pinnedBudget;
+      const metrics = metricsPinned.value && budget >= TRACES_TOOLBAR_WIDTHS.metricsPinned;
+      if (metrics) budget -= TRACES_TOOLBAR_WIDTHS.metricsPinned;
+      return {
+        metrics,
+        savedViews: savedViewsPinned.value && budget >= TRACES_TOOLBAR_WIDTHS.savedViewsPinned,
+      };
+    });
+    const showPinnedMetrics = computed(() => pinnedFit.value.metrics);
+    const showPinnedSavedViews = computed(() => pinnedFit.value.savedViews);
+
     return {
       t,
       router,
       store,
       searchObj,
       queryEditorRef,
-      btnRefreshInterval,
-      refreshTimes: searchObj.config.refreshTimes,
-      refreshTimeChange,
+      nlpMode,
+      isAiEnabled,
+      toTracesFilter,
+      onQueryEditorFocus,
+      onQueryEditorBlur,
+      queryEditorBoxRef,
+      recentFocusRef,
+      recentDrawerRef,
+      recentFocusOpen,
+      showRunQueryPending,
+      recentQueries,
+      valuesWindow,
+      recentExamples,
+      onRecentEditorEdit,
+      dismissRecentFocus,
+      onRecentEditorKeydown,
+      openRecentSearches,
+      applyRecentExample,
+      focusEditor,
+      emit,
       updateQueryValue,
       updateDateTime,
-      updateQuery,
       downloadLogs,
+      createAlertDisabledReason,
+      createAlertNote,
+      createAlertIcon,
+      onCreateAlert,
+      redDashboardOpen,
+      redDashboardPanels,
+      redDashboardNotice,
+      redDashboardDisabledReason,
+      openRedDashboardDialog,
       setEditorValue,
       autoCompleteKeywords,
       effectiveKeywords,
+      resolveFieldValues,
+      effectiveSuggestions,
       updateTimezone,
       dateTimeRef,
       resetFilters,
       onErrorOnlyToggle,
       updateNewDateTime,
-      metricsIcon,
       tracesShareURL,
+      shareReason,
       config,
       applyFilters,
-      removeFilterByField,
       serviceGraphVisualizationTabs,
       serviceGraphLayoutOptions,
       onServiceGraphVisualizationChange,
       onServiceGraphLayoutChange,
       toggleLiveMode,
+      traceEditorPlaceholder,
+      toolbarLeftRef,
+      toolbarRightRef,
+      shouldHideToolbarButtonText,
+      toolbarToggleIconOnly,
+      toolbarMoveResetToMenu,
+      showDrillDown,
+      isSearchMode,
+      isPinned,
+      togglePin,
+      showPinnedMetrics,
+      showPinnedSavedViews,
+      tracesSavedViews,
+      isSavingView,
+      saveViewDialogOpen,
+      newViewName,
+      openSaveViewDialog,
+      saveAsNewView,
+      updateSavedViewFromCurrent,
+      deleteTracesSavedView,
+      applySavedView,
+      savedViewsLoading,
+      favoriteIds,
+      toggleFavorite,
+      appliedSavedViewId,
+      savedViewsDropdownOpen,
+      onSavedViewsDropdownOpenChange,
+      refreshSavedViews,
+      moreMenuOpen,
+      requestUpdateSavedView,
+      serviceGraphAccess,
+      onSearchModeChange,
     };
   },
   computed: {
@@ -987,32 +1721,20 @@ export default defineComponent({
           this.searchObj.data.editorValue,
         );
         this.searchObj.data.editorValue = newValue;
-        this.searchObj.data.query = newValue;
         this.searchObj.data.stream.addToFilter = "";
-        if (this.queryEditorRef?.setValue)
-          this.queryEditorRef.setValue(newValue);
-        if (
-          this.store.state.zoConfig.auto_query_enabled &&
-          this.searchObj.meta.liveMode
-        ) {
+        if (this.queryEditorRef?.setValue) this.queryEditorRef.setValue(newValue);
+        if (this.store.state.zoConfig.auto_query_enabled && this.searchObj.meta.liveMode) {
           this.searchData();
         }
       }
     },
     removeFieldTerm(fieldName: string) {
       if (!fieldName) return;
-      const newValue = removeFieldCondition(
-        this.searchObj.data.editorValue,
-        fieldName,
-      );
+      const newValue = removeFieldCondition(this.searchObj.data.editorValue, fieldName);
       this.searchObj.data.editorValue = newValue;
-      this.searchObj.data.query = newValue;
       this.searchObj.data.stream.removeFilterField = "";
       if (this.queryEditorRef?.setValue) this.queryEditorRef.setValue(newValue);
-      if (
-        this.store.state.zoConfig.auto_query_enabled &&
-        this.searchObj.meta.liveMode
-      ) {
+      if (this.store.state.zoConfig.auto_query_enabled && this.searchObj.meta.liveMode) {
         this.searchData();
       }
     },
@@ -1020,164 +1742,3 @@ export default defineComponent({
   },
 });
 </script>
-
-<style lang="scss" scoped>
-.search-bar-component {
-  padding-bottom: 1px;
-
-  .q-toggle__inner {
-    font-size: 30px;
-  }
-
-  .q-toggle__label {
-    font-size: 12px;
-  }
-
-  .casesensitive-btn {
-    padding: 8px;
-    margin-left: -6px;
-    background-color: #d5d5d5;
-    border-radius: 0px 3px 3px 0px;
-  }
-  .search-field .q-field {
-    &__control {
-      border-radius: 3px 0px 0px 3px !important;
-    }
-    &__native {
-      font-weight: 600;
-    }
-  }
-  .search-time {
-    // width: 120px;
-    .q-btn-group {
-      border-radius: 3px;
-
-      .q-btn {
-        min-height: auto;
-      }
-    }
-  }
-  .search-dropdown {
-    padding: 0px;
-    .block {
-      color: $dark-page;
-      font-weight: 600;
-      font-size: 12px;
-    }
-    .q-btn-dropdown__arrow-container {
-      color: $light-text2;
-    }
-  }
-  .refresh-rate-dropdown-container {
-    width: 220px;
-    * .q-btn {
-      font-size: 12px !important;
-      padding-left: 8px;
-      padding-right: 8px;
-    }
-  }
-
-  .flex-start {
-    justify-content: flex-start;
-    align-items: flex-start;
-    display: flex;
-  }
-
-  .resultsOverChart {
-    margin-bottom: 0.75rem;
-    font-size: 0.875rem;
-    color: $dark-page;
-    font-weight: 700;
-  }
-
-  .ddlWrapper {
-    position: relative;
-    z-index: 10;
-
-    .listWrapper {
-      box-shadow: 0px 3px 15px rgba(0, 0, 0, 0.1);
-      transition: height 0.25s ease;
-      height: calc(100vh - 146px);
-      background-color: white;
-      position: absolute;
-      top: 2.75rem;
-      width: 100%;
-      left: 0;
-
-      &:empty {
-        height: 0;
-      }
-
-      &,
-      .q-list {
-        border-radius: 3px;
-      }
-    }
-  }
-  .fields_autocomplete {
-    max-height: 250px;
-  }
-
-  .search-button {
-    min-width: 96px;
-    line-height: 29px;
-    font-weight: bold;
-    text-transform: initial;
-    font-size: 11px;
-    color: white;
-    padding: 0px 5px;
-
-    .q-btn__content {
-      background: $secondary;
-      border-radius: 3px 3px 3px 3px;
-      padding: 0px 5px;
-
-      .q-icon {
-        font-size: 15px;
-        color: #ffffff;
-      }
-    }
-  }
-
-  .download-logs-btn {
-    height: 30px;
-  }
-
-  .app-tabs-container {
-    :deep(.o2-tabs) {
-      height: 100%;
-
-      .o2-tab {
-        height: 100%;
-        padding-top: 0;
-        padding-bottom: 0;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        font-size: 0.8125rem;
-      }
-    }
-  }
-
-  .reset-filters {
-    width: 30px;
-    height: 30px;
-
-    .q-icon {
-      margin-right: 0;
-    }
-  }
-}
-
-.search-button-enterprise-border-radius {
-  border-radius: 0.375rem 0px 0px 0.375rem !important;
-}
-
-.search-button-dropdown-enterprise-border-radius {
-  border-radius: 0px 0.375rem 0.375rem 0px !important;
-}
-
-.o2-run-query-button {
-  width: 94px !important;
-}
-</style>

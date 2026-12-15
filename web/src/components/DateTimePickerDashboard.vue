@@ -14,7 +14,7 @@ You should have received a copy of the GNU Affero General Public License
 along with this program.  If not, see <http://www.gnu.org/licenses/>.
 -->
 <template>
-  <date-time
+  <DateTime
     ref="dateTimePicker"
     :auto-apply="autoApplyDashboard"
     :default-type="modelValue.valueType"
@@ -24,18 +24,24 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
     }"
     :default-relative-time="modelValue.relativeTimePeriod"
     @on:date-change="updateDateTime"
+    @on:timezone-change="onTimezoneChange"
     :initialTimezone="initialTimezone"
     :disable="disable"
     :hide-relative-timezone="hideRelativeTimezone"
+    :hide-range-shift="hideRangeShift"
+    :menu-align="menuAlign"
+    :variant="variant"
+    :calendar-presets="calendarPresets"
     @hide="onHide"
     @show="onShow"
   >
-  </date-time>
+  </DateTime>
 </template>
 
 <script lang="ts">
-import { ref, defineComponent, reactive, watch, computed, onUnmounted } from "vue";
+import { ref, defineComponent, onUnmounted, type PropType } from "vue";
 import DateTime from "@/components/DateTime.vue";
+import type { ButtonVariant } from "@/lib/core/Button/OButton.types";
 
 export default defineComponent({
   name: "DateTimePickerDashboard",
@@ -69,8 +75,28 @@ export default defineComponent({
       default: false,
       type: Boolean,
     },
+    hideRangeShift: {
+      required: false,
+      default: false,
+      type: Boolean,
+    },
+    menuAlign: {
+      required: false,
+      default: "end",
+      type: String as PropType<"center" | "start" | "end">,
+    },
+    variant: {
+      required: false,
+      default: "outline",
+      type: String as PropType<ButtonVariant>,
+    },
+    calendarPresets: {
+      required: false,
+      default: false,
+      type: Boolean,
+    },
   },
-  emits: ["update:modelValue", "hide", "show"],
+  emits: ["update:modelValue", "hide", "show", "timezone-change"],
 
   setup(props, { emit }) {
     const dateTimePicker: any = ref(null);
@@ -101,12 +127,21 @@ export default defineComponent({
       return dateTimePicker.value.getConsumableDateTime();
     };
 
+    // The picker reads its v-model only on mount; this moves an already-mounted one.
+    const setSavedDate = (dateObj: any) => {
+      dateTimePicker.value.setSavedDate(dateObj);
+    };
+
     const onHide = () => {
       emit("hide");
     };
 
     const onShow = () => {
       emit("show");
+    };
+
+    const onTimezoneChange = () => {
+      emit("timezone-change");
     };
 
     // Clean up resources on unmount to prevent memory leaks
@@ -126,11 +161,11 @@ export default defineComponent({
       dateTimePicker,
       setCustomDate,
       getConsumableDateTime,
+      setSavedDate,
       onShow,
       onHide,
+      onTimezoneChange,
     };
   },
 });
 </script>
-
-<style lang="scss" scoped></style>

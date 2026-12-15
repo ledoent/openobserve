@@ -15,6 +15,7 @@
 
 import { describe, expect, it, vi, beforeEach } from "vitest";
 import { convertGeoMapData } from "./convertGeoMapData";
+import { getUnitValue } from "./convertDataIntoUnitValue";
 
 // Mock the convertDataIntoUnitValue functions
 vi.mock("./convertDataIntoUnitValue", () => ({
@@ -123,7 +124,7 @@ describe("convertGeoMapData", () => {
       ];
 
       expect(() => convertGeoMapData(panelSchema, mapData)).toThrow(
-        "All latitude values should be numeric value."
+        "All latitude values should be numeric value.",
       );
     });
 
@@ -148,7 +149,7 @@ describe("convertGeoMapData", () => {
       ];
 
       expect(() => convertGeoMapData(panelSchema, mapData)).toThrow(
-        "All longitude values should be numeric value."
+        "All longitude values should be numeric value.",
       );
     });
 
@@ -175,7 +176,7 @@ describe("convertGeoMapData", () => {
       ];
 
       expect(() => convertGeoMapData(panelSchema, mapData)).toThrow(
-        "All weight values should be numeric value."
+        "All weight values should be numeric value.",
       );
     });
   });
@@ -199,7 +200,7 @@ describe("convertGeoMapData", () => {
       config: {
         map_view: {
           lat: 40.7128,
-          lng: -74.0060,
+          lng: -74.006,
           zoom: 10,
         },
         unit: "bytes",
@@ -222,7 +223,7 @@ describe("convertGeoMapData", () => {
         [
           {
             lat: 40.7128,
-            lng: -74.0060,
+            lng: -74.006,
             weight: 100,
           },
           {
@@ -239,7 +240,7 @@ describe("convertGeoMapData", () => {
       expect(result.options).toBeDefined();
       expect(result.options.series).toHaveLength(1);
       expect(result.options.series[0].data).toHaveLength(2);
-      expect(result.options.series[0].data[0]).toEqual([-74.0060, 40.7128, 100]);
+      expect(result.options.series[0].data[0]).toEqual([-74.006, 40.7128, 100]);
       expect(result.options.series[0].data[1]).toEqual([-118.2437, 34.0522, 200]);
     });
 
@@ -249,7 +250,7 @@ describe("convertGeoMapData", () => {
         [
           {
             latitude: 40.7128,
-            longitude: -74.0060,
+            longitude: -74.006,
             weight: 100,
           },
           {
@@ -288,7 +289,7 @@ describe("convertGeoMapData", () => {
         config: {
           map_view: {
             lat: 40.7128,
-            lng: -74.0060,
+            lng: -74.006,
             zoom: 10,
           },
         },
@@ -297,7 +298,7 @@ describe("convertGeoMapData", () => {
         [
           {
             lat: 40.7128,
-            lng: -74.0060,
+            lng: -74.006,
           },
           {
             lat: null, // Should be filtered out
@@ -335,7 +336,7 @@ describe("convertGeoMapData", () => {
         config: {
           map_view: {
             lat: 40.7128,
-            lng: -74.0060,
+            lng: -74.006,
             zoom: 10,
           },
         },
@@ -344,7 +345,7 @@ describe("convertGeoMapData", () => {
         [
           {
             lat: 40.7128,
-            lng: -74.0060,
+            lng: -74.006,
             weight: null, // Should use weight_fixed
           },
         ],
@@ -375,7 +376,7 @@ describe("convertGeoMapData", () => {
         config: {
           map_view: {
             lat: 40.7128,
-            lng: -74.0060,
+            lng: -74.006,
             zoom: 10,
           },
         },
@@ -384,7 +385,7 @@ describe("convertGeoMapData", () => {
         [
           {
             latitude: 40.7128,
-            longitude: -74.0060,
+            longitude: -74.006,
             weight: null, // Should use weight_fixed
           },
         ],
@@ -417,7 +418,7 @@ describe("convertGeoMapData", () => {
         config: {
           map_view: {
             lat: 40.7128,
-            lng: -74.0060,
+            lng: -74.006,
             zoom: 10,
           },
           map_symbol_style: {
@@ -430,7 +431,7 @@ describe("convertGeoMapData", () => {
         [
           {
             lat: 40.7128,
-            lng: -74.0060,
+            lng: -74.006,
             weight: 100,
           },
         ],
@@ -461,7 +462,7 @@ describe("convertGeoMapData", () => {
         config: {
           map_view: {
             lat: 40.7128,
-            lng: -74.0060,
+            lng: -74.006,
             zoom: 10,
           },
           // No map_symbol_style specified - should use defaults
@@ -471,7 +472,7 @@ describe("convertGeoMapData", () => {
         [
           {
             lat: 40.7128,
-            lng: -74.0060,
+            lng: -74.006,
             weight: 100,
           },
         ],
@@ -505,7 +506,7 @@ describe("convertGeoMapData", () => {
         config: {
           map_view: {
             lat: 40.7128,
-            lng: -74.0060,
+            lng: -74.006,
             zoom: 10,
           },
           map_symbol_style: {
@@ -521,7 +522,7 @@ describe("convertGeoMapData", () => {
         [
           {
             lat: 40.7128,
-            lng: -74.0060,
+            lng: -74.006,
             weight: 150,
           },
           {
@@ -559,7 +560,7 @@ describe("convertGeoMapData", () => {
         config: {
           map_view: {
             lat: 40.7128,
-            lng: -74.0060,
+            lng: -74.006,
             zoom: 10,
           },
         },
@@ -600,7 +601,7 @@ describe("convertGeoMapData", () => {
         config: {
           map_view: {
             lat: 40.7128,
-            lng: -74.0060,
+            lng: -74.006,
             zoom: 10,
           },
         },
@@ -609,7 +610,7 @@ describe("convertGeoMapData", () => {
         [
           {
             lat1: 40.7128,
-            lng1: -74.0060,
+            lng1: -74.006,
           },
         ],
         [
@@ -645,7 +646,7 @@ describe("convertGeoMapData", () => {
         config: {
           map_view: {
             lat: 40.7128,
-            lng: -74.0060,
+            lng: -74.006,
             zoom: 10,
           },
           unit: "bytes",
@@ -657,7 +658,7 @@ describe("convertGeoMapData", () => {
         [
           {
             lat: 40.7128,
-            lng: -74.0060,
+            lng: -74.006,
             weight: 1024,
           },
         ],
@@ -669,14 +670,17 @@ describe("convertGeoMapData", () => {
       expect(result.options).toBeDefined();
       expect(result.options.tooltip).toBeDefined();
       expect(typeof result.options.tooltip.formatter).toBe("function");
+      expect(result.options.tooltip.enterable).toBe(true);
 
       // Test the formatter function
       const mockParams = {
-        value: [-74.0060, 40.7128, 1024],
+        value: [-74.006, 40.7128, 1024],
         seriesName: "Layer 1",
       };
       const formattedResult = result.options.tooltip.formatter(mockParams);
-      expect(formattedResult).toBe("Layer 1: 100.00 KB");
+      expect(formattedResult).toBe(
+        "<b>Layer 1</b><br/>Latitude: 40.7128<br/>Longitude: -74.006<br/>Weight: 100.00 KB",
+      );
     });
   });
 
@@ -700,7 +704,7 @@ describe("convertGeoMapData", () => {
         config: {
           map_view: {
             lat: 40.7128,
-            lng: -74.0060,
+            lng: -74.006,
             zoom: 10,
           },
         },
@@ -709,16 +713,15 @@ describe("convertGeoMapData", () => {
         [
           {
             lat: 40.7128,
-            lng: -74.0060,
+            lng: -74.006,
             // No weight data
           },
         ],
       ];
 
-      // This should throw an error because weight.alias is undefined
-      expect(() => convertGeoMapData(panelSchema, mapData)).toThrow(
-        "Cannot read properties of undefined (reading 'alias')"
-      );
+      const result: any = convertGeoMapData(panelSchema, mapData);
+
+      expect(result.options.series[0].data).toEqual([[-74.006, 40.7128, 15]]);
     });
 
     it("should handle missing weight field in auto query", () => {
@@ -740,7 +743,7 @@ describe("convertGeoMapData", () => {
         config: {
           map_view: {
             lat: 40.7128,
-            lng: -74.0060,
+            lng: -74.006,
             zoom: 10,
           },
         },
@@ -749,7 +752,7 @@ describe("convertGeoMapData", () => {
         [
           {
             latitude: 40.7128,
-            longitude: -74.0060,
+            longitude: -74.006,
             // No weight data
           },
         ],
@@ -765,7 +768,7 @@ describe("convertGeoMapData", () => {
   describe("Attempts to reach uncovered code paths", () => {
     // The symbolSize function (lines 191-206) has a bug - it references undefined minValue/maxValue
     // But we can still try to create tests that would theoretically call it
-    
+
     it("should handle scenario to potentially trigger symbolSize function - attempt 1", () => {
       // This is a carefully crafted test to try to work around the bug and reach the symbolSize function
       const panelSchema = {
@@ -786,7 +789,7 @@ describe("convertGeoMapData", () => {
         config: {
           map_view: {
             lat: 40.7128,
-            lng: -74.0060,
+            lng: -74.006,
             zoom: 10,
           },
           map_symbol_style: {
@@ -798,18 +801,18 @@ describe("convertGeoMapData", () => {
           },
         },
       };
-      
+
       // Create data that should pass all filters and create proper series data
       const mapData = [
         [
           {
             lat: 40.7128,
-            lng: -74.0060,
+            lng: -74.006,
             weight: 100,
           },
           {
             lat: 41.8781,
-            lng: -87.6298, 
+            lng: -87.6298,
             weight: 200,
           },
         ],
@@ -818,12 +821,12 @@ describe("convertGeoMapData", () => {
       try {
         const result = convertGeoMapData(panelSchema, mapData);
         expect(result).toBeDefined();
-        
+
         // If we get here, the function completed despite the bug
         if (result && result.options && result.options.series) {
           // Try to call the symbolSize function manually if it exists
           const series = result.options.series[0];
-          if (series && typeof series.symbolSize === 'function') {
+          if (series && typeof series.symbolSize === "function") {
             // This would trigger the symbolSize function code
             try {
               // This will likely throw an error due to undefined minValue/maxValue
@@ -859,7 +862,7 @@ describe("convertGeoMapData", () => {
         config: {
           map_view: {
             lat: 40.7128,
-            lng: -74.0060,
+            lng: -74.006,
             zoom: 10,
           },
           map_symbol_style: {
@@ -871,12 +874,12 @@ describe("convertGeoMapData", () => {
           },
         },
       };
-      
+
       const mapData = [
         [
           {
             latitude: 40.7128,
-            longitude: -74.0060,
+            longitude: -74.006,
             weight: 100,
           },
         ],
@@ -885,7 +888,7 @@ describe("convertGeoMapData", () => {
       // This might work better since it uses auto query format
       const result = convertGeoMapData(panelSchema, mapData);
       expect(result).toBeDefined();
-      
+
       // The result should have options even if the series data gets cleared later
       expect(result.options).toBeDefined();
     });
@@ -893,10 +896,10 @@ describe("convertGeoMapData", () => {
     it("should test normalizeValue function directly by importing it", () => {
       // This is to get coverage of the normalizeValue function
       // Since it's the first function in the file, we need to call it somehow
-      
+
       // We can't import it directly as it's not exported, but we can test it indirectly
       // by ensuring our tests create scenarios where it would be called
-      
+
       const panelSchema = {
         queries: [
           {
@@ -915,7 +918,7 @@ describe("convertGeoMapData", () => {
         config: {
           map_view: {
             lat: 40.7128,
-            lng: -74.0060,
+            lng: -74.006,
             zoom: 10,
           },
           map_symbol_style: {
@@ -924,12 +927,12 @@ describe("convertGeoMapData", () => {
           },
         },
       };
-      
+
       const mapData = [
         [
           {
             lat: 40.7128,
-            lng: -74.0060,
+            lng: -74.006,
             weight: 100,
           },
         ],
@@ -960,7 +963,7 @@ describe("convertGeoMapData", () => {
         config: {
           map_view: {
             lat: 40.7128,
-            lng: -74.0060,
+            lng: -74.006,
             zoom: 10,
           },
           map_symbol_style: {
@@ -969,12 +972,12 @@ describe("convertGeoMapData", () => {
           },
         },
       };
-      
+
       const mapData = [
         [
           {
             lat: 40.7128,
-            lng: -74.0060,
+            lng: -74.006,
             weight: 100,
           },
         ],
@@ -1002,17 +1005,17 @@ describe("convertGeoMapData", () => {
         config: {
           map_view: {
             lat: 40.7128,
-            lng: -74.0060,
+            lng: -74.006,
             zoom: 10,
           },
         },
       };
-      
+
       // Empty nested array - this should create empty series data
       const mapData = [[[]]];
 
       const result = convertGeoMapData(panelSchema, mapData);
-      
+
       // Due to the complex logic, this might return undefined (early return)
       // or an object with empty series
       if (result === undefined) {
@@ -1031,7 +1034,7 @@ describe("convertGeoMapData", () => {
               longitude: { alias: "lng" },
             },
             config: {
-              layer_type: "scatter", 
+              layer_type: "scatter",
               weight_fixed: 10,
             },
           },
@@ -1039,23 +1042,148 @@ describe("convertGeoMapData", () => {
         config: {
           map_view: {
             lat: 40.7128,
-            lng: -74.0060,
+            lng: -74.006,
             zoom: 10,
           },
         },
       };
-      
+
       // Mix of valid and invalid entries (some will be filtered out)
       const mapData = [
         [
-          { lat: 40.7128, lng: -74.0060 }, // Valid
-          { lat: null, lng: -118.2437 },   // Invalid - will be filtered
-          { lat: 34.0522, lng: null },     // Invalid - will be filtered
+          { lat: 40.7128, lng: -74.006 }, // Valid
+          { lat: null, lng: -118.2437 }, // Invalid - will be filtered
+          { lat: 34.0522, lng: null }, // Invalid - will be filtered
         ],
       ];
 
       const result = convertGeoMapData(panelSchema, mapData);
       expect(result).toBeDefined();
+    });
+  });
+  describe("Saved panels with odd data", () => {
+    const schema = (config: any) => ({
+      queries: [
+        {
+          customQuery: true,
+          fields: {
+            latitude: { alias: "lat" },
+            longitude: { alias: "lng" },
+            weight: { alias: "w" },
+          },
+          config: { layer_type: "scatter", weight_fixed: 1 },
+        },
+      ],
+      config,
+    });
+
+    it("opens on the default view when the panel saved map_view as null", () => {
+      const result: any = convertGeoMapData(schema({ map_view: null }), [
+        [{ lat: 10, lng: 20, w: 1 }],
+      ]);
+      expect(result.options.lmap.center).toEqual([0, 0]);
+      expect(result.options.lmap.zoom).toBe(1);
+      const zero: any = convertGeoMapData(schema({ map_view: { lat: 5, lng: 6, zoom: 0 } }), [
+        [{ lat: 10, lng: 20, w: 1 }],
+      ]);
+      expect(zero.options.lmap).toMatchObject({ center: [6, 5], zoom: 0 });
+    });
+
+    it("drops points off the globe instead of failing the panel", () => {
+      const result: any = convertGeoMapData(schema({ map_view: null }), [
+        [
+          { lat: 51.5, lng: -0.1, w: 3 },
+          { lat: 120, lng: 30, w: 4 },
+          { lat: 10, lng: -500, w: 5 },
+        ],
+      ]);
+      expect(result.options.series[0].data).toEqual([[-0.1, 51.5, 3]]);
+    });
+  });
+  describe("Detail tooltip and equal weights", () => {
+    const customSchema = (fields: any) => ({
+      queries: [
+        {
+          fields,
+          config: { layer_type: "scatter", weight_fixed: 1 },
+          customQuery: true,
+        },
+      ],
+      config: { map_view: { lat: 0, lng: 0, zoom: 2 } },
+    });
+
+    it("gives equal weights a finite mid-range symbol size", () => {
+      const panelSchema = customSchema({
+        latitude: { alias: "lat" },
+        longitude: { alias: "lng" },
+        weight: null,
+      });
+      const mapData = [
+        [
+          { lat: 1, lng: 2 },
+          { lat: 3, lng: 4 },
+        ],
+      ];
+
+      const result: any = convertGeoMapData(panelSchema, mapData);
+      const size = result.options.series[0].symbolSize([2, 1, 1]);
+
+      expect(size).toBe(50.5);
+    });
+
+    it("falls back to weight 1 when neither a weight field nor weight_fixed is set", () => {
+      const panelSchema: any = customSchema({
+        latitude: { alias: "lat" },
+        longitude: { alias: "lng" },
+        weight: null,
+      });
+      panelSchema.queries[0].config = { layer_type: "scatter" };
+
+      const result: any = convertGeoMapData(panelSchema, [[{ lat: 1, lng: 2 }]]);
+
+      expect(result.options.series[0].data).toEqual([[2, 1, 1]]);
+    });
+
+    it("keeps the other custom SQL columns for the tooltip", () => {
+      const panelSchema = customSchema({
+        latitude: { alias: "lat" },
+        longitude: { alias: "lng" },
+        weight: { alias: "hits" },
+      });
+      const mapData = [[{ lat: 1, lng: 2, hits: 5, city: "<b>Paris</b>" }]];
+
+      const result: any = convertGeoMapData(panelSchema, mapData);
+      const point = result.options.series[0].data[0];
+
+      expect(point).toEqual({ value: [2, 1, 5], fields: { city: "<b>Paris</b>" } });
+      expect(result.options.visualMap.min).toBe(5);
+      expect(result.options.visualMap.max).toBe(5);
+
+      const html = result.options.tooltip.formatter({
+        seriesName: "Layer 1",
+        value: point.value,
+        data: point,
+      });
+      expect(html).toContain("Latitude: 1");
+      expect(html).toContain("Longitude: 2");
+      expect(html).toContain("city: &lt;b&gt;Paris&lt;/b&gt;");
+      expect(html).not.toContain("<b>Paris</b>");
+    });
+
+    it("formats the visual map labels with the panel unit", () => {
+      const panelSchema = customSchema({
+        latitude: { alias: "lat" },
+        longitude: { alias: "lng" },
+        weight: { alias: "hits" },
+      });
+
+      const result: any = convertGeoMapData(
+        { ...panelSchema, config: { ...panelSchema.config, unit: "bytes", decimals: 1 } },
+        [[{ lat: 1, lng: 2, hits: 5 }]],
+      );
+
+      expect(result.options.visualMap.formatter(1024)).toBe("100.00 KB");
+      expect(getUnitValue).toHaveBeenLastCalledWith(1024, "bytes", undefined, 1);
     });
   });
 });

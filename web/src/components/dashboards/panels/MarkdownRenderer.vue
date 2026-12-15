@@ -15,16 +15,10 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 -->
 
 <template>
-  <div
-    class="scroll"
-    style="width: 100%; height: 100%; overflow: auto; padding: 1%"
-  >
+  <div class="scroll h-full w-full overflow-auto" data-test="markdown-renderer-scroll-container">
     <div
-      :class="[
-        'tw:prose tw:prose-sm tw:max-w-none',
-        store.state?.theme === 'dark' && 'tw:prose-invert',
-      ]"
-      v-html="DOMPurify.sanitize(marked(processedContent))"
+      :class="['prose prose-sm max-w-none px-2 py-1', isDark && 'prose-invert']"
+      v-html="renderedHtml"
       data-test="markdown-renderer"
     ></div>
   </div>
@@ -32,10 +26,9 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 <script lang="ts">
 import { computed, defineComponent } from "vue";
-import { useStore } from "vuex";
-import { processVariableContent } from "@/utils/dashboard/variables/variablesUtils";
-import DOMPurify from "dompurify";
-import { marked } from "marked";
+import { useTheme } from "@/composables/useTheme";
+import { renderMarkdownPanel } from "@/utils/dashboard/markdownPanel";
+import { useI18nTyped } from "@/types/i18n";
 
 export default defineComponent({
   name: "MarkdownRenderer",
@@ -58,21 +51,22 @@ export default defineComponent({
     },
   },
   setup(props): any {
-    const store = useStore();
+    const { isDark } = useTheme();
+    const { t } = useI18nTyped();
 
-    const processedContent = computed(() => {
+    const renderedHtml = computed(() => {
       const context = {
         tabId: props.tabId,
         panelId: props.panelId,
       };
-      return processVariableContent(props.markdownContent, props.variablesData, context);
+      return renderMarkdownPanel(props.markdownContent, props.variablesData, context, {
+        allLabel: t("dashboard.variableQueryValueSelector.all"),
+      });
     });
 
     return {
-      DOMPurify,
-      marked,
-      store,
-      processedContent,
+      isDark,
+      renderedHtml,
     };
   },
 });

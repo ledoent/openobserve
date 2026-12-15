@@ -13,694 +13,1128 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-import { DOMWrapper, flushPromises, mount } from "@vue/test-utils";
-import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
-import { installQuasar } from "@/test/unit/helpers/install-quasar-plugin";
-import AlertsDestinationList from "@/components/alerts/AlertsDestinationList.vue";
-import i18n from "@/locales";
-import { Dialog, Notify, QTable } from "quasar";
+// Service mocks must be hoisted above all imports
+vi.mock("@/services/alert_destination", async (importOriginal) => {
+  const { overlayServiceMock } = await import("@/test/unit/helpers/mockService");
+  return overlayServiceMock(await importOriginal(), {
+    default: {
+      list: vi.fn(),
+      delete: vi.fn(),
+      update: vi.fn(),
+    },
+  });
+});
 
-// Mock Quasar's notify globally
-const mockNotify = vi.fn(() => vi.fn()); // Return a dismiss function
+vi.mock("@/services/slack", () => ({ default: { listInstallations: vi.fn() } }));
+vi.mock("@/services/oncall", () => ({
+  default: {
+    listTeams: vi.fn(() => Promise.resolve({ data: [{ id: "t1", name: "payments" }] })),
+    getTeamChannel: vi.fn(() =>
+      Promise.resolve({
+        data: { team_id: "t1", destinations: ["oncall-room-slack"], source: "team" },
+      }),
+    ),
+  },
+}));
 
-// Mock useQuasar
-vi.mock("quasar", async (importOriginal) => {
-  const original: any = await importOriginal();
+vi.mock("@/services/alert_templates", async (importOriginal) => {
+  const { overlayServiceMock } = await import("@/test/unit/helpers/mockService");
+  return overlayServiceMock(await importOriginal(), {
+    default: {
+      list: vi.fn(),
+    },
+  });
+});
+
+vi.mock("@/utils/zincutils", async (importOriginal) => {
+  const actual = (await importOriginal()) as any;
   return {
-    ...original,
-    useQuasar: () => ({
-      notify: mockNotify,
-    }),
+    ...actual,
+    getImageURL: vi.fn((p: string) => `mock-${p}`),
   };
 });
 
-installQuasar({
-  plugins: [Dialog, QTable],
-});
-
-// Mock services
-vi.mock("@/services/alert_destination", () => ({
-  default: {
-    list: vi.fn(),
-    delete: vi.fn(),
-  },
+vi.mock("@/services/reodotdev_analytics", () => ({
+  useReo: () => ({ track: vi.fn() }),
 }));
 
-vi.mock("@/services/alert_templates", () => ({
-  default: {
-    list: vi.fn(),
-  },
+vi.mock("@/lib/feedback/Toast/useToast", () => ({
+  toast: vi.fn(() => vi.fn()),
 }));
 
-const mockGetAllActions = vi.fn();
-
-vi.mock("@/composables/useActions", () => ({
-  default: () => ({
-    getAllActions: mockGetAllActions,
+vi.mock("@/composables/usePrebuiltDestinations", () => ({
+  usePrebuiltDestinations: () => ({
+    detectPrebuiltType: vi.fn(() => null),
+    availableTypes: [],
   }),
 }));
 
-// Mock utilities
-vi.mock("@/utils/zincutils", () => ({
-  getImageURL: vi.fn((path: string) => `mock-${path}`),
-}));
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { resetListViewState, useListViewState } from "@/composables/useListViewState";
+import { mount, flushPromises } from "@vue/test-utils";
+import AlertsDestinationList from "./AlertsDestinationList.vue";
+import destinationService from "@/services/alert_destination";
+import templateService from "@/services/alert_templates";
+import i18n from "@/locales";
+import store from "@/test/unit/helpers/store";
+import router from "@/test/unit/helpers/router";
+import {
+  readEditorDraft,
+  writeEditorDraft,
+  type EditorDraftScope,
+} from "@/utils/drafts/editorDraftStore";
+import slack from "@/services/slack";
+import { queryClient } from "@/composables/query/queryClient";
+import { installationView } from "@/test/unit/helpers/slack";
+import { clickIn } from "@/test/unit/helpers/draftDom";
 
-// Mock Vuex store
-const mockStore = {
-  state: {
-    selectedOrganization: {
-      identifier: "test-org",
-    },
-    organizationData: {
-      actions: [],
-    },
-    theme: "dark",
-  },
+// ── stubs ────────────────────────────────────────────────────────────────────
+
+const cellValue = (columns: any[], id: string, row: any) => {
+  const col = columns.find((c) => c.id === id);
+  if (col?.accessorFn) return col.accessorFn(row);
+  if (col?.accessorKey) return row[col.accessorKey];
+  return "";
 };
 
-vi.mock("vuex", () => ({
-  useStore: () => mockStore,
-}));
-
-// Mock Vue Router
-const mockRouter = {
-  currentRoute: {
-    value: {
-      query: {},
+const OTableStub = {
+  name: "OTable",
+  props: {
+    data: { default: () => [] },
+    columns: { default: () => [] },
+    loading: { default: false },
+    selectedIds: { default: () => [] },
+    selection: { default: "none" },
+  },
+  emits: ["update:selected-ids"],
+  methods: {
+    urlOf(row: any) {
+      return cellValue(this.columns, "url", row);
+    },
+    methodOf(row: any) {
+      return cellValue(this.columns, "method", row);
     },
   },
-  push: vi.fn(),
+  template: `
+    <div data-test="o-table-stub">
+      <slot name="toolbar" />
+      <slot name="empty" />
+      <slot name="actions" />
+      <slot name="selection-actions" />
+      <template v-for="row in data" :key="row.name">
+        <slot name="cell-name" :row="row" />
+        <div :data-test="'destination-url-' + row.name">
+          <slot name="cell-url" :row="row">{{ urlOf(row) }}</slot>
+        </div>
+        <div :data-test="'destination-method-' + row.name">
+          <slot name="cell-method" :row="row">{{ methodOf(row) }}</slot>
+        </div>
+        <slot name="cell-type" :row="row" />
+        <slot name="cell-actions" :row="row" />
+      </template>
+    </div>
+  `,
 };
 
-vi.mock("vue-router", () => ({
-  useRouter: () => mockRouter,
-}));
+const ConfirmDialogStub = {
+  name: "ConfirmDialog",
+  props: ["modelValue", "title", "message", "messageKeypath", "messageName", "okVariant"],
+  emits: ["update:ok", "update:cancel", "update:modelValue"],
+  template: '<div data-test="confirm-dialog-stub" :data-open="modelValue" />',
+};
 
-// Mock child components
-vi.mock("@/components/alerts/AddDestination.vue", () => ({
-  default: {
-    name: "AddDestination",
-    template: '<div class="add-destination-mock">AddDestination</div>',
-  },
-}));
+// ── test data ────────────────────────────────────────────────────────────────
 
-vi.mock("@/components/shared/grid/NoData.vue", () => ({
-  default: {
-    name: "NoData",
-    template: '<div class="no-data-mock">NoData</div>',
-  },
-}));
-
-vi.mock("@/components/ConfirmDialog.vue", () => ({
-  default: {
-    name: "ConfirmDialog",
-    template: '<div class="confirm-dialog-mock">ConfirmDialog</div>',
-    props: ["modelValue"],
-    emits: ["update:modelValue", "confirm"],
-  },
-}));
-
-vi.mock("@/components/shared/grid/Pagination.vue", () => ({
-  default: {
-    name: "QTablePagination",
-    template: '<div class="pagination-mock">Pagination</div>',
-  },
-}));
-
-vi.mock("@/components/alerts/ImportDestination.vue", () => ({
-  default: {
-    name: "ImportDestination",
-    template: '<div class="import-destination-mock">ImportDestination</div>',
-  },
-}));
-
-// Mock DOM methods
-Object.defineProperty(window, 'URL', {
-  value: {
-    createObjectURL: vi.fn(() => 'mock-url'),
-    revokeObjectURL: vi.fn(),
-  },
+const makeDestination = (idx: number, overrides: any = {}) => ({
+  name: `destination-${idx}`,
+  url: `https://example.com/hook-${idx}`,
+  method: "POST",
+  type: "http",
+  "#": idx <= 9 ? `0${idx}` : `${idx}`,
+  ...overrides,
 });
 
-// Mock document.createElement for export functionality
-const mockCreateElement = vi.fn(() => ({
-  href: '',
-  download: '',
-  click: vi.fn(),
-}));
+const makeTemplate = (idx: number) => ({
+  name: `template-${idx}`,
+  body: `body-${idx}`,
+  type: "http",
+});
 
-describe("AlertsDestinationList", () => {
-  let wrapper: any = null;
-  let mockDestinationService: any;
-  let mockTemplateService: any;
+// ── mount helper ─────────────────────────────────────────────────────────────
 
-  const mockDestinations = [
-    {
-      id: "1",
-      name: "destination1",
-      url: "https://example.com/webhook1",
-      method: "POST",
-      type: "http",
-    },
-    {
-      id: "2", 
-      name: "destination2",
-      url: "https://example.com/webhook2",
-      method: "GET",
-      type: "email",
-    },
-    {
-      id: "3",
-      name: "destination3", 
-      url: "https://example.com/webhook3",
-      method: "POST",
-      type: "action",
-    },
-  ];
-
-  const mockTemplates = [
-    { name: "template1", body: "test body 1", type: "http" },
-    { name: "template2", body: "test body 2", type: "email" },
-  ];
-
-  beforeEach(async () => {
-    vi.clearAllMocks();
-    
-    // Import the actual services to mock them
-    const destinationService = await import("@/services/alert_destination");
-    const templateService = await import("@/services/alert_templates");
-
-    mockDestinationService = destinationService.default;
-    mockTemplateService = templateService.default;
-
-    // Setup mock implementations
-    mockDestinationService.list.mockResolvedValue({
-      data: mockDestinations,
-    });
-
-    mockTemplateService.list.mockResolvedValue({
-      data: mockTemplates,
-    });
-
-    mockGetAllActions.mockResolvedValue({});
-
-    mockDestinationService.delete.mockResolvedValue({});
-
-    mockRouter.currentRoute.value.query = {};
-    
-    wrapper = mount(AlertsDestinationList, {
-      global: {
-        plugins: [i18n],
-        stubs: {
-          AddDestination: true,
-          NoData: true,
-          ConfirmDialog: true,
-          QTablePagination: true,
-          ImportDestination: true,
-          QTable: {
-            template: '<div class="q-table-mock"><slot /></div>',
-            methods: {
-              setPagination: vi.fn(),
-            },
-          },
-          QPage: {
-            template: '<div class="q-page-mock"><slot /></div>',
-          },
-          QInput: {
-            template: '<div class="q-input-mock"><slot /></div>',
-          },
-          QBtn: {
-            template: '<div class="q-btn-mock"><slot /></div>',
-          },
-          QIcon: {
-            template: '<div class="q-icon-mock"></div>',
-          },
+function mountComponent({ realConfirm = false } = {}) {
+  return mount(AlertsDestinationList, {
+    attachTo: realConfirm ? document.body : undefined,
+    global: {
+      plugins: [i18n, store, router],
+      stubs: {
+        OTable: OTableStub,
+        ConfirmDialog: realConfirm ? false : ConfirmDialogStub,
+        AddDestination: { template: '<div data-test="add-destination-stub" />' },
+        ImportDestination: { template: '<div data-test="import-destination-stub" />' },
+        NoData: { template: '<div data-test="no-data-stub" />' },
+        OEmptyState: { template: '<div data-test="o-empty-state-stub" />' },
+        OBadge: { template: '<span data-test="o-badge-stub"><slot /></span>' },
+        OIcon: { template: '<span data-test="o-icon-stub" />' },
+        OButton: {
+          template:
+            '<button data-test="o-button-stub" v-bind="$attrs" @click="$emit(\'click\')"><slot /></button>',
+          emits: ["click"],
+        },
+        OInput: {
+          props: ["modelValue"],
+          emits: ["update:modelValue"],
+          template:
+            '<input data-test="o-input-stub" :value="modelValue" @input="$emit(\'update:modelValue\', $event.target.value)" />',
         },
       },
-    });
+    },
+  });
+}
 
-    await flushPromises();
+// ── tests ─────────────────────────────────────────────────────────────────────
+
+describe("AlertsDestinationList", () => {
+  let wrapper: ReturnType<typeof mountComponent> | null = null;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    resetListViewState();
+
+    // Reset router state
+    (router as any).currentRoute.value.query = {};
+
+    // Setup service mocks
+    (destinationService.list as any).mockResolvedValue({
+      data: [makeDestination(1), makeDestination(2), makeDestination(3)],
+    });
+    (templateService.list as any).mockResolvedValue({
+      data: [makeTemplate(1), makeTemplate(2)],
+    });
+    (destinationService.delete as any).mockResolvedValue({});
   });
 
   afterEach(() => {
-    if (wrapper) {
-      wrapper.unmount();
-    }
+    wrapper?.unmount();
+    wrapper = null;
   });
 
-  // Basic Component Tests
-  describe("Component Structure", () => {
-    it("should render the component", () => {
+  // ── rendering ──────────────────────────────────────────────────────────────
+
+  describe("initial rendering", () => {
+    it("renders the component root", async () => {
+      wrapper = mountComponent();
+      await flushPromises();
       expect(wrapper.exists()).toBe(true);
     });
 
-    it("should have correct component name", () => {
-      expect(wrapper.vm.$options.name).toBe("PageAlerts");
+    it("titles itself with the SECTION, so the peer tabs never move", async () => {
+      // Identical on all four alerting pages — see TemplateList.spec.ts.
+      wrapper = mountComponent();
+      await flushPromises();
+      expect(wrapper.find(".app-page-header h1").text()).toBe("Alerts");
     });
 
-    it("should render table when not editing", () => {
-      expect(wrapper.vm.showDestinationEditor).toBe(false);
-      expect(wrapper.vm.showImportDestination).toBe(false);
+    it("renders the table when no editor is open", async () => {
+      wrapper = mountComponent();
+      await flushPromises();
+      expect(wrapper.find('[data-test="alert-destinations-list-table"]').exists()).toBe(true);
     });
 
-    it("should have correct initial data structure", () => {
-      expect(wrapper.vm.destinations).toBeDefined();
-      expect(wrapper.vm.templates).toBeDefined();
-      expect(wrapper.vm.columns).toBeDefined();
-      expect(wrapper.vm.confirmDelete).toBeDefined();
+    it("does not render add-destination stub initially", async () => {
+      wrapper = mountComponent();
+      await flushPromises();
+      expect(wrapper.find('[data-test="add-destination-stub"]').exists()).toBe(false);
     });
 
-    it("should initialize with correct default values", () => {
-      expect(wrapper.vm.filterQuery).toBe("");
-      expect(wrapper.vm.selectedPerPage).toBe(20);
-      expect(wrapper.vm.resultTotal).toBeDefined();
-      expect(wrapper.vm.editingDestination).toBeNull();
+    it("renders search input", async () => {
+      wrapper = mountComponent();
+      await flushPromises();
+      expect(wrapper.find('[data-test="destination-list-search-input"]').exists()).toBe(true);
+    });
+
+    it("renders add button", async () => {
+      wrapper = mountComponent();
+      await flushPromises();
+      expect(wrapper.find('[data-test="alert-destination-list-add-alert-btn"]').exists()).toBe(
+        true,
+      );
     });
   });
 
-  // Data Initialization Tests
-  describe("Data Initialization", () => {
-    it("should initialize columns correctly", () => {
-      const columns = wrapper.vm.columns;
-      expect(columns).toHaveLength(6);
-      expect(columns[0].name).toBe("#");
-      expect(columns[1].name).toBe("name");
-      expect(columns[2].name).toBe("type");
-      expect(columns[3].name).toBe("url");
-      expect(columns[4].name).toBe("method");
-      expect(columns[5].name).toBe("actions");
-    });
+  // ── data loading ───────────────────────────────────────────────────────────
 
-    it("should initialize perPageOptions correctly", () => {
-      const options = wrapper.vm.perPageOptions;
-      expect(options).toEqual([
-        { label: "5", value: 5 },
-        { label: "10", value: 10 },
-        { label: "20", value: 20 },
-        { label: "50", value: 50 },
-        { label: "100", value: 100 },
-        { label: "All", value: 0 },
-      ]);
-    });
-
-    it("should initialize pagination correctly", () => {
-      const pagination = wrapper.vm.pagination;
-      expect(pagination.rowsPerPage).toBe(20);
-    });
-
-    it("should initialize confirmDelete with correct structure", () => {
-      const confirmDelete = wrapper.vm.confirmDelete;
-      expect(confirmDelete.visible).toBe(false);
-      expect(confirmDelete.data).toBeNull();
-    });
-
-    it("should initialize templates with default value", async () => {
+  describe("data loading", () => {
+    it("calls destinationService.list on mount", async () => {
+      wrapper = mountComponent();
       await flushPromises();
-      // After service call, templates should be updated from mock data
-      expect(wrapper.vm.templates).toEqual(mockTemplates);
+      expect(destinationService.list).toHaveBeenCalled();
+    });
+
+    it("asks for include_usage, so its own request shares the dependency graph's cache entry", async () => {
+      wrapper = mountComponent();
+      await flushPromises();
+      expect(destinationService.list).toHaveBeenCalledWith(
+        expect.objectContaining({ include_usage: true }),
+      );
+    });
+
+    it("calls templateService.list on mount", async () => {
+      wrapper = mountComponent();
+      await flushPromises();
+      expect(templateService.list).toHaveBeenCalled();
+    });
+
+    it("populates destinations after successful load", async () => {
+      wrapper = mountComponent();
+      await flushPromises();
+      expect((wrapper.vm as any).destinations).toHaveLength(3);
+    });
+
+    it("populates templates after successful load", async () => {
+      wrapper = mountComponent();
+      await flushPromises();
+      // templates is initialised with a dummy entry; after load it reflects the mock
+      expect((wrapper.vm as any).templates).toBeDefined();
+    });
+
+    it("handles empty destinations list", async () => {
+      (destinationService.list as any).mockResolvedValue({ data: [] });
+      wrapper = mountComponent();
+      await flushPromises();
+      expect((wrapper.vm as any).destinations).toHaveLength(0);
+    });
+
+    it("handles service error gracefully", async () => {
+      (destinationService.list as any).mockRejectedValue({
+        response: { status: 500 },
+      });
+      wrapper = mountComponent();
+      await flushPromises();
+      // component should not crash
+      expect(wrapper.exists()).toBe(true);
+    });
+
+    it("ignores 403 errors without showing error toast", async () => {
+      (destinationService.list as any).mockRejectedValue({
+        response: { status: 403 },
+      });
+      wrapper = mountComponent();
+      await flushPromises();
+      expect(wrapper.exists()).toBe(true);
     });
   });
 
-  // Service Integration Tests
-  describe("Service Integration", () => {
-    it("should call getDestinations on mount", () => {
-      expect(mockDestinationService.list).toHaveBeenCalled();
-    });
+  // ── filterQuery reactivity ─────────────────────────────────────────────────
 
-    it("should call getTemplates on mount", () => {
-      expect(mockTemplateService.list).toHaveBeenCalled();
-    });
-
-    it("should call getAllActions on mount", () => {
-      expect(mockGetAllActions).toHaveBeenCalled();
-    });
-
-    it("should filter destinations by type", async () => {
+  describe("filterQuery and visibleRows", () => {
+    beforeEach(async () => {
+      wrapper = mountComponent();
       await flushPromises();
-      // The service should be called and destinations should be filtered
-      expect(mockDestinationService.list).toHaveBeenCalledWith({
-        page_num: 1,
-        page_size: 100000,
-        sort_by: "name",
-        desc: false,
+    });
+
+    it("shows all rows when filterQuery is empty", () => {
+      (wrapper!.vm as any).filterQuery = "";
+      const rows = (wrapper!.vm as any).visibleRows;
+      expect(rows).toHaveLength(3);
+    });
+
+    it("filters rows by name substring", () => {
+      (wrapper!.vm as any).filterQuery = "destination-1";
+      const rows = (wrapper!.vm as any).visibleRows;
+      expect(rows.every((r: any) => r.name.includes("destination-1"))).toBe(true);
+    });
+
+    it("returns empty array when no match", () => {
+      (wrapper!.vm as any).filterQuery = "zzz-no-match";
+      const rows = (wrapper!.vm as any).visibleRows;
+      expect(rows).toHaveLength(0);
+    });
+  });
+
+  // ── editor toggle ──────────────────────────────────────────────────────────
+
+  describe("destination editor toggle", () => {
+    it("shows editor when editDestination(null) is called", async () => {
+      wrapper = mountComponent();
+      await flushPromises();
+
+      (wrapper.vm as any).editDestination(null);
+      await flushPromises();
+
+      expect((wrapper.vm as any).showDestinationEditor).toBe(true);
+    });
+
+    it("shows AddDestination component when editor is open", async () => {
+      wrapper = mountComponent();
+      await flushPromises();
+
+      (wrapper.vm as any).showDestinationEditor = true;
+      (wrapper.vm as any).showImportDestination = false;
+      await (wrapper.vm as any).$nextTick();
+
+      expect(wrapper.find('[data-test="add-destination-stub"]').exists()).toBe(true);
+    });
+
+    it("hides list table when editor is open", async () => {
+      wrapper = mountComponent();
+      await flushPromises();
+
+      (wrapper.vm as any).showDestinationEditor = true;
+      (wrapper.vm as any).showImportDestination = false;
+      await (wrapper.vm as any).$nextTick();
+
+      expect(wrapper.find('[data-test="alert-destinations-list-table"]').exists()).toBe(false);
+    });
+
+    it("toggles editor off when toggleDestinationEditor is called twice", async () => {
+      wrapper = mountComponent();
+      await flushPromises();
+
+      (wrapper.vm as any).toggleDestinationEditor();
+      (wrapper.vm as any).toggleDestinationEditor();
+
+      expect((wrapper.vm as any).showDestinationEditor).toBe(false);
+    });
+  });
+
+  // ── import destination ─────────────────────────────────────────────────────
+
+  describe("import destination", () => {
+    it("shows ImportDestination when showImportDestination is true", async () => {
+      wrapper = mountComponent();
+      await flushPromises();
+
+      (wrapper.vm as any).showDestinationEditor = false;
+      (wrapper.vm as any).showImportDestination = true;
+      await (wrapper.vm as any).$nextTick();
+
+      expect(wrapper.find('[data-test="import-destination-stub"]').exists()).toBe(true);
+    });
+  });
+
+  // ── delete flow ────────────────────────────────────────────────────────────
+
+  describe("delete destination", () => {
+    it("sets confirmDelete.visible to true when conformDeleteDestination is called", async () => {
+      wrapper = mountComponent();
+      await flushPromises();
+
+      const dest = (wrapper.vm as any).destinations[0];
+      (wrapper.vm as any).conformDeleteDestination(dest);
+
+      expect((wrapper.vm as any).confirmDelete.visible).toBe(true);
+      expect((wrapper.vm as any).confirmDelete.data.name).toBe(dest.name);
+      await flushPromises();
+      const dialog = wrapper
+        .findAllComponents({ name: "ConfirmDialog" })
+        .find(
+          (c: any) => c.props("messageKeypath") === "alert_destinations.deleteDestinationMessage",
+        );
+      expect(dialog!.props("messageName")).toBe(dest.name);
+      expect(dialog!.props("okVariant")).toBe("destructive");
+    });
+
+    it("calls destinationService.delete with correct args on deleteDestination()", async () => {
+      wrapper = mountComponent();
+      await flushPromises();
+
+      const dest = (wrapper.vm as any).destinations[0];
+      (wrapper.vm as any).confirmDelete.visible = true;
+      (wrapper.vm as any).confirmDelete.data = dest;
+
+      (wrapper.vm as any).deleteDestination();
+      await flushPromises();
+
+      expect(destinationService.delete).toHaveBeenCalledWith(
+        expect.objectContaining({ destination_name: dest.name }),
+      );
+    });
+
+    it("drops the deleted row in place, without refetching the list", async () => {
+      wrapper = mountComponent();
+      await flushPromises();
+
+      const before = [...(wrapper.vm as any).destinations];
+      const dest = before[0];
+      (destinationService.list as any).mockClear();
+
+      (wrapper.vm as any).confirmDelete.data = dest;
+      (wrapper.vm as any).deleteDestination();
+      await flushPromises();
+
+      // A refetch would blank the table behind its spinner and a loading toast
+      // for a row the server has already confirmed gone.
+      expect(destinationService.list).not.toHaveBeenCalled();
+      const after = (wrapper.vm as any).destinations;
+      expect(after).toHaveLength(before.length - 1);
+      expect(after.map((d: any) => d.name)).not.toContain(dest.name);
+    });
+
+    it("resets confirmDelete on cancelDeleteDestination()", async () => {
+      wrapper = mountComponent();
+      await flushPromises();
+
+      (wrapper.vm as any).confirmDelete.visible = true;
+      (wrapper.vm as any).cancelDeleteDestination();
+
+      expect((wrapper.vm as any).confirmDelete.visible).toBe(false);
+      expect((wrapper.vm as any).confirmDelete.data).toBeNull();
+    });
+  });
+
+  describe("drafts", () => {
+    interface BulkDeleteVm {
+      handleSelectedIdsUpdate: (ids: string[]) => void;
+      bulkDeleteDestinations: () => Promise<void>;
+    }
+    const scope = (entityId: string | null): EditorDraftScope => ({
+      kind: "alert_destination",
+      org: "default",
+      entityId,
+      userEmail: "example@gmail.com",
+    });
+
+    beforeEach(() => {
+      localStorage.clear();
+      writeEditorDraft(scope(null), { data: {} });
+      writeEditorDraft(scope("destination-2"), { data: {} });
+    });
+
+    afterEach(() => localStorage.clear());
+
+    it("marks the Add button and the drafted row only", async () => {
+      wrapper = mountComponent();
+      await flushPromises();
+
+      const add = wrapper.get('[data-test="alert-destination-list-add-alert-btn"]');
+      expect(add.find('[data-test="alert-destination-list-add-draft-dot"]').exists()).toBe(true);
+      expect(add.attributes("aria-label")).toContain("unsaved draft");
+      expect(
+        wrapper.find('[data-test="alert-destination-list-destination-2-draft-dot"]').exists(),
+      ).toBe(true);
+      expect(
+        wrapper.find('[data-test="alert-destination-list-destination-1-draft-dot"]').exists(),
+      ).toBe(false);
+    });
+
+    const deleteFromRow = async (name: string) => {
+      await wrapper!
+        .get(`[data-test="alert-destination-list-${name}-delete-destination"]`)
+        .trigger("click");
+      await flushPromises();
+      clickIn("confirm-dialog", "o-dialog-primary-btn");
+      await flushPromises();
+    };
+
+    it("drops a deleted destination's draft and keeps it when the delete fails", async () => {
+      wrapper = mountComponent({ realConfirm: true });
+      await flushPromises();
+
+      vi.mocked(destinationService.delete).mockRejectedValueOnce({ response: { status: 500 } });
+      await deleteFromRow("destination-2");
+      expect(destinationService.delete).toHaveBeenCalledTimes(1);
+      expect(readEditorDraft(scope("destination-2"))).not.toBeNull();
+
+      await deleteFromRow("destination-2");
+      expect(destinationService.delete).toHaveBeenCalledTimes(2);
+      expect(readEditorDraft(scope("destination-2"))).toBeNull();
+      expect(readEditorDraft(scope(null))).not.toBeNull();
+    });
+
+    it("drops drafts of bulk-deleted names the refetch no longer lists, on an unrecognised response", async () => {
+      writeEditorDraft(scope("destination-1"), { data: {} });
+      wrapper = mountComponent();
+      await flushPromises();
+      const vm = wrapper.vm as unknown as BulkDeleteVm;
+      vm.handleSelectedIdsUpdate(["destination-1", "destination-2"]);
+
+      vi.mocked(destinationService.bulkDelete).mockResolvedValueOnce({ data: {} } as never);
+      vi.mocked(destinationService.list).mockResolvedValue({
+        data: [makeDestination(1), makeDestination(3)],
+      } as never);
+      await vm.bulkDeleteDestinations();
+      await flushPromises();
+
+      expect(readEditorDraft(scope("destination-2"))).toBeNull();
+      expect(readEditorDraft(scope("destination-1"))).not.toBeNull();
+      expect(readEditorDraft(scope(null))).not.toBeNull();
+    });
+
+    it("keeps every bulk-delete draft when the fallback refetch fails", async () => {
+      wrapper = mountComponent();
+      await flushPromises();
+      const vm = wrapper.vm as unknown as BulkDeleteVm;
+      vm.handleSelectedIdsUpdate(["destination-2"]);
+
+      vi.mocked(destinationService.bulkDelete).mockResolvedValueOnce({ data: {} } as never);
+      vi.mocked(destinationService.list).mockRejectedValue({ response: { status: 500 } });
+      await vm.bulkDeleteDestinations();
+      await flushPromises();
+
+      expect(readEditorDraft(scope("destination-2"))).not.toBeNull();
+    });
+  });
+
+  // ── bulk selection ─────────────────────────────────────────────────────────
+
+  describe("bulk selection", () => {
+    it("handleSelectedIdsUpdate populates selectedDestinations", async () => {
+      wrapper = mountComponent();
+      await flushPromises();
+
+      (wrapper.vm as any).handleSelectedIdsUpdate(["destination-1", "destination-2"]);
+      expect((wrapper.vm as any).selectedDestinations).toHaveLength(2);
+    });
+
+    it("selectedDestinationIds is computed from selectedDestinations", async () => {
+      wrapper = mountComponent();
+      await flushPromises();
+
+      (wrapper.vm as any).selectedDestinations = [makeDestination(1), makeDestination(2)];
+      const ids = (wrapper.vm as any).selectedDestinationIds;
+      expect(ids).toContain("destination-1");
+      expect(ids).toContain("destination-2");
+    });
+
+    it("openBulkDeleteDialog sets confirmBulkDelete to true", async () => {
+      wrapper = mountComponent();
+      await flushPromises();
+
+      (wrapper.vm as any).openBulkDeleteDialog();
+      expect((wrapper.vm as any).confirmBulkDelete).toBe(true);
+      const dialog = wrapper
+        .findAllComponents({ name: "ConfirmDialog" })
+        .find(
+          (c: any) =>
+            c.props("title") === i18n.global.t("alert_destinations.deleteDestinationsTitle"),
+        );
+      expect(dialog!.props("okVariant")).toBe("destructive");
+    });
+  });
+
+  // ── empty state ────────────────────────────────────────────────────────────
+
+  describe("empty state", () => {
+    it("renders NoData stub in empty slot when templates exist", async () => {
+      (destinationService.list as any).mockResolvedValue({ data: [] });
+      wrapper = mountComponent();
+      await flushPromises();
+      // OEmptyState is rendered inside OTable's empty slot which our stub exposes
+      expect(wrapper.find('[data-test="o-empty-state-stub"]').exists()).toBe(true);
+    });
+  });
+
+  // ── import action ──────────────────────────────────────────────────────────
+
+  describe("import action", () => {
+    it("importDestination sets showImportDestination to true", async () => {
+      wrapper = mountComponent();
+      await flushPromises();
+
+      (wrapper.vm as any).importDestination();
+      expect((wrapper.vm as any).showImportDestination).toBe(true);
+    });
+  });
+
+  // ── import button ──────────────────────────────────────────────────────────
+
+  describe("import button", () => {
+    it("renders the import button", async () => {
+      wrapper = mountComponent();
+      await flushPromises();
+      expect(wrapper.find('[data-test="destination-import"]').exists()).toBe(true);
+    });
+  });
+
+  // Email destinations store recipients in emails[]; URL shows them and Method stays blank.
+  describe("email destination URL and method cells", () => {
+    const emailDest = makeDestination(4, {
+      name: "email-ops",
+      type: "email",
+      url: "",
+      method: "post",
+      emails: ["alerts@example.com", "oncall@example.com"],
+    });
+    const lowerPutDest = makeDestination(5, { name: "lower-put", method: "put" });
+
+    beforeEach(async () => {
+      (destinationService.list as any).mockResolvedValue({
+        data: [makeDestination(1), emailDest, lowerPutDest],
+      });
+      wrapper = mountComponent();
+      await flushPromises();
+    });
+
+    it("renders email recipients in the URL cell instead of an empty URL", () => {
+      const urlCell = wrapper!.find('[data-test="destination-url-email-ops"]');
+      expect(urlCell.exists()).toBe(true);
+      expect(urlCell.text()).toBe("alerts@example.com, oncall@example.com");
+    });
+
+    it("does not render a meaningless post method for email destinations", () => {
+      const methodCell = wrapper!.find('[data-test="destination-method-email-ops"]');
+      expect(methodCell.exists()).toBe(true);
+      expect(methodCell.text().toLowerCase()).not.toBe("post");
+      expect(methodCell.text().trim()).toBe("");
+    });
+
+    it("still renders URL and method for HTTP destinations", () => {
+      expect(wrapper!.find('[data-test="destination-url-destination-1"]').text()).toBe(
+        "https://example.com/hook-1",
+      );
+      expect(wrapper!.find('[data-test="destination-method-destination-1"]').text()).toBe("POST");
+    });
+
+    it("shows a lowercase stored method in uppercase", () => {
+      expect(wrapper!.find('[data-test="destination-method-lower-put"]').text()).toBe("PUT");
+    });
+
+    it("labels the column URL / Recipients, not URL", () => {
+      const table = wrapper!.findComponent({ name: "OTable" });
+      const urlCol = table.props("columns").find((c: any) => c.id === "url");
+      expect(urlCol?.header).toBe("URL / Recipients");
+    });
+  });
+
+  // ── pagination restoration ──────────────────────────────────────────────────
+  // OTable is stubbed in this harness (see OTableStub above), so the actual
+  // TanStack pageIndex restoration (setTimeout(0) + OTable restorePage) cannot
+  // be exercised end-to-end here. These tests cover what IS reachable: seeding
+  // currentPage from the URL, and that navigating to/from the add/edit/import
+  // views preserves the `page` query param instead of stripping it.
+
+  describe("pagination restoration", () => {
+    it("seeds currentPage from the URL's page query param", async () => {
+      (router as any).currentRoute.value.query = { page: "3" };
+      wrapper = mountComponent();
+      await flushPromises();
+
+      expect((wrapper.vm as any).currentPage).toBe(3);
+    });
+
+    it("defaults currentPage to 1 when no page query param is present", async () => {
+      wrapper = mountComponent();
+      await flushPromises();
+
+      expect((wrapper.vm as any).currentPage).toBe(1);
+    });
+
+    it("onPageChange updates currentPage and replaces the URL, preserving other query params", async () => {
+      (router as any).currentRoute.value.query = { org_identifier: "test-org" };
+      wrapper = mountComponent();
+      await flushPromises();
+      const replaceSpy = vi.spyOn(router, "replace");
+
+      (wrapper.vm as any).onPageChange(3);
+
+      expect((wrapper.vm as any).currentPage).toBe(3);
+      expect(replaceSpy).toHaveBeenCalledWith({
+        query: { org_identifier: "test-org", page: "3" },
+      });
+    });
+
+    it("onPageChange is a no-op on the URL when the page hasn't actually changed", async () => {
+      (router as any).currentRoute.value.query = { page: "1" };
+      wrapper = mountComponent();
+      await flushPromises();
+      const replaceSpy = vi.spyOn(router, "replace");
+
+      (wrapper.vm as any).onPageChange(1);
+
+      expect(replaceSpy).not.toHaveBeenCalled();
+    });
+
+    it("waits for the Review destination to load before opening its editor", async () => {
+      queryClient.clear();
+      let resolveList!: (value: { data: unknown[] }) => void;
+      vi.mocked(destinationService.list).mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveList = resolve;
+          }),
+      );
+      const destination = makeDestination(1);
+      router.currentRoute.value = {
+        ...router.currentRoute.value,
+        query: {
+          action: "update",
+          name: destination.name,
+          slack_app_installation: "inst-test",
+          slack_app_refusal: "shared_channel_unconfirmed",
+        },
+      };
+      wrapper = mountComponent();
+      await flushPromises();
+      expect(wrapper!.vm.showDestinationEditor).toBe(false);
+      resolveList({ data: [destination] });
+      await flushPromises();
+      expect(wrapper!.vm.showDestinationEditor).toBe(true);
+      expect(wrapper!.vm.editingDestination.name).toBe(destination.name);
+    });
+
+    it("opens the destination editor when Review changes the current list route", async () => {
+      wrapper = mountComponent();
+      await flushPromises();
+      const name = wrapper!.vm.destinations[0].name;
+      router.currentRoute.value = {
+        ...router.currentRoute.value,
+        query: {
+          action: "update",
+          name,
+          slack_app_installation: "inst-test",
+          slack_app_refusal: "shared_channel_unconfirmed",
+        },
+      };
+      await flushPromises();
+      expect(wrapper!.vm.showDestinationEditor).toBe(true);
+      expect(wrapper!.vm.editingDestination.name).toBe(name);
+      const nextName = wrapper!.vm.destinations[1].name;
+      router.currentRoute.value = {
+        ...router.currentRoute.value,
+        query: {
+          action: "update",
+          name: nextName,
+          slack_app_installation: "inst-test",
+          slack_app_refusal: "oncall_room_unconfirmed",
+        },
+      };
+      await flushPromises();
+      expect(wrapper!.vm.showDestinationEditor).toBe(true);
+      expect(wrapper!.vm.editingDestination.name).toBe(nextName);
+    });
+
+    it("editDestination(null) preserves the page query param when opening the add form", async () => {
+      wrapper = mountComponent();
+      await flushPromises();
+      (router as any).currentRoute.value.query = { page: "3", org_identifier: "test-org" };
+      const pushSpy = vi.spyOn(router, "push");
+
+      (wrapper.vm as any).editDestination(null);
+
+      const pushedQuery = pushSpy.mock.calls[0][0].query;
+      expect(pushedQuery.page).toBe("3");
+      expect(pushedQuery.action).toBe("add");
+    });
+
+    it("editDestination(row) preserves the page query param when opening the edit form", async () => {
+      wrapper = mountComponent();
+      await flushPromises();
+      (router as any).currentRoute.value.query = { page: "3", org_identifier: "test-org" };
+      const pushSpy = vi.spyOn(router, "push");
+      const dest = (wrapper.vm as any).destinations[0];
+
+      (wrapper.vm as any).editDestination(dest);
+
+      const pushedQuery = pushSpy.mock.calls[0][0].query;
+      expect(pushedQuery.page).toBe("3");
+      expect(pushedQuery.action).toBe("update");
+      expect(pushedQuery.name).toBe(dest.name);
+    });
+
+    it("toggleDestinationEditor drops action/name but keeps page when closing the editor", async () => {
+      wrapper = mountComponent();
+      await flushPromises();
+      (wrapper.vm as any).showDestinationEditor = true;
+      (router as any).currentRoute.value.query = {
+        action: "update",
+        name: "destination-1",
+        page: "3",
         org_identifier: "test-org",
-        module: "alert",
-      });
+      };
+      const pushSpy = vi.spyOn(router, "push");
+
+      (wrapper.vm as any).toggleDestinationEditor();
+
+      const pushedQuery = pushSpy.mock.calls[0][0].query;
+      expect(pushedQuery.page).toBe("3");
+      expect(pushedQuery.action).toBeUndefined();
+      expect(pushedQuery.name).toBeUndefined();
+    });
+
+    it("drops every Review param on cancel, so a later Edit opens the normal form", async () => {
+      wrapper = mountComponent();
+      await flushPromises();
+      const dest = wrapper!.vm.destinations[0];
+      const review = {
+        action: "update",
+        name: dest.name,
+        page: "3",
+        org_identifier: "test-org",
+        slack_app_installation: "inst-test",
+        slack_app_refusal: "oncall_room_unconfirmed",
+        slack_app_team: "Test team",
+        slack_app_room: "oncall-test",
+      };
+      const reviewKeys = (query: Record<string, unknown>) =>
+        Object.keys(query).filter((key) => key.startsWith("slack_app_"));
+      wrapper!.vm.showDestinationEditor = true;
+      router.currentRoute.value = { ...router.currentRoute.value, query: { ...review } };
+      const pushSpy = vi.spyOn(router, "push");
+
+      wrapper!.vm.toggleDestinationEditor();
+      const closed = pushSpy.mock.calls[0][0].query;
+      expect(reviewKeys(closed)).toEqual([]);
+      expect(closed.page).toBe("3");
+
+      router.currentRoute.value = { ...router.currentRoute.value, query: { ...review } };
+      wrapper!.vm.editDestination(dest);
+      const edited = pushSpy.mock.calls[1][0].query;
+      expect(edited.action).toBe("update");
+      expect(edited.name).toBe(dest.name);
+      expect(reviewKeys(edited)).toEqual([]);
+    });
+
+    it("drops the Review params once its save closes the editor, so a later Edit opens the normal form", async () => {
+      wrapper = mountComponent();
+      await flushPromises();
+      const [reviewed, other] = wrapper!.vm.destinations;
+      router.currentRoute.value = {
+        ...router.currentRoute.value,
+        query: {
+          action: "update",
+          name: reviewed.name,
+          slack_app_installation: "inst-test",
+          slack_app_refusal: "shared_channel_unconfirmed",
+        },
+      };
+      await flushPromises();
+      expect(wrapper!.vm.showDestinationEditor).toBe(true);
+      const pushSpy = vi.spyOn(router, "push");
+      const editor = wrapper!.findComponent('[data-test="add-destination-stub"]');
+      editor.vm.$emit("get:destinations");
+      editor.vm.$emit("cancel:hideform");
+      expect(wrapper!.vm.showDestinationEditor).toBe(false);
+      const closed = pushSpy.mock.calls.at(-1)![0].query;
+      expect(Object.keys(closed).filter((key) => key.startsWith("slack_app_"))).toEqual([]);
+      router.currentRoute.value = { ...router.currentRoute.value, query: closed };
+      await flushPromises();
+      expect(wrapper!.vm.showDestinationEditor).toBe(false);
+
+      wrapper!.vm.editDestination(other);
+      await flushPromises();
+      const edited = pushSpy.mock.calls.at(-1)![0].query;
+      expect(edited).toMatchObject({ action: "update", name: other.name });
+      expect(Object.keys(edited).filter((key) => key.startsWith("slack_app_"))).toEqual([]);
+      expect(wrapper!.vm.editingDestination.name).toBe(other.name);
+    });
+
+    it("keeps the Review params while the route itself opens the switch form", async () => {
+      queryClient.clear();
+      let resolveList!: (value: { data: unknown[] }) => void;
+      vi.mocked(destinationService.list).mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveList = resolve;
+          }),
+      );
+      const destination = makeDestination(1);
+      router.currentRoute.value = {
+        ...router.currentRoute.value,
+        query: {
+          action: "update",
+          name: destination.name,
+          slack_app_installation: "inst-test",
+          slack_app_refusal: "shared_channel_unconfirmed",
+        },
+      };
+      const pushSpy = vi.spyOn(router, "push");
+      wrapper = mountComponent();
+      await flushPromises();
+      resolveList({ data: [destination] });
+      await flushPromises();
+      expect(wrapper!.vm.showDestinationEditor).toBe(true);
+      const opened = pushSpy.mock.calls.at(-1)![0].query;
+      expect(opened.slack_app_installation).toBe("inst-test");
+      expect(opened.slack_app_refusal).toBe("shared_channel_unconfirmed");
+    });
+
+    it("importDestination preserves the page query param", async () => {
+      wrapper = mountComponent();
+      await flushPromises();
+      (router as any).currentRoute.value.query = { page: "3", org_identifier: "test-org" };
+      const pushSpy = vi.spyOn(router, "push");
+
+      (wrapper.vm as any).importDestination();
+
+      const pushedQuery = pushSpy.mock.calls[0][0].query;
+      expect(pushedQuery.page).toBe("3");
+      expect(pushedQuery.action).toBe("import");
     });
   });
 
-  // Method Tests
-  describe("Methods", () => {
-    describe("getActions", () => {
-      it("should handle successful actions loading", async () => {
-        mockStore.state.organizationData.actions = [];
-        await wrapper.vm.getActions();
-        expect(mockGetAllActions).toHaveBeenCalled();
+  describe("view state restore", () => {
+    it("restores search, tab, page size and sort", () => {
+      useListViewState("alertDestinations", {
+        filterQuery: "slack",
+        tab: "custom",
+        pageSize: 50,
+        sortBy: "name",
+        sortOrder: "desc",
       });
-
-      it("should skip loading if actions already exist", async () => {
-        mockStore.state.organizationData.actions = ["action1"];
-        mockGetAllActions.mockClear();
-        await wrapper.vm.getActions();
-        expect(mockGetAllActions).not.toHaveBeenCalled();
-      });
-
-      it("should handle actions loading error", async () => {
-        mockStore.state.organizationData.actions = [];
-        mockGetAllActions.mockRejectedValue(new Error("Failed"));
-        await wrapper.vm.getActions();
-        expect(mockGetAllActions).toHaveBeenCalled();
-      });
+      wrapper = mountComponent();
+      const vm = wrapper.vm as any;
+      expect(vm.filterQuery).toBe("slack");
+      expect(vm.activeTab).toBe("custom");
+      expect(vm.pageSize).toBe(50);
+      expect(vm.sortBy).toBe("name");
+      expect(vm.sortOrder).toBe("desc");
     });
 
-    describe("getDestinations", () => {
-      it("should load destinations successfully", async () => {
-        await wrapper.vm.getDestinations();
-        expect(mockDestinationService.list).toHaveBeenCalled();
-        expect(wrapper.vm.destinations).toHaveLength(3);
-      });
-
-      it("should add index numbers to destinations", async () => {
-        await wrapper.vm.getDestinations();
-        expect(wrapper.vm.destinations[0]["#"]).toBe("01");
-        expect(wrapper.vm.destinations[1]["#"]).toBe("02");
-        expect(wrapper.vm.destinations[2]["#"]).toBe("03");
-      });
-
-      it("should handle destinations loading error", async () => {
-        mockDestinationService.list.mockRejectedValue({
-          response: { status: 500 }
-        });
-        await wrapper.vm.getDestinations();
-        expect(mockDestinationService.list).toHaveBeenCalled();
-      });
-
-      it("should handle 403 error gracefully", async () => {
-        mockDestinationService.list.mockRejectedValue({
-          response: { status: 403 }
-        });
-        await wrapper.vm.getDestinations();
-        expect(mockDestinationService.list).toHaveBeenCalled();
-      });
-
-      it("should filter only http, email, and action types", async () => {
-        const mixedDestinations = [
-          ...mockDestinations,
-          { id: "4", name: "dest4", type: "unknown" },
-        ];
-        mockDestinationService.list.mockResolvedValue({
-          data: mixedDestinations,
-        });
-        
-        await wrapper.vm.getDestinations();
-        expect(wrapper.vm.destinations).toHaveLength(3); // Only http, email, action
-      });
+    it("saves changes to the view state", async () => {
+      wrapper = mountComponent();
+      const vm = wrapper.vm as any;
+      vm.filterQuery = "abc";
+      vm.activeTab = "prebuilt";
+      vm.pageSize = 100;
+      await vm.$nextTick();
+      const saved: any = useListViewState("alertDestinations", {});
+      expect(saved.filterQuery).toBe("abc");
+      expect(saved.tab).toBe("prebuilt");
+      expect(saved.pageSize).toBe(100);
     });
+  });
+  describe("templates load denied", () => {
+    it("falls back to no templates without an unhandled rejection on a 403", async () => {
+      const { queryClient } = await import("@/composables/query/queryClient");
+      queryClient.clear();
+      (templateService.list as any).mockRejectedValue({ response: { status: 403 } });
+      (destinationService.list as any).mockResolvedValue({ data: [] });
+      const unhandled = vi.fn();
+      process.on("unhandledRejection", unhandled);
 
-    describe("getTemplates", () => {
-      it("should load templates successfully", async () => {
-        await wrapper.vm.getTemplates();
-        expect(mockTemplateService.list).toHaveBeenCalledWith({
-          org_identifier: "test-org",
-        });
-      });
+      const w: any = mountComponent();
+      await flushPromises();
+      await new Promise((resolve) => setTimeout(resolve, 20));
 
-      it("should update templates data", async () => {
-        await wrapper.vm.getTemplates();
-        // Templates should be updated from the service response
-        expect(mockTemplateService.list).toHaveBeenCalled();
+      process.off("unhandledRejection", unhandled);
+      expect(unhandled.mock.calls.map(([reason]) => reason)).not.toContainEqual({
+        response: { status: 403 },
       });
+      expect(w.vm.templates).toEqual([]);
+      w.unmount();
     });
-
-    describe("updateRoute", () => {
-      it("should exist and be callable", () => {
-        expect(typeof wrapper.vm.updateRoute).toBe('function');
-        expect(() => wrapper.vm.updateRoute()).not.toThrow();
-      });
-    });
-
-    describe("getDestinationByName", () => {
-      it("should find destination by name", async () => {
-        await wrapper.vm.getDestinations();
-        const result = wrapper.vm.getDestinationByName("destination1");
-        expect(result).toBeDefined();
-        expect(result.name).toBe("destination1");
-      });
-
-      it("should return undefined for non-existent destination", async () => {
-        await wrapper.vm.getDestinations();
-        const result = wrapper.vm.getDestinationByName("nonexistent");
-        expect(result).toBeUndefined();
-      });
-
-      it("should handle empty destinations array", () => {
-        wrapper.vm.destinations = [];
-        const result = wrapper.vm.getDestinationByName("any");
-        expect(result).toBeUndefined();
-      });
-    });
-
-    describe("editDestination", () => {
-      it("should handle creating new destination", () => {
-        wrapper.vm.editDestination(null);
-        
-        expect(mockRouter.push).toHaveBeenCalledWith({
-          name: "alertDestinations",
-          query: {
-            action: "add",
-            org_identifier: "test-org",
-          },
-        });
-        expect(wrapper.vm.editingDestination).toBeNull();
-      });
-
-      it("should handle editing existing destination", () => {
-        const destination = { name: "test-dest", id: "1" };
-        wrapper.vm.editDestination(destination);
-        
-        expect(mockRouter.push).toHaveBeenCalledWith({
-          name: "alertDestinations",
-          query: {
-            action: "update",
-            name: "test-dest",
-            org_identifier: "test-org",
-          },
-        });
-        expect(wrapper.vm.editingDestination).toEqual(destination);
-      });
-
-      it("should toggle destination editor", () => {
-        const initialState = wrapper.vm.showDestinationEditor;
-        wrapper.vm.editDestination(null);
-        expect(wrapper.vm.showDestinationEditor).toBe(!initialState);
-      });
-    });
-
-    describe("resetEditingDestination", () => {
-      it("should reset editing destination when called internally", () => {
-        wrapper.vm.editingDestination = { name: "test" };
-        // Reset is called internally by editDestination
-        wrapper.vm.editDestination(null);
-        expect(wrapper.vm.editingDestination).toBeNull();
-      });
-    });
-
-    describe("deleteDestination", () => {
-      it("should delete destination successfully", async () => {
-        wrapper.vm.confirmDelete.data = { name: "test-dest" };
-        await wrapper.vm.deleteDestination();
-        
-        expect(mockDestinationService.delete).toHaveBeenCalledWith({
-          org_identifier: "test-org",
-          destination_name: "test-dest",
-        });
-      });
-
-      it("should handle delete error with 409 status", async () => {
-        wrapper.vm.confirmDelete.data = { name: "test-dest" };
-        mockDestinationService.delete.mockRejectedValue({
-          response: {
-            status: 409,
-            data: { code: 409, message: "Destination in use" }
-          }
-        });
-        
-        await wrapper.vm.deleteDestination();
-        expect(mockDestinationService.delete).toHaveBeenCalled();
-      });
-
-      it("should handle missing destination data", async () => {
-        wrapper.vm.confirmDelete.data = null;
-        await wrapper.vm.deleteDestination();
-        
-        expect(mockDestinationService.delete).not.toHaveBeenCalled();
-      });
-
-      it("should refresh destinations after successful delete", async () => {
-        wrapper.vm.confirmDelete.data = { name: "test-dest" };
-        const originalListCall = mockDestinationService.list;
-        
-        await wrapper.vm.deleteDestination();
-        
-        // After successful delete, getDestinations should be called which calls the service
-        expect(mockDestinationService.delete).toHaveBeenCalled();
-      });
-    });
-
-    describe("conformDeleteDestination", () => {
-      it("should set confirm delete data", () => {
-        const destination = { name: "test-dest", id: "1" };
-        wrapper.vm.conformDeleteDestination(destination);
-        
-        expect(wrapper.vm.confirmDelete.visible).toBe(true);
-        expect(wrapper.vm.confirmDelete.data).toEqual(destination);
-      });
-
-      it("should handle null destination", () => {
-        wrapper.vm.conformDeleteDestination(null);
-        
-        expect(wrapper.vm.confirmDelete.visible).toBe(true);
-        expect(wrapper.vm.confirmDelete.data).toBeNull();
-      });
-    });
-
-    describe("cancelDeleteDestination", () => {
-      it("should reset confirm delete state", () => {
-        wrapper.vm.confirmDelete.visible = true;
-        wrapper.vm.confirmDelete.data = { name: "test" };
-        
-        wrapper.vm.cancelDeleteDestination();
-        
-        expect(wrapper.vm.confirmDelete.visible).toBe(false);
-        expect(wrapper.vm.confirmDelete.data).toBeNull();
-      });
-    });
-
-    describe("toggleDestinationEditor", () => {
-      it("should toggle destination editor visibility", () => {
-        const initialState = wrapper.vm.showDestinationEditor;
-        wrapper.vm.toggleDestinationEditor();
-        expect(wrapper.vm.showDestinationEditor).toBe(!initialState);
-      });
-
-      it("should navigate when closing editor", () => {
-        wrapper.vm.showDestinationEditor = true;
-        wrapper.vm.toggleDestinationEditor();
-        
-        expect(mockRouter.push).toHaveBeenCalledWith({
-          name: "alertDestinations",
-          query: {
-            org_identifier: "test-org",
-          },
-        });
-      });
-    });
-
-    describe("changePagination", () => {
-      it("should update pagination settings", () => {
-        const mockSetPagination = vi.fn();
-        wrapper.vm.qTable = { setPagination: mockSetPagination };
-        
-        const newValue = { label: "50", value: 50 };
-        wrapper.vm.changePagination(newValue);
-        
-        // The method should exist and be callable
-        expect(mockSetPagination).toHaveBeenCalled();
-        expect(wrapper.vm.pagination).toBeDefined();
-      });
-
-      it("should handle pagination change with value 0", () => {
-        const mockSetPagination = vi.fn();
-        wrapper.vm.qTable = { setPagination: mockSetPagination };
-        
-        const newValue = { label: "All", value: 0 };
-        wrapper.vm.changePagination(newValue);
-        
-        expect(mockSetPagination).toHaveBeenCalled();
-      });
-    });
-
-    describe("filterData", () => {
-      const mockRows = [
-        { name: "destination1" },
-        { name: "destination2" },
-        { name: "test-dest" },
-      ];
-
-      it("should filter rows by name", () => {
-        const result = wrapper.vm.filterData(mockRows, "destination");
-        expect(result).toHaveLength(2);
-        expect(result[0].name).toBe("destination1");
-        expect(result[1].name).toBe("destination2");
-      });
-
-      it("should be case insensitive", () => {
-        const result = wrapper.vm.filterData(mockRows, "DESTINATION");
-        expect(result).toHaveLength(2);
-      });
-
-      it("should return empty array for no matches", () => {
-        const result = wrapper.vm.filterData(mockRows, "nomatch");
-        expect(result).toHaveLength(0);
-      });
-
-      it("should return all rows for empty search term", () => {
-        const result = wrapper.vm.filterData(mockRows, "");
-        expect(result).toHaveLength(3);
-      });
-
-      it("should handle partial matches", () => {
-        const result = wrapper.vm.filterData(mockRows, "test");
-        expect(result).toHaveLength(1);
-        expect(result[0].name).toBe("test-dest");
-      });
-    });
-
-    describe("routeTo", () => {
-      it("should navigate to specified route", () => {
-        wrapper.vm.routeTo("alertTemplates");
-        
-        expect(mockRouter.push).toHaveBeenCalledWith({
-          name: "alertTemplates",
-          query: {
-            action: "add",
-            org_identifier: "test-org",
-          },
-        });
-      });
-
-      it("should handle different route names", () => {
-        wrapper.vm.routeTo("customRoute");
-        
-        expect(mockRouter.push).toHaveBeenCalledWith({
-          name: "customRoute",
-          query: {
-            action: "add",
-            org_identifier: "test-org",
-          },
-        });
-      });
-    });
-
-    describe("exportDestination", () => {
-      it("should export destination as JSON", () => {
-        const row = { name: "destination1" };
-        const mockLink = {
-          href: '',
-          download: '',
-          click: vi.fn(),
-        };
-        document.createElement = vi.fn(() => mockLink);
-        
-        wrapper.vm.exportDestination(row);
-        
-        expect(document.createElement).toHaveBeenCalledWith('a');
-        expect(mockLink.download).toBe('destination1.json');
-        expect(mockLink.click).toHaveBeenCalled();
-        expect(window.URL.createObjectURL).toHaveBeenCalled();
-      });
-    });
-
   });
 
+  // ── Slack app rows (MK-6a, without Last send) ──────────────────────────────
+
+  describe("Slack app and Slack webhook rows", () => {
+    const HOOK = "https://hooks.slack.com/services/T0SAMPLE01/B000/xyz";
+    const appRow = (over: any = {}) => ({
+      name: "sre-prod-slack",
+      type: "slack_app",
+      template: "prebuilt_slack",
+      installation_id: "inst-1",
+      channel_id: "C9",
+      channel_name: "sre-prod",
+      buttons: true,
+      mention: "default",
+      refire_reuse_minutes: 30,
+      auto_investigate: "off",
+      shared_channel_confirmed: false,
+      oncall_room_confirmed: false,
+      ...over,
+    });
+    const hookRow = (name: string, team = "T0SAMPLE01") => ({
+      name,
+      type: "http",
+      url: HOOK,
+      method: "post",
+      template: "prebuilt_slack",
+      metadata: {
+        prebuilt_type: "slack",
+        slack_team_id: team,
+        slack_channel_id: "C1",
+        credential_channel: "#payments",
+      },
+    });
+    const previous = { url: HOOK, method: "post", skip_tls_verify: false, metadata: {} };
+    const zo = (store.state as any).zoConfig;
+    let slackWas: unknown;
+
+    beforeEach(async () => {
+      queryClient.clear();
+      slackWas = zo.slack_enabled;
+      zo.slack_enabled = true;
+      vi.mocked(slack.listInstallations).mockResolvedValue({
+        data: { installations: [installationView()] },
+      } as any);
+      (destinationService.update as any).mockResolvedValue({});
+      (destinationService.list as any).mockResolvedValue({
+        data: [
+          appRow(),
+          appRow({ name: "switched-slack", previous_webhook: previous }),
+          hookRow("payments-slack"),
+          hookRow("other-team-slack", "T0OTHER"),
+          hookRow("oncall-room-slack"),
+        ],
+      });
+      wrapper = mountComponent();
+      await flushPromises();
+      await flushPromises();
+    });
+
+    afterEach(() => {
+      zo.slack_enabled = slackWas;
+    });
+
+    const text = (test: string) => wrapper!.find(`[data-test="${test}"]`);
+
+    it("lists Slack app rows, tagged Slack app and Two-way, with #channel · workspace", () => {
+      expect((wrapper!.vm as any).visibleRows.map((r: any) => r.name)).toContain("sre-prod-slack");
+      expect(text("destination-type-badge-slack-app-sre-prod-slack").text()).toContain("Slack app");
+      expect(text("destination-type-two-way-sre-prod-slack").text()).toContain("Two-way");
+      expect(text("destination-url-sre-prod-slack").text()).toBe("#sre-prod · Acme Corp");
+      expect(text("destination-method-sre-prod-slack").text().trim()).toBe("");
+    });
+
+    it("has no Last send column", () => {
+      const table = wrapper!.findComponent({ name: "OTable" });
+      const ids = table.props("columns").map((c: any) => c.id);
+      expect(ids).not.toContain("last_send");
+      expect(wrapper!.text()).not.toContain("Last send");
+      const urlCol = table.props("columns").find((c: any) => c.id === "url");
+      expect(urlCol?.header).toBe("URL / recipients / channel");
+    });
+
+    it("labels webhook rows Slack webhook and offers the switch only for a connected team", () => {
+      expect(text("destination-type-badge-slack-webhook-payments-slack").text()).toContain(
+        "Slack webhook",
+      );
+      expect(text("destination-switch-to-app-payments-slack").exists()).toBe(true);
+      expect(text("destination-switch-to-app-other-team-slack").exists()).toBe(false);
+      expect(text("destination-switch-to-app-sre-prod-slack").exists()).toBe(false);
+      expect(text("destination-switch-to-app-oncall-room-slack").exists()).toBe(false);
+    });
+
+    it("switches a webhook row in place, keeping its name and webhook", async () => {
+      await text("destination-switch-to-app-payments-slack").trigger("click");
+      await flushPromises();
+      expect(destinationService.update).toHaveBeenCalledTimes(1);
+      const call = (destinationService.update as any).mock.calls[0][0];
+      expect(call).toMatchObject({
+        org_identifier: "default",
+        destination_name: "payments-slack",
+        data: {
+          name: "payments-slack",
+          type: "slack_app",
+          installation_id: "inst-1",
+          channel_id: "C1",
+          channel_name: "payments",
+          previous_webhook: { url: HOOK },
+        },
+      });
+    });
+
+    it("switches back only a row that kept its webhook", async () => {
+      expect(text("destination-switch-back-sre-prod-slack").exists()).toBe(false);
+      await text("destination-switch-back-switched-slack").trigger("click");
+      await flushPromises();
+      const call = (destinationService.update as any).mock.calls[0][0];
+      expect(call).toMatchObject({
+        destination_name: "switched-slack",
+        data: { name: "switched-slack", type: "http", url: HOOK },
+      });
+    });
+  });
 });

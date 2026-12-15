@@ -14,13 +14,15 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 import { calculateWidthText } from "../../chartDimensionUtils";
+import { getAxisLabel } from "../../fieldLabel";
 import { largestLabel } from "../shared/contextBuilder";
 import { type SQLContext } from "../shared/types";
+import { barStyleSeriesProps, barTrackMax, pinBarTrackAxis, seriesDataMax } from "../../barTrack";
 
 /**
  * Applies chart-specific options for: h-bar
  *
- * Mutates `ctx.options` in place, exactly as the original switch case did.
+ * Mutates `ctx.options` in place.
  */
 export function applyHBarChart(ctx: SQLContext): void {
   const {
@@ -34,8 +36,12 @@ export function applyHBarChart(ctx: SQLContext): void {
     updateTrellisConfig,
   } = ctx;
 
+  const config = panelSchema.config ?? {};
   //generate trace based on the y axis keys
-  options.series = getSeries({ barMinHeight: 1 });
+  options.series = getSeries({
+    barMinHeight: 1,
+    ...barStyleSeriesProps(config, { withTrack: true }),
+  });
 
   if (panelSchema.config.trellis?.layout && breakDownKeys.length) {
     updateTrellisConfig();
@@ -46,37 +52,36 @@ export function applyHBarChart(ctx: SQLContext): void {
   options.xAxis = options.yAxis;
   options.yAxis = temp;
 
+  if (config.show_bar_track) {
+    const max = barTrackMax(config.y_axis_max, seriesDataMax(options.series));
+    // Replaces the max that grows past y_axis_max, so the track always spans the same range.
+    if (max !== undefined) pinBarTrackAxis(options.xAxis, max);
+    const dataZoom = options.toolbox?.feature?.dataZoom;
+    // The brush zoom filters out bars past the axis max by default; a track clips them instead.
+    if (dataZoom) dataZoom.filterMode = "none";
+  }
+
   // xAxisKeys will be 1
   if (!panelSchema.config.trellis?.layout) {
     const xAxisMaxLabel =
       calculateWidthText(
-        xAxisKeys.reduce(
-          (str: any, it: any) => largestLabel(getAxisDataFromKey(it)),
-          "",
-        ),
+        xAxisKeys.reduce((str: any, it: any) => largestLabel(getAxisDataFromKey(it)), ""),
       ) + 16;
 
     // breakDownKeys will be 0 or 1
     const breakDownMaxLabel =
       calculateWidthText(
-        breakDownKeys.reduce(
-          (str: any, it: any) => largestLabel(getAxisDataFromKey(it)),
-          "",
-        ),
+        breakDownKeys.reduce((str: any, it: any) => largestLabel(getAxisDataFromKey(it)), ""),
       ) + 16;
 
     options.yAxis.forEach((it: any) => {
       it.axisLabel.overflow = "truncate";
-      it.nameGap =
-        Math.min(
-          Math.max(xAxisMaxLabel, breakDownMaxLabel),
-          it.axisLabel.width,
-        ) + 10;
+      it.nameGap = Math.min(Math.max(xAxisMaxLabel, breakDownMaxLabel), it.axisLabel.width) + 10;
     });
 
     options.xAxis.name =
       panelSchema.queries[0]?.fields?.y?.length >= 1
-        ? panelSchema.queries[0]?.fields?.y[0]?.label
+        ? getAxisLabel(panelSchema.queries[0].fields.y[0], panelSchema.config)
         : "";
     // For h-bar, xAxis is the bottom axis after swap
     // Apply dynamic nameGap calculation if rotation is configured

@@ -30,7 +30,6 @@ use crate::storage::CONCURRENT_REQUESTS;
 // test only
 const TEST_FILE: &str = "o2_test/check.txt";
 
-#[derive(Debug)]
 pub struct StorageConfig {
     pub name: String,          // ZO_S3_ACCOUNTS
     pub provider: String,      // ZO_S3_PROVIDER
@@ -40,6 +39,21 @@ pub struct StorageConfig {
     pub secret_key: String,    // ZO_S3_SECRET_KEY
     pub bucket_name: String,   // ZO_S3_BUCKET_NAME
     pub bucket_prefix: String, // ZO_S3_BUCKET_PREFIX
+}
+
+impl std::fmt::Debug for StorageConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StorageConfig")
+            .field("name", &self.name)
+            .field("provider", &self.provider)
+            .field("server_url", &self.server_url)
+            .field("region_name", &self.region_name)
+            .field("access_key", &"[REDACTED]")
+            .field("secret_key", &"[REDACTED]")
+            .field("bucket_name", &self.bucket_name)
+            .field("bucket_prefix", &self.bucket_prefix)
+            .finish()
+    }
 }
 
 pub struct Remote {
@@ -152,12 +166,22 @@ impl ObjectStore for Remote {
             .get_opts(&(self.format_key(&file).into()), options)
             .await
             .map_err(|e| {
-                log::error!("[STORAGE] get_opts remote file: {file}, error: {e:?}");
+                // NotFound is a normal probe outcome (optional blobs, head checks), not a fault.
+                if matches!(e, object_store::Error::NotFound { .. }) {
+                    log::debug!("[STORAGE] get_opts remote file: {file}, error: {e:?}");
+                } else {
+                    log::error!("[STORAGE] get_opts remote file: {file}, error: {e:?}");
+                }
                 e
             })?;
 
-        // metrics
-        let data_len = result.meta.size;
+        // metrics — use the actual returned range size, not the full file
+        // size. For range / suffix GETs `result.meta.size` is the total file
+        // length, which would over-count bytes by ~the file size each call.
+        let mut data_len = result.range.end - result.range.start;
+        if data_len == 0 {
+            data_len = result.meta.size;
+        }
         let columns = file.split('/').collect::<Vec<&str>>();
         if columns[0] == "files" {
             metrics::STORAGE_READ_BYTES
@@ -201,11 +225,10 @@ impl ObjectStore for Remote {
         self.client.list(Some(&prefix.into()))
     }
 
-    async fn list_with_delimiter(&self, _prefix: Option<&Path>) -> Result<ListResult> {
-        Err(Error::NotImplemented {
-            operation: "list_with_delimiter".to_string(),
-            implementer: Self::name().to_string(),
-        })
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
+        let key = prefix.map(|p| p.as_ref());
+        let prefix = self.format_key(key.unwrap_or(""));
+        self.client.list_with_delimiter(Some(&prefix.into())).await
     }
 
     async fn copy_opts(&self, _from: &Path, _to: &Path, _options: CopyOptions) -> Result<()> {
@@ -245,7 +268,8 @@ fn init_aws_config(config: StorageConfig) -> object_store::Result<object_store::
         .with_client_options(opts)
         .with_bucket_name(&config.bucket_name)
         .with_retry(retry_config)
-        .with_virtual_hosted_style_request(force_hosted_style);
+        .with_virtual_hosted_style_request(force_hosted_style)
+        .with_disable_bulk_delete(!cfg.s3.feature_bulk_delete);
     if !config.server_url.is_empty() {
         builder = builder.with_endpoint(&config.server_url);
     }
@@ -301,6 +325,22 @@ fn init_gcp_config(
         builder = builder.with_service_account_path(&config.access_key);
     }
     builder.build()
+}
+
+pub fn build_signer(
+    config: StorageConfig,
+) -> object_store::Result<Box<dyn object_store::signer::Signer + Send + Sync>> {
+    let provider = config.provider.to_lowercase();
+    match provider.as_str() {
+        "aws" | "s3" | "" => init_aws_config(config)
+            .map(|s| Box::new(s) as Box<dyn object_store::signer::Signer + Send + Sync>),
+        "gcs" | "gcp" => init_gcp_config(config)
+            .map(|s| Box::new(s) as Box<dyn object_store::signer::Signer + Send + Sync>),
+        "azure" => init_azure_config(config)
+            .map(|s| Box::new(s) as Box<dyn object_store::signer::Signer + Send + Sync>),
+        _ => init_aws_config(config)
+            .map(|s| Box::new(s) as Box<dyn object_store::signer::Signer + Send + Sync>),
+    }
 }
 
 fn init_client(config: StorageConfig) -> Box<dyn object_store::ObjectStore> {
@@ -366,6 +406,24 @@ mod tests {
     use object_store::local::LocalFileSystem;
 
     use super::*;
+
+    #[test]
+    fn storage_config_debug_redacts_keys() {
+        let config = StorageConfig {
+            name: "acct".to_string(),
+            provider: "s3".to_string(),
+            server_url: "http://minio".to_string(),
+            region_name: "us-east-1".to_string(),
+            access_key: "AKIA-ACCESS-SECRET".to_string(),
+            secret_key: "SECRET-KEY-VALUE".to_string(),
+            bucket_name: "bucket".to_string(),
+            bucket_prefix: "prefix/".to_string(),
+        };
+        let printed = format!("{config:?}");
+        assert!(!printed.contains("AKIA-ACCESS-SECRET"), "{printed}");
+        assert!(!printed.contains("SECRET-KEY-VALUE"), "{printed}");
+        assert!(printed.contains("bucket") && printed.contains("http://minio"));
+    }
 
     fn make_remote(prefix: &str) -> Remote {
         Remote {

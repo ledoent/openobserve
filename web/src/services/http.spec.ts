@@ -46,20 +46,24 @@ vi.mock("@/utils/zincutils", () => ({
 
 vi.mock("axios");
 
-// Quasar Notify is used inside http.ts — stub it to prevent errors
-vi.mock("quasar", async (importOriginal) => {
-  const actual = (await importOriginal()) as any;
-  return {
-    ...actual,
-    Notify: { create: vi.fn() },
-    useQuasar: () => ({ notify: vi.fn(), dialog: vi.fn() }),
-  };
-});
+const { recordForbidden, noteAccessSuccess, currentAccessRouteKey } = vi.hoisted(() => ({
+  recordForbidden: vi.fn(),
+  noteAccessSuccess: vi.fn(),
+  currentAccessRouteKey: vi.fn(() => undefined),
+}));
+vi.mock("@/composables/useAccessStore", () => ({
+  recordForbidden,
+  noteAccessSuccess,
+  currentAccessRouteKey,
+  resetAccess: vi.fn(),
+}));
+const { addLicenseDeniedError } = vi.hoisted(() => ({ addLicenseDeniedError: vi.fn() }));
+vi.mock("@/composables/useLicenseDenials", () => ({ addLicenseDeniedError }));
 
 import config from "../aws-exports";
 import store from "../stores";
 import axios from "axios";
-import { attemptTokenRefresh } from "./http";
+import http, { attemptTokenRefresh } from "./http";
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -99,27 +103,21 @@ describe("attemptTokenRefresh", () => {
   // ---------------------------------------------------------------------------
 
   it("should reject immediately for dex_login URL", async () => {
-    await expect(
-      attemptTokenRefresh("http://localhost:5080/config/dex_login"),
-    ).rejects.toThrow();
+    await expect(attemptTokenRefresh("http://localhost:5080/config/dex_login")).rejects.toThrow();
 
     expect(store.dispatch).not.toHaveBeenCalled();
     expect(reloadMock).not.toHaveBeenCalled();
   });
 
   it("should reject immediately for dex_refresh URL", async () => {
-    await expect(
-      attemptTokenRefresh("http://localhost:5080/config/dex_refresh"),
-    ).rejects.toThrow();
+    await expect(attemptTokenRefresh("http://localhost:5080/config/dex_refresh")).rejects.toThrow();
 
     expect(store.dispatch).not.toHaveBeenCalled();
     expect(reloadMock).not.toHaveBeenCalled();
   });
 
   it("should reject immediately for auth/login URL", async () => {
-    await expect(
-      attemptTokenRefresh("http://localhost:5080/auth/login"),
-    ).rejects.toThrow();
+    await expect(attemptTokenRefresh("http://localhost:5080/auth/login")).rejects.toThrow();
 
     expect(store.dispatch).not.toHaveBeenCalled();
     expect(reloadMock).not.toHaveBeenCalled();
@@ -132,9 +130,7 @@ describe("attemptTokenRefresh", () => {
   it("should dispatch logout and reject for cloud environment", async () => {
     (config as any).isCloud = "true";
 
-    await expect(
-      attemptTokenRefresh("http://localhost:5080/api/org/_search"),
-    ).rejects.toThrow();
+    await expect(attemptTokenRefresh("http://localhost:5080/api/org/_search")).rejects.toThrow();
 
     expect(vi.mocked(store.dispatch)).toHaveBeenCalledWith("logout");
     expect(reloadMock).toHaveBeenCalled();
@@ -176,9 +172,7 @@ describe("attemptTokenRefresh", () => {
     };
     vi.mocked(axios.create).mockReturnValue(mockInstance as any);
 
-    await expect(
-      attemptTokenRefresh("http://localhost:5080/api/org/_search"),
-    ).rejects.toThrow();
+    await expect(attemptTokenRefresh("http://localhost:5080/api/org/_search")).rejects.toThrow();
 
     expect(vi.mocked(store.dispatch)).toHaveBeenCalledWith("logout");
     expect(reloadMock).toHaveBeenCalled();
@@ -190,11 +184,168 @@ describe("attemptTokenRefresh", () => {
 
   it("should dispatch logout and reject when neither cloud nor enterprise SSO", async () => {
     // Both flags are already "false" from beforeEach
-    await expect(
-      attemptTokenRefresh("http://localhost:5080/api/org/_search"),
-    ).rejects.toThrow();
+    await expect(attemptTokenRefresh("http://localhost:5080/api/org/_search")).rejects.toThrow();
 
     expect(vi.mocked(store.dispatch)).toHaveBeenCalledWith("logout");
     expect(reloadMock).toHaveBeenCalled();
   });
+});
+
+describe("response interceptor — license 403 handling", () => {
+  // Builds a real instance and returns the rejection handler it registered.
+  function errorHandler() {
+    const use = vi.fn();
+    vi.mocked(axios.create).mockReturnValue({
+      interceptors: { request: { use: vi.fn() }, response: { use } },
+    } as any);
+    http();
+    return use.mock.calls[0][1] as (error: unknown) => Promise<unknown>;
+  }
+
+  const forbidden = (data: Record<string, unknown>) => ({
+    response: { status: 403, data },
+    request: { responseURL: "http://localhost:5080/api/org/workflows" },
+    config: { url: "/api/org/workflows" },
+  });
+
+  beforeEach(() => {
+    (config as any).isEnterprise = "true";
+  });
+
+  afterEach(() => {
+    vi.clearAllMocks();
+    (config as any).isEnterprise = "false";
+  });
+
+  it("sends the missing features of a code 40001 denial to the top bar", async () => {
+    const error = forbidden({ code: 40001, error_detail: "oncall, workflows" });
+    (error.config as Record<string, unknown>).startedAt = 42;
+
+    await expect(errorHandler()(error)).rejects.toBe(error);
+
+    expect(addLicenseDeniedError).toHaveBeenCalledWith(["oncall", "workflows"], 42);
+    expect(recordForbidden).not.toHaveBeenCalled();
+  });
+
+  it("keeps a plain 403 on the RBAC access toast", async () => {
+    const error = forbidden({ code: 403, message: "Unauthorized Access" });
+
+    await expect(errorHandler()(error)).rejects.toBe(error);
+
+    expect(recordForbidden).toHaveBeenCalledTimes(1);
+    expect(addLicenseDeniedError).not.toHaveBeenCalled();
+  });
+});
+
+describe("http 403 interceptor", () => {
+  /** Builds an instance and returns the rejection handler it registered. */
+  const errorHandler = () => {
+    let onError: (error: any) => Promise<unknown> = () => Promise.resolve();
+    vi.mocked(axios.create).mockReturnValue({
+      interceptors: {
+        request: { use: vi.fn() },
+        response: {
+          use: (_ok: unknown, err: (error: any) => Promise<unknown>) => {
+            onError = err;
+          },
+        },
+      },
+    } as any);
+    http();
+    return onError;
+  };
+
+  const forbidden = (config: Record<string, unknown> = {}) => ({
+    response: { status: 403, data: {} },
+    request: { responseURL: "http://localhost:5080/api/v2/org/folders/alerts" },
+    config: { url: "/api/v2/org/folders/alerts", ...config },
+  });
+
+  beforeEach(() => {
+    (config as any).isEnterprise = "true";
+    (config as any).isCloud = "false";
+  });
+
+  afterEach(() => {
+    vi.clearAllMocks();
+    (config as any).isEnterprise = "false";
+  });
+
+  it("records a 403 with the access boundary", async () => {
+    const error = forbidden();
+    await expect(errorHandler()(error)).rejects.toBe(error);
+    expect(recordForbidden).toHaveBeenCalledWith({
+      url: "http://localhost:5080/api/v2/org/folders/alerts",
+      method: undefined,
+      routeKey: undefined,
+    });
+  });
+
+  it("stamps a new request with the current page but keeps a retried request's stamp", () => {
+    let stamp: (config: any) => any = (c) => c;
+    vi.mocked(axios.create).mockReturnValue({
+      interceptors: {
+        request: { use: (fn: (config: any) => any) => (stamp = fn) },
+        response: { use: vi.fn() },
+      },
+    } as any);
+    http();
+    currentAccessRouteKey.mockReturnValue("acme|settings" as any);
+    expect(stamp({}).accessRouteKey).toBe("acme|settings");
+    expect(stamp({ accessRouteKey: "acme|users" }).accessRouteKey).toBe("acme|users");
+    currentAccessRouteKey.mockReturnValue(undefined);
+  });
+
+  it("leaves a 403 unrecorded when the request opts out, and still rejects", async () => {
+    const error = forbidden({ skipAccessToast: true });
+    await expect(errorHandler()(error)).rejects.toBe(error);
+    expect(recordForbidden).not.toHaveBeenCalled();
+  });
+});
+
+describe("403 handling", () => {
+  let onRejected: (error: any) => Promise<any>;
+  const forbidden = (requestConfig: Record<string, unknown>) => ({
+    response: { status: 403, data: {} },
+    request: { responseURL: "http://localhost:5080/api/acme/x" },
+    config: { url: "/api/acme/x", ...requestConfig },
+  });
+
+  beforeEach(() => {
+    recordForbidden.mockClear();
+    vi.mocked(axios.create).mockReturnValue({
+      interceptors: {
+        request: { use: vi.fn() },
+        response: { use: (_ok: unknown, rejected: typeof onRejected) => (onRejected = rejected) },
+      },
+    } as any);
+    http();
+  });
+
+  afterEach(() => {
+    (config as any).isCloud = "false";
+    (config as any).isEnterprise = "false";
+  });
+
+  it.each([
+    ["enterprise", "isEnterprise"],
+    ["cloud", "isCloud"],
+  ])(
+    "on %s, records an unflagged 403 and stays silent on a silentForbidden one",
+    async (_, flag) => {
+      (config as any)[flag] = "true";
+
+      await expect(onRejected(forbidden({}))).rejects.toBeDefined();
+      expect(recordForbidden).toHaveBeenCalledWith({
+        url: "http://localhost:5080/api/acme/x",
+        method: undefined,
+        routeKey: undefined,
+      });
+
+      recordForbidden.mockClear();
+      const silent = forbidden({ silentForbidden: true });
+      await expect(onRejected(silent)).rejects.toBe(silent);
+      expect(recordForbidden).not.toHaveBeenCalled();
+    },
+  );
 });

@@ -1,4 +1,4 @@
-<!-- Copyright 2026 OpenObserve Inc.
+﻿<!-- Copyright 2026 OpenObserve Inc.
 
 This program is free software: you can redistribute it and/or modify
 it under the terms of the GNU Affero General Public License as published by
@@ -17,727 +17,1077 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 <!-- eslint-disable vue/v-on-event-hyphenation -->
 <!-- eslint-disable vue/attribute-hyphenation -->
 <template>
-  <div data-test="alert-list-page" class="q-pa-none flex flex-col">
-    <div
-      class="tw:w-full tw:px-[0.625rem] q-pt-xs"
+  <div data-test="alert-list-page" class="flex h-full flex-col">
+    <OPageLayout
+      overflow-first
+      bleed
       v-if="!showAddAlertDialog && !showImportAlertDialog"
+      :title="t('alerts.header')"
+      icon="shield-alert-outline"
+      :subtitle="t('alerts.subtitle')"
+      tabs-below
     >
-      <div class="card-container">
-        <div
-          class="flex justify-between full-width tw:py-3 tw:mb-[0.625rem] tw:px-4 tw:h-[68px] items-center"
-        >
-          <div class="tw:flex tw:items-center tw:gap-4">
-            <div
-              class="q-table__title tw:font-[600]"
-              data-test="alert-list-title"
-            >
-              {{ t("alerts.header") }}
-            </div>
-          </div>
-          <div class="flex q-ml-auto tw:ps-2 items-center">
-            <!-- Alert Tabs -->
-            <div class="app-tabs-container tw:h-[36px] q-mr-sm">
-              <app-tabs
-                class="tabs-selection-container"
-                :tabs="alertTabs"
-                v-model:active-tab="activeTab"
-                @update:active-tab="filterAlertsByTab"
-              />
-            </div>
-            <!-- Search for Alerts -->
-            <q-input
-              v-model="dynamicQueryModel"
-              dense
-              borderless
-              :placeholder="
-                searchAcrossFolders
-                  ? t('dashboard.searchAcross')
-                  : t('alerts.search')
-              "
-              data-test="alert-list-search-input"
-              :clearable="searchAcrossFolders"
-              @clear="clearSearchHistory"
-              :class="[
-                'o2-search-input',
-                isCompactToolbar ? 'alert-search-input' : '',
-              ]"
-            >
-              <template #prepend>
-                <q-icon class="o2-search-input-icon" name="search" />
+      <!-- The header names the GROUP the four tabs form — "Alerts" — not the
+           page; the active tab says which sibling you are on. Same title,
+           subtitle and icon on all four (PipelineSectionTabs makes the same
+           trade). -->
+      <template #header-tabs>
+        <AlertSectionTabs />
+      </template>
+
+      <template #actions>
+        <!-- The provider behind the Terraform export tab, which is otherwise
+             only discoverable once the export dialog is already open. -->
+        <OTooltip v-if="anomalyTabLicenseLocked" :content="anomalyLockedReason">
+          <span class="inline-flex">
+            <OButton data-test="alert-list-add-alert-btn" variant="primary" size="sm" disabled>
+              <template #icon-left>
+                <OIcon
+                  name="lock"
+                  class="lock-chip"
+                  size="sm"
+                  data-test="alert-list-add-anomaly-lock"
+                />
               </template>
-              <template v-if="isCompactToolbar" #append>
-                <q-toggle
-                  data-test="alert-list-search-across-folders-toggle"
-                  v-model="searchAcrossFolders"
-                  class="o2-toggle-button-xs"
-                  :class="
-                    store.state.theme === 'dark'
-                      ? 'o2-toggle-button-xs-dark'
-                      : 'o2-toggle-button-xs-light'
-                  "
-                  size="xs"
-                >
-                  <q-tooltip>
-                    {{
-                      searchAcrossFolders
-                        ? t('dashboard.searchSelf')
-                        : t('dashboard.searchAll')
-                    }}
-                  </q-tooltip>
-                </q-toggle>
-              </template>
-            </q-input>
-            <!-- All Folders toggle (normal resolution) -->
-            <div v-if="!isCompactToolbar" class="tw:ml-2">
-              <q-toggle
-                data-test="alert-list-search-across-folders-toggle"
-                v-model="searchAcrossFolders"
-                label="All Folders"
-                class="tw:h-[32px] tw:mr-3 o2-toggle-button-lg all-folders-toggle"
-                size="lg"
-              />
-              <q-tooltip
-                class="q-mt-lg"
-                anchor="top middle"
-                self="bottom middle"
-              >
-                {{
-                  searchAcrossFolders
-                    ? t("dashboard.searchSelf")
-                    : t("dashboard.searchAll")
-                }}
-              </q-tooltip>
-            </div>
-          </div>
-          <!-- Import button -->
-          <q-btn
-            :class="[
-              'q-ml-sm o2-secondary-button tw:h-[36px]',
-              isCompactToolbar
-                ? 'compact-icon-btn'
-                : '',
-            ]"
-            no-caps
-            flat
-            :label="isCompactToolbar ? undefined : t(`dashboard.import`)"
-            icon="file_upload"
-            @click="importAlert"
-            data-test="alert-import"
-          >
-            <q-tooltip v-if="isCompactToolbar">
-              {{ t("dashboard.import") }}
-            </q-tooltip>
-          </q-btn>
-          <!-- Add button — routes to anomaly creation on anomaly tab, alert creation otherwise -->
-          <q-btn
-            data-test="alert-list-add-alert-btn"
-            class="q-ml-sm o2-primary-button tw:h-[36px]"
-            no-caps
-            flat
-            :disable="!destinations.length || !templates.length"
-            :title="!destinations.length ? t('alerts.noDestinations') : ''"
-            :label="t(`alerts.add`)"
-            @click="
-              activeTab === 'anomalyDetection'
-                ? router.push({
-                    name: 'addAnomalyDetection',
-                    query: {
-                      org_identifier:
-                        store.state.selectedOrganization.identifier,
-                      folder: activeFolderId,
-                      tab: activeTab,
-                    },
-                  })
-                : showAddUpdateFn({})
-            "
+              {{ t(`alerts.add`) }}
+            </OButton>
+          </span>
+        </OTooltip>
+        <!-- Add button — routes to anomaly creation on anomaly tab, alert creation otherwise -->
+        <OButton
+          v-else
+          data-test="alert-list-add-alert-btn"
+          variant="primary"
+          size="sm"
+          :disabled="!templates.length"
+          :aria-label="
+            hasNewDraft ? t('common.editorDraft.newDot', { label: t('alerts.add') }) : undefined
+          "
+          @click="
+            activeTab === 'anomalyDetection'
+              ? router.push({
+                  name: 'addAnomalyDetection',
+                  query: {
+                    org_identifier: store.state.selectedOrganization.identifier,
+                    folder: activeFolderId,
+                    tab: activeTab,
+                  },
+                })
+              : showAddUpdateFn({})
+          "
+          >{{ t(`alerts.add`) }}
+          <EditorDraftDot
+            v-if="hasNewDraft"
+            :saved-at="newDraftSavedAt"
+            corner
+            data-test="alert-list-add-alert-draft-dot"
           />
+        </OButton>
+      </template>
+
+      <template #actions-overflow>
+        <IacRegistryLinks data-test="alert-list-iac-registries" :compact="isCompactToolbar" />
+        <!-- Import button -->
+        <OButton
+          :class="isCompactToolbar ? 'min-w-0! px-2! py-0!' : ''"
+          variant="outline"
+          size="sm"
+          @click="importAlert"
+          data-test="alert-import"
+          icon-left="upload-file"
+        >
+          <template v-if="!isCompactToolbar">{{ t(`dashboard.import`) }}</template>
+          <OTooltip
+            v-if="isCompactToolbar"
+            :content="t('dashboard.import')"
+            side="bottom"
+            shortcut-id="alertsImport"
+          />
+        </OButton>
+        <OButton
+          v-if="showAlertLibrary"
+          :class="isCompactToolbar ? 'min-w-0! px-2! py-0!' : ''"
+          variant="outline"
+          size="sm"
+          icon-left="menu-book"
+          data-test="alert-list-alert-library-btn"
+          @click="goToAlertLibrary"
+        >
+          <template v-if="!isCompactToolbar">{{ t("alerts.alertLibrary") }}</template>
+          <OTooltip v-if="isCompactToolbar" :content="t('alerts.alertLibrary')" side="bottom" />
+        </OButton>
+      </template>
+
+      <div data-test="alert-list-splitter" class="flex min-h-0 flex-1 max-md:flex-col">
+        <!-- Left: FolderList -->
+        <div
+          class="w-rail max-md:border-border-default h-full shrink-0 max-md:h-auto max-md:w-full max-md:border-b"
+        >
+          <div class="h-full">
+            <FolderList type="alerts" @update:activeFolderId="updateActiveFolderId" />
+          </div>
+        </div>
+        <!-- Right: Table -->
+        <div class="h-full min-w-0 flex-1 max-md:h-auto max-md:min-h-0">
+          <div class="bg-card-glass-bg flex h-full flex-col">
+            <!-- Alert List Table (shows all alert types including anomaly detection rows) -->
+            <OTable
+              class="min-h-0 flex-1"
+              ref="oTableRef"
+              :frame="false"
+              v-model:selected-ids="selectedAlertIds"
+              :is-row-selectable="(row: any) => !anomalyRowLocked(row)"
+              selection="multiple"
+              data-test="alert-list-table"
+              :data="displayedAlerts"
+              :columns="columns"
+              show-index
+              row-key="alert_id"
+              :loading="loading"
+              :loading-reset-key="`${activeFolderId}:${activeTab}`"
+              :forbidden="anomalyTabLicenseLocked ? ['anomaly_detection'] : forbidden"
+              forbidden-resource="alert_folders"
+              pagination="client"
+              :page-size="pageSize"
+              :page-size-options="pageSizeOptions"
+              :current-page="currentPage"
+              @update:current-page="onPageChange"
+              @update:page-size="pageSize = $event"
+              :sort-by="sortBy"
+              :sort-order="sortOrder"
+              @update:sort-by="sortBy = $event"
+              @update:sort-order="sortOrder = $event"
+              width="100%"
+              :show-global-filter="false"
+              :default-columns="false"
+              :enable-column-resize="true"
+              :persist-columns="true"
+              table-id="alerts-alert-list"
+              :row-class="alertRowClass"
+              :get-row-style="alertRowStyle"
+              @row-click="triggerExpand"
+            >
+              <!-- Summary strip: at-a-glance operational counts for the folder.
+                     Rendered via OTable's #subheader slot so it sits BELOW the
+                     search/tabs and above the rows. Always rendered (skeleton
+                     while loading) so data arriving never shifts the layout. -->
+              <template #subheader>
+                <div
+                  class="px-page-edge border-table-row-divider border-b py-1.5"
+                  data-test="alert-list-summary"
+                >
+                  <OStatStrip
+                    :items="summaryStats"
+                    :loading="loading"
+                    compact
+                    selectable
+                    :selected-key="stateFilter"
+                    default-key="total"
+                    @select="onStatSelect"
+                  />
+                </div>
+              </template>
+
+              <!-- Toolbar: alert-type filter + search (inline folder scope) + refresh. -->
+              <template #toolbar>
+                <!-- A container, not a viewport breakpoint: the folder rail squeezes this toolbar at any width. -->
+                <div
+                  class="@container/alert-toolbar flex min-w-0 flex-1 flex-wrap items-center gap-2 gap-y-1.5 max-md:contents"
+                >
+                  <OToggleGroup
+                    mobile-dropdown
+                    :model-value="activeTab"
+                    data-test="alert-list-tabs"
+                    @update:model-value="(v) => onAlertTabChange(v as string)"
+                  >
+                    <template v-for="tab in alertTabs" :key="tab.value">
+                      <OToggleGroupItem
+                        :value="tab.value"
+                        size="sm"
+                        :icon-left="tab.icon"
+                        :icon-right="tab.locked ? 'lock' : undefined"
+                        :tooltip="tab.locked ? anomalyLockedReason : undefined"
+                        :title="lgUp || tab.locked ? undefined : tab.label"
+                        :data-test="`alert-list-tab-${tab.value}`"
+                      >
+                        <span class="@max-[42rem]/alert-toolbar:hidden">{{ tab.label }}</span>
+                      </OToggleGroupItem>
+                    </template>
+                  </OToggleGroup>
+                  <!-- flex-1 is basis-0, so the min-w floor is what wraps the input before its scope chips spill. -->
+                  <div class="min-w-0 flex-1 md:max-lg:min-w-80">
+                    <OInput
+                      v-model="dynamicQueryModel"
+                      :placeholder="
+                        searchAcrossFolders ? t('dashboard.searchAcross') : t('alerts.search')
+                      "
+                      :clearable="searchAcrossFolders"
+                      @clear="clearSearchHistory"
+                      data-test="alert-list-search-input"
+                      class="w-full"
+                    >
+                      <template #icon-left>
+                        <OIcon name="search" size="sm" />
+                      </template>
+                      <template #icon-right>
+                        <OToggleGroup
+                          :model-value="searchAcrossFolders ? 'all' : 'this'"
+                          type="single"
+                          class="me-1 self-center"
+                          @update:model-value="(v) => (searchAcrossFolders = v === 'all')"
+                        >
+                          <OToggleGroupItem
+                            value="this"
+                            size="xs"
+                            icon-left="folder-outline"
+                            data-test="alert-list-search-scope-current"
+                            :title="t('alerts.searchThisFolderTooltip')"
+                            ><span class="max-md:hidden @max-[34rem]/alert-toolbar:hidden">{{
+                              t("alerts.searchThisFolder")
+                            }}</span></OToggleGroupItem
+                          >
+                          <OToggleGroupItem
+                            value="all"
+                            size="xs"
+                            icon-left="search"
+                            data-test="alert-list-search-across-folders-toggle"
+                            :title="t('alerts.searchAllFoldersTooltip')"
+                            ><span class="max-md:hidden @max-[34rem]/alert-toolbar:hidden">{{
+                              t("alerts.searchAllFolders")
+                            }}</span></OToggleGroupItem
+                          >
+                        </OToggleGroup>
+                      </template>
+                    </OInput>
+                  </div>
+                </div>
+              </template>
+              <template #toolbar-trailing>
+                <ORefreshButton
+                  layout="inline"
+                  variant="outline"
+                  :last-run-at="lastUpdatedAt"
+                  :loading="fetching"
+                  shortcut-id="alertsRefresh"
+                  data-test="alert-list-refresh-btn"
+                  @click="refreshAlerts"
+                />
+              </template>
+
+              <template #cell-name="{ row }">
+                <div
+                  class="flex min-w-0 items-center gap-2 overflow-hidden"
+                  :data-test="`alert-list-${row.name}-name-cell`"
+                >
+                  <!-- Type chip: glyph + colour by alert type -->
+                  <span
+                    class="rounded-default bg-surface-subtle grid h-6 w-6 shrink-0 place-items-center"
+                  >
+                    <OIcon :name="typeIconName(row)" size="sm" :class="typeIconClass(row)" />
+                  </span>
+                  <OTruncatedText>{{ row.name || "--" }}</OTruncatedText>
+                  <EditorDraftDot
+                    v-if="alertDrafts.ids.has(row.alert_id)"
+                    :saved-at="alertDrafts.savedAt(row.alert_id)"
+                    :data-test="`alert-list-${row.name}-draft-dot`"
+                  />
+                  <AckChip
+                    v-if="row.ack"
+                    :ack="row.ack"
+                    :data-test="`alert-list-${row.name}-acked`"
+                  />
+                  <MutedChip
+                    v-if="row.active_downtime"
+                    :downtime="row.active_downtime"
+                    :data-test="`alert-list-${row.name}-muted`"
+                  />
+                  <template v-if="row.alert_type === 'Composite'">
+                    <OTag
+                      variant="warning-soft"
+                      size="sm"
+                      :label="t('alerts.compositeAlert')"
+                      :data-test="`alert-list-composite-badge-${row.alert_id}`"
+                    />
+                    <span
+                      class="text-text-secondary text-xs whitespace-nowrap"
+                      :data-test="`alert-list-child-count-${row.alert_id}`"
+                    >
+                      {{ t("alerts.composite.childrenCount", { count: row.child_count }) }}
+                    </span>
+                  </template>
+                  <span
+                    v-if="
+                      row.referenced_by_composite_count > 0 ||
+                      (referenceDrawerOpen &&
+                        !referenceConflictCode &&
+                        referenceAlertId === row.alert_id)
+                    "
+                    :data-test="`alert-list-reference-count-${row.alert_id}`"
+                  >
+                    <CompositeReferencesDrawer
+                      :open="
+                        referenceDrawerOpen &&
+                        !referenceConflictCode &&
+                        referenceAlertId === row.alert_id
+                      "
+                      :reference-count="row.referenced_by_composite_count ?? 0"
+                      :references="referenceRows"
+                      :hidden-reference-count="hiddenReferenceCount"
+                      @update:open="handleReferenceOpen($event, row)"
+                      @navigate="navigateToReference"
+                    />
+                  </span>
+                  <!-- An SLO alert has no stream, so this is the only thing on
+                       the row that says what it watches. The badge marks the
+                       family; the label names the SLO and goes there. -->
+                  <template v-if="isSloRow(row)">
+                    <!-- `indigo-soft`, not teal: teal is already `scheduled` in
+                         badgeGroups, and two alert families wearing the same
+                         colour in one table is worse than no colour at all. -->
+                    <OTag
+                      variant="indigo-soft"
+                      size="sm"
+                      :label="t('alerts.sloBadge')"
+                      :data-test="`alert-list-${row.name}-slo-badge`"
+                    />
+                    <!-- A real <button>, not a clickable span: this is the
+                         row's second navigation target and has to be reachable
+                         from the keyboard. `@click.stop` is belt-and-braces —
+                         OTableBodyRow's own click handler already ignores
+                         events originating in a button — but the row click
+                         navigates elsewhere, and that is not a default worth
+                         depending on another component to keep. -->
+                    <OTruncatedText
+                      v-if="row.slo_id"
+                      as="button"
+                      type="button"
+                      class="text-text-link hover:underline"
+                      :aria-label="t('alerts.sloColumn') + ': ' + sloLabel(row)"
+                      :data-test="`alert-list-${row.name}-slo-link`"
+                      @click.stop="goToSlo(row)"
+                    >
+                      {{ sloLabel(row) }}
+                    </OTruncatedText>
+                  </template>
+                </div>
+                <!-- Composite rows have no stream/query summary: show the
+                     name-resolved expression the backend supplied instead. -->
+                <OTruncatedText
+                  v-if="row.alert_type === 'Composite' && row.conditions && row.conditions !== '--'"
+                  class="text-text-secondary block text-xs"
+                  :data-test="`alert-list-composite-expression-${row.alert_id}`"
+                >
+                  {{ row.conditions }}
+                </OTruncatedText>
+              </template>
+
+              <template #cell-owner="{ row }">
+                <OUserCell :value="row.owner" />
+              </template>
+
+              <template #cell-frequency="{ row }">
+                {{
+                  row.frequency
+                    ? row.frequency_type == "cron"
+                      ? row.frequency
+                      : t("pipeline.frequencyMins", { count: row.frequency })
+                    : "--"
+                }}
+              </template>
+
+              <template #cell-last_triggered_at="{ row }">
+                <OTimeCell
+                  :value="row.last_triggered_at_raw"
+                  unit="us"
+                  mode="relative"
+                  :timezone="store.state.timezone"
+                  :empty-label="t('alerts.anomaly.retrainNever')"
+                />
+              </template>
+
+              <template #cell-last_satisfied_at="{ row }">
+                <span class="inline-flex min-w-0 items-center gap-1.5">
+                  <span
+                    v-if="['hot', 'warm'].includes(recencyLevel(row.last_satisfied_at_raw))"
+                    class="h-1.5 w-1.5 shrink-0 rounded-full"
+                    :class="
+                      recencyLevel(row.last_satisfied_at_raw) === 'hot'
+                        ? 'bg-warning-500 motion-safe:animate-pulse'
+                        : 'bg-text-muted'
+                    "
+                  />
+                  <OTimeCell
+                    :value="row.last_satisfied_at"
+                    unit="iso"
+                    mode="absolute"
+                    :timezone="store.state.timezone"
+                    :empty-label="t('alerts.anomaly.retrainNever')"
+                  />
+                </span>
+              </template>
+
+              <template #cell-status="{ row }">
+                <span v-if="row.status && row.status !== '--'" class="relative inline-flex">
+                  <OTag type="alertStatus" :value="row.status" />
+                  <OTooltip
+                    v-if="
+                      (row.status === 'failed' || isAnomalyDataReadinessStatus(row.status)) &&
+                      row.last_error
+                    "
+                    :max-width="'25rem'"
+                    :content="row.last_error"
+                  />
+                </span>
+                <span v-else class="text-text-body">—</span>
+              </template>
+
+              <!-- Priority (PT-3). Unset renders an em dash, not a chip:
+                   most alerts have none and a wall of grey chips is noise. -->
+              <template #cell-priority="{ row }">
+                <OTag
+                  v-if="row.priority"
+                  type="alertPriority"
+                  :value="`p${row.priority}`"
+                  :data-test="`alert-list-${row.name}-priority`"
+                />
+                <span v-else class="text-text-secondary">—</span>
+              </template>
+
+              <!-- Which team this alert pages. Only an alert that NAMES a team
+                   can be answered here: every other one is routed from the
+                   identity dimensions of the row that fires, which an alert
+                   definition does not carry, so it is resolved at fire time and
+                   says so rather than guessing. -->
+              <template #cell-oncall_team="{ row }">
+                <OTag
+                  v-if="row.oncall_team"
+                  type="exampleChip"
+                  value="dim"
+                  :label="oncallTeamName(row.oncall_team)"
+                  :data-test="`alert-list-${row.name}-oncall-team`"
+                />
+                <OTooltip v-else :content="t('alerts.oncallTeamFromRules')">
+                  <span class="text-text-secondary text-2xs">
+                    {{ t("alerts.oncallTeamAtFireTime") }}
+                  </span>
+                </OTooltip>
+              </template>
+
+              <template #cell-tags="{ row }">
+                <FitItems v-if="row.tags?.length" :items="row.tags">
+                  <template #default="{ item }">
+                    <OTag
+                      type="exampleChip"
+                      value="dim"
+                      class="max-w-full"
+                      :data-test="`alert-list-${row.name}-tag`"
+                    >
+                      <span class="truncate">{{ item }}</span>
+                    </OTag>
+                  </template>
+                  <template #more="{ count }">
+                    <OTooltip :content="row.tags.join(', ')">
+                      <span class="text-text-secondary text-2xs">+{{ count }}</span>
+                    </OTooltip>
+                  </template>
+                </FitItems>
+                <span v-else class="text-text-secondary">—</span>
+              </template>
+
+              <!--
+                Multi-alert fan-out summary (§5.4). Both counts come from the
+                rollup row and are PRE-cap, so they keep telling the truth when
+                the M-6 cap truncates what is actually tracked. Each is rendered
+                with a `≥` when its persisted lower-bound marker says the fetch
+                page could not prove exactness — under-reporting silently is the
+                failure M-6 forbids.
+              -->
+              <template #cell-groups="{ row }">
+                <div
+                  v-if="
+                    row.multi_alert &&
+                    row.groups_observed !== undefined &&
+                    row.groups_observed !== null
+                  "
+                  class="flex flex-wrap items-center gap-1"
+                  :data-test="`alert-list-${row.name}-groups`"
+                >
+                  <OTag
+                    v-if="row.groups_firing"
+                    type="alertLevel"
+                    value="critical"
+                    :label="
+                      t('alerts.groups.firingCount', {
+                        count: formatGroupCount(
+                          row.groups_firing,
+                          row.groups_firing_is_lower_bound,
+                        ),
+                      })
+                    "
+                    size="sm"
+                  />
+                  <OTag
+                    v-else
+                    variant="default-soft"
+                    dot
+                    :label="t('alerts.groups.firingCount', { count: 0 })"
+                    size="sm"
+                    :data-test="`alert-list-${row.name}-groups-none-firing`"
+                  />
+                  <span class="text-text-secondary text-2xs">
+                    {{
+                      t("alerts.groups.ofNGroups", {
+                        count: formatGroupCount(
+                          row.groups_observed,
+                          row.groups_observed_is_lower_bound,
+                        ),
+                      })
+                    }}
+                  </span>
+                </div>
+                <span v-else class="text-text-secondary">—</span>
+              </template>
+
+              <template #cell-last_outcome="{ row }">
+                <!--
+                  Only rendered for enabled alerts: a disabled alert keeps
+                  whatever outcome it last recorded, so showing it would display
+                  "Firing" forever on something that is not running.
+                -->
+                <OTooltip
+                  v-if="showRunOutcome(row) && isMutedFiring(row)"
+                  :content="
+                    t('alerts.downtimes.mute.firingMutedTooltip', {
+                      name: row.active_downtime.name,
+                    })
+                  "
+                >
+                  <OTag
+                    variant="default-soft"
+                    icon="notifications-paused"
+                    size="sm"
+                    :label="t('alerts.downtimes.mute.firingMuted')"
+                    :data-test="`alert-list-${row.name}-last-outcome`"
+                  />
+                </OTooltip>
+                <OTooltip v-else-if="isAckedFiring(row)" :content="runOutcomeTooltip(row)">
+                  <OTag
+                    variant="default-soft"
+                    icon="person"
+                    size="sm"
+                    :label="t('alerts.ack.firingAcknowledged')"
+                    :data-test="`alert-list-${row.name}-last-outcome`"
+                  />
+                </OTooltip>
+                <OTooltip v-else-if="showRunOutcome(row)" :content="runOutcomeTooltip(row)">
+                  <OTag
+                    type="alertState"
+                    :value="row.last_outcome"
+                    size="sm"
+                    :data-test="`alert-list-${row.name}-last-outcome`"
+                  />
+                </OTooltip>
+                <span v-else class="text-text-body">—</span>
+              </template>
+
+              <template #cell-folder_name="{ row }">
+                <div @click.stop="updateActiveFolderId(row.folder_name.id)">
+                  {{ row.folder_name.name }}
+                </div>
+              </template>
+
+              <template #cell-actions="{ row }">
+                <div class="actions-container flex items-center">
+                  <div
+                    data-test="alert-list-loading-alert"
+                    v-if="alertStateLoadingMap[row.uuid]"
+                    style="display: inline-block; width: 2.07125rem; height: auto"
+                    class="ms-1 flex items-center justify-center max-md:hidden"
+                    :title="row.enabled ? t('common.turningOff') : t('common.turningOn')"
+                  >
+                    <OSpinner size="xs" />
+                  </div>
+                  <OTooltip
+                    v-else-if="anomalyRowLocked(row)"
+                    side="bottom"
+                    :content="anomalyLockedReason"
+                  >
+                    <span class="ms-1 inline-flex max-md:hidden">
+                      <OButton
+                        :data-row-action="row.enabled ? 'pause' : 'resume'"
+                        :data-test="`alert-list-${row.name}-pause-start-alert`"
+                        :aria-label="row.enabled ? t('alerts.pause') : t('alerts.start')"
+                        variant="ghost"
+                        size="icon-sm"
+                        icon-left="lock"
+                        disabled
+                      />
+                    </span>
+                  </OTooltip>
+                  <OButton
+                    v-else
+                    :data-row-action="row.enabled ? 'pause' : 'resume'"
+                    :data-test="`alert-list-${row.name}-pause-start-alert`"
+                    class="ms-1 max-md:hidden"
+                    :variant="row.enabled ? 'ghost-destructive' : 'ghost-success'"
+                    size="icon-sm"
+                    :icon-left="row.enabled ? 'pause' : 'play-arrow'"
+                    @click.stop="toggleAlertState(row)"
+                  >
+                    <OTooltip
+                      side="bottom"
+                      :content="row.enabled ? t('alerts.pause') : t('alerts.start')"
+                      :shortcut-id="row.enabled ? 'alertsRowPause' : undefined"
+                    />
+                  </OButton>
+                  <OTooltip
+                    v-if="rowAnomalyLocked(row)"
+                    side="bottom"
+                    :content="anomalyLockedReason"
+                  >
+                    <span class="inline-flex max-md:hidden">
+                      <OButton
+                        data-row-action="edit"
+                        :data-test="`alert-list-${row.name}-update-alert`"
+                        :aria-label="t('alerts.edit')"
+                        variant="ghost"
+                        size="icon-sm"
+                        icon-left="lock"
+                        disabled
+                      />
+                    </span>
+                  </OTooltip>
+                  <OButton
+                    v-else
+                    data-row-action="edit"
+                    :data-test="`alert-list-${row.name}-update-alert`"
+                    variant="ghost"
+                    size="icon-sm"
+                    icon-left="edit"
+                    class="max-md:hidden"
+                    @click.stop="editAlert(row)"
+                  >
+                    <OTooltip
+                      side="bottom"
+                      :content="t('alerts.edit')"
+                      shortcut-id="alertsRowEdit"
+                    />
+                  </OButton>
+                  <!-- Clone is disabled for SLO alerts (D1). The explanation
+                       hangs off this WRAPPER, not off the button: a disabled
+                       button receives no pointer events, so a tooltip anchored
+                       to it would never open — leaving a greyed-out control
+                       with no way to find out why. -->
+                  <span class="inline-flex max-md:hidden">
+                    <OTooltip
+                      v-if="anomalyRowLocked(row)"
+                      side="bottom"
+                      :content="anomalyLockedReason"
+                    />
+                    <OTooltip
+                      v-else-if="isSloRow(row)"
+                      side="bottom"
+                      :content="t('alerts.sloCloneDisabled')"
+                    />
+                    <OButton
+                      data-row-action="duplicate"
+                      variant="ghost"
+                      size="icon-sm"
+                      :icon-left="anomalyRowLocked(row) ? 'lock' : 'content-copy'"
+                      :disabled="isSloRow(row) || anomalyRowLocked(row)"
+                      :aria-label="isSloRow(row) ? t('alerts.sloCloneDisabled') : t('alerts.clone')"
+                      @click.stop="duplicateAlert(row)"
+                      :data-test="`alert-list-${row.name}-clone-alert`"
+                    >
+                      <OTooltip
+                        v-if="!isSloRow(row) && !anomalyRowLocked(row)"
+                        side="bottom"
+                        :content="t('alerts.clone')"
+                        shortcut-id="alertsRowDuplicate"
+                      />
+                    </OButton>
+                  </span>
+                  <!-- Hidden proxies so the row-hover shortcuts work for
+                         actions that live in the more-menu dropdown (which is
+                         teleported out of the row DOM): x = export, Del = delete. -->
+                  <button
+                    type="button"
+                    data-row-action="export"
+                    class="hidden"
+                    tabindex="-1"
+                    aria-hidden="true"
+                    @click.stop="exportAlert(row)"
+                  />
+                  <button
+                    type="button"
+                    data-row-action="delete"
+                    class="hidden"
+                    tabindex="-1"
+                    aria-hidden="true"
+                    @click.stop="showDeleteDialogFn({ row })"
+                  />
+                  <ODropdown>
+                    <template #trigger>
+                      <OButton
+                        variant="ghost"
+                        size="icon-sm"
+                        icon-left="more-vert"
+                        :aria-label="t('alerts.moreActions')"
+                        @click.stop="openMenu($event, row)"
+                        :data-test="`alert-list-${row.name}-more-options`"
+                      />
+                    </template>
+                    <ODropdownItem
+                      class="md:hidden"
+                      :disabled="!!alertStateLoadingMap[row.uuid] || anomalyRowLocked(row)"
+                      :focusable-unavailable="anomalyRowLocked(row)"
+                      :description="anomalyRowLocked(row) ? anomalyLockedReason : undefined"
+                      :data-test="`alert-list-${row.name}-pause-start-alert-menu`"
+                      @select="toggleAlertState(row)"
+                    >
+                      <template #icon-left>
+                        <OIcon
+                          :class="anomalyRowLocked(row) ? 'lock-chip' : undefined"
+                          :name="
+                            anomalyRowLocked(row) ? 'lock' : row.enabled ? 'pause' : 'play-arrow'
+                          "
+                          size="sm"
+                        />
+                      </template>
+                      {{ row.enabled ? t("alerts.pause") : t("alerts.start") }}
+                    </ODropdownItem>
+                    <ODropdownItem
+                      class="md:hidden"
+                      :disabled="rowAnomalyLocked(row)"
+                      :focusable-unavailable="rowAnomalyLocked(row)"
+                      :description="rowAnomalyLocked(row) ? anomalyLockedReason : undefined"
+                      :data-test="`alert-list-${row.name}-update-alert-menu`"
+                      @select="editAlert(row)"
+                    >
+                      <template #icon-left>
+                        <OIcon
+                          :class="rowAnomalyLocked(row) ? 'lock-chip' : undefined"
+                          :name="rowAnomalyLocked(row) ? 'lock' : 'edit'"
+                          size="sm"
+                        />
+                      </template>
+                      {{ t("alerts.edit") }}
+                    </ODropdownItem>
+                    <ODropdownItem
+                      class="md:hidden"
+                      :disabled="isSloRow(row) || anomalyRowLocked(row)"
+                      :focusable-unavailable="anomalyRowLocked(row)"
+                      :description="anomalyRowLocked(row) ? anomalyLockedReason : undefined"
+                      :data-test="`alert-list-${row.name}-clone-alert-menu`"
+                      @select="duplicateAlert(row)"
+                    >
+                      <template #icon-left>
+                        <OIcon
+                          :class="anomalyRowLocked(row) ? 'lock-chip' : undefined"
+                          :name="anomalyRowLocked(row) ? 'lock' : 'content-copy'"
+                          size="sm"
+                        />
+                      </template>
+                      {{ t("alerts.clone") }}
+                    </ODropdownItem>
+                    <ODropdownSeparator class="md:hidden" />
+                    <ODropdownItem
+                      :disabled="anomalyRowLocked(row)"
+                      :focusable-unavailable="anomalyRowLocked(row)"
+                      :description="anomalyRowLocked(row) ? anomalyLockedReason : undefined"
+                      :data-test="`alert-list-${row.name}-move-alert`"
+                      @select="moveAlertToAnotherFolder(row)"
+                    >
+                      <template #icon-left>
+                        <OIcon
+                          :class="anomalyRowLocked(row) ? 'lock-chip' : undefined"
+                          :name="anomalyRowLocked(row) ? 'lock' : 'drive-file-move'"
+                          size="sm"
+                        />
+                      </template>
+                      {{ t("common.move") }}
+                    </ODropdownItem>
+                    <template v-if="canAcknowledgeRow(row)">
+                      <ODropdownSeparator />
+                      <ODropdownItem
+                        :data-test="`alert-list-${row.name}-acknowledge`"
+                        @select="acknowledgeRow(row)"
+                      >
+                        <template #icon-left>
+                          <OIcon name="check" size="sm" />
+                        </template>
+                        {{ t("alerts.ack.acknowledge") }}
+                      </ODropdownItem>
+                    </template>
+                    <template v-if="downtimesEnabled && !anomalyRowLocked(row)">
+                      <ODropdownSeparator />
+                      <template v-if="isAlertScopedMute(row) && row.active_downtime">
+                        <MuteMenuItems
+                          labels="extend"
+                          until-clear
+                          :data-test-prefix="`alert-list-${row.name}-extend`"
+                          @preset="(secs) => extendRow(row, { minutes: secs / 60 })"
+                          @until-clear="extendRow(row, { untilClear: true })"
+                          @until="openExtendUntil(row)"
+                        />
+                        <ODropdownItem
+                          variant="destructive"
+                          :data-test="`alert-list-${row.name}-end-mute`"
+                          @select="endRowMute(row)"
+                        >
+                          <template #icon-left>
+                            <OIcon name="notifications-active" size="sm" />
+                          </template>
+                          {{ t("alerts.downtimes.mute.endNow") }}
+                        </ODropdownItem>
+                      </template>
+                      <MuteMenuItems
+                        v-else
+                        :data-test-prefix="`alert-list-${row.name}-mute`"
+                        :until-clear="isAlertScopedMute(row)"
+                        @preset="(secs) => muteRowFor(row, secs)"
+                        @until-clear="muteRowUntilClear(row)"
+                        @until="openRowMuteDialog(row)"
+                      />
+                    </template>
+                    <ODropdownSeparator />
+                    <ODropdownItem
+                      :disabled="anomalyRowLocked(row)"
+                      :focusable-unavailable="anomalyRowLocked(row)"
+                      :description="anomalyRowLocked(row) ? anomalyLockedReason : undefined"
+                      :data-test="`alert-list-${row.name}-delete-alert`"
+                      variant="destructive"
+                      shortcut-id="alertsRowDelete"
+                      @select="showDeleteDialogFn({ row })"
+                    >
+                      <template #icon-left>
+                        <OIcon
+                          :class="anomalyRowLocked(row) ? 'lock-chip' : undefined"
+                          :name="anomalyRowLocked(row) ? 'lock' : 'delete'"
+                          size="sm"
+                        />
+                      </template>
+                      {{ t("alerts.delete") }}
+                    </ODropdownItem>
+                    <ODropdownSeparator />
+                    <ODropdownItem
+                      :disabled="anomalyRowLocked(row)"
+                      :focusable-unavailable="anomalyRowLocked(row)"
+                      :description="anomalyRowLocked(row) ? anomalyLockedReason : undefined"
+                      :data-test="`alert-list-${row.name}-export-alert`"
+                      shortcut-id="alertsRowExport"
+                      @select="exportAlert(row)"
+                    >
+                      <template #icon-left>
+                        <OIcon
+                          size="sm"
+                          :class="anomalyRowLocked(row) ? 'lock-chip' : undefined"
+                          :name="anomalyRowLocked(row) ? 'lock' : 'download'"
+                        />
+                      </template>
+                      {{ t("common.export") }}
+                    </ODropdownItem>
+                    <ODropdownSeparator />
+                    <!-- Anomaly Detection: Trigger Detection + Re-train -->
+                    <template v-if="row.type === 'anomaly'">
+                      <ODropdownItem
+                        :disabled="anomalyLicenseLocked"
+                        :focusable-unavailable="anomalyLicenseLocked"
+                        :description="anomalyLicenseLocked ? anomalyLockedReason : undefined"
+                        :data-test="`alert-list-${row.name}-trigger-detection`"
+                        @select="triggerAlert(row)"
+                      >
+                        <template #icon-left>
+                          <OIcon
+                            size="sm"
+                            :class="anomalyLicenseLocked ? 'lock-chip' : undefined"
+                            :name="anomalyLicenseLocked ? 'lock' : 'sound-sampler'"
+                          />
+                        </template>
+                        {{ t("alerts.triggerDetection") }}
+                      </ODropdownItem>
+                      <ODropdownItem
+                        :disabled="anomalyLicenseLocked"
+                        :focusable-unavailable="anomalyLicenseLocked"
+                        :description="anomalyLicenseLocked ? anomalyLockedReason : undefined"
+                        :data-test="`alert-list-${row.name}-retrain-anomaly`"
+                        @select="retrainAnomaly(row)"
+                      >
+                        <template #icon-left>
+                          <OIcon
+                            size="sm"
+                            :class="anomalyLicenseLocked ? 'lock-chip' : undefined"
+                            :name="anomalyLicenseLocked ? 'lock' : 'replay'"
+                          />
+                        </template>
+                        {{ t("alerts.retrain") }}
+                      </ODropdownItem>
+                    </template>
+                    <!-- Regular alerts: Trigger Alert item -->
+                    <ODropdownItem
+                      v-else
+                      :data-test="`alert-list-${row.name}-trigger-alert`"
+                      @select="triggerAlert(row)"
+                    >
+                      <template #icon-left>
+                        <OIcon size="sm" name="sound-sampler" />
+                      </template>
+                      {{ t("alerts.triggerAlert") }}
+                    </ODropdownItem>
+                  </ODropdown>
+                </div>
+              </template>
+
+              <template #empty>
+                <OEmptyState
+                  v-if="!templates.length"
+                  size="hero"
+                  preset="no-alert-templates"
+                  :description="t('alerts.noTemplatesMsg')"
+                  data-test="alert-list-create-template-text"
+                  @action="routeTo('alertTemplates')"
+                />
+                <OEmptyState
+                  v-else
+                  size="block"
+                  preset="no-alerts"
+                  :filtered="!!(filterQuery || searchQuery || stateFilter)"
+                  @action="
+                    (id) =>
+                      id === 'clear-filters' &&
+                      ((filterQuery = ''), (searchQuery = ''), (stateFilter = null))
+                  "
+                >
+                  <!-- First run only: the filtered state keeps its single Clear filters action. -->
+                  <template v-if="!(filterQuery || searchQuery || stateFilter)" #actions>
+                    <OButton
+                      v-if="showAlertLibrary"
+                      variant="primary"
+                      size="lg"
+                      icon-left="menu-book"
+                      data-test="alert-list-empty-alert-library"
+                      @click="goToAlertLibrary"
+                    >
+                      {{ t("alerts.alertLibrary") }}
+                    </OButton>
+                    <OButton
+                      v-if="!showAlertLibrary"
+                      variant="primary"
+                      size="lg"
+                      icon-left="add"
+                      data-test="alert-list-empty-new-alert"
+                      @click="showAddUpdateFn({})"
+                    >
+                      {{ t("emptyState.noAlerts.action") }}
+                    </OButton>
+                    <OButton
+                      variant="outline"
+                      size="lg"
+                      icon-left="upload-file"
+                      data-test="alert-list-empty-import"
+                      @click="importAlert"
+                    >
+                      {{ t("alerts.importAlert") }}
+                    </OButton>
+                    <OButton
+                      v-if="showAlertLibrary"
+                      variant="outline"
+                      size="lg"
+                      icon-left="add"
+                      data-test="alert-list-empty-new-alert"
+                      @click="showAddUpdateFn({})"
+                    >
+                      {{ t("emptyState.noAlerts.action") }}
+                    </OButton>
+                  </template>
+                </OEmptyState>
+              </template>
+
+              <template #selection-actions>
+                <OButton
+                  data-test="alert-list-move-across-folders-btn"
+                  variant="outline"
+                  size="sm"
+                  icon-left="drive-file-move"
+                  @click="moveMultipleAlerts"
+                  >{{ t("common.move") }}</OButton
+                >
+                <OButton
+                  data-test="alert-list-export-alerts-btn"
+                  variant="outline"
+                  size="sm"
+                  icon-left="download"
+                  @click="multipleExportAlert"
+                  >{{ t("common.export") }}</OButton
+                >
+                <OButton
+                  data-test="alert-list-pause-alerts-btn"
+                  variant="outline"
+                  size="sm"
+                  icon-left="pause"
+                  @click="bulkToggleAlerts('pause')"
+                  >{{ t("alerts.pause") }}</OButton
+                >
+                <OButton
+                  data-test="alert-list-unpause-alerts-btn"
+                  variant="outline"
+                  size="sm"
+                  icon-left="play-arrow"
+                  @click="bulkToggleAlerts('resume')"
+                  >{{ t("alerts.resume") }}</OButton
+                >
+                <ODropdown v-if="downtimesEnabled" side="top">
+                  <template #trigger>
+                    <OButton
+                      variant="outline"
+                      size="sm"
+                      icon-left="notifications-paused"
+                      data-test="alert-list-mute-alerts-btn"
+                    >
+                      {{ t("alerts.downtimes.mute.bulk") }}
+                    </OButton>
+                  </template>
+                  <MuteMenuItems
+                    data-test-prefix="alert-list-bulk-mute"
+                    :until-clear="!!bulkMuteAlert"
+                    @preset="(secs) => muteAndRefresh(selectedAlerts, secs)"
+                    @until-clear="bulkMuteAlert && muteRowUntilClear(bulkMuteAlert)"
+                    @until="openBulkMuteDialog"
+                  />
+                </ODropdown>
+                <OButton
+                  data-test="alert-list-delete-alerts-btn"
+                  variant="outline-destructive"
+                  size="sm"
+                  icon-left="delete"
+                  :loading="bulkDeleteLoading"
+                  @click="openBulkDeleteDialog"
+                  >{{ t("common.delete") }}</OButton
+                >
+              </template>
+            </OTable>
+          </div>
         </div>
       </div>
-    </div>
-    <div
-      v-if="!showAddAlertDialog && !showImportAlertDialog"
-      class="full-width alert-list-table"
-      style="height: calc(100vh - 118px)"
-    >
-      <!-- Alerts View (with folders) -->
-      <q-splitter
-        v-model="splitterModel"
-        unit="px"
-        :limits="[200, 500]"
-        style="height: calc(100vh - 118px)"
-        data-test="alert-list-splitter"
-      >
-        <template #before>
-          <div class="tw:w-full tw:h-full tw:pl-[0.625rem] tw:pb-[0.625rem]">
-            <div class="tw:h-full">
-              <FolderList
-                type="alerts"
-                @update:activeFolderId="updateActiveFolderId"
-              />
-            </div>
-          </div>
-        </template>
-        <template #after>
-          <div class="tw:w-full tw:h-full tw:pr-[0.625rem] tw:pb-[0.625rem]">
-            <div class="tw:h-full card-container">
-              <!-- Alert List Table (shows all alert types including anomaly detection rows) -->
-              <q-table
-                v-model:selected="selectedAlerts"
-                :selected-rows-label="getSelectedString"
-                selection="multiple"
-                data-test="alert-list-table"
-                ref="qTable"
-                :rows="filteredResults || []"
-                :columns="columns"
-                row-key="alert_id"
-                :pagination="pagination"
-                style="width: 100%"
-                :style="
-                  filteredResults?.length
-                    ? 'width: 100%; height: calc(100vh  - var(--navbar-height) - 87px)'
-                    : 'width: 100%'
-                "
-                class="o2-quasar-table o2-row-md o2-quasar-table-header-sticky"
-              >
-                <template v-slot:header="props">
-                  <q-tr :props="props">
-                    <!-- Adding this block to render the select-all checkbox -->
-                    <q-th auto-width>
-                      <q-checkbox
-                        v-model="props.selected"
-                        size="sm"
-                        class="o2-table-checkbox"
-                        @update:model-value="props.select"
-                      />
-                    </q-th>
-
-                    <!-- Rendering the rest of the columns -->
-                    <q-th
-                      v-for="col in props.cols"
-                      :key="col.name"
-                      :props="props"
-                      :class="col.classes"
-                      :style="col.style"
-                    >
-                      <span
-                        :style="col.name === 'name' ? 'padding-left: 21px' : ''"
-                        >{{ col.label }}</span
-                      >
-                    </q-th>
-                  </q-tr>
-                </template>
-
-                <template v-slot:body-selection="scope">
-                  <q-checkbox
-                    v-model="scope.selected"
-                    size="sm"
-                    color="secondary"
-                  />
-                </template>
-                <template v-slot:body="props">
-                  <q-tr
-                    :data-test="`stream-association-table-${props.row.trace_id}-row`"
-                    :props="props"
-                    style="cursor: pointer"
-                    @click="triggerExpand(props)"
-                  >
-                    <q-td>
-                      <q-checkbox
-                        v-model="props.selected"
-                        size="sm"
-                        class="o2-table-checkbox"
-                      />
-                    </q-td>
-
-                    <q-td v-for="col in columns" :key="col.name"
-:props="props">
-                      <template v-if="col.name === 'name'">
-                        <div class="tw:flex tw:items-center tw:gap-1.5">
-                          <q-icon
-                            v-if="props.row.is_real_time === 'anomaly'"
-                            name="query_stats"
-                            size="15px"
-                            class="tw:text-blue-600 tw:shrink-0"
-                          />
-                          <q-icon
-                            v-else-if="props.row.is_real_time"
-                            name="bolt"
-                            size="15px"
-                            class="tw:text-orange-500 tw:shrink-0"
-                          />
-                          <q-icon
-                            v-else
-                            name="schedule"
-                            size="15px"
-                            class="tw:text-grey-7 tw:shrink-0"
-                          />
-                          <span>{{ computedName(props.row[col.field]) }}</span>
-                        </div>
-                        <q-tooltip
-                          v-if="props.row[col.field]?.length > 30"
-                          class="alert-name-tooltip"
-                        >
-                          {{ props.row[col.field] }}
-                        </q-tooltip>
-                      </template>
-                      <template v-else-if="col.name === 'owner'">
-                        {{ computedOwner(props.row[col.field]) }}
-                        <q-tooltip
-                          v-if="props.row[col.field]?.length > 15"
-                          class="alert-name-tooltip"
-                        >
-                          {{ props.row[col.field] }}
-                        </q-tooltip>
-                      </template>
-                      <template
-                        v-else-if="
-                          col.name == 'last_triggered_at' ||
-                          col.name == 'last_satisfied_at' ||
-                          col.name == 'last_trained_at'
-                        "
-                      >
-                        <span v-if="props.row[col.field]">{{ props.row[col.field] }}</span>
-                        <span v-else class="tw:block">--</span>
-                      </template>
-                      <template v-else-if="col.name === 'status'">
-                        <template v-if="props.row.status && props.row.status !== '--'">
-                          <q-badge
-                            :color="
-                              props.row.status === 'failed'
-                                ? 'negative'
-                                : props.row.status === 'active'
-                                  ? 'positive'
-                                  : props.row.status === 'training'
-                                    ? 'warning'
-                                    : props.row.status === 'disabled'
-                                      ? 'grey'
-                                      : 'positive'
-                            "
-                            :label="props.row.status"
-                            style="text-transform: capitalize; cursor: default"
-                          >
-                            <q-tooltip
-                              v-if="
-                                props.row.status === 'failed' &&
-                                props.row.last_error
-                              "
-                              max-width="400px"
-                              anchor="top middle"
-                              self="bottom middle"
-                            >
-                              {{ props.row.last_error }}
-                            </q-tooltip>
-                          </q-badge>
-                        </template>
-                        <span v-else class="tw:block">--</span>
-                      </template>
-                      <template v-else-if="col.name === 'period'">
-                        {{
-                          props.row[col.field]
-                            ? props.row[col.field] >= 60
-                              ? props.row[col.field] % 60 === 0
-                                ? `${Math.floor(props.row[col.field] / 60)} Hours`
-                                : `${Math.floor(props.row[col.field] / 60)} Hours ${props.row[col.field] % 60} Mins`
-                              : `${props.row[col.field]} Mins`
-                            : "--"
-                        }}
-                      </template>
-                      <template v-else-if="col.name === 'frequency'">
-                        {{
-                          props.row[col.field]
-                            ? props.row[col.field] +
-                              (props.row?.frequency_type == "cron"
-                                ? ""
-                                : " Mins")
-                            : "--"
-                        }}
-                      </template>
-                      <template v-else-if="col.name === 'folder_name'">
-                        <div
-                          @click.stop="
-                            updateActiveFolderId(props.row[col.field].id)
-                          "
-                        >
-                          {{ props.row[col.field].name }}
-                        </div>
-                      </template>
-                      <template v-else-if="col.name == 'actions'">
-                        <div class="tw:flex tw:items-center actions-container">
-                          <div
-                            data-test="alert-list-loading-alert"
-                            v-if="alertStateLoadingMap[props.row.uuid]"
-                            style="
-                              display: inline-block;
-                              width: 33.14px;
-                              height: auto;
-                            "
-                            class="flex justify-center items-center q-ml-xs"
-                            :title="`Turning ${props.row.enabled ? 'Off' : 'On'}`"
-                          >
-                            <q-circular-progress
-                              indeterminate
-                              rounded
-                              size="16px"
-                              :value="1"
-                              color="secondary"
-                            />
-                          </div>
-                          <q-btn
-                            v-else
-                            :data-test="`alert-list-${props.row.name}-pause-start-alert`"
-                            class="q-ml-xs material-symbols-outlined"
-                            padding="sm"
-                            unelevated
-                            size="sm"
-                            :color="props.row.enabled ? 'negative' : 'positive'"
-                            :icon="
-                              props.row.enabled
-                                ? outlinedPause
-                                : outlinedPlayArrow
-                            "
-                            round
-                            flat
-                            :title="
-                              props.row.enabled
-                                ? t('alerts.pause')
-                                : t('alerts.start')
-                            "
-                            @click.stop="toggleAlertState(props.row)"
-                          >
-                          </q-btn>
-                          <q-btn
-                            :data-test="`alert-list-${props.row.name}-update-alert`"
-                            unelevated
-                            size="sm"
-                            round
-                            flat
-                            :title="t('alerts.edit')"
-                            @click.stop="editAlert(props.row)"
-                            icon="edit"
-                          >
-                          </q-btn>
-                          <q-btn
-                            icon="content_copy"
-                            :title="t('alerts.clone')"
-                            unelevated
-                            size="sm"
-                            round
-                            flat
-                            @click.stop="duplicateAlert(props.row)"
-                            :data-test="`alert-list-${props.row.name}-clone-alert`"
-                          >
-                          </q-btn>
-                          <q-btn
-                            :icon="outlinedMoreVert"
-                            unelevated
-                            size="sm"
-                            round
-                            flat
-                            @click.stop="openMenu($event, props.row)"
-                            :data-test="`alert-list-${props.row.name}-more-options`"
-                          >
-                            <q-menu>
-                              <q-list style="min-width: 100px">
-                                <q-item
-                                  class="flex items-center"
-                                  clickable
-                                  v-close-popup
-                                  @click="moveAlertToAnotherFolder(props.row)"
-                                >
-                                  <q-item-section dense avatar>
-                                    <q-icon
-                                      size="16px"
-                                      :name="outlinedDriveFileMove"
-                                    />
-                                  </q-item-section>
-                                  <q-item-section>Move</q-item-section>
-                                </q-item>
-                                <q-separator />
-                                <q-item
-                                  class="flex items-center justify-center"
-                                  clickable
-                                  v-close-popup
-                                  @click="showDeleteDialogFn(props)"
-                                >
-                                  <q-item-section dense avatar>
-                                    <q-icon
-                                      size="16px"
-                                      :name="outlinedDelete"
-                                    />
-                                  </q-item-section>
-                                  <q-item-section>{{
-                                    t("alerts.delete")
-                                  }}</q-item-section>
-                                </q-item>
-                                <q-separator />
-                                <q-item
-                                  class="flex items-center justify-center"
-                                  clickable
-                                  v-close-popup
-                                  @click="exportAlert(props.row)"
-                                >
-                                  <q-item-section dense avatar>
-                                    <q-icon size="16px" name="download" />
-                                  </q-item-section>
-                                  <q-item-section>Export</q-item-section>
-                                </q-item>
-                                <q-separator />
-                                <!-- Anomaly Detection: Trigger Detection + Re-train (always available) -->
-                                <template v-if="props.row.type === 'anomaly'">
-                                  <q-item
-                                    class="flex items-center justify-center"
-                                    clickable
-                                    v-close-popup
-                                    :data-test="`alert-list-${props.row.name}-trigger-detection`"
-                                    @click="triggerAlert(props.row)"
-                                  >
-                                    <q-item-section dense avatar>
-                                      <q-icon
-                                        size="16px"
-                                        :name="symOutlinedSoundSampler"
-                                      />
-                                    </q-item-section>
-                                    <q-item-section
-                                      >Trigger Detection</q-item-section
-                                    >
-                                  </q-item>
-                                  <q-item
-                                    class="flex items-center justify-center"
-                                    clickable
-                                    v-close-popup
-                                    :data-test="`alert-list-${props.row.name}-retrain-anomaly`"
-                                    @click="retrainAnomaly(props.row)"
-                                  >
-                                    <q-item-section dense avatar>
-                                      <q-icon size="16px" name="replay" />
-                                    </q-item-section>
-                                    <q-item-section>Re-train</q-item-section>
-                                  </q-item>
-                                </template>
-                                <!-- Regular alerts: existing Trigger Alert item -->
-                                <q-item
-                                  v-else
-                                  class="flex items-center justify-center"
-                                  clickable
-                                  v-close-popup
-                                  @click="triggerAlert(props.row)"
-                                >
-                                  <q-item-section dense avatar>
-                                    <q-icon
-                                      size="16px"
-                                      :name="symOutlinedSoundSampler"
-                                    />
-                                  </q-item-section>
-                                  <q-item-section>{{
-                                    t("alerts.triggerAlert")
-                                  }}</q-item-section>
-                                </q-item>
-                              </q-list>
-                            </q-menu>
-                          </q-btn>
-                        </div>
-                      </template>
-                      <template v-else>
-                        {{ props.row[col.field] }}
-                      </template>
-                    </q-td>
-                  </q-tr>
-                </template>
-                <template #no-data>
-                  <div
-                    v-if="!templates.length || !destinations.length"
-                    class="full-width flex column justify-center items-center text-center"
-                  >
-                    <div style="width: 600px" class="q-mt-xl">
-                      <template v-if="!templates.length">
-                        <div
-                          class="text-subtitle1"
-                          data-test="alert-list-create-template-text"
-                        >
-                          It looks like you haven't created any Templates yet.
-                          To create an Alert, you'll need to have at least one
-                          Destination and one Template in place
-                        </div>
-                        <q-btn
-                          data-test="alert-list-create-template-btn"
-                          class="q-mt-md"
-                          label="Create Template"
-                          size="md"
-                          color="primary"
-                          no-caps
-                          style="border-radius: 4px"
-                          @click="routeTo('alertTemplates')"
-                        />
-                      </template>
-                      <template v-if="!destinations.length && templates.length">
-                        <div
-                          class="text-subtitle1"
-                          data-test="alert-list-create-destination-text"
-                        >
-                          It looks like you haven't created any Destinations
-                          yet. To create an Alert, you'll need to have at least
-                          one Destination and one Template in place
-                        </div>
-                        <q-btn
-                          data-test="alert-list-create-destination-btn"
-                          class="q-mt-md"
-                          label="Create Destination"
-                          size="md"
-                          color="primary"
-                          no-caps
-                          style="border-radius: 4px"
-                          @click="routeTo('alertDestinations')"
-                        />
-                      </template>
-                    </div>
-                  </div>
-                  <template v-else>
-                    <NoData />
-                  </template>
-                </template>
-
-                <template v-slot:body-cell-function="props">
-                  <q-td :props="props">
-                    <q-tooltip>
-                      <pre>{{ props.row.sql }}</pre>
-                    </q-tooltip>
-                    <pre style="white-space: break-spaces">{{
-                      props.row.sql
-                    }}</pre>
-                  </q-td>
-                </template>
-
-                <!-- <template #top="scope">
-                  <QTablePagination
-                    :scope="scope"
-                    :pageTitle="t('alerts.header')"
-                    :position="'top'"
-                    :resultTotal="resultTotal"
-                    :perPageOptions="perPageOptions"
-                    @update:changeRecordPerPage="changePagination"
-                  />
-                </template> -->
-
-                <template #bottom="scope">
-                  <div class="bottom-btn tw:h-[48px]">
-                    <div
-                      class="o2-table-footer-title tw:flex tw:items-center tw:w-[200px] tw:mr-md"
-                    >
-                      {{ resultTotal }} {{ t("alerts.header") }}
-                    </div>
-
-                    <q-btn
-                      v-if="selectedAlerts.length > 0"
-                      data-test="alert-list-move-across-folders-btn"
-                      class="flex items-center q-mr-sm no-border o2-secondary-button tw:h-[36px]"
-                      :class="
-                        store.state.theme === 'dark'
-                          ? 'o2-secondary-button-dark'
-                          : 'o2-secondary-button-light'
-                      "
-                      no-caps
-                      dense
-                      @click="moveMultipleAlerts"
-                    >
-                      <q-icon :name="outlinedDriveFileMove" size="16px" />
-                      <span class="tw:ml-2">Move</span>
-                    </q-btn>
-                    <q-btn
-                      v-if="selectedAlerts.length > 0"
-                      data-test="alert-list-export-alerts-btn"
-                      class="flex items-center q-mr-sm no-border o2-secondary-button tw:h-[36px]"
-                      :class="
-                        store.state.theme === 'dark'
-                          ? 'o2-secondary-button-dark'
-                          : 'o2-secondary-button-light'
-                      "
-                      no-caps
-                      dense
-                      @click="multipleExportAlert"
-                    >
-                      <q-icon name="download" size="16px" />
-                      <span class="tw:ml-2">Export</span>
-                    </q-btn>
-                    <q-btn
-                      v-if="selectedAlerts.length > 0"
-                      data-test="alert-list-pause-alerts-btn"
-                      class="flex items-center q-mr-sm no-border o2-secondary-button tw:h-[36px]"
-                      :class="
-                        store.state.theme === 'dark'
-                          ? 'o2-secondary-button-dark'
-                          : 'o2-secondary-button-light'
-                      "
-                      no-caps
-                      dense
-                      @click="bulkToggleAlerts('pause')"
-                    >
-                      <q-icon name="pause" size="16px" />
-                      <span class="tw:ml-2">Pause</span>
-                    </q-btn>
-                    <q-btn
-                      v-if="selectedAlerts.length > 0"
-                      data-test="alert-list-unpause-alerts-btn"
-                      class="tw:flex items-center no-border o2-secondary-button tw:h-[36px] q-mr-sm tw:w-[200px]"
-                      no-caps
-                      dense
-                      style="width: 170px"
-                      @click="bulkToggleAlerts('resume')"
-                    >
-                      <q-icon name="play_arrow" size="16px" />
-                      <span class="tw:ml-2">Resume</span>
-                    </q-btn>
-                    <q-btn
-                      v-if="selectedAlerts.length > 0"
-                      data-test="alert-list-delete-alerts-btn"
-                      class="tw:flex items-center q-mr-sm no-border o2-secondary-button tw:h-[36px] tw:ml-sm"
-                      :class="
-                        store.state.theme === 'dark'
-                          ? 'o2-secondary-button-dark'
-                          : 'o2-secondary-button-light'
-                      "
-                      no-caps
-                      dense
-                      @click="openBulkDeleteDialog"
-                    >
-                      <q-icon name="delete" size="16px" />
-                      <span class="tw:ml-2">Delete</span>
-                    </q-btn>
-                    <QTablePagination
-                      :scope="scope"
-                      :position="'bottom'"
-                      :resultTotal="resultTotal"
-                      :perPageOptions="perPageOptions"
-                      @update:changeRecordPerPage="changePagination"
-                    />
-                  </div>
-                </template>
-              </q-table>
-            </div>
-          </div>
-        </template>
-      </q-splitter>
-    </div>
+    </OPageLayout>
     <template v-else-if="showAddAlertDialog && !showImportAlertDialog">
       <AddAlert
         v-model="formData"
         :isUpdated="isUpdated"
         :destinations="destinations"
         :templates="templates"
+        :folderId="activeFolderId"
         @update:list="refreshList"
         @cancel:hideform="hideForm"
         @refresh:destinations="refreshDestination"
-        @refresh:templates="getTemplates"
+        @refresh:templates="refreshTemplates"
       />
     </template>
     <template v-else>
       <ImportAlert
         :destinations="destinations"
         :templates="templates"
-        :alerts="
-          store?.state?.organizationData?.allAlertsListByFolderId[
-            activeFolderId
-          ]
-        "
+        :alerts="store?.state?.organizationData?.allAlertsListByFolderId[activeFolderId]"
         :folderId="activeFolderId"
         @update:alerts="refreshImportedAlerts"
         @update:destinations="refreshDestination"
@@ -746,151 +1096,135 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
     </template>
 
     <ConfirmDialog
-      title="Delete Alert"
-      message="Are you sure you want to delete this alert?"
+      :title="t('alerts.deleteAlertTitle')"
+      message-keypath="alerts.deleteAlertMessage"
+      :message-name="selectedDelete?.name"
+      ok-variant="destructive"
       @update:ok="deleteAlertByAlertId"
       @update:cancel="confirmDelete = false"
       v-model="confirmDelete"
     />
 
     <ConfirmDialog
-      title="Delete Alerts"
-      :message="`Are you sure you want to delete ${selectedAlerts.length} alert(s)?`"
+      :title="t('alerts.deleteAlertsTitle')"
+      :message="t('alerts.confirmDeleteAlerts', { count: selectedAlerts.length })"
+      ok-variant="destructive"
       @update:ok="bulkDeleteAlerts"
       @update:cancel="confirmBulkDelete = false"
       v-model="confirmBulkDelete"
     />
 
-    <template>
-      <q-dialog class="q-pa-md" v-model="showForm"
-persistent>
-        <q-card class="clone-alert-popup tw:pt-2">
-          <div class="row items-center no-wrap q-mx-md q-my-sm">
-            <div class="flex items-center">
-              <div
-                data-test="add-alert-back-btn"
-                class="flex justify-center items-center q-mr-md cursor-pointer"
-                style="
-                  border: 1.5px solid;
-                  border-radius: 50%;
-                  width: 22px;
-                  height: 22px;
-                "
-                title="Go Back"
-                @click="showForm = false"
-              >
-                <q-icon name="arrow_back_ios_new" size="14px" />
-              </div>
-              <div class="text-h6" data-test="clone-alert-title">
-                {{ t("alerts.cloneTitle") }}
-              </div>
-            </div>
-          </div>
-          <q-card-section>
-            <q-form @submit="submitForm">
-              <q-input
-                data-test="to-be-clone-alert-name"
-                v-model="toBeCloneAlertName"
-                label="Alert Name"
-                class="showLabelOnTop"
-                stack-label
-                hide-bottom-space
-                borderless
-                dense
-              />
-              <q-select
-                data-test="to-be-clone-stream-type"
-                v-model="toBeClonestreamType"
-                label="Stream Type"
-                :options="streamTypes"
-                @update:model-value="updateStreams()"
-                borderless
-                dense
-                class="showLabelOnTop no-case tw:mt-[1px]"
-              />
-              <q-select
-                data-test="to-be-clone-stream-name"
-                v-model="toBeClonestreamName"
-                :loading="isFetchingStreams"
-                :disable="!toBeClonestreamType"
-                label="Stream Name"
-                :options="streamNames"
-                @change="updateStreamName"
-                @filter="filterStreams"
-                use-input
-                fill-input
-                hide-selected
-                :input-debounce="400"
-                borderless
-                dense
-                class="showLabelOnTop no-case tw:mt-[1px] q-mb-sm"
-              />
-              <div class="q-mb-lg">
-                <SelectFolderDropDown
-                  :type="'alerts'"
-                  @folder-selected="updateFolderIdToBeCloned"
-                  :activeFolderId="folderIdToBeCloned"
-                />
-              </div>
-              <div class="flex justify-end q-mt-sm">
-                <q-btn
-                  data-test="clone-alert-cancel-btn"
-                  v-close-popup="true"
-                  class="o2-secondary-button tw:h-[36px]"
-                  :label="t('alerts.cancel')"
-                  text-color="light-text"
-                  no-caps
-                />
-                <q-btn
-                  data-test="clone-alert-submit-btn"
-                  :label="t('alerts.save')"
-                  class="o2-primary-button tw:h-[36px] q-ml-md"
-                  type="submit"
-                  :disable="isSubmitting"
-                  no-caps
-                />
-              </div>
-            </q-form>
-          </q-card-section>
-        </q-card>
-      </q-dialog>
-      <q-dialog
-        v-model="showMoveAlertDialog"
-        position="right"
-        full-height
-        maximized
-        data-test="dashboard-move-to-another-folder-dialog"
-      >
-        <MoveAcrossFolders
-          :activeFolderId="activeFolderToMove"
-          :moduleId="selectedAlertToMove"
-          :anomalyConfigIds="selectedAnomalyConfigsToMove"
-          type="alerts"
-          @updated="updateAcrossFolders"
-        />
-      </q-dialog>
+    <CompositeReferencesDrawer
+      v-if="referenceConflictCode"
+      :open="referenceDrawerOpen"
+      :show-trigger="false"
+      :references="referenceRows"
+      :hidden-reference-count="hiddenReferenceCount"
+      :conflict-code="referenceConflictCode"
+      @update:open="referenceDrawerOpen = $event"
+      @navigate="navigateToReference"
+    />
 
-      <!-- Alert Details Dialog -->
-      <q-dialog
-        v-model="showAlertDetailsDrawer"
-        position="right"
-        full-height
-        maximized
-        data-test="alert-details-dialog"
+    <template>
+      <ODialog
+        data-test="alert-list-form-dialog"
+        v-model:open="showForm"
+        persistent
+        size="sm"
+        :title="t('alerts.cloneTitle')"
+        :secondary-button-label="t('alerts.cancel')"
+        :primary-button-label="t('alerts.save')"
+        :primary-button-disabled="
+          isSubmitting || isCloneSourceLoading || !toBeCloneAlertName.trim()
+        "
+        @click:secondary="showForm = false"
+        @click:primary="submitForm"
       >
-        <AlertHistoryDrawer
-          :alert-details="selectedAlertDetails"
-          :alert-id="selectedAlertDetails?.alert_id || ''"
-          :alert-type="selectedAlertDetails?.alert_type"
-          @close="showAlertDetailsDrawer = false"
-          @edit="editAlertFromDrawer"
-        />
-      </q-dialog>
+        <div class="flex flex-col gap-4">
+          <OInput
+            data-test="to-be-clone-alert-name"
+            v-model="toBeCloneAlertName"
+            :label="t('alerts.alertName')"
+          />
+          <template v-if="!toBeClonedIsComposite">
+            <OSelect
+              data-test="to-be-clone-stream-type"
+              v-model="toBeClonestreamType"
+              :label="t('alerts.streamType')"
+              :options="streamTypes"
+              @update:model-value="updateStreams()"
+            />
+            <OSelect
+              data-test="to-be-clone-stream-name"
+              v-model="toBeClonestreamName"
+              :disabled="!toBeClonestreamType"
+              :label="t('alerts.stream_name')"
+              :options="indexOptions"
+              searchable
+              @update:model-value="updateStreamName"
+            />
+          </template>
+          <SelectFolderDropDown
+            :type="'alerts'"
+            @folder-selected="updateFolderIdToBeCloned"
+            :activeFolderId="folderIdToBeCloned"
+          />
+        </div>
+      </ODialog>
+      <MoveAcrossFolders
+        v-model:open="showMoveAlertDialog"
+        :activeFolderId="activeFolderToMove"
+        :moduleId="selectedAlertToMove"
+        :anomalyConfigIds="selectedAnomalyConfigsToMove"
+        type="alerts"
+        @updated="updateAcrossFolders"
+        data-test="dashboard-move-to-another-folder-dialog"
+      />
     </template>
+    <QuickMuteDialog
+      v-if="downtimesEnabled"
+      v-model:open="muteDialogOpen"
+      :selection="muteSelection"
+      :alert="muteAlertContext"
+      @muted="refreshAlerts"
+    />
+    <AlertMuteUntilDialog
+      v-if="downtimesEnabled"
+      v-model:open="extendUntilOpen"
+      :target="extendUntilRow ? rowActionTarget(extendUntilRow) : null"
+      :downtime="extendUntilRow ? rowMuteRef(extendUntilRow) : null"
+      @done="refreshAlerts"
+    />
+    <ExportResourceDialog
+      v-model:open="showExportDialog"
+      :items="alertsToExport"
+      :terraform="alertsTerraform"
+      :title="
+        t('alerts.exportDialogTitle', { count: alertsToExport.length }, alertsToExport.length)
+      "
+      :sub-title="t('alerts.exportDialogSubtitle')"
+      file-prefix="alerts"
+      data-test="alert-export-dialog"
+      @download="onExportDownloaded"
+    />
   </div>
 </template>
 
 <script lang="ts">
+import { alertDetailQuery } from "@/services/alerts.queries";
+import { alertsListQuery } from "@/services/alerts.queries";
+import { alertKeys } from "@/services/alerts.querykeys";
+import { anomalyKeys } from "@/services/anomaly_detection.querykeys";
+import { queryClient } from "@/composables/query/queryClient";
+import {
+  cloneAnomalyAlertMutation,
+  retrainAnomalyMutation,
+  toggleAlertStateMutation,
+  toggleAnomalyAlertStateMutation,
+} from "@/services/alerts.queries";
+import { useMutation } from "@tanstack/vue-query";
+import { useOrgId } from "@/composables/query";
+import { destinationsQuery } from "@/services/alert_destination.queries";
 import {
   defineComponent,
   ref,
@@ -902,97 +1236,233 @@ import {
   onMounted,
   computed,
   reactive,
+  nextTick,
+  toRaw,
 } from "vue";
+import OPageLayout from "@/lib/core/PageLayout/OPageLayout.vue";
 import type { Ref } from "vue";
 import { useStore } from "vuex";
 import { useRouter } from "vue-router";
 import useStreams from "@/composables/useStreams";
 
-import { QTable, date, useQuasar, type QTableProps, debounce } from "quasar";
-import { useI18n } from "vue-i18n";
-import QTablePagination from "@/components/shared/grid/Pagination.vue";
+import { convertUnixToDateFormat as convertUnixToFormat } from "@/utils/date";
+import { raw, useI18nTyped, type I18nText } from "@/types/i18n";
+import { isFiringOutcome, outcomeLabel, shouldShowRunOutcome } from "@/utils/alerts/runOutcome";
+import { debounce } from "lodash-es";
 import alertsService from "@/services/alerts";
-import destinationService from "@/services/alert_destination";
-import templateService from "@/services/alert_templates";
-import NoData from "@/components/shared/grid/NoData.vue";
+import { oncallTeamsQuery } from "@/services/oncall.queries";
+import {
+  isSloAlert,
+  isUnplaceableSloAlert,
+  sloAlertEditRoute,
+  sloDetailRoute,
+  sloIdOf,
+} from "@/utils/alerts/sloAlertRouting";
+import sloService from "@/services/slos";
+import { templatesQuery } from "@/services/alert_templates.queries";
+import OEmptyState from "@/lib/core/EmptyState/OEmptyState.vue";
 import ConfirmDialog from "@/components/ConfirmDialog.vue";
-import segment from "@/services/segment_analytics";
+import analytics from "@/services/product_analytics";
 import config from "@/aws-exports";
 import ImportAlert from "@/components/alerts/ImportAlert.vue";
-import DedupSummaryCards from "@/components/alerts/DedupSummaryCards.vue";
-import {
-  getImageURL,
-  getUUID,
-  verifyOrganizationStatus,
-} from "@/utils/zincutils";
-import { getFoldersListByType } from "@/utils/commons";
+import { getImageURL, getUUID, verifyOrganizationStatus } from "@/utils/zincutils";
+import { copyToClipboard } from "@/utils/clipboard";
 import { useReo } from "@/services/reodotdev_analytics";
-import type { Alert, AlertListItem } from "@/ts/interfaces/index";
-import {
-  outlinedDelete,
-  outlinedPause,
-  outlinedPlayArrow,
-  outlinedDriveFileMove,
-  outlinedMoreVert,
-} from "@quasar/extras/material-icons-outlined";
+import type { Alert } from "@/ts/interfaces/index";
+import type { OnCallTeam } from "@/ts/interfaces/oncall";
+import OIcon from "@/lib/core/Icon/OIcon.vue";
+import { useEnterpriseUpgradeDialog } from "@/composables/useEnterpriseUpgradeDialog";
 import FolderList from "../common/sidebar/FolderList.vue";
 
 import MoveAcrossFolders from "../common/sidebar/MoveAcrossFolders.vue";
-import { toRaw } from "vue";
-import { nextTick } from "vue";
-import AppTabs from "@/components/common/AppTabs.vue";
+import MutedChip from "./downtimes/MutedChip.vue";
+import AckChip from "./AckChip.vue";
+import AlertMuteUntilDialog from "./AlertMuteUntilDialog.vue";
+import {
+  useAlertActions,
+  type AlertActionTarget,
+  type AlertMuteRef,
+} from "@/composables/alerts/useAlertActions";
+import type { AlertMuteEnd, QuickMuteAlertContext } from "@/utils/downtimes/quickMute";
+import MuteMenuItems from "./downtimes/MuteMenuItems.vue";
+import QuickMuteDialog from "./downtimes/QuickMuteDialog.vue";
+import { useRowMute } from "@/composables/downtimes/useRowMute";
+import { invalidateDependencyGraphCache } from "@/composables/alerts/useDependencyGraph";
+import useBreakpoint from "@/composables/useBreakpoint";
+import { useListViewState } from "@/composables/useListViewState";
 import SelectFolderDropDown from "../common/sidebar/SelectFolderDropDown.vue";
-import anomalyDetectionService from "@/services/anomaly_detection";
-import AlertHistoryDrawer from "@/components/alerts/AlertHistoryDrawer.vue";
-import { symOutlinedSoundSampler } from "@quasar/extras/material-symbols-outlined";
-import O2AIContextAddBtn from "@/components/common/O2AIContextAddBtn.vue";
-import { buildConditionsString } from "@/utils/alerts/conditionsFormatter";
+import OToggleGroup from "@/lib/core/ToggleGroup/OToggleGroup.vue";
+import OToggleGroupItem from "@/lib/core/ToggleGroup/OToggleGroupItem.vue";
+import OInput from "@/lib/forms/Input/OInput.vue";
+import OTooltip from "@/lib/overlay/Tooltip/OTooltip.vue";
+import OButton from "@/lib/core/Button/OButton.vue";
+import ORefreshButton from "@/lib/core/RefreshButton/ORefreshButton.vue";
+import ODialog from "@/lib/overlay/Dialog/ODialog.vue";
+import ODropdown from "@/lib/overlay/Dropdown/ODropdown.vue";
+import ODropdownItem from "@/lib/overlay/Dropdown/ODropdownItem.vue";
+import ODropdownSeparator from "@/lib/overlay/Dropdown/ODropdownSeparator.vue";
+import OSpinner from "@/lib/feedback/Spinner/OSpinner.vue";
+import OSelect from "@/lib/forms/Select/OSelect.vue";
+import OTable from "@/lib/core/Table/OTable.vue";
+import OTimeCell from "@/lib/core/Table/cells/OTimeCell.vue";
+import OUserCell from "@/lib/core/Table/cells/OUserCell.vue";
+import OTag from "@/lib/core/Badge/OTag.vue";
+import OTruncatedText from "@/lib/core/Typography/OTruncatedText.vue";
+import FitItems from "@/components/common/FitItems.vue";
+import OStatStrip from "@/lib/data/StatStrip/OStatStrip.vue";
+import IacRegistryLinks from "@/components/common/IacRegistryLinks.vue";
+import AlertSectionTabs from "@/components/alerts/AlertSectionTabs.vue";
+import CompositeReferencesDrawer from "@/components/alerts/composite/CompositeReferencesDrawer.vue";
+import ExportResourceDialog from "@/components/common/ExportResourceDialog.vue";
+import { alertsToTerraform } from "@/utils/alerts/alertTerraform";
+import type { CompositeAlertReference } from "@/ts/interfaces/alert";
+import type { StatItem } from "@/lib/data/StatStrip/OStatStrip.types";
+import type { IconName } from "@/lib/core/Icon/OIcon.icons";
+import type { OTableColumnDef } from "@/lib/core/Table/OTable.types";
+import { toast } from "@/lib/feedback/Toast/useToast";
+import { forbiddenState, type ForbiddenState } from "@/utils/featureGate";
+import { useLicenseLock } from "@/composables/useFeatureLock";
+import { useShortcuts } from "@/lib/vue-shortcut-manager";
+import { focusSearchInput, isInputFocused } from "@/utils/keyboardShortcuts";
+import { COL } from "@/lib/core/Table/OTable.types";
+import { useEditorDraftIds } from "@/composables/useEditorDraft";
+import { isAnomalyDataReadinessStatus } from "@/components/anomaly_detection/steps/AnomalyDetectionConfig.schema";
+import { deleteEditorDraftsFor } from "@/utils/drafts/editorDraftStore";
+import EditorDraftDot from "@/components/common/drafts/EditorDraftDot.vue";
+import {
+  ALERT_DRAFT_KIND,
+  ANOMALY_DRAFT_VARIANT,
+  dropDraftOfMissingAlert,
+  findDeletedAlertIds,
+  isNotFoundError,
+  type AlertSavedOptions,
+} from "@/utils/alerts/alertEditorDraft";
+
 // import alertList from "./alerts";
+
+type AlertRowRef = { alert_id?: unknown; folder_name?: { id?: unknown } };
 
 export default defineComponent({
   name: "AlertList",
   components: {
-    QTablePagination,
-    AddAlert: defineAsyncComponent(
-      () => import("@/components/alerts/AddAlert.vue"),
-    ),
-    NoData,
+    MutedChip,
+    AckChip,
+    AlertMuteUntilDialog,
+    MuteMenuItems,
+    QuickMuteDialog,
+    OPageLayout,
+    AddAlert: defineAsyncComponent(() => import("@/components/alerts/AddAlert.vue")),
+    EditorDraftDot,
+    OEmptyState,
     ConfirmDialog,
     ImportAlert,
-    DedupSummaryCards,
     FolderList,
     MoveAcrossFolders,
-    AppTabs,
+    OToggleGroup,
+    OToggleGroupItem,
+    OInput,
+    OTooltip,
     SelectFolderDropDown,
-    AlertHistoryDrawer,
-    O2AIContextAddBtn,
+    OButton,
+    ORefreshButton,
+    OIcon,
+    ODialog,
+    ODropdown,
+    ODropdownItem,
+    ODropdownSeparator,
+    OSpinner,
+    OSelect,
+    OTable,
+    OTimeCell,
+    OUserCell,
+    OTag,
+    OTruncatedText,
+    FitItems,
+    OStatStrip,
+    CompositeReferencesDrawer,
+    ExportResourceDialog,
+    IacRegistryLinks,
+    AlertSectionTabs,
   },
-  emits: [
-    "updated:fields",
-    "update:changeRecordPerPage",
-    "update:maxRecordToReturn",
-  ],
+  emits: ["update:changeRecordPerPage", "update:maxRecordToReturn"],
   setup() {
     const store = useStore();
-    const { t } = useI18n();
-    const $q = useQuasar();
+    const { t } = useI18nTyped();
+    const { lgUp } = useBreakpoint();
+
+    // On-call is separately gated, so the column and its lookup vanish with it
+    // rather than showing a header nothing can ever fill.
+    const oncallEnabled = computed(() => store.state.zoConfig?.oncall_enabled === true);
+    const { downtimesEnabled, muteDialogOpen, muteSelection, muteRows, openMuteDialog } =
+      useRowMute<any>(
+        (row) => (row.type === "anomaly" ? "anomaly_detections" : "alerts"),
+        (row) => String(row.type === "anomaly" ? row.anomaly_id : row.alert_id),
+      );
+    const oncallTeams = ref<OnCallTeam[]>([]);
+
+    /// The alert stores a team id; a woken engineer needs the name. Falls back
+    /// to the id when the team list could not be read, because an opaque id is
+    /// still better than an empty cell that reads as "routed from rules".
+    const oncallTeamName = (teamId: string): I18nText =>
+      raw(oncallTeams.value.find((team) => team.id === teamId)?.name ?? teamId);
+
+    async function fetchOnCallTeams() {
+      if (!oncallEnabled.value) return;
+      try {
+        oncallTeams.value = await queryClient.fetchQuery(
+          oncallTeamsQuery(store.state.selectedOrganization.identifier),
+        );
+      } catch {
+        oncallTeams.value = [];
+      }
+    }
     const router = useRouter();
     const { track } = useReo();
     const formData: Ref<Alert | {}> = ref({});
-    const toBeClonedAlert: Ref<any> = ref({});
+    const toBeClonedAlert: Ref<any> = ref(null);
+    // Save waits on this: an alert cloned before it loads is posted without destinations or conditions.
+    const isCloneSourceLoading = ref(false);
+    let cloneSourceRequest = 0;
     // Flag to skip clearing search state on the first folder emission after mount.
     // When returning from add/edit screens, the FolderList emits the active folder
     // which would normally clear restored search filters. This flag prevents that.
-    const savedAlertListFilters = store.state.alertListFilters || {};
+    const savedAlertListFilters = useListViewState("alerts", {
+      searchQuery: "",
+      filterQuery: "",
+      searchAcrossFolders: false,
+      stateFilter: null as
+        "active" | "paused" | "failed" | "firing" | "acknowledged" | "recent" | null,
+      sortBy: "",
+      sortOrder: "asc" as "asc" | "desc",
+      perPage: 20,
+      currentPage: 1,
+    });
     const isRestoringState = ref(
       !!savedAlertListFilters.searchQuery ||
         !!savedAlertListFilters.filterQuery ||
         !!savedAlertListFilters.searchAcrossFolders,
     );
     const showAddAlertDialog: any = ref(false);
-    const qTable: Ref<InstanceType<typeof QTable> | null> = ref(null);
     const selectedDelete: any = ref(null);
+    const alertDrafts = useEditorDraftIds(ALERT_DRAFT_KIND);
+    const dropAlertDrafts = (alertIds: string[]) => {
+      const org = String(store.state.selectedOrganization?.identifier ?? "");
+      alertIds.forEach((entityId) =>
+        deleteEditorDraftsFor({ kind: ALERT_DRAFT_KIND, org, entityId }),
+      );
+    };
     const isUpdated: any = ref(false);
+    /**
+     * Render a multi-alert group count, marking it as a lower bound when the
+     * evaluation could not prove exactness (§5.4).
+     *
+     * The `≥` is not decoration: past the M-6 cap, or when the whole fetch page
+     * was still firing, the stored number is the most the evaluation could see,
+     * not the real total. Printing it bare would understate an incident.
+     */
+    const formatGroupCount = (count: number, isLowerBound?: boolean) =>
+      isLowerBound ? `≥${count}` : String(count);
+
     const confirmDelete = ref<boolean>(false);
     const splitterModel = ref(200);
     const showForm = ref(false);
@@ -1000,6 +1470,26 @@ export default defineComponent({
     const schemaList = ref([]);
     const streams: any = ref({});
     const isFetchingStreams = ref(false);
+    // Start in the loading state so the table shows the skeleton on first
+    // render instead of briefly flashing the empty state before the fetch.
+    const loading = ref(true);
+    // A request in flight while rows stay on screen — the refresh button's
+    // spinner. `loading` is the skeleton, which only a cold read wants.
+    const fetching = ref(false);
+    const lastUpdatedAt = ref<number | null>(null);
+    const forbidden = ref<ForbiddenState>(false);
+    const oTableRef: any = ref(null);
+    // The first real load lands after mount and races TanStack's own auto-reset-on-data-change, which resolves through its own deferred microtask queue — setTimeout(0) runs strictly after that queue drains, so the restored page reliably wins.
+    watch(
+      loading,
+      (isLoading) => {
+        if (isLoading) return;
+        setTimeout(() => {
+          oTableRef.value?.restorePage?.(currentPage.value);
+        }, 0);
+      },
+      { once: true },
+    );
     const isSubmitting = ref(false);
 
     // Compact toolbar: icon-only buttons when AI sidebar is open at narrow widths
@@ -1011,17 +1501,59 @@ export default defineComponent({
       () => store.state.isAiChatEnabled && windowWidth.value <= 1440,
     );
 
-
     const showImportAlertDialog = ref(false);
     const showHistoryDrawer = ref(false);
     const selectedHistoryAlertId = ref("");
     const selectedHistoryAlertName = ref("");
+    const referenceDrawerOpen = ref(false);
+    const referenceAlertId = ref("");
+    const referenceRows = ref<CompositeAlertReference[]>([]);
+    const hiddenReferenceCount = ref(0);
+    const referenceConflictCode = ref<string | undefined>();
 
-    const { getStreams } = useStreams();
+    const navigateToReference = (reference: CompositeAlertReference) => {
+      referenceDrawerOpen.value = false;
+      router.push({
+        name: "alertDetail",
+        params: { alert_id: reference.alert_id },
+        query: {
+          org_identifier: store.state.selectedOrganization.identifier,
+          folder: reference.folder_id || "default",
+        },
+      });
+    };
+
+    const handleReferenceOpen = async (open: boolean, row: any) => {
+      referenceAlertId.value = row.alert_id;
+      referenceDrawerOpen.value = open;
+      referenceConflictCode.value = undefined;
+      hiddenReferenceCount.value = 0;
+      if (!open) return;
+      try {
+        const response = await alertsService.getCompositeReferences(
+          store.state.selectedOrganization.identifier,
+          row.alert_id,
+        );
+        referenceRows.value = response.data.references ?? [];
+      } catch {
+        referenceRows.value = [];
+      }
+    };
+
+    const openReferenceConflict = (failure: any) => {
+      referenceAlertId.value = failure.alert_id;
+      referenceRows.value = failure.references ?? [];
+      hiddenReferenceCount.value = failure.hidden_reference_count ?? 0;
+      referenceConflictCode.value = "child_referenced";
+      referenceDrawerOpen.value = true;
+    };
+
+    const { getStreams } = useStreams(t);
 
     const toBeCloneAlertName = ref("");
     const toBeClonedID = ref("");
     const toBeClonedIsAnomaly = ref(false);
+    const toBeClonedIsComposite = ref(false);
     const toBeClonestreamType = ref("");
     const toBeClonestreamName = ref("");
     const streamTypes = ref(["logs", "metrics", "traces"]);
@@ -1035,194 +1567,414 @@ export default defineComponent({
         name: "folder2",
       },
     ]);
-    const activeFolderId = ref<any>(
-      router.currentRoute.value.query.folder ?? "default",
-    );
+    const activeFolderId = ref<any>(router.currentRoute.value.query.folder ?? "default");
     const showMoveAlertDialog = ref(false);
-    const showAlertDetailsDrawer = ref(false);
-    const selectedAlertDetails: Ref<any> = ref(null);
-
-    const triggerExpand = (props: any) => {
-      // Open drawer instead of inline expansion
-      const alert = props.row;
-
-      // LAZY CONVERSION: Convert conditions on-demand only when expanding
-      // This improves performance by avoiding conversion of all alerts on list load
-      let displayConditions = "--";
-      if (alert.rawCondition && Object.keys(alert.rawCondition).length) {
-        if (alert.rawCondition.type == "custom") {
-          const conditionData = alert.rawCondition.conditions;
-
-          // Detect format by structure, not by version field (more reliable)
-          if (conditionData?.filterType === "group") {
-            // V2 format: {filterType: "group", logicalOperator: "AND", conditions: [...]}
-            displayConditions = transformV2ToExpression(conditionData);
-          } else if (
-            conditionData?.version === 2 &&
-            conditionData?.conditions
-          ) {
-            // V2 format with version wrapper: {version: 2, conditions: {filterType: "group", ...}}
-            displayConditions = transformV2ToExpression(
-              conditionData.conditions,
-            );
-          } else if (conditionData?.or || conditionData?.and) {
-            // V1 format: {or: [...]} or {and: [...]}
-            displayConditions = transformToExpression(conditionData);
-          } else if (Array.isArray(conditionData) && conditionData.length > 0) {
-            // V0 format (legacy): flat array [{column, operator, value}, ...]
-            // V0 had implicit AND between all conditions (no groups)
-            const parts = conditionData.map((item: any) => {
-              const column = item.column || "field";
-              const operator = item.operator || "=";
-              const value =
-                typeof item.value === "string" ? `'${item.value}'` : item.value;
-              return `${column} ${operator} ${value}`;
-            });
-            displayConditions =
-              parts.length > 0 ? `(${parts.join(" AND ")})` : "--";
-          } else {
-            // Unknown format or empty
-            displayConditions =
-              typeof conditionData === "string" ? conditionData : "--";
-          }
-        } else if (alert.rawCondition.sql) {
-          displayConditions = alert.rawCondition.sql;
-        } else if (alert.rawCondition.promql) {
-          displayConditions = alert.rawCondition.promql;
-        }
-      }
-
-      // Set selectedAlertDetails with converted conditions
-      selectedAlertDetails.value = {
-        ...alert,
-        conditions: displayConditions,
-      };
-
-      showAlertDetailsDrawer.value = true;
-    };
-
-    // Handle ESC key and click outside to close drawer
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && showAlertDetailsDrawer.value) {
-        showAlertDetailsDrawer.value = false;
-      }
-    };
-
-    const handleClickOutside = (event: MouseEvent) => {
-      if (!showAlertDetailsDrawer.value) return;
-
-      const target = event.target as HTMLElement;
-
-      // Check if clicked element is the backdrop or outside drawer content
-      if (
-        target.classList.contains("q-drawer__backdrop") ||
-        target.classList.contains("q-layout__shadow")
-      ) {
-        showAlertDetailsDrawer.value = false;
-        return;
-      }
-
-      // Check if the click is outside the drawer content
-      const drawerElement = document.querySelector(
-        ".alert-details-drawer .q-drawer__content",
-      );
-      if (drawerElement && !drawerElement.contains(target)) {
-        showAlertDetailsDrawer.value = false;
-      }
+    // Clicking a row opens the alert's own status page. It replaced a side
+    // drawer: a multi-alert's per-group table, group history and cap banner
+    // do not fit a panel, and a routed page is linkable and back-navigable.
+    const triggerExpand = (row: any) => {
+      if (!row?.alert_id) return;
+      router.push({
+        name: "alertDetail",
+        params: { alert_id: row.alert_id },
+        query: {
+          org_identifier: store.state.selectedOrganization.identifier,
+          // The row's own folder: a cross-folder search lists alerts of other folders.
+          folder: row.folder_name?.id,
+          tab: activeTab.value,
+        },
+      });
     };
 
     onMounted(() => {
-      document.addEventListener("keydown", handleKeyDown);
-      document.addEventListener("click", handleClickOutside, true);
       window.addEventListener("resize", onWindowResize);
+      void fetchOnCallTeams();
     });
 
     onBeforeUnmount(() => {
       window.removeEventListener("resize", onWindowResize);
     });
 
-    // Show anomaly detection only when the backend is an enterprise or cloud build.
-    // The frontend build flag alone is not sufficient — an enterprise UI can be
-    // pointed at an OSS backend which does not have the feature.
+    // Anomaly detection needs BOTH an entitled build (backend compiled with
+    // the feature AND a frontend that shows it: the frontend build flag alone
+    // is not sufficient — an enterprise UI can be pointed at an OSS backend)
+    // AND the runtime toggle the backend also exposes
+    // (O2_ANOMALY_DETECTION_DISABLED, surfaced as anomaly_detection_enabled).
+    // Only the entitlement half is a lockable upsell; an entitled build whose
+    // admin has turned the runtime toggle off still never sees the tab at all
+    // — same reasoning as RBAC's own enabled/disabled split.
+    const anomalyDetectionEntitled = computed(
+      () => store.state.zoConfig.build_type !== "opensource" && config.isEnterprise === "true",
+    );
+    const { locked: anomalyLicenseLocked, lockedReason: anomalyLockedReason } =
+      useLicenseLock("anomaly_detection");
+    const anomalyDetectionTabVisible = computed(
+      () =>
+        !anomalyDetectionEntitled.value ||
+        store.state.zoConfig.anomaly_detection_enabled === true ||
+        anomalyLicenseLocked.value,
+    );
     const isAnomalyDetectionEnabled = computed(
       () =>
-        store.state.zoConfig.build_type !== "opensource" &&
-        config.isEnterprise === "true",
+        anomalyDetectionEntitled.value && store.state.zoConfig.anomaly_detection_enabled === true,
     );
+    const { open: openUpgradeDialog } = useEnterpriseUpgradeDialog();
 
     // Initialize activeTab from URL query parameter, default to "all".
     // Prevent forcing anomalyDetection tab when the feature is not available.
     const rawTab = (router.currentRoute.value.query.tab as string) || "all";
     const activeTab = ref(
-      rawTab === "anomalyDetection" && !isAnomalyDetectionEnabled.value
+      rawTab === "anomalyDetection" &&
+        !isAnomalyDetectionEnabled.value &&
+        !anomalyLicenseLocked.value
         ? "all"
         : rawTab,
     );
 
     const filteredResults: Ref<any[]> = ref([]);
-
-    // ── Anomaly polling ──────────────────────────────────────────────────────
-    // Statuses that mean the anomaly job is done — no need to keep polling
-    const ANOMALY_TERMINAL_STATUSES = ["failed", "active", "completed"];
-
-    const hasNonTerminalAnomalyRows = computed(
-      () =>
-        activeTab.value === "anomalyDetection" &&
-        filteredResults.value.some(
-          (row: any) =>
-            row.type === "anomaly" &&
-            !ANOMALY_TERMINAL_STATUSES.includes(row.status),
-        ),
+    // The Add button opens a new anomaly detection on the anomaly tab, which drafts in its own slot.
+    const hasNewDraft = computed(() =>
+      activeTab.value === "anomalyDetection"
+        ? alertDrafts.hasNewVariant(ANOMALY_DRAFT_VARIANT)
+        : alertDrafts.hasNew,
+    );
+    // The date belongs to the draft this tab's Add button opens.
+    const newDraftSavedAt = computed(() =>
+      activeTab.value === "anomalyDetection"
+        ? alertDrafts.savedAtVariant(ANOMALY_DRAFT_VARIANT)
+        : alertDrafts.savedAt(null),
+    );
+    const anomalyTabLicenseLocked = computed(
+      () => activeTab.value === "anomalyDetection" && anomalyLicenseLocked.value,
     );
 
-    let anomalyPollingTimer: ReturnType<typeof setInterval> | null = null;
-
-    const stopAnomalyPolling = () => {
-      if (anomalyPollingTimer !== null) {
-        clearInterval(anomalyPollingTimer);
-        anomalyPollingTimer = null;
-      }
+    // ── "Calm Signal" table helpers ─────────────────────────────────────────
+    // Keyed on firing time, not run time; raw µs keeps it timezone-independent.
+    const RECENT_TRIGGER_MS = 15 * 60 * 1000; // "hot" — fired in the last 15 min
+    const RECENT_TRIGGER_DAY_MS = 24 * 60 * 60 * 1000; // "warm" — within a day
+    const triggerAgeMs = (rawMicros: unknown): number | null => {
+      const n = Number(rawMicros);
+      if (!rawMicros || !Number.isFinite(n) || n <= 0) return null;
+      return Date.now() - n / 1000; // microseconds → milliseconds
+    };
+    const recencyLevel = (rawMicros: unknown): "hot" | "warm" | "cold" | "none" => {
+      const age = triggerAgeMs(rawMicros);
+      if (age === null) return "none";
+      if (age <= RECENT_TRIGGER_MS) return "hot";
+      if (age <= RECENT_TRIGGER_DAY_MS) return "warm";
+      return "cold";
     };
 
-    const startAnomalyPolling = () => {
-      if (anomalyPollingTimer !== null) return; // already running
-      anomalyPollingTimer = setInterval(async () => {
-        if (!hasNonTerminalAnomalyRows.value) {
-          stopAnomalyPolling();
-          return;
-        }
-        await getAlertsFn(store, activeFolderId.value);
-      }, 10000);
+    // ── SLO alerts in this list (Feature 5, Phase 2) ────────────────────────
+    // An SLO alert watches no stream and runs no query, so without this branch
+    // its row says nothing at all about what it is for. It names its SLO
+    // instead, and links there — which is also where it is edited (D1).
+
+    const isSloRow = (row: any): boolean => isSloAlert(row);
+    const rowAnomalyLocked = (row: any): boolean =>
+      anomalyLicenseLocked.value && (row?.type === "anomaly" || isSloRow(row));
+    // Every action on an anomaly row calls the anomaly detection API; SLO alerts only edit through it.
+    const anomalyRowLocked = (row: any): boolean =>
+      anomalyLicenseLocked.value && row?.type === "anomaly";
+
+    /** id -> name for every SLO in the org. `list_slos` is unpaginated and
+     *  folder-agnostic when asked without a folder, so ONE call resolves every
+     *  row — an alert may well sit in a different folder from its SLO. */
+    const sloNamesById = ref<Record<string, string>>({});
+    // Two flags, not one: the row set is reassigned on every folder switch,
+    // cache hit and refresh, so a SUCCESSFUL lookup must not repeat — but a
+    // FAILED one must, or a single transient 5xx leaves every SLO row showing a
+    // raw KSUID for the rest of the visit, with Refresh unable to fix it.
+    let sloNamesInFlight = false;
+    let sloNamesLoaded = false;
+
+    const ensureSloNames = (rows: any[]): void => {
+      if (sloNamesInFlight || sloNamesLoaded || anomalyLicenseLocked.value) return;
+      if (!rows?.some((row: any) => isSloRow(row))) return;
+      // The org can legitimately be unset on the very first tick; throwing here
+      // would surface as an unhandled error inside a watcher, from a lookup
+      // nobody asked for.
+      const org = store.state.selectedOrganization?.identifier;
+      if (!org) return;
+      sloNamesInFlight = true;
+      sloService
+        .list(org)
+        .then((res: any) => {
+          const names: Record<string, string> = {};
+          for (const slo of res?.data?.list ?? []) {
+            if (slo?.id && slo?.name) names[slo.id] = slo.name;
+          }
+          sloNamesById.value = names;
+          sloNamesLoaded = true;
+        })
+        .catch(() => {
+          // Swallowed, and deliberately NOT marked loaded: an unresolved name
+          // degrades to the raw id, which still answers "which SLO?", and the
+          // next refresh gets to try again. A toast here would fire on a page
+          // the user did not ask anything of.
+        })
+        .finally(() => {
+          sloNamesInFlight = false;
+        });
     };
 
-    watch(hasNonTerminalAnomalyRows, (hasNonTerminal) => {
-      if (hasNonTerminal) {
-        startAnomalyPolling();
-      } else {
-        stopAnomalyPolling();
-      }
-    });
-    // ── End anomaly polling ──────────────────────────────────────────────────
+    /** Never blank. The name if known, else the raw id — the only thing that
+     *  makes an unresolvable row diagnosable. */
+    const sloLabel = (row: any): string => sloNamesById.value[row?.slo_id] || row?.slo_id || "--";
 
-    onBeforeUnmount(() => {
-      document.removeEventListener("keydown", handleKeyDown);
-      document.removeEventListener("click", handleClickOutside, true);
-      stopAnomalyPolling();
+    const goToSlo = (row: any) => {
+      if (!row?.slo_id) return;
+      router.push(sloDetailRoute(row.slo_id, store.state.selectedOrganization?.identifier));
+    };
+
+    // ── Alert operational state (single source of truth) ────────────────────
+    // failed  → an anomaly whose model training failed (needs attention)
+    // active  → enabled and running
+    // paused  → disabled
+    const alertState = (row: any): "active" | "paused" | "failed" => {
+      if (row?.is_real_time === "anomaly" && String(row?.status).toLowerCase() === "failed")
+        return "failed";
+      return row?.enabled ? "active" : "paused";
+    };
+
+    // ── Last run outcome (Part IV) ─────────────────────────────────────────
+    // A disabled alert freezes its last outcome, so the badge is suppressed
+    // unless the alert is actually running — otherwise a paused alert would
+    // advertise "Firing" indefinitely.
+    const showRunOutcome = (row: any): boolean =>
+      shouldShowRunOutcome(row?.enabled, row?.last_outcome);
+
+    // A firing that an active downtime keeps quiet: the state stays Firing, only the badge goes quiet.
+    const isMutedFiring = (row: { active_downtime?: unknown; last_outcome?: unknown }): boolean =>
+      !!row.active_downtime && isFiringOutcome(row.last_outcome);
+
+    // Counts muted firings too: a downtime silences the notification, not the firing state.
+    const isFiringRow = (row: any): boolean =>
+      showRunOutcome(row) && isFiringOutcome(row?.last_outcome);
+
+    // The list's ack exists only while it is in force, so it needs no firing check of its own.
+    const isAckedFiring = (row: any): boolean => isFiringRow(row) && !!row?.ack;
+
+    // Never present the outcome as live state: it is the result of the LAST
+    // evaluation, so it is always qualified with when that ran.
+    const runOutcomeTooltip = (row: any) => {
+      const at = row?.last_outcome_at ? convertUnixToDateFormat(row.last_outcome_at) : null;
+      // Pass every label: outcomeLabel's own defaults are English.
+      const label = outcomeLabel(
+        row?.last_outcome,
+        t("alerts.historyTimeline.firing"),
+        t("alerts.historyTimeline.ok"),
+        t("alerts.historyTimeline.error"),
+        t("alerts.historyTimeline.skipped"),
+        t("alerts.historyTimeline.unknown"),
+        t("alerts.historyTimeline.pending"),
+      );
+      return raw(at ? `${label} ${t("alerts.asOf")} ${at}` : label);
+    };
+
+    // Full-row highlight — only the EXCEPTIONS get a wash, so attention goes to
+    // what's off, not what's fine: failed=light red, paused=muted grey, active
+    // stays clean (its state still reads from the green left rail).
+    const alertRowClass = (row: any): string => {
+      const s = alertState(row);
+      return s === "failed" ? "!bg-status-error-bg" : s === "paused" ? "!bg-surface-panel" : "";
+    };
+
+    // Extreme-left state rail — a full-height colour bar at the very start of the
+    // row (inset box-shadow so it paints regardless of border-collapse). rem width
+    // + token colour keep it theme-aware and hardcode-free.
+    const alertRowStyle = (row: any): Record<string, string> => {
+      const s = alertState(row);
+      const color =
+        s === "failed"
+          ? "var(--color-error-500)"
+          : s === "paused"
+            ? "var(--color-grey-400)"
+            : "var(--color-success-500)";
+      return { boxShadow: `var(--shadow-rail-geom) ${color}` };
+    };
+
+    // Type chip (the "left chip"): glyph + colour by alert type.
+    const typeIconName = (row: any): IconName =>
+      isSloRow(row)
+        ? "track-changes"
+        : row?.alert_type === "Composite"
+          ? "account-tree"
+          : row?.is_real_time === "anomaly"
+            ? "query-stats"
+            : row?.is_real_time
+              ? "bolt"
+              : "schedule";
+    const typeIconClass = (row: any): string =>
+      // Deliberately the neutral tone, not a status colour: green here reads as
+      // "healthy" on a row whose actual state lives two columns to the right.
+      // The glyph and the badge carry the family; colour carries state.
+      isSloRow(row)
+        ? "text-text-secondary"
+        : row?.alert_type === "Composite"
+          ? "text-status-warning-text"
+          : row?.is_real_time === "anomaly"
+            ? "text-status-info-text"
+            : row?.is_real_time
+              ? "text-status-warning-text"
+              : "text-text-secondary";
+
+    // At-a-glance operational counts for the summary strip. Counts over the rows
+    // currently shown (folder + tab + search) so it tracks what the user sees.
+    const stateCounts = computed(() => {
+      const rows = filteredResults.value || [];
+      let active = 0;
+      let paused = 0;
+      let failed = 0;
+      let firing = 0;
+      let acknowledged = 0;
+      let recent = 0;
+      for (const r of rows) {
+        // active = unpaused (enabled); paused = disabled. These two partition the
+        // rows. `failed` is an orthogonal health overlay (a failed anomaly is still
+        // active), so it is counted separately and may overlap with active/paused.
+        if (r.enabled) active += 1;
+        else paused += 1;
+        if (r.is_real_time === "anomaly" && String(r.status).toLowerCase() === "failed")
+          failed += 1;
+        if (isFiringRow(r)) firing += 1;
+        if (isAckedFiring(r)) acknowledged += 1;
+        if (recencyLevel(r.last_satisfied_at_raw) === "hot") recent += 1;
+      }
+      return { active, paused, failed, firing, acknowledged, recent, total: rows.length };
     });
+
+    // Stat tiles for the summary strip. `tone` is the single source of colour so
+    // states stay consistent with the row-level State pills. When the folder is
+    // empty (no data at all) every tile shows a muted "—"; once there IS data,
+    // real counts show — including a legitimate "0". The `max` gives each state
+    // tile a proportion bar (its share of the total).
+    const summaryStats = computed<StatItem[]>(() => {
+      const c = stateCounts.value;
+      const hasData = c.total > 0;
+      const v = (n: number): string | number => (hasData ? n : "—");
+      const share = hasData ? c.total : undefined;
+      // Severity-descending, matching the Incidents / Eval Jobs strips; Total stays last.
+      return [
+        {
+          key: "failed",
+          label: t("alerts.summaryFailed"),
+          value: v(c.failed),
+          icon: "error-outline",
+          tone: "error",
+          max: share,
+          dataTest: "alert-summary-failed",
+        },
+        {
+          key: "firing",
+          label: t("alerts.summaryFiring"),
+          value: v(c.firing),
+          icon: "notifications-active",
+          tone: "error",
+          max: share,
+          dataTest: "alert-summary-firing",
+        },
+        {
+          key: "acknowledged",
+          label: t("alerts.ack.tile"),
+          value: v(c.acknowledged),
+          icon: "person",
+          tone: "blue",
+          max: share,
+          dataTest: "alert-summary-acknowledged",
+        },
+        {
+          key: "recent",
+          label: t("alerts.summaryRecent"),
+          value: v(c.recent),
+          icon: "bolt",
+          tone: "warning",
+          max: share,
+          dataTest: "alert-summary-recent",
+        },
+        {
+          key: "active",
+          label: t("alerts.summaryActive"),
+          value: v(c.active),
+          icon: "check-circle",
+          tone: "success",
+          max: share,
+          dataTest: "alert-summary-active",
+        },
+        {
+          key: "paused",
+          label: t("alerts.summaryPaused"),
+          value: v(c.paused),
+          icon: "pause",
+          tone: "neutral",
+          max: share,
+          dataTest: "alert-summary-paused",
+        },
+        {
+          key: "total",
+          label: t("alerts.summaryTotal"),
+          value: v(c.total),
+          icon: "format-list-bulleted",
+          tone: "primary",
+          // Total is clickable (clears the filter) but never shows the ring — the
+          // selected key is only ever a real state, never "total". No bar (its
+          // share of itself is always 100%).
+          dataTest: "alert-summary-total",
+        },
+      ];
+    });
+
+    // ── Stat-tile quick filter ──────────────────────────────────────────────
+    // Clicking a summary tile filters the table to that state (toggle); the
+    // "total" tile clears it. Counts on the tiles stay full (from filteredResults)
+    // so you always see the folder totals; only the table rows are filtered.
+    const stateFilter = ref<
+      "active" | "paused" | "failed" | "firing" | "acknowledged" | "recent" | null
+    >(savedAlertListFilters.stateFilter);
+    const displayedAlerts = computed(() => {
+      if (anomalyTabLicenseLocked.value) return [];
+      const rows = filteredResults.value || [];
+      const f = stateFilter.value;
+      if (!f) return rows;
+      if (f === "firing") return rows.filter(isFiringRow);
+      if (f === "acknowledged") return rows.filter(isAckedFiring);
+      if (f === "recent")
+        return rows.filter((r: any) => recencyLevel(r.last_satisfied_at_raw) === "hot");
+      if (f === "failed")
+        return rows.filter(
+          (r: any) => r.is_real_time === "anomaly" && String(r.status).toLowerCase() === "failed",
+        );
+      // active = unpaused (enabled); paused = disabled — matching the summary
+      // counts. A failed anomaly is still active here (failed is an overlay).
+      return rows.filter((r: any) => (f === "active" ? r.enabled : !r.enabled));
+    });
+    const onStatSelect = (key: string) => {
+      if (key === "total") {
+        stateFilter.value = null;
+        return;
+      }
+      stateFilter.value =
+        stateFilter.value === key
+          ? null
+          : (key as "active" | "paused" | "failed" | "firing" | "acknowledged" | "recent");
+    };
 
     const activeFolderToMove = ref("default");
 
     // Tabs for alerts view
     const alertTabs = computed(() => {
-      const tabs: { label: string; value: string }[] = [
-        { label: t("alerts.all"), value: "all" },
-        { label: t("alerts.scheduled"), value: "scheduled" },
-        { label: t("alerts.realTime"), value: "realTime" },
+      const tabs: { label: I18nText; value: string; icon?: IconName; locked?: boolean }[] = [
+        { label: t("alerts.all"), value: "all", icon: "format-list-bulleted" },
+        { label: t("alerts.scheduled"), value: "scheduled", icon: "schedule" },
+        { label: t("alerts.realTime"), value: "realTime", icon: "bolt" },
+        { label: t("alerts.compositeAlert"), value: "composite", icon: "account-tree" },
       ];
-      if (isAnomalyDetectionEnabled.value) {
+      if (anomalyDetectionTabVisible.value) {
         tabs.push({
           label: t("alerts.anomalyDetection"),
           value: "anomalyDetection",
+          icon: "query-stats",
+          locked: anomalyLicenseLocked.value || !isAnomalyDetectionEnabled.value,
         });
       }
       return tabs;
@@ -1242,150 +1994,250 @@ export default defineComponent({
         label: t("alerts.realTime"),
         value: "realTime",
       },
+      {
+        label: t("alerts.compositeAlert"),
+        value: "composite",
+      },
     ]);
 
-    const columns = computed(() => {
-      const baseColumns: any = [
+    const columns = computed<OTableColumnDef[]>(() => {
+      const baseColumns: OTableColumnDef[] = [
         {
-          name: "#",
-          label: "#",
-          field: "#",
-          align: "left",
-          style: "width: 67px",
-        },
-        {
-          name: "name",
-          field: "name",
-          label: t("alerts.name"),
-          align: "left",
+          id: "name",
+          accessorKey: "name",
+          header: t("alerts.name"),
           sortable: true,
+          hideable: true,
+          size: 280,
+          minSize: 320,
+          // Flex: fills the leftover width on load, freezes on first resize.
+          meta: { align: "left", flex: true },
+        },
+        // "last_outcome" — did the most recent evaluation fire? Distinct from
+        // "state" (is it running?) and from the anomaly-only "status" (is the
+        // model trained?). Backed by the alert_states rollup row.
+        {
+          id: "last_outcome",
+          accessorKey: "last_outcome",
+          header: t("alerts.lastOutcome"),
+          cell: " ",
+          sortable: true,
+          resizable: true,
+          hideable: true,
+          size: 176,
+          minSize: 130,
+          meta: { align: "left" },
+        },
+        // "priority" — how much humans care (Feature 2, PT-3). A different
+        // axis from "last_outcome" (did it fire): a P1 alert whose last run was
+        // normal is perfectly ordinary.
+        {
+          id: "priority",
+          accessorKey: "priority",
+          header: t("alerts.priority"),
+          cell: " ",
+          sortable: true,
+          resizable: true,
+          hideable: true,
+          size: COL.status,
+          meta: { align: "left" },
+        },
+        // "groups" — multi-alert fan-out summary (alerts_2.md §5.4). Blank for
+        // every alert that has not opted in to per-group evaluation. Not
+        // sortable: the value is a composite of two counts plus their
+        // exactness, so a single sort order would misrepresent it.
+        {
+          id: "groups",
+          accessorKey: "groups_observed",
+          header: t("alerts.groups.tab"),
+          cell: " ",
+          sortable: false,
+          resizable: true,
+          hideable: true,
+          size: 170,
+          meta: { align: "left" },
+        },
+        // "oncall_team" — which team this alert would page. Only present on a
+        // build with on-call enabled, and hidden by default: it is an audit
+        // column, not something every alerts list needs open.
+        ...(oncallEnabled.value
+          ? [
+              {
+                id: "oncall_team",
+                accessorKey: "oncall_team",
+                header: t("alerts.oncallTeam"),
+                cell: " ",
+                sortable: true,
+                resizable: true,
+                hideable: true,
+                size: 200,
+                meta: { align: "left" },
+              } as OTableColumnDef,
+            ]
+          : []),
+        // "tags" — the selection primitive (PT-6). Not sortable: a tag list has
+        // no meaningful order and sorting by it would imply one.
+        {
+          id: "tags",
+          accessorKey: "tags",
+          header: t("alerts.tags"),
+          cell: " ",
+          sortable: false,
+          resizable: true,
+          hideable: true,
+          size: 200,
+          meta: { align: "left" },
         },
         {
-          name: "owner",
-          field: "owner",
-          label: t("alerts.owner"),
-          align: "center",
+          id: "owner",
+          accessorKey: "owner",
+          header: t("alerts.owner"),
+          cell: " ",
           sortable: true,
-          style: "width: 150px",
+          resizable: true,
+          hideable: true,
+          size: COL.owner,
+          meta: { align: "left" },
         },
-        // "period" (Look back window) — all tabs except realTime
+        // "frequency" — the "Check every" cadence, meaningless for real-time alerts
         ...(activeTab.value !== "realTime"
           ? [
               {
-                name: "period",
-                field: "period",
-                label: t("alerts.period"),
-                align: "center",
+                id: "frequency",
+                accessorKey: "frequency",
+                header: t("alerts.frequency"),
+                cell: " ",
                 sortable: true,
-                style: "width: 150px",
-              },
-            ]
-          : []),
-        // "frequency" (Check every) — all tabs except realTime
-        ...(activeTab.value !== "realTime"
-          ? [
-              {
-                name: "frequency",
-                field: "frequency",
-                label: t("alerts.frequency"),
-                align: "left",
-                sortable: true,
-                style: "width: 150px",
-              },
+                resizable: true,
+                hideable: true,
+                size: COL.frequency,
+                meta: { align: "left" },
+              } as OTableColumnDef,
             ]
           : []),
         {
-          name: "last_triggered_at",
-          field: "last_triggered_at",
-          label: t("alerts.lastTriggered"),
-          align: "left",
+          id: "last_triggered_at",
+          accessorKey: "last_triggered_at",
+          header: t("alerts.lastTriggered"),
+          cell: " ",
           sortable: true,
-          style: "width: 150px",
+          resizable: true,
+          hideable: true,
+          size: COL.dateAbsolute,
+          meta: { align: "left" },
         },
         {
-          name: "last_satisfied_at",
-          field: "last_satisfied_at",
-          label: t("alerts.lastSatisfied"),
-          align: "left",
+          id: "last_satisfied_at",
+          accessorKey: "last_satisfied_at",
+          header: t("alerts.lastSatisfied"),
+          cell: " ",
           sortable: true,
-          style: "width: 150px",
+          resizable: true,
+          hideable: true,
+          size: COL.dateAbsolute,
+          meta: { align: "left" },
         },
         // Anomaly Detection columns — shown on anomalyDetection and all tabs
         ...(activeTab.value === "anomalyDetection" || activeTab.value === "all"
           ? [
               {
-                name: "last_trained_at",
-                field: "last_trained_at",
-                label: "Last Trained At",
-                align: "left" as const,
+                id: "status",
+                accessorKey: "status",
+                header: t("alerts.status"),
+                cell: " ",
                 sortable: true,
-                style: "width: 150px",
-              },
-              {
-                name: "status",
-                field: "status",
-                label: "Status",
-                align: "left" as const,
-                sortable: true,
-                style: "width: 120px",
-              },
+                resizable: true,
+                hideable: true,
+                size: COL.status,
+                meta: { align: "left" },
+              } as OTableColumnDef,
             ]
           : []),
         {
-          name: "actions",
-          field: "actions",
-          label: t("alerts.actions"),
-          align: "center",
+          id: "actions",
+          header: t("alerts.actions"),
+          isAction: true,
           sortable: false,
-          style: "width: 150px",
-          classes: "actions-column", //this is the class that we are adding to the actions column so that we can apply the styling to the actions column only
+          size: 160,
+          meta: { align: "center", cellClass: "actions-column", actionCount: 4 },
         },
       ];
 
-      // insert folder_name column if applicable
+      // insert folder_name column after the name column if applicable
       if (searchAcrossFolders.value && searchQuery.value !== "") {
-        baseColumns.splice(2, 0, {
-          name: "folder_name",
-          field: "folder_name",
-          label: "Folder",
-          align: "center",
+        baseColumns.splice(1, 0, {
+          id: "folder_name",
+          accessorKey: "folder_name",
+          header: t("alerts.folder"),
+          cell: " ",
           sortable: true,
-          style: "width: 150px",
-        });
+          resizable: true,
+          hideable: true,
+          size: COL.folder,
+          meta: { align: "left" },
+        } as OTableColumnDef);
       }
 
       return baseColumns;
     });
 
-    const destinations = ref([0]);
+    const destinations = ref([]);
     const templates = ref([0]);
-    const selectedAlerts: Ref<any> = ref([]);
+    const selectedAlertIds = ref<string[]>([]);
+    const selectedAlerts = computed({
+      get: () =>
+        filteredResults.value.filter(
+          (row: any) => selectedAlertIds.value.includes(row.alert_id) || row.selected === true,
+        ),
+      set: (val) => {
+        if (val.length === 0) {
+          selectedAlertIds.value = [];
+          filteredResults.value.forEach((row: any) => {
+            row.selected = false;
+          });
+        }
+      },
+    });
     const allSelectedAlerts = ref(false);
     const allAlerts: Ref<any[]> = ref([]);
 
+    // Watched rather than called from `getAlertsFn`: a folder revisit is served
+    // from `allAlertsListByFolderId` by `getAlertsByFolderId`, which never
+    // reaches the fetch path — so names wired only into the fetch would go
+    // missing on exactly the second visit to a folder.
+    watch(allAlerts, (rows) => ensureSloNames(rows as any[]), {
+      immediate: true,
+    });
+
     const searchQuery = ref<any>(savedAlertListFilters.searchQuery || "");
     const filterQuery = ref<any>(savedAlertListFilters.filterQuery || "");
-    const searchAcrossFolders = ref<any>(
-      savedAlertListFilters.searchAcrossFolders || false,
-    );
+    const searchAcrossFolders = ref<any>(savedAlertListFilters.searchAcrossFolders || false);
     const selectedAlertToMove: Ref<any[]> = ref([]);
     const selectedAnomalyConfigsToMove: Ref<any[]> = ref([]);
-    const folderIdToBeCloned = ref<any>(
-      router.currentRoute.value.query.folder ?? "default",
-    );
+    const folderIdToBeCloned = ref<any>(router.currentRoute.value.query.folder ?? "default");
     // ---------------------------------------------------------------------------
     // Anomaly detection scaffolding — TEMPORARY until backend returns anomaly
     // data as part of the alert list API. Remove this block when that happens.
     // ---------------------------------------------------------------------------
     // Normalizes an anomaly-detection item returned by the merged alerts list API
     // (alert_type === "anomaly_detection") into the standard alert row shape.
-    const normalizeAnomalyToAlertRow = (
-      anomaly: any,
-      counter: number,
-    ): any => ({
-      "#": counter <= 9 ? `0${counter}` : `${counter}`,
+    // A row's uuid keys `alertStateLoadingMap` and the enable/disable match, so
+    // it has to survive a re-paint of the same list — a fresh getUUID() per map
+    // would hand the same alert a new identity on every revalidation.
+    const rowUuids = new Map<string, string>();
+    const stableUuid = (identity: string) => {
+      let uuid = rowUuids.get(identity);
+      if (!uuid) {
+        uuid = getUUID();
+        rowUuids.set(identity, uuid);
+      }
+      return uuid;
+    };
+
+    const normalizeAnomalyToAlertRow = (anomaly: any, _num?: number): any => ({
       alert_id: anomaly.alert_id || anomaly.anomaly_id || anomaly.id,
       anomaly_id: anomaly.alert_id || anomaly.anomaly_id || anomaly.id,
+      active_downtime: anomaly.active_downtime ?? null,
       name: anomaly.name,
       alert_type: "anomaly_detection",
       stream_name: anomaly.stream_name || "--",
@@ -1399,16 +2251,18 @@ export default defineComponent({
       filters: anomaly.filters || [],
       histogram_interval: anomaly.histogram_interval || "",
       description: anomaly.description || "",
-      uuid: getUUID(),
+      uuid: stableUuid(anomaly.alert_id || anomaly.anomaly_id || anomaly.id || anomaly.name),
       owner: anomaly.owner || "",
       period: anomaly.trigger_condition?.period ?? "",
       frequency: anomaly.trigger_condition?.frequency ?? "",
       frequency_type: anomaly.trigger_condition?.frequency_type ?? "minutes",
       last_triggered_at: anomaly.last_triggered_at
-        ? convertUnixToQuasarFormat(anomaly.last_triggered_at)
+        ? convertUnixToDateFormat(anomaly.last_triggered_at)
         : "",
+      last_triggered_at_raw: anomaly.last_triggered_at ?? null,
+      last_satisfied_at_raw: anomaly.last_satisfied_at ?? null,
       last_satisfied_at: anomaly.last_satisfied_at
-        ? convertUnixToQuasarFormat(anomaly.last_satisfied_at)
+        ? convertUnixToDateFormat(anomaly.last_satisfied_at)
         : "",
       detection_window: (() => {
         const mins = anomaly.trigger_condition?.period_minutes;
@@ -1421,12 +2275,26 @@ export default defineComponent({
         return `${mins} mins`;
       })(),
       last_trained_at: anomaly.last_trained_at
-        ? convertUnixToQuasarFormat(anomaly.last_trained_at)
+        ? convertUnixToDateFormat(anomaly.last_trained_at)
         : "",
       total_evaluations: anomaly.total_evaluations ?? "--",
       firing_count: anomaly.firing_count ?? "--",
       status: anomaly.status || "--",
       last_error: anomaly.last_error || null,
+      // Anomaly rows share the alerts table, so they share its On-call team
+      // column. This branch returns before the mapping below, so anything the
+      // column needs has to be listed here as well or the row renders as
+      // unbound whatever the API sent.
+      oncall_team: anomaly.oncall_team ?? null,
+      // Built field by field: anything unlisted is invisible to the table.
+      last_outcome: anomaly.last_outcome ?? null,
+      last_outcome_at: anomaly.last_outcome_at ?? null,
+      // Feature 2 carries these on anomaly configs too, and the API sends them
+      // — `anomaly_priority_tag_tests` pins that. This branch returns before
+      // the mapping that reads them for scheduled alerts, so an anomaly row
+      // showed no priority and no tags however the config was set.
+      priority: anomaly.priority ?? null,
+      tags: anomaly.tags ?? [],
       selected: false,
       type: "anomaly",
       folder_name: {
@@ -1439,27 +2307,18 @@ export default defineComponent({
 
     // ---------------------------------------------------------------------------
 
+    // The folder is part of the query key, so a revisit inside the tier's
+    // staleTime resolves from cache with no request and no special loading path.
     const getAlertsByFolderId = async (store: any, folderId: any) => {
-      try {
-        //this is the condition where we are fetching the alerts from the server
-        // assigning it to the allAlertsListByFolderId in the store
-        if (!store.state.organizationData.allAlertsListByFolderId[folderId]) {
-          await getAlertsFn(store, folderId);
-        } else {
-          //this is the condition where we are assigning the alerts to the filteredResults so whenever
-          // we are not fetching the alerts again, we are just assigning the alerts to the filteredResults
-          allAlerts.value =
-            store.state.organizationData.allAlertsListByFolderId[folderId];
-        }
-      } catch (error) {
-        throw error;
-      }
+      await getAlertsFn(store, folderId);
     };
     const getAlertsFn = async (
       store: any,
       folderId: any,
       query = "",
       refreshResults = true,
+      alertType = "",
+      force = false,
     ) => {
       //why refreshResults flag is used
       // this is the only used for one edge case when we move alerts from one folder to another folder
@@ -1473,35 +2332,29 @@ export default defineComponent({
       //for a moment also so we are not filtering the alerts by the activeTab
       selectedAlerts.value = [];
       allSelectedAlerts.value = false;
+      // The alerts list is refreshed after every alert mutation — drop the shared
+      // dependency-graph cache so the destination/template impact dialogs reflect
+      // the change on next open.
+      invalidateDependencyGraphCache();
       if (query) {
         //here we reset the filteredResults before fetching the filtered alerts
         filteredResults.value = [];
       }
-      const dismiss = $q.notify({
-        spinner: true,
-        message: "Please wait while loading alerts...",
-      });
       if (query) {
         folderId = "";
       }
-      try {
-        const res = await alertsService.listByFolderId(
-          1,
-          1000,
-          "name",
-          false,
-          "",
-          store?.state?.selectedOrganization?.identifier,
-          folderId,
-          query,
-        );
+
+      // Painting the same rows twice is safe: uuids are stable per alert, and
+      // the route-driven dialogs below run once, on the fresh result. Returns
+      // false when the folder changed mid-flight and the render was skipped.
+      const renderAlerts = (rows: any[]): boolean => {
         var counter = 1;
         let localAllAlerts = [];
         //this is the alerts that we use to store
-        localAllAlerts = res.data.list.map((alert: any) => {
+        localAllAlerts = rows.map((alert: any) => {
           return {
             ...alert,
-            uuid: getUUID(),
+            uuid: stableUuid(alert.alert_id || alert.name),
           };
         });
 
@@ -1517,6 +2370,35 @@ export default defineComponent({
             return normalizeAnomalyToAlertRow(data, num);
           }
 
+          if (data.alert_type === "composite") {
+            return {
+              ...data,
+              alert_id: data.alert_id || data.id,
+              alert_type: "Composite",
+              stream_name: "--",
+              stream_type: "",
+              conditions: data.expression_summary || data.composite_condition?.expression || "--",
+              rawCondition: null,
+              period: "",
+              frequency: "",
+              status: "--",
+              child_count: data.child_count ?? data.children?.length ?? 0,
+              referenced_by_composite_count: data.referenced_by_composite_count ?? 0,
+              uuid: data.uuid,
+              selected: false,
+              type: "composite",
+              folder_name: {
+                name: data.folder_name,
+                id: data.folder_id,
+              },
+              is_real_time: "composite",
+              last_triggered_at: convertUnixToDateFormat(data.last_triggered_at),
+              last_triggered_at_raw: data.last_triggered_at ?? null,
+              last_satisfied_at_raw: data.last_satisfied_at ?? null,
+              last_satisfied_at: convertUnixToDateFormat(data.last_satisfied_at),
+            };
+          }
+
           let frequency = "";
           if (data.trigger_condition?.frequency_type == "cron") {
             frequency = data.trigger_condition.cron;
@@ -1525,7 +2407,6 @@ export default defineComponent({
           }
 
           return {
-            "#": counter <= 9 ? `0${counter++}` : counter++,
             alert_id: data.alert_id,
             name: data.name,
             alert_type: data.is_real_time ? "Real Time" : "Scheduled",
@@ -1540,16 +2421,60 @@ export default defineComponent({
             period: data.is_real_time ? "" : data?.trigger_condition?.period,
             frequency: data.is_real_time ? "" : frequency,
             frequency_type: data?.trigger_condition?.frequency_type,
-            last_triggered_at: convertUnixToQuasarFormat(
-              data.last_triggered_at,
-            ),
-            last_satisfied_at: convertUnixToQuasarFormat(
-              data.last_satisfied_at,
-            ),
+            last_triggered_at: convertUnixToDateFormat(data.last_triggered_at),
+            last_triggered_at_raw: data.last_triggered_at ?? null,
+            last_satisfied_at_raw: data.last_satisfied_at ?? null,
+            last_satisfied_at: convertUnixToDateFormat(data.last_satisfied_at),
             last_trained_at: "",
             status: "--",
+            // Durable run state from the alert_states rollup row (Part IV).
+            // This is the LAST RUN outcome, not a live firing flag — always
+            // paired with last_outcome_at so the UI can say "as of <time>".
+            last_outcome: data.last_outcome ?? null,
+            // Configured priority & tags (Feature 2). Must be carried
+            // explicitly: this mapping builds the row object field by field,
+            // so anything not listed here is invisible to the table no matter
+            // what the API returns.
+            priority: data.priority ?? null,
+            tags: data.tags ?? [],
+            // The team this alert names, for the On-call team column. Same
+            // reason as the two above: the column, the name resolver and the
+            // team fetch all existed, and the field was carried by neither the
+            // API nor this mapping — so every alert rendered "From ownership",
+            // including ones deliberately pinned to a team.
+            oncall_team: data.oncall_team ?? null,
+            // Severity axis (alerts_2.md Feature 1) — independent of outcome.
+            level: data.level ?? null,
+            level_since: data.level_since ?? null,
+            // Whether the alert CURRENTLY evaluates per group — either the
+            // aggregation opt-in or the PromQL per-series one. The counts
+            // below survive an opt-out (§5.3 leaves the rollup row alone), so
+            // without this flag a simple alert would keep advertising the
+            // group summary from back when it was a multi-alert.
+            multi_alert:
+              data.condition?.type === "promql"
+                ? !!data.condition?.promql_multi_alert
+                : !!data.condition?.aggregation?.multi_alert,
+            // Multi-alert fan-out counts (§5.4). `undefined` — not 0 — for an
+            // alert that never opted in, so the cell can render "—" rather
+            // than claiming it observed zero groups.
+            groups_observed: data.groups_observed,
+            groups_firing: data.groups_firing,
+            groups_observed_is_lower_bound: data.groups_observed_is_lower_bound,
+            groups_firing_is_lower_bound: data.groups_firing_is_lower_bound,
+            last_outcome_at: data.last_outcome_at ?? null,
+            last_outcome_since: data.last_outcome_since ?? null,
+            active_downtime: data.active_downtime ?? null,
+            ack: data.ack ?? null,
             selected: false,
             type: data.condition.type,
+            // The SLO this alert belongs to (Feature 5, Phase 2). Read from the
+            // RAW api row — `condition` — because the mapped row below has no
+            // such key; it keeps only the flattened `type` and `rawCondition`.
+            // Empty string, not undefined, for an SLO alert whose stored
+            // condition is NULL: the row is still an SLO alert (`type`), it
+            // just has nowhere to link.
+            slo_id: isSloAlert(data) ? (sloIdOf(data) ?? "") : "",
             folder_name: {
               name: data.folder_name,
               id: data.folder_id,
@@ -1572,8 +2497,7 @@ export default defineComponent({
         //if it is not equal then we are returning  and if is not search across folders then we are returning as well as in previous step we are anyways storing in the store for future use
         //this will prevent the side effects of allAlerts are overriding the actual alerts if users are rapidly moving from one folder to another folder
         if (folderId != activeFolderId.value && !query) {
-          dismiss();
-          return;
+          return false;
         }
         //here we are actually assigning the localAllAlerts to the allAlerts to avoid the side effects of allAlerts are overriding the actual alerts if users are rapidly moving from one folder to another folder
         allAlerts.value = localAllAlerts;
@@ -1585,46 +2509,127 @@ export default defineComponent({
           filteredResults.value = allAlerts.value;
         }
 
+        if (!router.currentRoute.value.query.action) {
+          showAddAlertDialog.value = false;
+          showImportAlertDialog.value = false;
+        }
+
         //here we are filtering the alerts by the activeTab
         //why we are passing the refreshResults flag as false because we dont need to show the alerts in the table
         filterAlertsByTab(refreshResults);
-        if (router.currentRoute.value.query.action == "import") {
-          showImportAlertDialog.value = true;
-        }
-        if (router.currentRoute.value.query.action == "add") {
-          showAddUpdateFn({ row: undefined });
-        }
-        if (router.currentRoute.value.query.action == "update") {
-          const alertId = router.currentRoute.value.query.alert_id as string;
-          const alert = await getAlertById(alertId);
+        return true;
+      };
 
-          showAddUpdateFn({
-            row: alert,
+      const org = store?.state?.selectedOrganization?.identifier;
+
+      // Stale-while-revalidate: the rows already on screen stay put while the
+      // folder revalidates, so only a cold cache spins and toasts.
+      // renderAlerts reports whether it rendered — the folder can change
+      // mid-flight — so the paint is driven here rather than through `apply`.
+      // Painted even on a manual refresh: the rows stay while the request runs.
+      const cachedRows = queryClient.getQueryData<any[]>(
+        alertKeys.list(org, folderId, query, alertType),
+      );
+      const painted = cachedRows ? renderAlerts(cachedRows) : false;
+      const opts = alertsListQuery(org, folderId, query, alertType);
+      const pending = force
+        ? queryClient
+            .invalidateQueries({
+              queryKey: opts.queryKey,
+              exact: true,
+              refetchType: "none",
+            })
+            .then(() => queryClient.fetchQuery(opts))
+        : queryClient.fetchQuery(opts);
+
+      loading.value = !painted;
+      fetching.value = true;
+      forbidden.value = false;
+      const dismiss = painted
+        ? () => {}
+        : toast({
+            variant: "loading",
+            message: t("toastMessages.alerts.pleaseWaitWhileLoadingAlerts"),
+            timeout: 0,
           });
+
+      try {
+        if (!renderAlerts(await pending)) {
+          dismiss();
+          return;
         }
+        // The cache records the fetch time; fetchQuery does not hand it back, so read it here.
+        lastUpdatedAt.value = queryClient.getQueryState(opts.queryKey)?.dataUpdatedAt ?? Date.now();
+        // `?action=…` deep links are handled by the immediate watcher on
+        // `query.action` below. Handling them here too re-opened a blank form
+        // after every save: the post-save refresh reads the route before
+        // hideForm's cleanup push lands, so it still sees the stale `action`.
         dismiss();
-      } catch (error) {
+      } catch (error: any) {
         console.error(error);
         dismiss();
-        $q.notify({
-          type: "negative",
-          message: "Error while pulling alerts.",
-          timeout: 2000,
-        });
+        forbidden.value = forbiddenState(error);
+        if (!forbidden.value) {
+          toast({
+            variant: "error",
+            message: t("toastMessages.alerts.errorWhilePullingAlerts"),
+          });
+        }
+      } finally {
+        loading.value = false;
+        fetching.value = false;
       }
     };
+    /** Send an SLO alert to its SLO page instead of the generic editor.
+     *  Returns true when it handled the alert and the caller must stop. */
+    const divertSloAlert = async (alert: any): Promise<boolean> => {
+      const sloRoute = sloAlertEditRoute(alert, store.state.selectedOrganization.identifier);
+      if (sloRoute) {
+        await router.push(sloRoute);
+        return true;
+      }
+      if (isUnplaceableSloAlert(alert)) {
+        toast({ variant: "error", message: t("alerts.sloAlertUnplaceable") });
+        // Refusing is not enough: this path is reached FROM the URL, so leaving
+        // `?action=update&alert_id=<bad>` behind makes the refusal permanent.
+        // The editor is opened by a watcher on `query.action` alone, so the
+        // next edit of an ordinary alert pushes `action=update` again, the
+        // watched value never changes, and the form silently never opens.
+        //
+        // Swallowed: both call sites sit inside a try/catch that reports
+        // "Error while pulling alerts" / "Failed to load alert for editing".
+        // A tidy-up of the URL failing must not be reported as either — the
+        // alert has already been refused, correctly, and the toast is out.
+        // `name` goes too: it is written alongside `action`/`alert_id` when the
+        // editor is opened and is read by nothing, so leaving it behind is just
+        // a stale alert name sitting in the URL of a refused edit.
+        const {
+          action: _action,
+          alert_id: _alertId,
+          name: _name,
+          ...rest
+        } = router.currentRoute.value.query;
+        await router.replace({ name: "alertList", query: rest }).catch(() => {});
+        return true;
+      }
+      return false;
+    };
+
     const getAlertById = async (id: string) => {
-      const dismiss = $q.notify({
-        spinner: true,
-        message: "Please wait while loading alert...",
+      const dismiss = toast({
+        variant: "loading",
+        message: t("toastMessages.alerts.pleaseWaitWhileLoadingAlert"),
+        timeout: 0,
       });
       try {
-        const res = await alertsService.get_by_alert_id(
-          store.state.selectedOrganization.identifier,
-          id,
+        // Cached for the editor-open path only. The read-modify-write in
+        // WorkflowLinkAlertsDialog deliberately still goes straight to the
+        // service — a stale alert there would overwrite someone else's edit.
+        const data = await queryClient.fetchQuery(
+          alertDetailQuery(store.state.selectedOrganization.identifier, id),
         );
         dismiss();
-        return res.data;
+        return data;
       } catch (error) {
         dismiss();
         throw error;
@@ -1648,17 +2653,19 @@ export default defineComponent({
       if (activeTab.value === "scheduled") {
         // Scheduled: is_real_time is falsy (false / undefined / null) — anomaly rows ("anomaly") excluded
         filteredResults.value = allAlerts.value.filter(
-          (alert: any) => !alert.is_real_time,
+          (alert: any) => !alert.is_real_time && alert.alert_type !== "Composite",
         );
       } else if (activeTab.value === "realTime") {
         // Real-time: strictly boolean true — anomaly rows excluded
-        filteredResults.value = allAlerts.value.filter(
-          (alert: any) => alert.is_real_time === true,
-        );
+        filteredResults.value = allAlerts.value.filter((alert: any) => alert.is_real_time === true);
       } else if (activeTab.value === "anomalyDetection") {
         // Anomaly Detection: rows injected by normalizeAnomalyToAlertRow with is_real_time === "anomaly"
         filteredResults.value = allAlerts.value.filter(
           (alert: any) => alert.is_real_time === "anomaly",
+        );
+      } else if (activeTab.value === "composite") {
+        filteredResults.value = allAlerts.value.filter(
+          (alert: any) => alert.alert_type === "Composite",
         );
       } else {
         // "all" — show everything
@@ -1666,32 +2673,151 @@ export default defineComponent({
       }
     };
 
-    // onMounted(async () => {
-    //   if (!store.state.organizationData.foldersByType) {
-    //     await getFoldersListByType(store, "alerts");
-    //   }
-    //   if (
-    //     router.currentRoute.value.query.folder &&
-    //     store.state.organizationData?.foldersByType?.find(
-    //       (it: any) => it.folderId === router.currentRoute.value.query.folder,
-    //     )
-    //   ) {
-    //     activeFolderId.value = router.currentRoute.value.query.folder as string;
-    //   } else {
-    //     activeFolderId.value = "default";
-    //   }
-    //   await getAlertsFn(store, router.currentRoute.value.query.folder ?? "default");
-    //   filterAlertsByTab();
-    // });
+    const onAlertTabChange = async (tab: string) => {
+      // OToggleGroup is controlled (`:model-value`), so refusing to advance
+      // `activeTab` here is what keeps a locked tab from becoming active —
+      // clicking it opens the upgrade dialog instead of switching.
+      if (tab === "anomalyDetection" && anomalyLicenseLocked.value) {
+        activeTab.value = tab;
+        return;
+      }
+      if (tab === "anomalyDetection" && !isAnomalyDetectionEnabled.value) {
+        openUpgradeDialog();
+        return;
+      }
+      activeTab.value = tab;
+      const apiType =
+        tab === "realTime" ? "realtime" : tab === "anomalyDetection" ? "anomaly_detection" : tab;
+      await getAlertsFn(store, activeFolderId.value, "", true, apiType);
+    };
+
+    // The rows paint from `fetchQuery`, with no observer the mutation's invalidation can
+    // refetch, so the Muted chip of a fresh quick mute needs an explicit reload.
+    const muteAndRefresh = async (rows: any[], seconds: number) => {
+      const id = await muteRows(rows, seconds);
+      if (id) await refreshAlerts();
+      return id;
+    };
+
+    // ── Acknowledge and the alert's own mute (MK-3) ─────────────────────────
+    const alertActions = useAlertActions();
+    const extendUntilOpen = ref(false);
+    const extendUntilRow = ref<any>(null);
+
+    // Anomaly configs have no alert-scoped routes, so they keep the generic downtime mute.
+    const isAlertScopedMute = (row: any): boolean => row?.type !== "anomaly";
+
+    const rowActionTarget = (row: any): AlertActionTarget => ({
+      alertId: String(row.alert_id),
+      name: row.name,
+      folderId: row.folder_name?.id || undefined,
+    });
+
+    const rowMuteRef = (row: any): AlertMuteRef | null =>
+      row?.active_downtime
+        ? {
+            id: row.active_downtime.id,
+            ends_at: row.active_downtime.ends_at,
+            version: row.active_downtime.version,
+          }
+        : null;
+
+    // A multi-alert is offered Acknowledge while any firing group is still un-acked.
+    const canAcknowledgeRow = (row: any): boolean => {
+      if (!isAlertScopedMute(row) || !isFiringRow(row)) return false;
+      if (!row.ack) return true;
+      return !!row.multi_alert && (row.ack.groups_acked ?? 0) < (row.groups_firing ?? 0);
+    };
+
+    const refreshAfter = async (ok: boolean) => {
+      if (ok) await refreshAlerts();
+      return ok;
+    };
+
+    const acknowledgeRow = async (row: any) =>
+      refreshAfter(
+        await alertActions.acknowledge(
+          rowActionTarget(row),
+          row.multi_alert ? { allGroups: true } : {},
+        ),
+      );
+
+    const muteRowWith = async (row: any, end: AlertMuteEnd) =>
+      refreshAfter(await alertActions.mute(rowActionTarget(row), end));
+
+    const muteRowFor = async (row: any, seconds: number) =>
+      isAlertScopedMute(row)
+        ? muteRowWith(row, { minutes: Math.round(seconds / 60) })
+        : muteAndRefresh([row], seconds);
+
+    const muteRowUntilClear = (row: any) => muteRowWith(row, { untilClear: true });
+
+    const extendRow = async (row: any, end: AlertMuteEnd) => {
+      const downtime = rowMuteRef(row);
+      if (!downtime) return false;
+      return refreshAfter(await alertActions.extend(rowActionTarget(row), downtime, end));
+    };
+
+    const endRowMute = async (row: any) => {
+      const downtime = rowMuteRef(row);
+      if (!downtime) return false;
+      return refreshAfter(await alertActions.endMute(rowActionTarget(row), downtime.id));
+    };
+
+    // Until… for one alert opens the alert-scoped Quick Mute, so an on-call responder can use it.
+    const muteAlertContext = ref<QuickMuteAlertContext | null>(null);
+
+    const openRowMuteDialog = (row: any) => {
+      muteAlertContext.value = isAlertScopedMute(row) ? rowActionTarget(row) : null;
+      openMuteDialog([row]);
+    };
+
+    const bulkMuteAlert = computed(() =>
+      selectedAlerts.value.length === 1 && isAlertScopedMute(selectedAlerts.value[0])
+        ? selectedAlerts.value[0]
+        : null,
+    );
+
+    const openBulkMuteDialog = () => {
+      if (bulkMuteAlert.value) {
+        openRowMuteDialog(bulkMuteAlert.value);
+        return;
+      }
+      muteAlertContext.value = null;
+      openMuteDialog(selectedAlerts.value);
+    };
+
+    const openExtendUntil = (row: any) => {
+      extendUntilRow.value = row;
+      extendUntilOpen.value = true;
+    };
+
+    const refreshAlerts = async () => {
+      if (searchAcrossFolders.value && searchQuery.value) {
+        await getAlertsFn(store, activeFolderId.value, searchQuery.value, true, "", true);
+      } else {
+        await getAlertsFn(store, activeFolderId.value, "", true, "", true);
+      }
+      filterAlertsByTab();
+      // Re-apply the in-folder search too. Without it a refresh handed back the
+      // whole folder while the search box still showed the term — the same
+      // shape every other reload path here already guards against.
+      if (filterQuery.value) {
+        filterAlertsByQuery(filterQuery.value);
+      }
+    };
+
+    onMounted(async () => {
+      await getAlertsByFolderId(store, activeFolderId.value);
+      filterAlertsByTab();
+    });
     watch(
       () => store.state.organizationData.foldersByType["alerts"],
       async (folders) => {
         if (!folders) return;
 
         const folderQuery = router.currentRoute.value.query.folder;
-        const matchingFolder = folders.find(
-          (it: any) => it.folderId === folderQuery,
-        );
+        const matchingFolder = folders.find((it: any) => it.folderId === folderQuery);
 
         activeFolderId.value = matchingFolder ? folderQuery : "default";
         filterAlertsByTab();
@@ -1706,8 +2832,13 @@ export default defineComponent({
         allSelectedAlerts.value = false;
 
         if (newVal == router.currentRoute.value.query.folder) {
+          // Not refetching here — clear the initial loading flag so the table
+          // doesn't stay stuck on the skeleton.
+          loading.value = false;
           return;
         }
+        // A folder switch starts a new list; the page persisted for the previous folder must not be restored onto it.
+        currentPage.value = 1;
         if (searchAcrossFolders.value) {
           searchAcrossFolders.value = false;
           searchQuery.value = "";
@@ -1747,280 +2878,6 @@ export default defineComponent({
         filterAlertsByTab();
       }
     });
-    watch(
-      () => router.currentRoute.value.query.action,
-      async (action) => {
-        if (!action) {
-          showAddAlertDialog.value = false;
-          showImportAlertDialog.value = false;
-          return;
-        }
-
-        // Handle update action
-        if (action === "update" && router.currentRoute.value.query.alert_id) {
-          const alertId = router.currentRoute.value.query.alert_id as string;
-          try {
-            const alert = await getAlertById(alertId);
-            showAddUpdateFn({ row: alert });
-          } catch (error) {
-            console.error("AlertList: Failed to load alert", error);
-            $q.notify({
-              type: "negative",
-              message: "Failed to load alert for editing",
-              timeout: 2000,
-            });
-          }
-        }
-
-        // Handle add action
-        if (action === "add") {
-          showAddUpdateFn({ row: undefined });
-        }
-
-        // Handle import action
-        if (action === "import") {
-          showImportAlertDialog.value = true;
-        }
-      },
-      { immediate: true }, // Run immediately to handle direct navigation
-    );
-    const getDestinations = async () => {
-      destinationService
-        .list({
-          org_identifier: store.state.selectedOrganization.identifier,
-          module: "alert",
-        })
-        .then((res) => {
-          destinations.value = res.data;
-        })
-        .catch(() =>
-          $q.notify({
-            type: "negative",
-            message: "Error while fetching destinations.",
-            timeout: 3000,
-          }),
-        );
-    };
-
-    const getTemplates = () => {
-      templateService
-        .list({
-          org_identifier: store.state.selectedOrganization.identifier,
-        })
-        .then((res) => {
-          templates.value = res.data;
-        })
-        .catch(() =>
-          $q.notify({
-            type: "negative",
-            message: "Error while fetching templates.",
-            timeout: 3000,
-          }),
-        );
-    };
-    const perPageOptions: any = [
-      { label: "20", value: 20 },
-      { label: "50", value: 50 },
-      { label: "100", value: 100 },
-      { label: "250", value: 250 },
-      { label: "500", value: 500 },
-    ];
-    const resultTotal = computed(function () {
-      return filteredResults.value?.length;
-    });
-    const maxRecordToReturn = ref<number>(100);
-    const selectedPerPage = ref<number>(savedAlertListFilters.perPage || 20);
-    const pagination: any = ref({
-      rowsPerPage: savedAlertListFilters.perPage || 20,
-    });
-    const changePagination = (val: { label: string; value: any }) => {
-      selectedPerPage.value = val.value;
-      pagination.value.rowsPerPage = val.value;
-      qTable.value?.setPagination(pagination.value);
-    };
-    const changeMaxRecordToReturn = (val: any) => {
-      maxRecordToReturn.value = val;
-    };
-
-    function convertUnixToQuasarFormat(unixMicroseconds: any) {
-      if (!unixMicroseconds) return "";
-      const unixSeconds = unixMicroseconds / 1e6;
-      const dateToFormat = new Date(unixSeconds * 1000);
-      const formattedDate = dateToFormat.toISOString();
-      return date.formatDate(formattedDate, "YYYY-MM-DD HH:mm:ss");
-    }
-
-    const addAlert = () => {
-      showAddAlertDialog.value = true;
-    };
-
-    const duplicateAlert = async (row: any) => {
-      toBeClonedID.value = row.alert_id;
-      toBeCloneAlertName.value = row.name;
-      toBeClonedIsAnomaly.value = row.type === "anomaly";
-      toBeClonestreamName.value = "";
-      toBeClonestreamType.value = "";
-      showForm.value = true;
-      // Anomaly rows use the /clone endpoint — no need to pre-fetch full data
-      if (!toBeClonedIsAnomaly.value) {
-        toBeClonedAlert.value = await getAlertById(row.alert_id);
-      }
-    };
-    const submitForm = async () => {
-      // Anomaly rows: use the dedicated /clone endpoint (no fetch+mutate dance needed)
-      if (toBeClonedIsAnomaly.value) {
-        if (!toBeClonestreamType.value) {
-          $q.notify({
-            type: "negative",
-            message: "Please select stream type ",
-            timeout: 2000,
-          });
-          return;
-        }
-        if (!toBeClonestreamName.value) {
-          $q.notify({
-            type: "negative",
-            message: "Please select stream name",
-            timeout: 2000,
-          });
-          return;
-        }
-        isSubmitting.value = true;
-        const dismiss = $q.notify({
-          spinner: true,
-          message: "Please wait...",
-          timeout: 2000,
-        });
-        try {
-          await alertsService.clone_by_id(
-            store.state.selectedOrganization.identifier,
-            toBeClonedID.value,
-            {
-              name: toBeCloneAlertName.value,
-              folder_id: (folderIdToBeCloned.value as string) || "default",
-              stream_type: toBeClonestreamType.value,
-              stream_name: toBeClonestreamName.value,
-            },
-          );
-          dismiss();
-          $q.notify({
-            type: "positive",
-            message: "Anomaly detection cloned successfully",
-            timeout: 2000,
-          });
-          showForm.value = false;
-          await getAlertsFn(store, folderIdToBeCloned.value);
-          activeFolderId.value = folderIdToBeCloned.value;
-        } catch (e: any) {
-          dismiss();
-          $q.notify({
-            type: "negative",
-            message:
-              e?.response?.data?.message || "Failed to clone anomaly detection",
-            timeout: 2000,
-          });
-        } finally {
-          isSubmitting.value = false;
-        }
-        return;
-      }
-
-      if (!toBeClonedAlert.value) {
-        $q.notify({
-          type: "negative",
-          message: "Alert not found",
-          timeout: 2000,
-        });
-        return;
-      }
-      if (!toBeClonestreamType.value) {
-        $q.notify({
-          type: "negative",
-          message: "Please select stream type ",
-          timeout: 2000,
-        });
-        return;
-      }
-      if (!toBeClonestreamName.value) {
-        $q.notify({
-          type: "negative",
-          message: "Please select stream name",
-          timeout: 2000,
-        });
-        return;
-      }
-      isSubmitting.value = true;
-      const dismiss = $q.notify({
-        spinner: true,
-        message: "Please wait...",
-        timeout: 2000,
-      });
-
-      toBeClonedAlert.value.name = toBeCloneAlertName.value;
-      toBeClonedAlert.value.stream_name = toBeClonestreamName.value;
-      toBeClonedAlert.value.stream_type = toBeClonestreamType.value;
-      toBeClonedAlert.value.folder_id = activeFolderId.value;
-      try {
-        //removed id from the alert payload
-        if (toBeClonedAlert.value?.id) {
-          delete toBeClonedAlert.value?.id;
-        }
-        //assigning the owner from the alert payload because the current logged in user will be the owner of the cloned alert
-        toBeClonedAlert.value.owner = store.state.userInfo.email;
-        //assigning the last_edited_by from the alert payload because the current logged in user will be the last_edited_by of the cloned alert
-        toBeClonedAlert.value.last_edited_by = store.state.userInfo.email;
-        //here using the folderIdToBeCloned.value because we need to clone the alert in the folder which is selected by the user
-        alertsService
-          .create_by_alert_id(
-            store.state.selectedOrganization.identifier,
-            toBeClonedAlert.value,
-            folderIdToBeCloned.value,
-          )
-          .then(async (res) => {
-            dismiss();
-            if (res.data.code == 200) {
-              $q.notify({
-                type: "positive",
-                message: "Alert Cloned Successfully",
-                timeout: 2000,
-              });
-              showForm.value = false;
-              await getAlertsFn(store, folderIdToBeCloned.value);
-              activeFolderId.value = folderIdToBeCloned.value;
-            } else {
-              $q.notify({
-                type: "negative",
-                message: res.data.message,
-                timeout: 2000,
-              });
-            }
-          })
-          .catch((e: any) => {
-            if (e.response?.status == 403) {
-              showForm.value = false;
-              isSubmitting.value = false;
-              return;
-            }
-            dismiss();
-            $q.notify({
-              type: "negative",
-              message: e.response.data.message,
-              timeout: 2000,
-            });
-          })
-          .finally(() => {
-            isSubmitting.value = false;
-          });
-      } catch (e: any) {
-        showForm.value = true;
-        isSubmitting.value = false;
-        $q.notify({
-          type: "negative",
-          message: e.data.message,
-          timeout: 2000,
-        });
-      }
-    };
     const showAddUpdateFn = async (props: any) => {
       //made this async because we need to wait for the router to navigate
       //so that we can get the alert_type from the query params
@@ -2056,14 +2913,11 @@ export default defineComponent({
           });
         }
         addAlert();
-        if (config.enableAnalytics == "true") {
-          segment.track("Button Click", {
-            button: action,
-            user_org: store.state.selectedOrganization.identifier,
-            user_id: store.state.userInfo.email,
-            page: "Alerts",
-          });
-        }
+        analytics.track("Button Click", {
+          button: action,
+          user_org: store.state.selectedOrganization.identifier,
+          page: "Alerts",
+        });
         track("Button Click", {
           button: action,
           page: "Add Alert",
@@ -2072,26 +2926,434 @@ export default defineComponent({
         console.error("Navigation failed:", error);
       }
     };
-    const refreshList = async (folderId?: string) => {
+    // The one handler for `?action=…` deep links (hard reload, bookmark, Back).
+    // Named so tests can drive it without racing the router.
+    const handleActionQuery = async (action: unknown) => {
+      if (!action) {
+        showAddAlertDialog.value = false;
+        showImportAlertDialog.value = false;
+        return;
+      }
+
+      // Handle update action
+      if (action === "update" && router.currentRoute.value.query.alert_id) {
+        const alertId = router.currentRoute.value.query.alert_id as string;
+        try {
+          const alert = await getAlertById(alertId);
+          if (!(await divertSloAlert(alert))) {
+            showAddUpdateFn({ row: alert });
+          }
+        } catch (error: any) {
+          console.error("AlertList: Failed to load alert", error);
+          if (error?.response?.status === 403) return;
+          const draftDropped =
+            isNotFoundError(error) &&
+            dropDraftOfMissingAlert({
+              org: String(store.state.selectedOrganization?.identifier ?? ""),
+              entityId: alertId,
+              userEmail: String(store.state.userInfo?.email ?? ""),
+            });
+          toast(
+            draftDropped
+              ? {
+                  variant: "info",
+                  message: t("common.editorDraft.itemDeleted", {
+                    entity: t("common.editorDraft.entities.alert"),
+                  }),
+                }
+              : {
+                  variant: "error",
+                  message: t("toastMessages.alerts.failedToLoadAlertForEditing"),
+                },
+          );
+        }
+      }
+
+      // Handle add action
+      if (action === "add") {
+        showAddUpdateFn({ row: undefined });
+      }
+
+      // Handle import action
+      if (action === "import") {
+        showImportAlertDialog.value = true;
+      }
+    };
+    watch(
+      () => router.currentRoute.value.query.action,
+      handleActionQuery,
+      { immediate: true }, // Run immediately to handle direct navigation
+    );
+    const getDestinations = async (force = false) => {
+      const options = destinationsQuery(store.state.selectedOrganization.identifier, "alert");
+      // A destination created in the form's new tab never expires this tab's cache, so refresh forces.
+      const ready = force
+        ? queryClient.invalidateQueries({
+            queryKey: options.queryKey,
+            exact: true,
+            refetchType: "none",
+          })
+        : Promise.resolve();
+      void ready
+        .then(() => queryClient.fetchQuery(options))
+        .then((list: any) => {
+          destinations.value = list as any;
+        })
+        .catch((err: { response?: { status?: number } }) => {
+          if (err?.response?.status === 403) return;
+          toast({
+            variant: "error",
+            message: t("toastMessages.alerts.errorWhileFetchingDestinations"),
+          });
+        });
+    };
+
+    const getTemplates = (force = false) => {
+      const options = templatesQuery(store.state.selectedOrganization.identifier);
+      // The mount read stays cache-first; only the form's refresh button forces a server read.
+      const ready = force
+        ? queryClient.invalidateQueries({
+            queryKey: options.queryKey,
+            exact: true,
+            refetchType: "none",
+          })
+        : Promise.resolve();
+      void ready
+        .then(() => queryClient.fetchQuery(options))
+        .then((list: any) => {
+          templates.value = list;
+        })
+        .catch((err: { response?: { status?: number } }) => {
+          if (err?.response?.status === 403) return;
+          toast({
+            variant: "error",
+            message: t("toastMessages.alerts.errorWhileFetchingTemplates"),
+          });
+        });
+    };
+    // The form's refresh event carries no payload, so a bare `getTemplates` handler would never see `force`.
+    const refreshTemplates = () => getTemplates(true);
+    const pageSize = ref<number>(savedAlertListFilters.perPage || 20);
+    const pageSizeOptions = [20, 50, 100, 250, 500];
+    // Restored the same way as pageSize above, so returning from add/edit/detail lands back on the page the user was viewing instead of resetting to page 1.
+    const currentPage = ref<number>(savedAlertListFilters.currentPage || 1);
+    const onPageChange = (page: number) => {
+      currentPage.value = page;
+    };
+    const sortBy = ref<string>(savedAlertListFilters.sortBy);
+    const sortOrder = ref<"asc" | "desc">(savedAlertListFilters.sortOrder);
+    // No timezone suffix in this table, unlike the other lists.
+    const convertUnixToDateFormat = (unixMicroseconds: any) =>
+      convertUnixToFormat(unixMicroseconds, "YYYY-MM-DD HH:mm:ss");
+
+    const addAlert = () => {
+      showAddAlertDialog.value = true;
+    };
+
+    const duplicateAlert = async (row: any) => {
+      if (anomalyRowLocked(row)) return;
+      // SLO alerts are not clonable (D1). The dialog's first act is to demand a
+      // stream type and name, which this family has none of — and a clone that
+      // did succeed would be a creation path outside the SLO page that silently
+      // consumes one of the SLO's eight burn-window pair slots.
+      //
+      // Keyed on "is an SLO alert", NOT on "has a resolvable SLO": an SLO alert
+      // whose condition is missing is the row a clone would corrupt hardest.
+      // The disabled button is the affordance; this is what makes a keyboard
+      // shortcut or a stale handler harmless.
+      if (isSloRow(row)) return;
+      toBeClonedID.value = row.alert_id;
+      toBeCloneAlertName.value = row.name;
+      toBeClonedIsAnomaly.value = row.type === "anomaly";
+      toBeClonedIsComposite.value = row.alert_type === "Composite";
+      // Pre-fill from the original alert's row — composite rows carry no
+      // single stream, and a row that genuinely has none renders it as the
+      // "--" placeholder (both the list table's own convention and the one
+      // anomaly rows fall back to), which must not get selected as if it
+      // were a real stream type/name.
+      toBeClonestreamType.value =
+        toBeClonedIsComposite.value || !row.stream_type || row.stream_type === "--"
+          ? ""
+          : row.stream_type;
+      toBeClonestreamName.value =
+        toBeClonedIsComposite.value || !row.stream_name || row.stream_name === "--"
+          ? ""
+          : row.stream_name;
+      const needsSource = !toBeClonedIsAnomaly.value && !toBeClonedIsComposite.value;
+      const request = ++cloneSourceRequest;
+      toBeClonedAlert.value = null;
+      isCloneSourceLoading.value = needsSource;
+      showForm.value = true;
+      // Load the stream-name options for the pre-filled stream type so the
+      // dialog's dropdown reflects it instead of showing an empty list. A
+      // failed load must not abort the clone itself — the dialog still opens,
+      // just with an empty stream-name list the user has to fill by hand —
+      // so the alert-to-clone fetch below always runs regardless.
+      if (toBeClonestreamType.value) {
+        try {
+          await updateStreams(false);
+        } catch {
+          // handled above: dialog stays open with an empty stream-name list
+        }
+      }
+      // Anomaly and composite rows use the /clone endpoint — no need to pre-fetch full data
+      if (needsSource) {
+        try {
+          const source = await getAlertById(row.alert_id);
+          // getAlertById hands back the cached detail, and submitForm renames the copy and drops its id.
+          if (request === cloneSourceRequest)
+            toBeClonedAlert.value = structuredClone(toRaw(source));
+        } finally {
+          if (request === cloneSourceRequest) isCloneSourceLoading.value = false;
+        }
+      }
+    };
+    const submitForm = async () => {
+      // #14627: neither clone endpoint rejects a blank name, and an unnamed
+      // alert is a row that cannot be searched, toggled or deleted by name. The
+      // disabled Save button is the affordance; this guard is what makes a stale
+      // handler or a keyboard submit harmless.
+      if (!toBeCloneAlertName.value.trim()) {
+        toast({
+          variant: "error",
+          message: t("alerts.nameRequired"),
+        });
+        return;
+      }
+      // Anomaly rows: use the dedicated /clone endpoint (no fetch+mutate dance needed)
+      if (toBeClonedIsAnomaly.value) {
+        if (!toBeClonestreamType.value) {
+          toast({
+            variant: "error",
+            message: t("toastMessages.alerts.pleaseSelectStreamType"),
+          });
+          return;
+        }
+        if (!toBeClonestreamName.value) {
+          toast({
+            variant: "error",
+            message: t("toastMessages.alerts.pleaseSelectStreamName"),
+          });
+          return;
+        }
+        isSubmitting.value = true;
+        const dismiss = toast({
+          variant: "loading",
+          message: t("toastMessages.alerts.pleaseWait"),
+          timeout: 0,
+        });
+        try {
+          await cloneAnomalyAlert.mutateAsync({
+            alertId: toBeClonedID.value,
+            data: {
+              name: toBeCloneAlertName.value,
+              folder_id: (folderIdToBeCloned.value as string) || "default",
+              stream_type: toBeClonestreamType.value,
+              stream_name: toBeClonestreamName.value,
+            },
+            folderId: folderIdToBeCloned.value,
+          });
+          dismiss();
+          toast({
+            variant: "success",
+            message: t("toastMessages.alerts.anomalyDetectionClonedSuccessfully"),
+          });
+          showForm.value = false;
+          await getAlertsFn(store, folderIdToBeCloned.value, "", true, "", true);
+          activeFolderId.value = folderIdToBeCloned.value;
+        } catch (e: any) {
+          dismiss();
+          if (e?.response?.status === 403) {
+            showForm.value = false;
+            return;
+          }
+          toast({
+            variant: "error",
+            message: e?.response?.data?.message || t("alerts.messages.cloneAnomalyFailed"),
+          });
+        } finally {
+          isSubmitting.value = false;
+        }
+        return;
+      }
+
+      // Composite rows: no single stream to select, so use the dedicated
+      // /clone endpoint the same way as anomaly rows, minus stream_type/stream_name
+      // (the backend rejects those fields on a composite payload).
+      if (toBeClonedIsComposite.value) {
+        isSubmitting.value = true;
+        const dismiss = toast({
+          variant: "loading",
+          message: t("toastMessages.alerts.pleaseWait"),
+          timeout: 0,
+        });
+        try {
+          await alertsService.clone_by_id(
+            store.state.selectedOrganization.identifier,
+            toBeClonedID.value,
+            {
+              name: toBeCloneAlertName.value,
+              folder_id: (folderIdToBeCloned.value as string) || "default",
+            },
+            folderIdToBeCloned.value,
+          );
+          dismiss();
+          toast({
+            variant: "success",
+            message: t("toastMessages.alerts.alertClonedSuccessfully"),
+          });
+          showForm.value = false;
+          // force (#14626): the list this refetches is the one the clone was
+          // just added to, and an unforced fetchQuery answers from cache —
+          // leaving the new row invisible until the user refreshes by hand.
+          await getAlertsFn(store, folderIdToBeCloned.value, "", true, "", true);
+          activeFolderId.value = folderIdToBeCloned.value;
+        } catch (e: any) {
+          dismiss();
+          if (e?.response?.status === 403) {
+            showForm.value = false;
+            return;
+          }
+          toast({
+            variant: "error",
+            message: e?.response?.data?.message,
+          });
+        } finally {
+          isSubmitting.value = false;
+        }
+        return;
+      }
+
+      if (!toBeClonedAlert.value) {
+        toast({
+          variant: "error",
+          message: t("toastMessages.alerts.alertNotFound"),
+        });
+        return;
+      }
+      if (!toBeClonestreamType.value) {
+        toast({
+          variant: "error",
+          message: t("toastMessages.alerts.pleaseSelectStreamType"),
+        });
+        return;
+      }
+      if (!toBeClonestreamName.value) {
+        toast({
+          variant: "error",
+          message: t("toastMessages.alerts.pleaseSelectStreamName"),
+        });
+        return;
+      }
+      isSubmitting.value = true;
+      const dismiss = toast({
+        variant: "loading",
+        message: t("toastMessages.alerts.pleaseWait"),
+        timeout: 0,
+      });
+
+      toBeClonedAlert.value.name = toBeCloneAlertName.value;
+      toBeClonedAlert.value.stream_name = toBeClonestreamName.value;
+      toBeClonedAlert.value.stream_type = toBeClonestreamType.value;
+      // The destination, not the folder being cloned from (#14625): the create
+      // endpoint refuses a body folder_id that disagrees with its ?folder=.
+      toBeClonedAlert.value.folder_id = folderIdToBeCloned.value;
+      try {
+        //removed id from the alert payload
+        if (toBeClonedAlert.value?.id) {
+          delete toBeClonedAlert.value?.id;
+        }
+        //assigning the owner from the alert payload because the current logged in user will be the owner of the cloned alert
+        toBeClonedAlert.value.owner = store.state.userInfo.email;
+        //assigning the last_edited_by from the alert payload because the current logged in user will be the last_edited_by of the cloned alert
+        toBeClonedAlert.value.last_edited_by = store.state.userInfo.email;
+        //here using the folderIdToBeCloned.value because we need to clone the alert in the folder which is selected by the user
+        alertsService
+          .create_by_alert_id(
+            store.state.selectedOrganization.identifier,
+            toBeClonedAlert.value,
+            folderIdToBeCloned.value,
+          )
+          .then(async (res) => {
+            dismiss();
+            if (res.data.code == 200) {
+              toast({
+                variant: "success",
+                message: t("toastMessages.alerts.alertClonedSuccessfully"),
+              });
+              showForm.value = false;
+              await getAlertsFn(store, folderIdToBeCloned.value, "", true, "", true);
+              activeFolderId.value = folderIdToBeCloned.value;
+            } else {
+              toast({
+                variant: "error",
+                message: res.data.message,
+              });
+            }
+          })
+          .catch((e: any) => {
+            dismiss();
+            if (e.response?.status == 403) {
+              showForm.value = false;
+              isSubmitting.value = false;
+              return;
+            }
+            toast({
+              variant: "error",
+              message: e.response.data.message,
+            });
+          })
+          .finally(() => {
+            isSubmitting.value = false;
+          });
+      } catch (e: any) {
+        showForm.value = true;
+        isSubmitting.value = false;
+        toast({
+          variant: "error",
+          message: e.data.message,
+        });
+      }
+    };
+    const refreshList = async (folderId?: string, options?: AlertSavedOptions) => {
       //here we are fetching the alerts from the server because after creating the alert we should get the latest alerts
       //and then we are setting the activeFolderId to the folderId
       //this is done to avoid multiple api calls , when we assign the folderId before fetching it will trigger the watch and it will fetch the alerts again
       //and we dont need to fetch the alerts again because we are already fetching the alerts in the getAlertsFn
       const resolvedFolderId = folderId || activeFolderId.value || "default";
+      // An editor save lands here, and the editor opens alerts from their detail
+      // cache (getAlertById): mark those stale, or a reopen within a minute shows
+      // the pre-save copy.
+      void queryClient.invalidateQueries({
+        queryKey: alertKeys.all(store.state.selectedOrganization.identifier),
+        predicate: (q: any) => q.queryKey[3] === "detail",
+        refetchType: "none",
+      });
       // Always fetch the latest alerts for the folder from backend
-      await getAlertsFn(store, resolvedFolderId);
+      await getAlertsFn(store, resolvedFolderId, "", true, "", true);
       // Re-apply active search/filter on the freshly fetched data
       if (filterQuery.value) {
         filterAlertsByQuery(filterQuery.value);
       }
+      // The leave dialog's Save: the pending navigation decides where the user goes.
+      if (options?.navigate === false) return;
       await hideForm();
       activeFolderId.value = resolvedFolderId;
     };
     const hideForm = async () => {
       showAddAlertDialog.value = false;
+      // Drop the form-specific params the editor pushed, keep the rest (page included).
+      const {
+        action: _action,
+        alert_id: _alertId,
+        name: _name,
+        alert_type: _alertType,
+        ...rest
+      } = router.currentRoute.value.query;
       await router.push({
         name: "alertList",
         query: {
+          ...rest,
           org_identifier: store.state.selectedOrganization.identifier,
           folder: activeFolderId.value,
           tab: activeTab.value,
@@ -2102,6 +3364,102 @@ export default defineComponent({
         page: "Add Alert",
       });
     };
+    const alertWriteOrgId = useOrgId();
+    const toggleAlertStateWrite = useMutation(() =>
+      toggleAlertStateMutation(alertWriteOrgId.value),
+    );
+    const toggleAnomalyState = useMutation(() =>
+      toggleAnomalyAlertStateMutation(alertWriteOrgId.value),
+    );
+    const cloneAnomalyAlert = useMutation(() => cloneAnomalyAlertMutation(alertWriteOrgId.value));
+    const retrainAnomalyAlert = useMutation(() => retrainAnomalyMutation(alertWriteOrgId.value));
+
+    // Only the entries that hold alert rows: the same scope also holds templates, destinations, sources and history, which a patch would re-stamp as fresh.
+    const ALERT_ROW_KEYS = ["list", "search", "dependencies"];
+    const alertRowEntries = (org: string) => ({
+      queryKey: alertKeys.all(org),
+      predicate: (q: any) => ALERT_ROW_KEYS.includes(q.queryKey[3]),
+    });
+    // Table rows are mapped copies, so a local field flip must also reach the cached raw rows every folder revisit re-renders from.
+    const patchCachedAlert = (alertId: any, patch: Record<string, any>) => {
+      if (!alertId) return;
+      const id = String(alertId);
+      const org = store.state.selectedOrganization.identifier;
+      queryClient.setQueriesData(alertRowEntries(org), (cached: any) => {
+        if (!Array.isArray(cached)) return undefined;
+        let hit = false;
+        const next = cached.map((r: any) => {
+          if (String(r?.alert_id ?? r?.anomaly_id ?? r?.id) !== id) return r;
+          hit = true;
+          return { ...r, ...patch };
+        });
+        // `undefined` leaves an entry without this alert untouched instead of re-stamping it as fresh.
+        return hit ? next : undefined;
+      });
+      // The editor reads the detail entry cache-first and a row patch cannot reach it; invalidated rather than removed so an in-flight editor read is not cancelled.
+      void queryClient.invalidateQueries({
+        queryKey: alertKeys.detail(org, id),
+        exact: true,
+        refetchType: "none",
+      });
+    };
+
+    // A delete is one row leaving a list the server has already confirmed. Splice
+    // it out — of the rows, the filtered view, the selection AND the per-folder
+    // cache a folder revisit is served from — instead of refetching every alert in
+    // the folder behind a loading toast and the table's skeleton, which reads as a
+    // page reload and takes the user's scroll and page with it.
+    const dropAlerts = (alertIds: any[]) => {
+      const gone = new Set(alertIds.filter(Boolean).map((id: any) => String(id)));
+      if (!gone.size) return;
+      dropAlertDrafts([...gone]);
+
+      const keep = (row: any) => !gone.has(String(row?.alert_id));
+      // Read before the splice below removes the rows this has to inspect.
+      const droppedAnomaly = allAlerts.value.some(
+        (row: any) => !keep(row) && row?.type === "anomaly",
+      );
+      allAlerts.value = allAlerts.value.filter(keep);
+      filteredResults.value = filteredResults.value.filter(keep);
+      // Anything that failed to delete stays selected, so a bulk retry is one click.
+      selectedAlertIds.value = selectedAlertIds.value.filter((id: string) => !gone.has(String(id)));
+
+      // Without this the row returns the moment the user leaves the folder and
+      // comes back — that path reads the store, never the API. EVERY cached
+      // folder, not just the active one: a cross-folder search deletes alerts
+      // that live elsewhere, and that folder's own cache still holds them.
+      const byFolder = store.state.organizationData.allAlertsListByFolderId;
+      if (byFolder && typeof byFolder === "object") {
+        const pruned = Object.fromEntries(
+          Object.entries(byFolder).map(([folderId, rows]) => [
+            folderId,
+            Array.isArray(rows) ? rows.filter(keep) : rows,
+          ]),
+        );
+        store.dispatch("setAllAlertsListByFolderId", pruned);
+      }
+
+      // The store copy above is not the only cache the list is served from: the
+      // per-folder query entries are what a revisit inside staleTime reads, so
+      // splice the rows out of every one of them too, and drop each deleted
+      // alert's detail entry outright.
+      const org = store.state.selectedOrganization.identifier;
+      queryClient.setQueriesData(alertRowEntries(org), (cached: any) => {
+        if (!Array.isArray(cached)) return undefined;
+        const next = cached.filter(keep);
+        return next.length === cached.length ? undefined : next;
+      });
+      gone.forEach((id: string) =>
+        queryClient.removeQueries({ queryKey: alertKeys.detail(org, id), exact: true }),
+      );
+
+      // The deletes that call this are direct service calls, so the anomaly scope has no mutation to drop it from.
+      if (droppedAnomaly) queryClient.invalidateQueries({ queryKey: anomalyKeys.all(org) });
+
+      // The alert is gone from every destination and template that referenced it.
+      invalidateDependencyGraphCache();
+    };
+
     const deleteAlertByAlertId = () => {
       alertsService
         .delete_by_alert_id(
@@ -2111,20 +3469,15 @@ export default defineComponent({
         )
         .then(async (res: any) => {
           if (res.data.code == 200) {
-            $q.notify({
-              type: "positive",
+            toast({
+              variant: "success",
               message: res.data.message,
-              timeout: 2000,
             });
-            await getAlertsFn(store, activeFolderId.value);
-            if (filterQuery.value) {
-              filterAlertsByQuery(filterQuery.value);
-            }
+            dropAlerts([selectedDelete.value.alert_id]);
           } else {
-            $q.notify({
-              type: "negative",
+            toast({
+              variant: "error",
               message: res.data.message,
-              timeout: 2000,
             });
           }
         })
@@ -2132,23 +3485,27 @@ export default defineComponent({
           if (err.response?.status == 403) {
             return;
           }
-          $q.notify({
-            type: "negative",
-            message: err?.data?.message || "Error while deleting alert.",
-            timeout: 2000,
+          if (err.response?.status === 409 && err.response?.data?.code === "child_referenced") {
+            openReferenceConflict({
+              alert_id: selectedDelete.value.alert_id,
+              ...err.response.data,
+            });
+            return;
+          }
+          toast({
+            variant: "error",
+            message: err?.data?.message || t("alerts.messages.deleteAlertFailed"),
           });
         });
-      if (config.enableAnalytics == "true") {
-        segment.track("Button Click", {
-          button: "Delete Alert",
-          user_org: store.state.selectedOrganization.identifier,
-          user_id: store.state.userInfo.email,
-          alert_name: selectedDelete.value.name,
-          page: "Alerts",
-        });
-      }
+      analytics.track("Button Click", {
+        button: "Delete Alert",
+        user_org: store.state.selectedOrganization.identifier,
+        alert_name: selectedDelete.value.name,
+        page: "Alerts",
+      });
     };
     const showDeleteDialogFn = (props: any) => {
+      if (anomalyRowLocked(props?.row)) return;
       selectedDelete.value = props.row;
       confirmDelete.value = true;
     };
@@ -2162,9 +3519,7 @@ export default defineComponent({
       }
       update(() => {
         const value = val.toLowerCase();
-        filteredOptions = options.filter(
-          (column: any) => column.toLowerCase().indexOf(value) > -1,
-        );
+        filteredOptions = options.filter((column: any) => column.toLowerCase().indexOf(value) > -1);
       });
       return filteredOptions;
     };
@@ -2175,11 +3530,9 @@ export default defineComponent({
       if (resetStream) toBeClonestreamName.value = "";
       if (streams.value[toBeClonestreamType.value]) {
         schemaList.value = streams.value[toBeClonestreamType.value];
-        indexOptions.value = streams.value[toBeClonestreamType.value].map(
-          (data: any) => {
-            return data.name;
-          },
-        );
+        indexOptions.value = streams.value[toBeClonestreamType.value].map((data: any) => {
+          return data.name;
+        });
         updateStreamName(toBeClonestreamName.value);
 
         return;
@@ -2206,27 +3559,33 @@ export default defineComponent({
     };
 
     const toggleAlertState = (row: any) => {
+      if (anomalyRowLocked(row)) return;
       alertStateLoadingMap.value[row.uuid] = true;
 
-      alertsService
-        .toggle_state_by_alert_id(
-          store.state.selectedOrganization.identifier,
-          row.alert_id,
-          !row?.enabled,
-          activeFolderId.value,
-        )
+      // Two mutations, not one conditional invalidation: an anomaly row is also a config Overview renders.
+      const toggle = row.type === "anomaly" ? toggleAnomalyState : toggleAlertStateWrite;
+
+      toggle
+        .mutateAsync({
+          alertId: row.alert_id,
+          enabled: !row?.enabled,
+          folderId: activeFolderId.value,
+        })
         .then((res: any) => {
           const isEnabled = res.data.enabled;
           filteredResults.value.forEach((alert: any) => {
             alert.uuid === row.uuid ? (alert.enabled = isEnabled) : null;
           });
-          $q.notify({
-            type: "positive",
+          patchCachedAlert(row.alert_id, { enabled: isEnabled });
+          toast({
+            variant: "success",
             message: isEnabled
-              ? "Alert Resumed Successfully"
-              : "Alert Paused Successfully",
-            timeout: 2000,
+              ? t("toastMessages.alerts.alertResumedSuccessfully")
+              : t("toastMessages.alerts.alertPausedSuccessfully"),
           });
+        })
+        .catch(() => {
+          /* the mutation handler already toasts the failure; this only keeps the rejection handled */
         })
         .finally(() => {
           alertStateLoadingMap.value[row.uuid] = false;
@@ -2245,7 +3604,7 @@ export default defineComponent({
     };
 
     const refreshDestination = async () => {
-      await getDestinations();
+      await getDestinations(true);
     };
 
     const importAlert = () => {
@@ -2253,10 +3612,23 @@ export default defineComponent({
       router.push({
         name: "alertList",
         query: {
+          ...router.currentRoute.value.query,
           action: "import",
           org_identifier: store.state.selectedOrganization.identifier,
           folder: activeFolderId.value,
         },
+      });
+    };
+
+    // Raw split (no trim), the same rule AlertSectionTabs hides the Library tab by.
+    const showAlertLibrary = computed(
+      () => !(store.state.zoConfig?.custom_hide_menus ?? "").split(",").includes("alertLibrary"),
+    );
+
+    const goToAlertLibrary = () => {
+      router.push({
+        name: "alertLibrary",
+        query: { org_identifier: store.state.selectedOrganization.identifier },
       });
     };
 
@@ -2265,6 +3637,8 @@ export default defineComponent({
         name: "alertInsights",
         query: {
           org_identifier: store.state.selectedOrganization.identifier,
+          folder: activeFolderId.value,
+          tab: activeTab.value,
         },
       });
     };
@@ -2274,93 +3648,118 @@ export default defineComponent({
         name: "alertHistory",
         query: {
           org_identifier: store.state.selectedOrganization.identifier,
+          folder: activeFolderId.value,
+          tab: activeTab.value,
         },
       });
     };
 
-    const exportAlert = async (row: any) => {
-      // Use the /export endpoint — strips runtime fields for anomaly configs, works for regular alerts too
+    // ── Export ────────────────────────────────────────────────────────────────
+    // Export opens a dialog rather than downloading straight away: the same
+    // definition can leave as JSON or as an openobserve_alert Terraform resource,
+    // and the user picks there.
+    const showExportDialog = ref(false);
+    const alertsToExport = ref<Record<string, unknown>[]>([]);
+    // Converted here rather than inside the dialog: each resource type has its
+    // own exporter, and the dialog only renders what it is handed.
+    const alertsTerraform = computed(() =>
+      alertsToTerraform(alertsToExport.value, { folderId: activeFolderId.value }),
+    );
+    const exportLoading = ref(false);
+
+    // The /export endpoint strips runtime fields from anomaly configs and works
+    // for ordinary alerts too.
+    const fetchAlertForExport = async (alertId: string) => {
       const res = await alertsService.export_by_id(
         store.state.selectedOrganization.identifier,
-        row.alert_id,
+        alertId,
       );
-      const alertToBeExported = res.data;
+      const data = res.data;
+      // An id belongs to the alert that was exported, not to the one this
+      // definition will create.
+      if (data && Object.prototype.hasOwnProperty.call(data, "id")) delete data.id;
+      return data;
+    };
 
-      if (alertToBeExported.hasOwnProperty("id")) {
-        delete alertToBeExported.id;
-      }
-
-      // Ensure that the alert exists before proceeding
-      if (alertToBeExported) {
-        // Convert the alert object to a JSON string
-        const alertJson = JSON.stringify(alertToBeExported, null, 2);
-
-        // Create a Blob from the JSON string
-        const blob = new Blob([alertJson], { type: "application/json" });
-
-        // Create an object URL for the Blob
-        const url = URL.createObjectURL(blob);
-
-        // Create an anchor element to trigger the download
-        const link = document.createElement("a");
-        link.href = url;
-
-        // Set the filename of the download
-        link.download = `${alertToBeExported.name}.json`;
-
-        // Trigger the download by simulating a click
-        link.click();
-
-        // Clean up the URL object after download
-        URL.revokeObjectURL(url);
-      } else {
-        // Alert not found, handle error or show notification
-        console.error("Alert not found for UUID:", row.uuid);
+    const exportAlert = async (row: any) => {
+      if (exportLoading.value || anomalyRowLocked(row)) return;
+      exportLoading.value = true;
+      try {
+        const alert = await fetchAlertForExport(row.alert_id);
+        if (!alert) throw new Error("empty export payload");
+        alertsToExport.value = [alert];
+        showExportDialog.value = true;
+      } catch (error: any) {
+        if (error?.response?.status === 403) return;
+        toast({
+          variant: "error",
+          message:
+            raw(error?.response?.data?.message) ||
+            t("toastMessages.alerts.errorExportingAlertsPleaseTryAgain"),
+        });
+      } finally {
+        exportLoading.value = false;
       }
     };
 
+    const onExportDownloaded = ({ count }: { format: string; count: number }) => {
+      toast({
+        variant: "success",
+        message: t("toastMessages.alerts.successfullyExportedAlert", { count }, count),
+      });
+      selectedAlerts.value = [];
+      allSelectedAlerts.value = false;
+    };
+
     const triggerAlert = async (row: any) => {
+      if (anomalyLicenseLocked.value && row?.type === "anomaly") return;
       try {
-        await alertsService.trigger_alert(
+        const res = await alertsService.trigger_alert(
           store.state.selectedOrganization.identifier,
           row.alert_id,
           row.folder_name?.id,
         );
-        $q.notify({
-          type: "positive",
-          message: t("alerts.alertTriggeredSuccess"),
-          timeout: 2000,
-        });
+        // A lost claim or an ineligible row means nothing ran, so success would mislead.
+        toast(
+          res?.data?.claim_lost === true
+            ? { variant: "warning", message: t("alerts.anomaly.detectionAlreadyRunning") }
+            : res?.data?.ineligible === true
+              ? {
+                  variant: "warning",
+                  message: res.data.message || t("alerts.messages.triggerAlertFailed"),
+                }
+              : res?.data?.warning
+                ? { variant: "warning", message: raw(res.data.warning) }
+                : { variant: "success", message: t("alerts.alertTriggeredSuccess") },
+        );
         if (row.type === "anomaly") {
-          await getAlertsFn(store, activeFolderId.value);
+          await getAlertsFn(store, activeFolderId.value, "", true, "", true);
         }
       } catch (error: any) {
-        $q.notify({
-          type: "negative",
-          message: error?.response?.data?.message || "Failed to trigger alert",
-          timeout: 2000,
+        if (error?.response?.status === 403) return;
+        toast({
+          variant: "error",
+          message: error?.response?.data?.message || t("alerts.messages.triggerAlertFailed"),
         });
       }
     };
 
     const retrainAnomaly = async (row: any) => {
+      if (anomalyLicenseLocked.value) return;
       try {
-        await alertsService.retrain_by_id(
-          store.state.selectedOrganization.identifier,
-          row.alert_id,
-        );
+        await retrainAnomalyAlert.mutateAsync(row.alert_id);
         row.status = "training";
-        $q.notify({
-          type: "positive",
-          message: "Retraining triggered",
-          timeout: 2000,
+        // Patched, not invalidated: refetching the whole folder for one cell would take the scroll with it.
+        patchCachedAlert(row.alert_id, { status: "training" });
+        toast({
+          variant: "success",
+          message: t("toastMessages.alerts.retrainingTriggered"),
         });
       } catch (error: any) {
-        $q.notify({
-          type: "negative",
-          message:
-            error?.response?.data?.message || "Failed to trigger retraining",
-          timeout: 2000,
+        if (error?.response?.status === 403) return;
+        toast({
+          variant: "error",
+          message: error?.response?.data?.message || t("alerts.messages.triggerRetrainingFailed"),
         });
       }
     };
@@ -2416,6 +3815,21 @@ export default defineComponent({
     };
 
     const editAlert = async (row: any) => {
+      if (rowAnomalyLocked(row)) return;
+      // SLO alerts are authored on the SLO page: the generic editor has no way
+      // to represent one (no stream, no query, a different condition), and
+      // saving from it would either fail forever or strip the SLO wiring.
+      const sloRoute = sloAlertEditRoute(row, store.state.selectedOrganization.identifier);
+      if (sloRoute) {
+        await router.push(sloRoute);
+        return;
+      }
+      if (isUnplaceableSloAlert(row)) {
+        // An SLO alert whose SLO cannot be resolved. Falling through would open
+        // the generic editor on an alert it cannot represent.
+        toast({ variant: "error", message: t("alerts.sloAlertUnplaceable") });
+        return;
+      }
       // Anomaly detection rows route to the dedicated edit page
       if (row.type === "anomaly") {
         await router.push({
@@ -2444,17 +3858,8 @@ export default defineComponent({
       });
     };
 
-    const editAlertFromDrawer = async () => {
-      if (!selectedAlertDetails.value) return;
-
-      // Close the drawer first
-      showAlertDetailsDrawer.value = false;
-
-      // Reuse the same edit flow as the listing page
-      await editAlert(selectedAlertDetails.value);
-    };
-
     const moveAlertToAnotherFolder = (row: any) => {
+      if (anomalyRowLocked(row)) return;
       showMoveAlertDialog.value = true;
       if (row.type === "anomaly") {
         selectedAlertToMove.value = [];
@@ -2466,27 +3871,26 @@ export default defineComponent({
       activeFolderToMove.value = activeFolderId.value;
     };
 
-    const updateAcrossFolders = async (
-      activeFolderId: any,
-      selectedFolderId: any,
-    ) => {
+    // A delete inside the dependency popover — reload the current folder's alerts
+    // so the table drops the removed row.
+    // Forced: a cached reload would paint the deleted alert straight back.
+    const onDependencyDeleted = () => getAlertsFn(store, activeFolderId.value, "", true, "", true);
+
+    const updateAcrossFolders = async (activeFolderId: any, selectedFolderId: any) => {
       //here we are fetching the alerts of the selected folder first and then fetching the alerts of the active folder
-      await getAlertsFn(store, selectedFolderId, "", false);
-      await getAlertsFn(store, activeFolderId);
+      // A post-write reload, so both folders force past staleTime.
+      if (selectedFolderId === activeFolderId) {
+        await getAlertsFn(store, activeFolderId, "", true, "", true);
+      } else {
+        await getAlertsFn(store, selectedFolderId, "", false, "", true);
+        await getAlertsFn(store, activeFolderId, "", true, "", true);
+      }
       showMoveAlertDialog.value = false;
       selectedAlertToMove.value = [];
       selectedAnomalyConfigsToMove.value = [];
       activeFolderToMove.value = "";
       selectedAlerts.value = [];
       allSelectedAlerts.value = false;
-    };
-
-    const getSelectedString = () => {
-      return selectedAlerts.value.length === 0
-        ? ""
-        : `${selectedAlerts.value.length} record${
-            selectedAlerts.value.length > 1 ? "s" : ""
-          } selected`;
     };
 
     const moveMultipleAlerts = () => {
@@ -2502,9 +3906,7 @@ export default defineComponent({
 
     const dynamicQueryModel = computed({
       get() {
-        return searchAcrossFolders.value
-          ? searchQuery.value
-          : filterQuery.value;
+        return searchAcrossFolders.value ? searchQuery.value : filterQuery.value;
       },
       set(value) {
         if (searchAcrossFolders.value) {
@@ -2524,9 +3926,10 @@ export default defineComponent({
 
     const debouncedSearch = debounce(async (query) => {
       if (!query) return;
-      const dismiss = $q.notify({
-        spinner: true,
-        message: "Please wait while searching for dashboards...",
+      const dismiss = toast({
+        variant: "loading",
+        message: t("toastMessages.alerts.pleaseWaitWhileSearchingForDashboards"),
+        timeout: 0,
       });
       dismiss();
       await getAlertsFn(store, activeFolderId.value, query);
@@ -2554,9 +3957,7 @@ export default defineComponent({
         //here we are restoring the current folder's alerts and re-filtering by the active tab
         //this ensures cross-folder results are cleared and only the current folder's data is shown
         const currentFolderAlerts =
-          store.state.organizationData.allAlertsListByFolderId[
-            activeFolderId.value
-          ] || [];
+          store.state.organizationData.allAlertsListByFolderId[activeFolderId.value] || [];
         allAlerts.value = currentFolderAlerts;
         filterQuery.value = null;
         searchQuery.value = null;
@@ -2564,14 +3965,40 @@ export default defineComponent({
       }
     });
     // Persist filter state to Vuex so it survives navigation to add/edit screens
-    watch([searchQuery, filterQuery, searchAcrossFolders, selectedPerPage], () => {
-      store.commit("setAlertListFilters", {
-        searchQuery: searchQuery.value || "",
-        filterQuery: filterQuery.value || "",
-        searchAcrossFolders: !!searchAcrossFolders.value,
-        perPage: selectedPerPage.value,
-      });
+    // Closing the editor remounts FolderList, whose first emit would otherwise clear the active search as a same-folder click.
+    watch([showAddAlertDialog, showImportAlertDialog], ([adding, importing]) => {
+      if (
+        !adding &&
+        !importing &&
+        (searchQuery.value || filterQuery.value || searchAcrossFolders.value)
+      ) {
+        isRestoringState.value = true;
+      }
     });
+    watch(
+      [
+        searchQuery,
+        filterQuery,
+        searchAcrossFolders,
+        stateFilter,
+        sortBy,
+        sortOrder,
+        pageSize,
+        currentPage,
+      ],
+      () => {
+        Object.assign(savedAlertListFilters, {
+          searchQuery: searchQuery.value || "",
+          filterQuery: filterQuery.value || "",
+          searchAcrossFolders: !!searchAcrossFolders.value,
+          stateFilter: stateFilter.value,
+          sortBy: sortBy.value,
+          sortOrder: sortOrder.value,
+          perPage: pageSize.value,
+          currentPage: currentPage.value,
+        });
+      },
+    );
     watch(activeTab, async (newVal) => {
       //here we are resetting the filterQuery when the activeTab is changed
       //this is done because we need to trigger again the filterQuery watch
@@ -2590,88 +4017,53 @@ export default defineComponent({
       });
     });
 
-    const copyToClipboard = (text: string, type: string) => {
-      navigator.clipboard
-        .writeText(text)
-        .then(() => {
-          $q.notify({
-            type: "positive",
-            message: `${type} Copied Successfully!`,
-            timeout: 5000,
-          });
-        })
-        .catch(() => {
-          $q.notify({
-            type: "negative",
-            message: "Error while copy content.",
-            timeout: 5000,
-          });
-        });
-    };
-
-    const openMenu = (event: Event, row: any) => {
+    const openMenu = (event: Event, _row?: unknown) => {
       event.stopPropagation();
     };
 
     const multipleExportAlert = async () => {
+      if (exportLoading.value) return;
+      exportLoading.value = true;
+      const dismiss = toast({
+        variant: "loading",
+        message: t("toastMessages.alerts.exportingAlerts"),
+        timeout: 0, // Set timeout to 0 to keep it showing until dismissed
+      });
       try {
-        const dismiss = $q.notify({
-          spinner: true,
-          message: "Exporting alerts...",
-          timeout: 0, // Set timeout to 0 to keep it showing until dismissed
-        });
-
-        const alertToBeExported = [];
-        const selectedAlertsToExport = selectedAlerts.value.map(
-          (alert: any) => alert.alert_id,
+        const selected = selectedAlerts.value as any[];
+        const fetched = await Promise.all(
+          selected.map((alert: any) => fetchAlertForExport(alert.alert_id)),
         );
+        const usable = fetched.filter(Boolean);
+        // Every fetch coming back empty is a failure, not an export of nothing:
+        // without this the dialog opens on a blank definition.
+        if (!usable.length) throw new Error("empty export payload");
+        alertsToExport.value = usable;
+        showExportDialog.value = true;
 
-        const alertsData = await Promise.all(
-          selectedAlertsToExport.map(async (alertId: string) => {
-            const res = await alertsService.export_by_id(
-              store.state.selectedOrganization.identifier,
-              alertId,
-            );
-            const data = res.data;
-            if (data.hasOwnProperty("id")) delete data.id;
-            return data;
-          }),
-        );
-        alertToBeExported.push(...alertsData);
-
-        // Create and download the JSON file
-        const jsonData = JSON.stringify(alertToBeExported, null, 2);
-        const blob = new Blob([jsonData], { type: "application/json" });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement("a");
-        a.href = url;
-        a.download = `alerts-${new Date().toISOString().split("T")[0]}-${activeFolderId.value}.json`;
-        a.click();
-
-        URL.revokeObjectURL(url);
-
-        dismiss();
-        $q.notify({
-          type: "positive",
-          message: `Successfully exported ${selectedAlertsToExport.length} alert${selectedAlertsToExport.length > 1 ? "s" : ""}`,
-          timeout: 2000,
-        });
-        selectedAlerts.value = [];
-        allSelectedAlerts.value = false;
-      } catch (error) {
+        // A definition that came back empty is a gap in the export. Dropping it
+        // quietly would leave the success toast reporting the smaller count as
+        // though everything had been exported.
+        const missing = selected.filter((_, i) => !fetched[i]).map((alert: any) => alert.name);
+        if (missing.length) {
+          toast({
+            variant: "warning",
+            message: t("toastMessages.alerts.someAlertsCouldNotBeExported", {
+              names: missing.join(", "),
+            }),
+          });
+        }
+      } catch (error: any) {
         console.error("Error exporting alerts:", error);
-        $q.notify({
-          type: "negative",
-          message: "Error exporting alerts. Please try again.",
-          timeout: 2000,
+        if (error?.response?.status === 403) return;
+        toast({
+          variant: "error",
+          message: t("toastMessages.alerts.errorExportingAlertsPleaseTryAgain"),
         });
+      } finally {
+        dismiss();
+        exportLoading.value = false;
       }
-    };
-    const computedName = (name: string) => {
-      if (!name) {
-        return "--";
-      }
-      return name.length > 30 ? name.substring(0, 30) + "..." : name;
     };
     const computedOwner = (owner: string) => {
       if (!owner) {
@@ -2687,7 +4079,7 @@ export default defineComponent({
 
     //this function is used to refresh the imported alerts
     const refreshImportedAlerts = async (store: any, folderId: any) => {
-      await getAlertsFn(store, folderId);
+      await getAlertsFn(store, folderId, "", true, "", true);
     };
     const updateFolderIdToBeCloned = (folderId: any) => {
       folderIdToBeCloned.value = folderId.value;
@@ -2709,8 +4101,7 @@ export default defineComponent({
         } else {
           const column = item.column;
           const operator = item.operator;
-          const value =
-            typeof item.value === "string" ? `'${item.value}'` : item.value;
+          const value = typeof item.value === "string" ? `'${item.value}'` : item.value;
           return `${column} ${operator} ${value}`;
         }
       });
@@ -2719,18 +4110,6 @@ export default defineComponent({
       return wrap ? `(${joined})` : joined;
     }
 
-    // V2 format: {filterType: "group", logicalOperator: "AND", conditions: [...]}
-    // Uses shared buildConditionsString utility for consistency
-    function transformV2ToExpression(group: any, isRoot = true): string {
-      const result = buildConditionsString(group, {
-        sqlMode: false, // Display format (lowercase operators)
-        addWherePrefix: false,
-        formatValues: false, // Simple display without type-aware formatting
-      });
-
-      // Wrap in parentheses if it's the root level and has content
-      return isRoot && result ? `(${result})` : result;
-    }
     //this function is used to filter the alerts by the local search not the global search
     //this will be used when the user is searching for the alerts in the same folder
     const filterAlertsByQuery = (query: string) => {
@@ -2739,11 +4118,13 @@ export default defineComponent({
       );
       filteredResults.value = tempResults.filter((alert: any) => {
         if (activeTab.value === "scheduled") {
-          return !alert.is_real_time;
+          return !alert.is_real_time && alert.alert_type !== "Composite";
         } else if (activeTab.value === "realTime") {
           return alert.is_real_time === true;
         } else if (activeTab.value === "anomalyDetection") {
           return alert.is_real_time === "anomaly";
+        } else if (activeTab.value === "composite") {
+          return alert.alert_type === "Composite";
         } else {
           return true;
         }
@@ -2751,9 +4132,12 @@ export default defineComponent({
     };
 
     const bulkToggleAlerts = async (action: "pause" | "resume") => {
-      const dismiss = $q.notify({
-        spinner: true,
-        message: `${action === "resume" ? "Resuming" : "Pausing"} alerts...`,
+      const dismiss = toast({
+        variant: "loading",
+        message:
+          action === "resume"
+            ? t("toastMessages.alerts.resumingAlerts")
+            : t("toastMessages.alerts.pausingAlerts"),
         timeout: 0,
       });
       try {
@@ -2765,10 +4149,12 @@ export default defineComponent({
         );
 
         if (alertsToToggle.length === 0) {
-          $q.notify({
-            type: "negative",
-            message: `No alerts to ${action}`,
-            timeout: 2000,
+          toast({
+            variant: "error",
+            message:
+              action === "resume"
+                ? t("toastMessages.alerts.noAlertsToResume")
+                : t("toastMessages.alerts.noAlertsToPause"),
           });
           dismiss();
           return;
@@ -2789,48 +4175,54 @@ export default defineComponent({
 
         if (response) {
           dismiss();
-          $q.notify({
-            type: "positive",
-            message: `Alerts ${action}d successfully`,
-            timeout: 2000,
+          toast({
+            variant: "success",
+            message:
+              action === "resume"
+                ? t("toastMessages.alerts.alertsResumedSuccessfully")
+                : t("toastMessages.alerts.alertsPausedSuccessfully"),
           });
         }
         // Refresh alerts
-        await getAlertsFn(store, activeFolderId.value);
+        await getAlertsFn(store, activeFolderId.value, "", true, "", true);
 
         if (filterQuery.value) {
           filterAlertsByQuery(filterQuery.value);
         }
-      } catch (error) {
+      } catch (error: any) {
         dismiss();
         console.error(`Error ${action}ing alerts:`, error);
-        $q.notify({
-          type: "negative",
-          message: `Error ${action}ing alerts. Please try again.`,
-          timeout: 2000,
+        if (error?.response?.status === 403) return;
+        toast({
+          variant: "error",
+          message:
+            action === "resume"
+              ? t("toastMessages.alerts.errorResumingAlerts")
+              : t("toastMessages.alerts.errorPausingAlerts"),
         });
       }
     };
 
     const confirmBulkDelete = ref<boolean>(false);
+    const bulkDeleteLoading = ref<boolean>(false);
 
     const openBulkDeleteDialog = () => {
       confirmBulkDelete.value = true;
     };
 
     const bulkDeleteAlerts = async () => {
-      const dismiss = $q.notify({
-        spinner: true,
-        message: "Deleting alerts...",
+      bulkDeleteLoading.value = true;
+      const dismiss = toast({
+        variant: "loading",
+        message: t("toastMessages.alerts.deletingAlerts"),
         timeout: 0,
       });
 
       try {
         if (selectedAlerts.value.length === 0) {
-          $q.notify({
-            type: "negative",
-            message: "No alerts selected for deletion",
-            timeout: 2000,
+          toast({
+            variant: "error",
+            message: t("toastMessages.alerts.noAlertsSelectedForDeletion"),
           });
           dismiss();
           return;
@@ -2854,44 +4246,65 @@ export default defineComponent({
           const { successful = [], unsuccessful = [] } = response.data;
           const successCount = successful.length;
           const failCount = unsuccessful.length;
+          const referenceFailure = unsuccessful.find(
+            (failure: any) => failure.code === "child_referenced",
+          );
+          if (referenceFailure) openReferenceConflict(referenceFailure);
 
           if (failCount > 0 && successCount > 0) {
             // Partial success
-            $q.notify({
-              type: "warning",
-              message: `${successCount} alert(s) deleted successfully, ${failCount} failed`,
+            toast({
+              variant: "warning",
+              message: t("toastMessages.alerts.alertsDeletedWithFailures", {
+                count: successCount,
+                failed: failCount,
+              }),
               timeout: 5000,
             });
           } else if (failCount > 0) {
             // All failed
-            $q.notify({
-              type: "negative",
-              message: `Failed to delete ${failCount} alert(s)`,
-              timeout: 3000,
+            toast({
+              variant: "error",
+              message: t("toastMessages.alerts.failedToDeleteAlerts", { count: failCount }),
             });
           } else {
             // All successful
-            $q.notify({
-              type: "positive",
-              message: `${successCount} alert(s) deleted successfully`,
-              timeout: 2000,
+            toast({
+              variant: "success",
+              message: t("toastMessages.alerts.alertsDeletedSuccessfully", { count: successCount }),
             });
           }
         } else {
           // Fallback success message
-          $q.notify({
-            type: "positive",
-            message: `${selectedAlerts.value.length} alert(s) deleted successfully`,
-            timeout: 2000,
+          toast({
+            variant: "success",
+            message: t("toastMessages.alerts.alertsDeletedSuccessfully", {
+              count: selectedAlerts.value.length,
+            }),
           });
         }
 
-        selectedAlerts.value = [];
-        // Refresh alerts
-        await getAlertsFn(store, activeFolderId.value);
-
-        if (filterQuery.value) {
-          filterAlertsByQuery(filterQuery.value);
+        // `successful` carries the ids the server actually deleted; the shape has
+        // varied, so accept a bare id or an object carrying one. An unrecognised
+        // shape is NOT taken as "all of them" — splicing rows the server may have
+        // kept would show a delete that never happened; refetch and let the
+        // server say.
+        if (Array.isArray(response.data?.successful)) {
+          dropAlerts(
+            response.data.successful.map((entry: any) => entry?.alert_id ?? entry?.id ?? entry),
+          );
+        } else {
+          const org = String(store.state.selectedOrganization.identifier);
+          const requested = selectedAlerts.value.map((row: AlertRowRef) => String(row?.alert_id));
+          selectedAlerts.value = [];
+          // Forced: the point of this branch is to hear it from the server, and an
+          // unforced read inside staleTime answers from cache without asking.
+          await getAlertsFn(store, activeFolderId.value, "", true, "", true);
+          if (filterQuery.value) filterAlertsByQuery(filterQuery.value);
+          // The list may now show another folder, so each alert is asked for by id and only a 404 proves it gone.
+          dropAlertDrafts(
+            await findDeletedAlertIds(requested, (id) => alertsService.get_by_alert_id(org, id)),
+          );
         }
       } catch (error: any) {
         dismiss();
@@ -2900,47 +4313,123 @@ export default defineComponent({
         const errorMessage =
           error.response?.data?.message ||
           error?.message ||
-          "Error deleting alerts. Please try again.";
-        if (error.response?.status != 403 || error?.status != 403) {
-          $q.notify({
-            type: "negative",
+          t("alerts.messages.bulkDeleteAlertsFailed");
+        if (error.response?.status !== 403 && error?.status !== 403) {
+          toast({
+            variant: "error",
             message: errorMessage,
-            timeout: 3000,
           });
         }
+      } finally {
+        bulkDeleteLoading.value = false;
       }
 
       confirmBulkDelete.value = false;
     };
 
+    // ── Keyboard shortcuts ──────────────────────────────────────────────
+    useShortcuts([
+      {
+        id: "alertsCreate",
+        handler: () => {
+          if (isInputFocused()) return;
+          // Mirror the Add button so the URL updates (action=add / route push),
+          // otherwise "go back"/discard can't return to the list.
+          if (!templates.value.length) return;
+          if (activeTab.value === "anomalyDetection") {
+            router.push({
+              name: "addAnomalyDetection",
+              query: {
+                org_identifier: store.state.selectedOrganization.identifier,
+                folder: activeFolderId.value,
+                tab: activeTab.value,
+              },
+            });
+          } else {
+            showAddUpdateFn({});
+          }
+        },
+      },
+      {
+        id: "alertsImport",
+        handler: () => {
+          if (isInputFocused()) return;
+          importAlert();
+        },
+      },
+      {
+        id: "alertsRefresh",
+        handler: () => {
+          if (isInputFocused()) return;
+          refreshAlerts();
+        },
+      },
+      {
+        id: "alertsFocusSearch",
+        handler: () => {
+          focusSearchInput("alert-list-search-input");
+        },
+      },
+    ]);
+
     return {
+      downtimesEnabled,
+      muteDialogOpen,
+      muteSelection,
+      muteAndRefresh,
+      openMuteDialog,
+      oncallEnabled,
+      oncallTeamName,
+      lgUp,
+      raw,
       t,
-      qTable,
       store,
       router,
+      onDependencyDeleted,
       columns,
+      recencyLevel,
+      alertRowClass,
+      alertRowStyle,
+      typeIconName,
+      typeIconClass,
+      isSloRow,
+      sloLabel,
+      goToSlo,
+      stateCounts,
+      summaryStats,
+      stateFilter,
+      displayedAlerts,
+      onStatSelect,
       formData,
       hideForm,
       confirmDelete,
       selectedDelete,
       updateStreams,
       updateStreamName,
-      pagination,
-      resultTotal,
       refreshList,
-      perPageOptions,
-      selectedPerPage,
+      pageSize,
+      pageSizeOptions,
+      sortBy,
+      sortOrder,
+      currentPage,
+      onPageChange,
+      oTableRef,
       addAlert,
       isUpdated,
       showAddUpdateFn,
+      handleActionQuery,
       showDeleteDialogFn,
       duplicateAlert,
-      changePagination,
-      maxRecordToReturn,
       showAddAlertDialog,
+      alertDrafts,
+      hasNewDraft,
+      newDraftSavedAt,
       showForm,
       toBeCloneAlertName,
+      toBeClonedAlert,
+      isCloneSourceLoading,
       toBeClonedIsAnomaly,
+      toBeClonedIsComposite,
       toBeClonestreamType,
       toBeClonestreamName,
       streamTypes,
@@ -2952,55 +4441,71 @@ export default defineComponent({
       indexOptions,
       streams,
       isFetchingStreams,
+      loading,
+      fetching,
+      lastUpdatedAt,
+      forbidden,
       isSubmitting,
-      changeMaxRecordToReturn,
-      outlinedDelete,
       filterQuery,
-      filterData(rows: any, terms: any) {
-        var filtered = [];
-        terms = terms.toLowerCase();
-        for (var i = 0; i < rows.length; i++) {
-          if (rows[i]["name"].toLowerCase().includes(terms)) {
-            filtered.push(rows[i]);
-          }
-        }
-        return filtered;
-      },
       getImageURL,
       activeTab,
       destinations,
       verifyOrganizationStatus,
       folders,
       splitterModel,
-      outlinedPause,
-      outlinedPlayArrow,
-      toggleAlertState,
       alertStateLoadingMap,
+      showRunOutcome,
+      isMutedFiring,
+      isAnomalyDataReadinessStatus,
+      isAckedFiring,
+      canAcknowledgeRow,
+      acknowledgeRow,
+      isAlertScopedMute,
+      rowActionTarget,
+      rowMuteRef,
+      muteAlertContext,
+      openRowMuteDialog,
+      bulkMuteAlert,
+      openBulkMuteDialog,
+      muteRowFor,
+      muteRowUntilClear,
+      extendRow,
+      endRowMute,
+      openExtendUntil,
+      extendUntilOpen,
+      extendUntilRow,
+      runOutcomeTooltip,
+      toggleAlertState,
       templates,
       routeTo,
       refreshDestination,
       showImportAlertDialog,
       importAlert,
+      showAlertLibrary,
+      goToAlertLibrary,
       goToAlertInsights,
       goToAlertHistory,
       getTemplates,
+      refreshTemplates,
       exportAlert,
+      showExportDialog,
+      alertsToExport,
+      alertsTerraform,
+      onExportDownloaded,
       triggerAlert,
       retrainAnomaly,
       updateActiveFolderId,
       activeFolderId,
       editAlert,
-      editAlertFromDrawer,
       deleteAlertByAlertId,
       showMoveAlertDialog,
-      outlinedDriveFileMove,
       selectedAlertToMove,
       selectedAnomalyConfigsToMove,
       moveAlertToAnotherFolder,
       activeFolderToMove,
       updateAcrossFolders,
       selectedAlerts,
-      getSelectedString,
+      selectedAlertIds,
       moveMultipleAlerts,
       dynamicQueryModel,
       searchAcrossFolders,
@@ -3008,15 +4513,12 @@ export default defineComponent({
       clearSearchHistory,
       filteredResults,
       triggerExpand,
-      showAlertDetailsDrawer,
-      selectedAlertDetails,
+      formatGroupCount,
       allSelectedAlerts,
       copyToClipboard,
       openMenu,
-      outlinedMoreVert,
       getAlertsFn,
       multipleExportAlert,
-      computedName,
       computedOwner,
       tabs,
       alertTabs,
@@ -3033,169 +4535,25 @@ export default defineComponent({
       openBulkDeleteDialog,
       bulkDeleteAlerts,
       confirmBulkDelete,
-      symOutlinedSoundSampler,
+      bulkDeleteLoading,
       config,
       isCompactToolbar,
+      isAnomalyDetectionEnabled,
+      anomalyLicenseLocked,
+      anomalyLockedReason,
+      anomalyTabLicenseLocked,
+      rowAnomalyLocked,
+      anomalyRowLocked,
+      refreshAlerts,
+      onAlertTabChange,
+      referenceDrawerOpen,
+      referenceAlertId,
+      referenceRows,
+      hiddenReferenceCount,
+      referenceConflictCode,
+      handleReferenceOpen,
+      navigateToReference,
     };
   },
 });
 </script>
-
-<style lang="scss">
-.view-mode-tabs-container {
-  margin-right: 24px;
-
-  // Customize app-tabs for view mode switching
-  ::v-deep .app-tabs {
-    .q-tabs {
-      min-height: 36px;
-    }
-
-    .q-tab {
-      padding: 0 20px;
-      min-height: 36px;
-      text-transform: none;
-      font-weight: 600;
-
-      &__icon {
-        font-size: 18px;
-        margin-right: 8px;
-      }
-    }
-  }
-}
-
-.bottom-btn {
-  display: flex;
-  width: 100%;
-  justify-content: space-between;
-  align-items: center;
-}
-
-.move-btn {
-  width: calc(14vw);
-}
-
-.export-btn {
-  width: calc(14vw);
-}
-
-.clone-alert-popup {
-  width: 400px;
-}
-.expand-content {
-  padding: 0 3rem;
-  max-height: 100vh; /* Set a fixed height for the container */
-  overflow: hidden; /* Hide overflow by default */
-}
-
-.scroll-content {
-  width: 100%; /* Use the full width of the parent */
-  overflow-y: auto; /* Enable vertical scrolling for long content */
-  padding: 10px; /* Optional: padding for aesthetics */
-  border: 1px solid #ddd; /* Optional: border for visibility */
-  height: 100%;
-  max-height: 200px;
-  /* Use the full height of the parent */
-  text-wrap: normal;
-  background-color: #e8e8e8;
-  color: black;
-}
-.expanded-sql {
-  border-left: #7a54a2 3px solid;
-}
-.alert-name-tooltip {
-  max-width: 400px;
-  white-space: normal;
-  word-wrap: break-word;
-  font-size: 12px;
-}
-
-@media (max-width: 1440px) {
-  .app-tabs-container .o2-tab {
-    padding-left: 0.75rem !important;
-    padding-right: 0.75rem !important;
-    min-width: auto !important;
-  }
-}
-</style>
-
-<style lang="scss" scoped>
-.dark-theme {
-  background-color: $dark-page;
-
-  .alerts-list-tabs {
-    height: fit-content;
-
-    :deep(.rum-tabs) {
-      border: 1px solid #464646;
-    }
-
-    :deep(.rum-tab) {
-      &:hover {
-        background: #464646;
-      }
-
-      &.active {
-        background: #5960b2;
-        color: #ffffff !important;
-      }
-    }
-  }
-}
-
-.alerts-list-tabs {
-  height: fit-content;
-
-  :deep(.rum-tabs) {
-    border: 1px solid #eaeaea;
-    height: fit-content;
-    border-radius: 4px;
-    overflow: hidden;
-  }
-
-  :deep(.rum-tab) {
-    width: fit-content !important;
-    padding: 4px 12px !important;
-    border: none !important;
-
-    &:hover {
-      background: #eaeaea;
-    }
-
-    &.active {
-      background: #5960b2;
-      color: #ffffff !important;
-    }
-  }
-}
-.compact-icon-btn {
-  padding: 0 0.5rem !important;
-  min-width: 0 !important;
-}
-
-.alert-search-input {
-  :deep(.q-field__control) {
-    padding: 0 2px !important;
-  }
-
-  :deep(.q-field__prepend) {
-    padding-left: 2px !important;
-    padding-right: 0 !important;
-  }
-
-  :deep(.q-field__append) {
-    padding-left: 0 !important;
-    padding-right: 0 !important;
-  }
-}
-
-.all-folders-toggle {
-  :deep(.q-toggle__inner) {
-    height: 1.1em !important;
-  }
-  :deep(.q-toggle__label) {
-    margin-top: 2px !important;
-  }
-}
-</style>

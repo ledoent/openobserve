@@ -13,17 +13,14 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
+import { isExplainQuery } from "@/utils/query/sqlUtils";
 import { searchState } from "@/composables/useLogs/searchState";
+import type { TranslateFn } from "@/types/i18n";
 import { logsUtils } from "@/composables/useLogs/logsUtils";
 import { useHistogram } from "@/composables/useLogs/useHistogram";
-import { useRouter } from "vue-router";
 import { SearchRequestPayload } from "@/ts/interfaces/query";
-import { convertDateToTimestamp } from "@/utils/date";
 
-export const useSearchHistogramManager = () => {
-  let histogramResults: any = [];
-  const router = useRouter();
-
+export const useSearchHistogramManager = (t: TranslateFn) => {
   const {
     fnParsedSQL,
     isDistinctQuery,
@@ -33,25 +30,19 @@ export const useSearchHistogramManager = () => {
     isNonAggregatedSQLMode,
   } = logsUtils();
 
-  const {
-    resetHistogramWithError,
-    generateHistogramSkeleton,
-    setMultiStreamHistogramQuery,
-    isHistogramEnabled,
-  } = useHistogram();
+  const { resetHistogramWithError, generateHistogramSkeleton, isHistogramEnabled } = useHistogram();
 
   const { searchObj, searchObjDebug, resetHistogramError } = searchState();
 
   const shouldShowHistogram = (parsedSQL: any) => {
+    // The histogram endpoint rejects an EXPLAIN statement as "not a query".
+    if (searchObj.meta.sqlMode && isExplainQuery(searchObj.data.query)) return false;
     return (
       ((isHistogramDataMissing(searchObj) &&
         isHistogramEnabled(searchObj) &&
-        (!searchObj.meta.sqlMode ||
-          isNonAggregatedSQLMode(searchObj, parsedSQL))) ||
+        (!searchObj.meta.sqlMode || isNonAggregatedSQLMode(searchObj, parsedSQL))) ||
         (isHistogramEnabled(searchObj) && !searchObj.meta.sqlMode)) &&
-      (searchObj.data.stream.selectedStream.length === 1 ||
-        (searchObj.data.stream.selectedStream.length > 1 &&
-          !searchObj.meta.sqlMode))
+      searchObj.data.stream.selectedStream.length === 1
     );
   };
 
@@ -63,29 +54,25 @@ export const useSearchHistogramManager = () => {
       onData: (payload: any, response: any) => void;
       onError: (payload: any, error: any) => void;
       onComplete: (payload: any, response: any) => void;
-      onReset: (data: any, traceId?: string) => void;
     },
-    meta? : {
-      clear_cache?: Boolean
-    }
+    meta?: {
+      clear_cache?: Boolean;
+      generationId?: number;
+    },
   ) => {
     const parsedSQL: any = fnParsedSQL();
+    const generationId = meta?.generationId;
 
-    if (
-      searchObj.data.stream.selectedStream.length > 1 &&
-      searchObj.meta.sqlMode == true
-    ) {
-      const errMsg =
-        "Histogram is not available for multi-stream SQL mode search.";
-      resetHistogramWithError(errMsg, 0);
+    if (searchObj.data.stream.selectedStream.length > 1) {
+      const errMsg = t("search.histogramUnavailableForQueries");
+      resetHistogramWithError(errMsg, -1);
     }
 
     if (!searchObj.data.queryResults?.hits?.length) {
       return;
     }
 
-    const isFromZero =
-      queryReq.query.from == 0 && searchObj.data.queryResults.hits?.length > 0;
+    const isFromZero = queryReq.query.from == 0 && searchObj.data.queryResults.hits?.length > 0;
 
     const _shouldShowHistogram = shouldShowHistogram(parsedSQL);
 
@@ -99,55 +86,42 @@ export const useSearchHistogramManager = () => {
         resetHistogramError();
 
         searchObj.loadingHistogram = true;
+        searchObj.loadingHistogramProgressPercentage = 0;
 
         await generateHistogramSkeleton();
-
-        histogramResults = [];
 
         const payload = buildWebSocketPayload(
           searchObj.data.histogramQuery,
           false,
           "histogram",
           {},
-           meta?.clear_cache
+          meta?.clear_cache,
         );
 
         if (callbacks) {
           payload.onData = callbacks.onData;
           payload.onError = callbacks.onError;
           payload.onComplete = callbacks.onComplete;
-          payload.onReset = callbacks.onReset;
         }
 
-        if (
-          searchObj.data.stream.selectedStream.length > 1 &&
-          searchObj.meta.sqlMode == false
-        ) {
-          payload.queryReq.query.sql = setMultiStreamHistogramQuery(
-            searchObj.data.histogramQuery.query,
-          );
-        } else {
-          payload.queryReq.query.sql =
-            searchObj.data.histogramQuery.query.sql.replace(
-              "[INTERVAL]",
-              searchObj.meta.resultGrid.chartInterval,
-            );
-        }
+        payload.queryReq.query.sql = searchObj.data.histogramQuery.query.sql.replace(
+          "[INTERVAL]",
+          searchObj.meta.resultGrid.chartInterval,
+        );
 
         payload.meta = {
           isHistogramOnly: searchObj.meta.histogramDirtyFlag,
           is_ui_histogram: true,
         };
+        if (generationId !== null && generationId !== undefined)
+          payload.generationId = generationId;
 
-        const requestId = initializeSearchConnection(payload);
+        initializeSearchConnection(payload);
 
         addTraceId(payload.traceId);
       }
     } else if (searchObj.meta.sqlMode && isLimitQuery(parsedSQL)) {
-      resetHistogramWithError(
-        "Histogram unavailable for CTEs, DISTINCT, JOIN and LIMIT queries.",
-        -1,
-      );
+      resetHistogramWithError(t("search.histogramUnavailableForQueries"), -1);
       searchObj.meta.histogramDirtyFlag = false;
     } else if (
       searchObj.meta.sqlMode &&
@@ -156,6 +130,8 @@ export const useSearchHistogramManager = () => {
         !searchObj.data.queryResults.is_histogram_eligible)
     ) {
       if (shouldGetPageCount(queryReq, parsedSQL) && isFromZero) {
+        // Set now, not in the deferred call, so the interim page total never reads as final.
+        searchObj.loadingHistogram = true;
         setTimeout(async () => {
           searchObjDebug["pagecountStartTime"] = performance.now();
           getPageCountThroughSocket(
@@ -163,28 +139,21 @@ export const useSearchHistogramManager = () => {
             buildWebSocketPayload,
             initializeSearchConnection,
             callbacks,
+            generationId,
           );
           searchObjDebug["pagecountEndTime"] = performance.now();
         }, 0);
       }
-      if (
-        isWithQuery(parsedSQL) ||
-        !searchObj.data.queryResults.is_histogram_eligible
-      ) {
-        resetHistogramWithError(
-          "Histogram unavailable for CTEs, DISTINCT, JOIN and LIMIT queries.",
-          -1,
-        );
+      if (isWithQuery(parsedSQL) || !searchObj.data.queryResults.is_histogram_eligible) {
+        resetHistogramWithError(t("search.histogramUnavailableForQueries"), -1);
         searchObj.meta.histogramDirtyFlag = false;
       } else {
-        resetHistogramWithError(
-          "Histogram unavailable for CTEs, DISTINCT, JOIN and LIMIT queries.",
-          -1,
-        );
+        resetHistogramWithError(t("search.histogramUnavailableForQueries"), -1);
       }
       searchObj.meta.histogramDirtyFlag = false;
     } else {
       if (shouldGetPageCount(queryReq, parsedSQL) && isFromZero) {
+        searchObj.loadingHistogram = true;
         setTimeout(async () => {
           searchObjDebug["pagecountStartTime"] = performance.now();
           getPageCountThroughSocket(
@@ -192,124 +161,11 @@ export const useSearchHistogramManager = () => {
             buildWebSocketPayload,
             initializeSearchConnection,
             callbacks,
+            generationId,
           );
           searchObjDebug["pagecountEndTime"] = performance.now();
         }, 0);
       }
-    }
-  };
-
-  const handleHistogramResponse = (
-    queryReq: SearchRequestPayload,
-    traceId: string,
-    response: any,
-    meta?: any,
-    refreshPagination?: Function,
-  ) => {
-    searchObjDebug["histogramProcessingStartTime"] = performance.now();
-
-    searchObj.loading = false;
-
-    if (searchObj.data.queryResults.aggs == null) {
-      searchObj.data.queryResults.aggs = [];
-    }
-
-    if (
-      searchObj.data.queryResults.aggs.length == 0 &&
-      response.content.results.hits.length > 0
-    ) {
-      generateHistogramFillData(response);
-    }
-
-    searchObj.data.queryResults.aggs.push(...response.content.results.hits);
-    searchObj.data.queryResults.scan_size += response.content.results.scan_size;
-    searchObj.data.queryResults.took += response.content.results.took;
-    searchObj.data.queryResults.result_cache_ratio +=
-      response.content.results.result_cache_ratio;
-
-    if (response.content.results.histogram_breakdown_field) {
-      searchObj.data.queryResults.histogram_breakdown_field =
-        response.content.results.histogram_breakdown_field;
-    }
-
-    (async () => {
-      try {
-        // generateHistogramData would need to be passed in or imported
-        // generateHistogramData();
-        if (!meta?.isHistogramOnly && refreshPagination)
-          refreshPagination(true);
-      } catch (error) {
-        console.error("Error processing histogram data:", error);
-        searchObj.loadingHistogram = false;
-      }
-    })();
-
-    searchObjDebug["histogramProcessingEndTime"] = performance.now();
-    searchObjDebug["histogramEndTime"] = performance.now();
-  };
-
-  const generateHistogramFillData = (response: any) => {
-    let date = new Date();
-
-    const startDateTime =
-      searchObj.data.customDownloadQueryObj.query.start_time / 1000;
-
-    const endDateTime =
-      searchObj.data.customDownloadQueryObj.query.end_time / 1000;
-
-    const nowString = response.content.results.hits[0].zo_sql_key;
-    const now = new Date(nowString);
-
-    const day = String(now.getDate()).padStart(2, "0");
-    const month = String(now.getMonth() + 1).padStart(2, "0");
-    const year = now.getFullYear();
-
-    const dateToBePassed = `${day}-${month}-${year}`;
-    const hours = String(now.getHours()).padStart(2, "0");
-    let minutes = String(now.getMinutes()).padStart(2, "0");
-    if (searchObj.data.histogramInterval / 1000 <= 9999) {
-      minutes = String(now.getMinutes() + 1).padStart(2, "0");
-    }
-
-    const time = `${hours}:${minutes}`;
-
-    const currentTimeToBePassed = convertDateToTimestamp(
-      dateToBePassed,
-      time,
-      "UTC",
-    );
-
-    if (!searchObj.data.histogramInterval) {
-      console.error(
-        "Error processing histogram data:",
-        "histogramInterval is not set",
-      );
-      searchObj.loadingHistogram = false;
-      return;
-    }
-
-    for (
-      let currentTime: any = currentTimeToBePassed.timestamp / 1000;
-      currentTime < endDateTime;
-      currentTime += searchObj.data.histogramInterval / 1000
-    ) {
-      date = new Date(currentTime);
-      histogramResults.push({
-        zo_sql_key: date.toISOString().slice(0, 19),
-        zo_sql_num: 0,
-      });
-    }
-
-    for (
-      let currentTime: any = currentTimeToBePassed.timestamp / 1000;
-      currentTime > startDateTime;
-      currentTime -= searchObj.data.histogramInterval / 1000
-    ) {
-      date = new Date(currentTime);
-      histogramResults.push({
-        zo_sql_key: date.toISOString().slice(0, 19),
-        zo_sql_num: 0,
-      });
     }
   };
 
@@ -321,48 +177,51 @@ export const useSearchHistogramManager = () => {
       onData: (payload: any, response: any) => void;
       onError: (payload: any, error: any) => void;
       onComplete: (payload: any, response: any) => void;
-      onReset: (data: any, traceId?: string) => void;
     },
+    generationId?: number,
   ) => {
-    if (
-      searchObj.data.queryResults.total >
-      queryReq.query.from + queryReq.query.size
-    ) {
+    if (searchObj.data.queryResults.total > queryReq.query.from + queryReq.query.size) {
+      searchObj.loadingHistogram = false;
       return;
     }
 
-    searchObj.data.countErrorMsg = "";
-    queryReq.query.size = 0;
-    delete queryReq.query.from;
-    delete queryReq.query.quick_mode;
-    if (queryReq.query.action_id) delete queryReq.query.action_id;
+    // The caller already set loadingHistogram, so a throw here must clear it or the status row stays busy.
+    try {
+      searchObj.data.countErrorMsg = "";
+      queryReq.query.size = 0;
+      delete queryReq.query.from;
+      delete queryReq.query.quick_mode;
+      if (queryReq.query.action_id) delete queryReq.query.action_id;
 
-    queryReq.query.track_total_hits = true;
+      queryReq.query.track_total_hits = true;
 
-    if (
-      searchObj.data?.queryResults?.time_offset?.start_time &&
-      searchObj.data?.queryResults?.time_offset?.end_time
-    ) {
-      queryReq.query.start_time =
-        searchObj.data.queryResults.time_offset.start_time;
-      queryReq.query.end_time =
-        searchObj.data.queryResults.time_offset.end_time;
+      if (
+        searchObj.data?.queryResults?.time_offset?.start_time &&
+        searchObj.data?.queryResults?.time_offset?.end_time
+      ) {
+        queryReq.query.start_time = searchObj.data.queryResults.time_offset.start_time;
+        queryReq.query.end_time = searchObj.data.queryResults.time_offset.end_time;
+      }
+
+      const payload = buildWebSocketPayload(queryReq, false, "pageCount");
+      if (generationId !== null && generationId !== undefined) payload.generationId = generationId;
+
+      if (callbacks) {
+        payload.onData = callbacks.onData;
+        payload.onError = callbacks.onError;
+        payload.onComplete = callbacks.onComplete;
+      }
+
+      searchObj.loadingHistogram = true;
+      searchObj.loadingHistogramProgressPercentage = 0;
+
+      initializeSearchConnection(payload);
+
+      addTraceId(payload.traceId);
+    } catch (e) {
+      searchObj.loadingHistogram = false;
+      console.error("Error while requesting the page count", e);
     }
-
-    const payload = buildWebSocketPayload(queryReq, false, "pageCount");
-
-    if (callbacks) {
-      payload.onData = callbacks.onData;
-      payload.onError = callbacks.onError;
-      payload.onComplete = callbacks.onComplete;
-      payload.onReset = callbacks.onReset;
-    }
-
-    searchObj.loadingHistogram = true;
-
-    const requestId = initializeSearchConnection(payload);
-
-    addTraceId(payload.traceId);
   };
 
   const isHistogramDataMissing = (searchObj: any) => {
@@ -370,29 +229,19 @@ export const useSearchHistogramManager = () => {
   };
 
   const shouldGetPageCount = (queryReq: any, parsedSQL: any): boolean => {
-    return shouldShowHistogram(parsedSQL) ||
-      (searchObj.meta.sqlMode && isLimitQuery(parsedSQL))
+    // The count request would re-run an EXPLAIN ANALYZE scan.
+    if (searchObj.meta.sqlMode && isExplainQuery(searchObj.data.query)) return false;
+    return shouldShowHistogram(parsedSQL) || (searchObj.meta.sqlMode && isLimitQuery(parsedSQL))
       ? false
       : true;
-  };
-
-  const resetHistogramResults = () => {
-    histogramResults = [];
-  };
-
-  const getHistogramResults = () => {
-    return histogramResults;
   };
 
   return {
     shouldShowHistogram,
     processHistogramRequest,
-    handleHistogramResponse,
     isHistogramDataMissing,
     shouldGetPageCount,
     getPageCountThroughSocket,
-    resetHistogramResults,
-    getHistogramResults,
   };
 };
 

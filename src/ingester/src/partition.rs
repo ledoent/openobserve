@@ -13,7 +13,12 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-use std::{collections::BTreeMap, fs::create_dir_all, path::PathBuf, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    fs::create_dir_all,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use arrow_schema::Schema;
 use config::{
@@ -29,12 +34,16 @@ use config::{
 };
 use hashbrown::HashSet;
 use snafu::ResultExt;
-use tokio::{fs::OpenOptions, io::AsyncWriteExt};
+use tokio::{
+    fs::{File, OpenOptions},
+    io::AsyncWriteExt,
+};
 
 use crate::{
     ReadRecordBatchEntry,
     entry::{Entry, PersistStat, RecordBatchEntry},
     errors::*,
+    pack::PackWriter,
 };
 
 pub(crate) struct Partition {
@@ -140,6 +149,7 @@ impl Partition {
         org_id: &str,
         stream_type: &str,
         stream_name: &str,
+        mut pack: Option<&mut PackWriter>,
     ) -> Result<(usize, Vec<(PathBuf, PersistStat)>)> {
         let cfg = config::get_config();
         let base_path = PathBuf::from(&cfg.common.data_wal_dir);
@@ -197,7 +207,6 @@ impl Partition {
                     } else {
                         vec![]
                     };
-
                 let batches = data
                     .iter()
                     .map(|r| {
@@ -233,6 +242,18 @@ impl Partition {
                 writer.close().await.context(WriteParquetRecordBatchSnafu)?;
                 file_meta.compressed_size = buf_parquet.len() as i64;
 
+                // pack mode: append the parquet bytes as a segment instead of
+                // creating one file per stream × hour
+                if let Some(w) = pack.as_deref_mut() {
+                    w.append_segment(org_id, stream_name, hour.as_ref(), &buf_parquet, &file_meta)
+                        .await?;
+                    w.stat.json_size += persist_stat.json_size;
+                    w.stat.arrow_size += persist_stat.arrow_size;
+                    w.stat.batch_num += persist_stat.batch_num;
+                    w.stat.records += persist_stat.records;
+                    continue;
+                }
+
                 // write into local file
                 let file_name =
                     generate_filename_with_time_range(file_meta.min_ts, file_meta.max_ts, id);
@@ -240,15 +261,7 @@ impl Partition {
                 path.push(hour.to_string());
                 path.push(file_name);
                 path.set_extension("par");
-                create_dir_all(path.parent().unwrap())
-                    .context(CreateFileSnafu { path: path.clone() })?;
-                let mut f = OpenOptions::new()
-                    .create(true)
-                    .write(true)
-                    .truncate(true)
-                    .open(&path)
-                    .await
-                    .context(CreateFileSnafu { path: path.clone() })?;
+                let mut f = create_file(&path).await?;
                 f.write_all(&buf_parquet)
                     .await
                     .context(WriteFileSnafu { path: path.clone() })?;
@@ -331,6 +344,27 @@ impl MemorySize for PartitionFile {
     fn mem_size(&self) -> usize {
         std::mem::size_of::<PartitionFile>() + self.data.mem_size()
     }
+}
+
+/// Retries once on NotFound: the upload job may drop a just-emptied dir between mkdir and open.
+async fn create_file(path: &Path) -> Result<File> {
+    let parent = path.parent().unwrap();
+    let open = || async {
+        create_dir_all(parent)?;
+        OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(path)
+            .await
+    };
+    let ret = match open().await {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => open().await,
+        ret => ret,
+    };
+    ret.context(CreateFileSnafu {
+        path: path.to_path_buf(),
+    })
 }
 
 #[cfg(test)]

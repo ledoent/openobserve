@@ -21,9 +21,7 @@ import type { ProcessedPromQLData } from "./shared/types";
 vi.mock("./shared/dataProcessor", () => ({
   applyAggregation: vi.fn((values, aggregation) => {
     if (!values || values.length === 0) return 0;
-    const numericValues = values.map((v: any) =>
-      Array.isArray(v) ? parseFloat(v[1]) : v,
-    );
+    const numericValues = values.map((v: any) => (Array.isArray(v) ? parseFloat(v[1]) : v));
     if (aggregation === "last") return numericValues[numericValues.length - 1];
     if (aggregation === "first") return numericValues[0];
     if (aggregation === "min") return Math.min(...numericValues);
@@ -32,8 +30,7 @@ vi.mock("./shared/dataProcessor", () => ({
       const sum = numericValues.reduce((a: number, b: number) => a + b, 0);
       return sum / numericValues.length;
     }
-    if (aggregation === "sum")
-      return numericValues.reduce((a: number, b: number) => a + b, 0);
+    if (aggregation === "sum") return numericValues.reduce((a: number, b: number) => a + b, 0);
     return numericValues[numericValues.length - 1];
   }),
 }));
@@ -54,17 +51,16 @@ vi.mock("./shared/gridBuilder", () => ({
 }));
 
 vi.mock("../colorPalette", () => ({
-  getSeriesColor: vi.fn(
-    (colorConfig, name, values, min, max, theme, colorBySeries) => {
-      // Simple mock that returns colors based on name
-      const colors: Record<string, string> = {
-        series1: "#FF0000",
-        series2: "#00FF00",
-        series3: "#0000FF",
-      };
-      return colors[name] || "#CCCCCC";
-    },
-  ),
+  createDistinctSeriesColor: vi.fn(() => () => undefined),
+  getSeriesColor: vi.fn((colorConfig, name) => {
+    // Simple mock that returns colors based on name
+    const colors: Record<string, string> = {
+      series1: "#FF0000",
+      series2: "#00FF00",
+      series3: "#0000FF",
+    };
+    return colors[name] || "#CCCCCC";
+  }),
 }));
 
 vi.mock("../convertDataIntoUnitValue", () => ({
@@ -140,17 +136,66 @@ describe("PieConverter", () => {
         config: {},
       };
 
-      const result = converter.convert(
-        processedData,
-        panelSchema,
-        mockStore,
-        mockExtras,
-      );
+      const result = converter.convert(processedData, panelSchema, mockStore, mockExtras);
 
       expect(result.series).toHaveLength(1);
       expect(result.series[0].type).toBe("pie");
       expect(result.series[0].data).toHaveLength(2);
       expect(result.tooltip).toBeDefined();
+    });
+
+    it("reduces an instant query's slices with last and a range query's with the saved reducer", async () => {
+      const { applyAggregation } = await import("./shared/dataProcessor");
+      const slice = (queryIndex: number, query_type: string) =>
+        ({
+          series: [{ name: `q${queryIndex}`, values: [[1, "50"]] }],
+          timestamps: [1],
+          queryIndex,
+          queryConfig: { query_type },
+        }) as any;
+      vi.mocked(applyAggregation).mockClear();
+      converter.convert(
+        [slice(0, "instant"), slice(1, "range"), { ...slice(2, "range"), queryConfig: undefined }],
+        { type: "donut", config: { aggregation: "count" } },
+        mockStore,
+        { legends: [] },
+      );
+      expect(vi.mocked(applyAggregation).mock.calls.map((call) => call[1])).toEqual([
+        "last",
+        "count",
+        "count",
+      ]);
+    });
+
+    it("keeps the saved reducer for an instant range-vector selector with many samples", async () => {
+      const { applyAggregation } = await import("./shared/dataProcessor");
+      vi.mocked(applyAggregation).mockClear();
+      converter.convert(
+        [
+          {
+            series: [
+              { name: "single", values: [[1, "50"]] },
+              {
+                name: "window",
+                values: [
+                  [1, "10"],
+                  [2, "20"],
+                ],
+              },
+            ],
+            timestamps: [1, 2],
+            queryIndex: 0,
+            queryConfig: { query_type: "instant" },
+          } as any,
+        ],
+        { type: "pie", config: { aggregation: "count" } },
+        mockStore,
+        { legends: [] },
+      );
+      expect(vi.mocked(applyAggregation).mock.calls.map((call) => call[1])).toEqual([
+        "last",
+        "count",
+      ]);
     });
 
     it("should populate extras.legends with series names", () => {
@@ -204,12 +249,7 @@ describe("PieConverter", () => {
         config: {},
       };
 
-      const result = converter.convert(
-        processedData,
-        panelSchema,
-        mockStore,
-        mockExtras,
-      );
+      const result = converter.convert(processedData, panelSchema, mockStore, mockExtras);
 
       expect(result.series[0].data[0].value).toBe(30);
     });
@@ -239,12 +279,7 @@ describe("PieConverter", () => {
         },
       };
 
-      const result = converter.convert(
-        processedData,
-        panelSchema,
-        mockStore,
-        mockExtras,
-      );
+      const result = converter.convert(processedData, panelSchema, mockStore, mockExtras);
 
       expect(result.series[0].data[0].value).toBe(60);
     });
@@ -276,12 +311,7 @@ describe("PieConverter", () => {
         config: {},
       };
 
-      const result = converter.convert(
-        processedData,
-        panelSchema,
-        mockStore,
-        mockExtras,
-      );
+      const result = converter.convert(processedData, panelSchema, mockStore, mockExtras);
 
       expect(result.series[0].data[0].name).toBe("large");
       expect(result.series[0].data[1].name).toBe("medium");
@@ -313,12 +343,7 @@ describe("PieConverter", () => {
         },
       };
 
-      const result = converter.convert(
-        processedData,
-        panelSchema,
-        mockStore,
-        mockExtras,
-      );
+      const result = converter.convert(processedData, panelSchema, mockStore, mockExtras);
 
       expect(result.series[0].data[0].name).toBe("first");
       expect(result.series[0].data[1].name).toBe("second");
@@ -343,12 +368,7 @@ describe("PieConverter", () => {
         config: {},
       };
 
-      const result = converter.convert(
-        processedData,
-        panelSchema,
-        mockStore,
-        mockExtras,
-      );
+      const result = converter.convert(processedData, panelSchema, mockStore, mockExtras);
 
       expect(result.series[0].data[0].itemStyle).toBeDefined();
       expect(result.series[0].data[0].itemStyle.color).toBe("#FF0000");
@@ -377,12 +397,7 @@ describe("PieConverter", () => {
         },
       };
 
-      const result = converter.convert(
-        processedData,
-        panelSchema,
-        mockStore,
-        mockExtras,
-      );
+      const result = converter.convert(processedData, panelSchema, mockStore, mockExtras);
 
       expect(result.series[0].data).toBeDefined();
     });
@@ -406,12 +421,7 @@ describe("PieConverter", () => {
         config: {},
       };
 
-      const result = converter.convert(
-        processedData,
-        panelSchema,
-        mockStore,
-        mockExtras,
-      );
+      const result = converter.convert(processedData, panelSchema, mockStore, mockExtras);
 
       expect(result.series[0].radius).toEqual(["40%", "70%"]);
     });
@@ -435,12 +445,7 @@ describe("PieConverter", () => {
         config: {},
       };
 
-      const result = converter.convert(
-        processedData,
-        panelSchema,
-        mockStore,
-        mockExtras,
-      );
+      const result = converter.convert(processedData, panelSchema, mockStore, mockExtras);
 
       expect(result.series[0].radius).toBe("70%");
     });
@@ -464,12 +469,7 @@ describe("PieConverter", () => {
         config: {},
       };
 
-      const result = converter.convert(
-        processedData,
-        panelSchema,
-        mockStore,
-        mockExtras,
-      );
+      const result = converter.convert(processedData, panelSchema, mockStore, mockExtras);
 
       expect(result.series[0].label.show).toBe(true);
     });
@@ -495,12 +495,7 @@ describe("PieConverter", () => {
         },
       };
 
-      const result = converter.convert(
-        processedData,
-        panelSchema,
-        mockStore,
-        mockExtras,
-      );
+      const result = converter.convert(processedData, panelSchema, mockStore, mockExtras);
 
       expect(result.series[0].label.show).toBe(false);
     });
@@ -524,12 +519,7 @@ describe("PieConverter", () => {
         config: {},
       };
 
-      const result = converter.convert(
-        processedData,
-        panelSchema,
-        mockStore,
-        mockExtras,
-      );
+      const result = converter.convert(processedData, panelSchema, mockStore, mockExtras);
 
       expect(result.series[0].labelLine.show).toBe(true);
     });
@@ -555,12 +545,7 @@ describe("PieConverter", () => {
         },
       };
 
-      const result = converter.convert(
-        processedData,
-        panelSchema,
-        mockStore,
-        mockExtras,
-      );
+      const result = converter.convert(processedData, panelSchema, mockStore, mockExtras);
 
       expect(result.series[0].labelLine.show).toBe(false);
     });
@@ -586,12 +571,7 @@ describe("PieConverter", () => {
         },
       };
 
-      const result = converter.convert(
-        processedData,
-        panelSchema,
-        mockStore,
-        mockExtras,
-      );
+      const result = converter.convert(processedData, panelSchema, mockStore, mockExtras);
 
       expect(result.series[0].label.fontSize).toBe(18);
     });
@@ -615,14 +595,42 @@ describe("PieConverter", () => {
         config: {},
       };
 
-      const result = converter.convert(
-        processedData,
-        panelSchema,
-        mockStore,
-        mockExtras,
-      );
+      const result = converter.convert(processedData, panelSchema, mockStore, mockExtras);
 
       expect(result.series[0].label.fontSize).toBe(12);
+    });
+
+    describe.each(["pie", "donut"])("%s percent decimals", (type) => {
+      const convertWith = (config: Record<string, any>) =>
+        converter.convert(
+          [{ series: [{ name: "series1", values: [[1, "100"]] }], timestamps: [1], queryIndex: 0 }],
+          { type, config },
+          mockStore,
+          mockExtras,
+        ).series[0];
+      const params = { name: "series1", value: 100, percent: 33.3333 };
+
+      it("rounds the slice percents and prints the labels at the panel decimals", () => {
+        const series = convertWith({ decimals: 4 });
+        expect(series.percentPrecision).toBe(4);
+        expect(series.label.formatter(params)).toBe("series1: 100.0000 (33.3333%)");
+
+        const whole = convertWith({ decimals: 0, label_format: "{b} {d}%" });
+        expect(whole.percentPrecision).toBe(0);
+        expect(whole.label.formatter({ ...params, percent: 33 })).toBe("series1 33%");
+      });
+
+      it("defaults to two decimals and caps the rounding precision", () => {
+        expect(convertWith({}).percentPrecision).toBe(2);
+        expect(convertWith({}).label.formatter({ ...params, percent: 33.33 })).toBe(
+          "series1: 100.00 (33.33%)",
+        );
+        const capped = convertWith({ decimals: 20 });
+        expect(capped.percentPrecision).toBe(13);
+        expect(capped.label.formatter({ ...params, percent: 33.3333333333333 })).toBe(
+          "series1: 100.00000000000000000000 (33.3333333333333%)",
+        );
+      });
     });
 
     describe("label formatter", () => {
@@ -645,12 +653,7 @@ describe("PieConverter", () => {
           config: {},
         };
 
-        const result = converter.convert(
-          processedData,
-          panelSchema,
-          mockStore,
-          mockExtras,
-        );
+        const result = converter.convert(processedData, panelSchema, mockStore, mockExtras);
 
         const params = {
           name: "series1",
@@ -660,7 +663,7 @@ describe("PieConverter", () => {
 
         const formatted = result.series[0].label.formatter(params);
 
-        expect(formatted).toBe("series1: 100.00 (50.0%)");
+        expect(formatted).toBe("series1: 100.00 (50.00%)");
       });
 
       it("should format label with custom label_format", () => {
@@ -684,12 +687,7 @@ describe("PieConverter", () => {
           },
         };
 
-        const result = converter.convert(
-          processedData,
-          panelSchema,
-          mockStore,
-          mockExtras,
-        );
+        const result = converter.convert(processedData, panelSchema, mockStore, mockExtras);
 
         const params = {
           name: "series1",
@@ -699,7 +697,7 @@ describe("PieConverter", () => {
 
         const formatted = result.series[0].label.formatter(params);
 
-        expect(formatted).toBe("series1: 100.00 (50.0%)");
+        expect(formatted).toBe("series1: 100.00 (50.00%)");
       });
 
       it("should format label with unit", () => {
@@ -724,12 +722,7 @@ describe("PieConverter", () => {
           },
         };
 
-        const result = converter.convert(
-          processedData,
-          panelSchema,
-          mockStore,
-          mockExtras,
-        );
+        const result = converter.convert(processedData, panelSchema, mockStore, mockExtras);
 
         const params = {
           name: "memory",
@@ -766,12 +759,7 @@ describe("PieConverter", () => {
           },
         };
 
-        const result = converter.convert(
-          processedData,
-          panelSchema,
-          mockStore,
-          mockExtras,
-        );
+        const result = converter.convert(processedData, panelSchema, mockStore, mockExtras);
 
         const params = {
           name: "requests",
@@ -804,12 +792,7 @@ describe("PieConverter", () => {
         config: {},
       };
 
-      const result = converter.convert(
-        processedData,
-        panelSchema,
-        mockStore,
-        mockExtras,
-      );
+      const result = converter.convert(processedData, panelSchema, mockStore, mockExtras);
 
       expect(result.tooltip.trigger).toBe("item");
     });
@@ -833,19 +816,12 @@ describe("PieConverter", () => {
         config: {},
       };
 
-      const result = converter.convert(
-        processedData,
-        panelSchema,
-        mockStore,
-        mockExtras,
-      );
+      const result = converter.convert(processedData, panelSchema, mockStore, mockExtras);
 
       expect(result.series[0].emphasis).toBeDefined();
       expect(result.series[0].emphasis.itemStyle.shadowBlur).toBe(10);
       expect(result.series[0].emphasis.itemStyle.shadowOffsetX).toBe(0);
-      expect(result.series[0].emphasis.itemStyle.shadowColor).toBe(
-        "rgba(0, 0, 0, 0.5)",
-      );
+      expect(result.series[0].emphasis.itemStyle.shadowColor).toBe("rgba(0, 0, 0, 0.5)");
     });
 
     it("should handle multiple queries", () => {
@@ -877,12 +853,7 @@ describe("PieConverter", () => {
         config: {},
       };
 
-      const result = converter.convert(
-        processedData,
-        panelSchema,
-        mockStore,
-        mockExtras,
-      );
+      const result = converter.convert(processedData, panelSchema, mockStore, mockExtras);
 
       expect(result.series[0].data).toHaveLength(2);
     });
@@ -915,12 +886,7 @@ describe("PieConverter", () => {
       };
 
       // Min should be 10, max should be 1000
-      const result = converter.convert(
-        processedData,
-        panelSchema,
-        mockStore,
-        mockExtras,
-      );
+      const result = converter.convert(processedData, panelSchema, mockStore, mockExtras);
 
       expect(result.series[0].data).toHaveLength(3);
     });
@@ -933,12 +899,7 @@ describe("PieConverter", () => {
         config: {},
       };
 
-      const result = converter.convert(
-        processedData,
-        panelSchema,
-        mockStore,
-        mockExtras,
-      );
+      const result = converter.convert(processedData, panelSchema, mockStore, mockExtras);
 
       expect(result.series[0].data).toEqual([]);
     });
@@ -957,12 +918,7 @@ describe("PieConverter", () => {
         config: {},
       };
 
-      const result = converter.convert(
-        processedData,
-        panelSchema,
-        mockStore,
-        mockExtras,
-      );
+      const result = converter.convert(processedData, panelSchema, mockStore, mockExtras);
 
       expect(result.series[0].data).toEqual([]);
     });
@@ -1020,12 +976,7 @@ describe("PieConverter", () => {
         config: {},
       };
 
-      const result = converter.convert(
-        processedData,
-        panelSchema,
-        mockStore,
-        mockExtras,
-      );
+      const result = converter.convert(processedData, panelSchema, mockStore, mockExtras);
 
       expect(result.series[0].center).toEqual(["50%", "50%"]);
     });
@@ -1048,15 +999,37 @@ describe("PieConverter", () => {
         type: "pie",
       };
 
-      const result = converter.convert(
-        processedData,
-        panelSchema,
-        mockStore,
-        mockExtras,
-      );
+      const result = converter.convert(processedData, panelSchema, mockStore, mockExtras);
 
       expect(result).toBeDefined();
       expect(result.series[0].data).toHaveLength(1);
+    });
+
+    it("colours each slice from the chart-wide distinct map before the name hash", async () => {
+      const { createDistinctSeriesColor } = await import("../colorPalette");
+      vi.mocked(createDistinctSeriesColor).mockImplementationOnce((names, colorCfg, theme) => {
+        expect(names).toEqual(["Pending", "Succeeded"]);
+        expect(colorCfg).toBeUndefined();
+        expect(theme).toBe("light");
+        return (name: string) => (name === "Succeeded" ? "#5b8ef0" : undefined);
+      });
+      const processedData: ProcessedPromQLData[] = [
+        {
+          series: [
+            { name: "Pending", values: [[1, "3"]] },
+            { name: "Succeeded", values: [[1, "3"]] },
+          ],
+          timestamps: [1],
+          queryIndex: 0,
+        },
+      ];
+
+      const result = converter.convert(processedData, { type: "pie" }, mockStore, mockExtras);
+
+      const colorOf = (name: string) =>
+        result.series[0].data.find((d: any) => d.name === name).itemStyle?.color;
+      expect(colorOf("Succeeded")).toBe("#5b8ef0");
+      expect(colorOf("Pending")).toBe("#CCCCCC");
     });
 
     it("should handle when getSeriesColor returns null", async () => {
@@ -1081,12 +1054,7 @@ describe("PieConverter", () => {
         config: {},
       };
 
-      const result = converter.convert(
-        processedData,
-        panelSchema,
-        mockStore,
-        mockExtras,
-      );
+      const result = converter.convert(processedData, panelSchema, mockStore, mockExtras);
 
       expect(result.series[0].data[0].itemStyle).toBeUndefined();
     });

@@ -1,0 +1,1258 @@
+// Copyright 2026 OpenObserve Inc.
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+use std::collections::HashMap;
+
+use axum::{
+    Json,
+    extract::{Path, Query},
+    http::StatusCode,
+    response::Response,
+};
+use config::meta::{alerts::content_spec::ContentSpec, destinations::Module};
+use db::alerts::destinations::DestinationError;
+use openobserve_api_common::extractors::Headers;
+#[cfg(feature = "enterprise")]
+use openobserve_core::auth::check_permissions;
+use openobserve_core::{
+    alerts::{
+        destinations,
+        notifications::{TestSendError, check_rate_limit, jira, test_send as core_test_send},
+    },
+    auth::UserEmail,
+    http::destination_error_response,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    common::{meta::http::HttpResponse as MetaHttpResponse, utils::ssrf_guard::SsrfGuard},
+    models::destinations::{Destination, DestinationType, DestinationUseResponse},
+    request::{BulkDeleteRequest, BulkDeleteResponse},
+};
+
+/// Per-destination PUT checks in flight at once when the org-wide one fails.
+const PERMISSION_CONCURRENCY: usize = 16;
+
+#[derive(Debug, Clone, Deserialize, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct TestDestinationRequest {
+    #[serde(default)]
+    pub url: String,
+    pub method: Option<String>,
+    pub headers: Option<HashMap<String, String>>,
+    pub body: Option<String>,
+    pub skip_tls_verify: Option<bool>,
+    /// Destination type: "http" (default) or "email"
+    #[serde(rename = "type", default)]
+    pub destination_type: DestinationType,
+    /// Email recipients for email destination testing
+    pub recipients: Option<Vec<String>>,
+    /// Template a `slack_app` test renders on a sample alert; the org default when absent.
+    #[serde(default)]
+    pub template: Option<String>,
+    /// The `slack_app` target under test, with the destination body's snake_case fields.
+    #[serde(default)]
+    pub slack_app: Option<crate::models::destinations::SlackAppFields>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct TestDestinationResponse {
+    pub success: bool,
+    pub status_code: Option<u16>,
+    pub error: Option<String>,
+}
+
+/// TestDestination
+#[utoipa::path(
+    post,
+    path = "/{org_id}/alerts/destinations/test",
+    context_path = "/api",
+    tag = "Alerts",
+    operation_id = "TestDestination",
+    summary = "Test alert destination",
+    description = "Tests an alert destination configuration. For HTTP destinations, sends a test HTTP request \
+                   to the specified endpoint. For email destinations, validates SMTP configuration and recipient \
+                   permissions, then sends a test email. This allows users to verify that their destination \
+                   configuration is correct before saving it.",
+    security(
+        ("Authorization"= [])
+    ),
+    params(
+        ("org_id" = String, Path, description = "Organization name"),
+      ),
+    request_body(content = inline(TestDestinationRequest), description = "Test request data", content_type = "application/json"),
+    responses(
+        (status = 200, description = "Success", content_type = "application/json", body = inline(TestDestinationResponse)),
+        (status = 400, description = "Error",   content_type = "application/json", body = ()),
+    ),
+    extensions(
+        ("x-o2-ratelimit" = json!({"module": "Destinations", "operation": "create"})),
+        ("x-o2-mcp" = json!({"enabled": false, "description": "Test alert destination connectivity", "category": "alerts"}))
+    )
+)]
+pub async fn test_destination(
+    Path(org_id): Path<String>,
+    Json(test_req): Json<TestDestinationRequest>,
+) -> Response {
+    match test_req.destination_type {
+        DestinationType::Email => test_email_destination(&org_id, &test_req).await,
+        DestinationType::Http => test_http_destination(&org_id, &test_req).await,
+        DestinationType::SlackApp => test_slack_app_destination(&org_id, &test_req).await,
+        other => MetaHttpResponse::json(TestDestinationResponse {
+            success: false,
+            status_code: None,
+            error: Some(format!("Unsupported destination type for testing: {other}")),
+        }),
+    }
+}
+
+async fn test_email_destination(org_id: &str, test_req: &TestDestinationRequest) -> Response {
+    let recipients = match &test_req.recipients {
+        Some(r) if !r.is_empty() => r.clone(),
+        _ => {
+            return MetaHttpResponse::json(TestDestinationResponse {
+                success: false,
+                status_code: None,
+                error: Some("Email destination requires at least one recipient".to_string()),
+            });
+        }
+    };
+
+    let error = match destinations::test_email(org_id, &recipients, test_req.body.as_deref()).await
+    {
+        Ok(_) => None,
+        Err(
+            e @ (DestinationError::SMTPUnavailable
+            | DestinationError::EmptyEmail
+            | DestinationError::UserNotPermitted(_)),
+        ) => Some(e.to_string()),
+        Err(e @ DestinationError::InfraError(_)) => {
+            log::warn!("[{org_id}] destination test recipient lookup failed: {e}");
+            Some("Couldn't check the recipients. Try again.".to_string())
+        }
+        Err(e) => {
+            log::warn!("[{org_id}] destination test email failed: {e}");
+            Some("Couldn't send the test email. Check the SMTP settings.".to_string())
+        }
+    };
+    MetaHttpResponse::json(TestDestinationResponse {
+        success: error.is_none(),
+        status_code: None,
+        error,
+    })
+}
+
+/// Posts now through the bot, so a pass means Slack took the message, never a queued "ok".
+/// `send_form_test` errors are our own text, so they pass through.
+async fn test_slack_app_destination(org_id: &str, test_req: &TestDestinationRequest) -> Response {
+    let Some(fields) = test_req.slack_app.clone() else {
+        return MetaHttpResponse::json(TestDestinationResponse {
+            success: false,
+            status_code: None,
+            error: Some("A Slack app test needs the slackApp target".to_string()),
+        });
+    };
+    let target = fields.into_target();
+    let sent = openobserve_core::alerts::slack_publish::send_form_test(
+        org_id,
+        &target,
+        test_req.template.as_deref(),
+    )
+    .await;
+    let error = sent.err().map(|e| e.to_string());
+    MetaHttpResponse::json(TestDestinationResponse {
+        success: error.is_none(),
+        status_code: None,
+        error,
+    })
+}
+
+async fn test_http_destination(org_id: &str, test_req: &TestDestinationRequest) -> Response {
+    let method = test_req
+        .method
+        .clone()
+        .unwrap_or_else(|| "POST".to_string())
+        .to_uppercase();
+    let url = &test_req.url;
+    let body = test_req.body.clone().unwrap_or_default();
+    let headers = test_req.headers.clone().unwrap_or_default();
+    let skip_tls_verify = test_req.skip_tls_verify.unwrap_or(false);
+
+    if url.is_empty() {
+        return MetaHttpResponse::json(TestDestinationResponse {
+            success: false,
+            status_code: None,
+            error: Some("HTTP destination must have a url".to_string()),
+        });
+    }
+
+    // The policy real sends use.
+    if let Err(error_msg) = SsrfGuard::validate_destination_url_with_config_async(url).await {
+        return MetaHttpResponse::json(TestDestinationResponse {
+            success: false,
+            status_code: None,
+            error: Some(error_msg),
+        });
+    }
+
+    // Build HTTP client through the SSRF-aware factory so redirect targets
+    // and any DNS resolution that happens at connect time are re-validated.
+    let mut client_builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(30));
+
+    if skip_tls_verify {
+        client_builder = client_builder.danger_accept_invalid_certs(true);
+    }
+
+    let client = match common::utils::ssrf_guard::build_safe_destination_client(client_builder) {
+        Ok(client) => client,
+        Err(e) => {
+            return MetaHttpResponse::json(TestDestinationResponse {
+                success: false,
+                status_code: None,
+                error: Some(format!("Failed to build HTTP client: {}", e)),
+            });
+        }
+    };
+
+    // Build request
+    let mut request_builder = match method.as_str() {
+        "GET" => client.get(url),
+        "POST" => client.post(url),
+        "PUT" => client.put(url),
+        "PATCH" => client.patch(url),
+        "DELETE" => client.delete(url),
+        _ => {
+            return MetaHttpResponse::json(TestDestinationResponse {
+                success: false,
+                status_code: None,
+                error: Some(format!("Unsupported HTTP method: {}", method)),
+            });
+        }
+    };
+
+    // Add headers
+    for (key, value) in headers {
+        request_builder = request_builder.header(key, value);
+    }
+
+    // Add body if not empty
+    if !body.is_empty() {
+        request_builder = request_builder.body(body);
+    }
+
+    // The body is never read: the form gets the status only.
+    match request_builder.send().await {
+        Ok(response) => {
+            let status = response.status();
+            MetaHttpResponse::json(TestDestinationResponse {
+                success: status.is_success(),
+                status_code: Some(status.as_u16()),
+                error: (!status.is_success())
+                    .then(|| format!("The destination answered with HTTP {}", status.as_u16())),
+            })
+        }
+        Err(e) => {
+            let error = if e.is_timeout() {
+                "The destination did not respond in time"
+            } else if e.is_connect() {
+                "Couldn't connect to the destination"
+            } else {
+                "Couldn't complete the request to the destination"
+            };
+            log::warn!(
+                "[{org_id}] destination test request failed: {}",
+                e.without_url()
+            );
+            MetaHttpResponse::json(TestDestinationResponse {
+                success: false,
+                status_code: None,
+                error: Some(error.to_string()),
+            })
+        }
+    }
+}
+
+/// JiraDestinationSetup
+#[utoipa::path(
+    post,
+    path = "/{org_id}/alerts/destinations/jira/setup",
+    context_path = "/api",
+    tag = "Alerts",
+    operation_id = "JiraDestinationSetup",
+    summary = "Look up Jira data for the destination form",
+    description = "Checks Jira credentials and returns the projects, issue types or create-screen fields \
+                   the Jira destination form needs, or creates one test issue. Nothing is stored.",
+    security(
+        ("Authorization"= [])
+    ),
+    params(
+        ("org_id" = String, Path, description = "Organization name"),
+      ),
+    request_body(content = inline(jira::SetupRequest), description = "Jira credentials and the lookup to run", content_type = "application/json"),
+    responses(
+        (status = 200, description = "Success", content_type = "application/json", body = Object),
+        (status = 400, description = "Error",   content_type = "application/json", body = ()),
+        (status = 403, description = "Forbidden", content_type = "application/json", body = ()),
+    ),
+    extensions(
+        ("x-o2-ratelimit" = json!({"module": "Destinations", "operation": "create"})),
+        ("x-o2-mcp" = json!({"enabled": true}))
+    )
+)]
+pub async fn jira_setup(
+    Path(org_id): Path<String>,
+    Headers(user_email): Headers<UserEmail>,
+    Json(req): Json<jira::SetupRequest>,
+) -> Response {
+    let _user_id = &user_email.user_id;
+
+    #[cfg(feature = "enterprise")]
+    if let Some(refused) = saved_token_refusal(&req, async |name: &str| {
+        check_permissions(
+            name,
+            &org_id,
+            _user_id,
+            "destinations",
+            "PUT",
+            None,
+            false,
+            false,
+            false,
+        )
+        .await
+    })
+    .await
+    {
+        return refused;
+    }
+
+    match jira::setup(&org_id, req).await {
+        Ok(body) => MetaHttpResponse::json(body),
+        Err(e) => MetaHttpResponse::bad_request(e),
+    }
+}
+
+/// 403 when a saved token's destination fails `may_edit`, since the route only checks the org.
+#[cfg(any(feature = "enterprise", test))]
+async fn saved_token_refusal(
+    req: &jira::SetupRequest,
+    may_edit: impl AsyncFnOnce(&str) -> bool,
+) -> Option<Response> {
+    let name = jira::saved_destination_name(req)?;
+    (!may_edit(name).await).then(|| MetaHttpResponse::forbidden("Unauthorized Access"))
+}
+
+/// CreateDestination
+#[utoipa::path(
+    post,
+    path = "/{org_id}/alerts/destinations",
+    context_path = "/api",
+    tag = "Alerts",
+    operation_id = "CreateDestination",
+    summary = "Create alert or pipeline destination",
+    description = "Creates a new alert destination configuration for an organization. Destinations define where alert \
+                   notifications are sent when alert conditions are met, including webhooks, email addresses, and SNS topics.\n\n\
+                   IMPORTANT: The `template` field is REQUIRED to create an alert destination. Use 'Default' for the built-in \
+                   template. For pipeline destinations, this includes external systems like OpenObserve, Splunk, Elasticsearch, etc. \
+                   Use the 'module' query parameter to specify destination type: 'alert' (default) or 'pipeline'.\n\n\
+                   Without a template, the destination becomes a pipeline destination and cannot be used with alerts.\n\n\
+                   Example HTTP destination:\n\n\
+                   ```json\n\
+                   {\"name\": \"my_webhook\", \"url\": \"https://example.com/webhook\", \"method\": \"post\", \"type\": \"http\", \"template\": \"Default\"}\n\
+                   ```\n\n\
+                   Example Email destination:\n\
+                   ```json\n\
+                   {\"name\": \"my_email\", \"type\": \"email\", \"emails\": [\"alerts@example.com\"], \"template\": \"Default\"}\n\
+                   ```",
+    security(
+        ("Authorization"= [])
+    ),
+    params(
+        ("org_id" = String, Path, description = "Organization name"),
+        ("module" = Option<String>, Query, description = "Destination module type: 'alert' (default) or 'pipeline'"),
+      ),
+    request_body(content = inline(Destination), description = "Alert destination data. The 'template' field is required (use 'Default' for the built-in template).", content_type = "application/json"),
+    responses(
+        (status = 200, description = "Success", content_type = "application/json", body = MetaHttpResponse),
+        (status = 400, description = "Error",   content_type = "application/json", body = ()),
+    ),
+    extensions(
+        ("x-o2-ratelimit" = json!({"module": "Destinations", "operation": "create"})),
+        ("x-o2-mcp" = json!({"description": "Create alert/pipeline destination, alert destination must have a template", "category": "alerts"}))
+    )
+)]
+pub async fn save_destination(
+    Path(org_id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+    Headers(user_email): Headers<UserEmail>,
+    Json(dest): Json<Destination>,
+) -> Response {
+    // Check the module query parameter to determine if this is an alert or pipeline destination
+    let module = query.get("module").map(|s| s.as_str());
+    let is_alert = module != Some("pipeline");
+
+    let dest = match dest.into(org_id, is_alert) {
+        Ok(dest) => dest,
+        Err(e) => return destination_error_response(e),
+    };
+    match destinations::save_by("", dest, true, &user_email.user_id).await {
+        Ok(v) => MetaHttpResponse::json(
+            MetaHttpResponse::message(StatusCode::OK, "Destination saved")
+                .with_id(v.id.map(|id| id.to_string()).unwrap_or_default())
+                .with_name(v.name),
+        ),
+        Err(e) => destination_error_response(e),
+    }
+}
+
+/// UpdateDestination
+#[utoipa::path(
+    put,
+    path = "/{org_id}/alerts/destinations/{destination_name}",
+    context_path = "/api",
+    tag = "Alerts",
+    operation_id = "UpdateDestination",
+    summary = "Update alert or pipeline destination",
+    description = "Updates an existing destination configuration. For alert destinations, allows modification of settings \
+                   such as webhook URLs, authentication credentials, notification channels, and other delivery parameters. \
+                   For pipeline destinations, allows updating external system endpoints, output formats, and metadata. \
+                   Use the 'module' query parameter to specify destination type: 'alert' (default) or 'pipeline'.",
+    security(
+        ("Authorization"= [])
+    ),
+    params(
+        ("org_id" = String, Path, description = "Organization name"),
+        ("destination_name" = String, Path, description = "Destination name"),
+        ("module" = Option<String>, Query, description = "Destination module type: 'alert' (default) or 'pipeline'"),
+      ),
+    request_body(content = inline(Destination), description = "Destination data", content_type = "application/json"),
+    responses(
+        (status = 200, description = "Success", content_type = "application/json", body = MetaHttpResponse),
+        (status = 400, description = "Error",   content_type = "application/json", body = ()),
+    ),
+    extensions(
+        ("x-o2-ratelimit" = json!({"module": "Destinations", "operation": "update"})),
+        ("x-o2-mcp" = json!({"description": "Update alert destination", "category": "alerts"}))
+    )
+)]
+pub async fn update_destination(
+    Path((org_id, name)): Path<(String, String)>,
+    Query(query): Query<HashMap<String, String>>,
+    Headers(user_email): Headers<UserEmail>,
+    Json(dest): Json<Destination>,
+) -> Response {
+    // Check the module query parameter to determine if this is an alert or pipeline destination
+    let module = query.get("module").map(|s| s.as_str());
+    let is_alert = module != Some("pipeline");
+
+    let dest = match dest.into(org_id, is_alert) {
+        Ok(dest) => dest,
+        Err(e) => return destination_error_response(e),
+    };
+    match destinations::save_by(&name, dest, false, &user_email.user_id).await {
+        Ok(_) => MetaHttpResponse::ok("Destination updated"),
+        Err(e) => destination_error_response(e),
+    }
+}
+
+/// GetDestination
+#[utoipa::path(
+    get,
+    path = "/{org_id}/alerts/destinations/{destination_name}",
+    context_path = "/api",
+    tag = "Alerts",
+    operation_id = "GetDestination",
+    summary = "Get alert destination",
+    description = "Retrieves the configuration details for a specific alert destination: delivery method, notification \
+                   settings and other configuration parameters. Callers without PUT on the destination get the URL \
+                   cut to its origin and header values and credential metadata blanked.",
+    security(
+        ("Authorization"= [])
+    ),
+    params(
+        ("org_id" = String, Path, description = "Organization name"),
+        ("destination_name" = String, Path, description = "Destination name"),
+      ),
+    responses(
+        (status = 200, description = "Success",  content_type = "application/json", body = inline(Destination)),
+        (status = 404, description = "NotFound", content_type = "application/json", body = ()),
+    ),
+    extensions(
+        ("x-o2-ratelimit" = json!({"module": "Destinations", "operation": "get"})),
+        ("x-o2-mcp" = json!({"description": "Get destination details", "category": "alerts"}))
+    )
+)]
+pub async fn get_destination(
+    Path((org_id, name)): Path<(String, String)>,
+    Headers(user_email): Headers<UserEmail>,
+) -> Response {
+    match destinations::get(&org_id, &name).await {
+        Ok(data) => {
+            let mut dest = Destination::from(data);
+            if !can_write_destination(&org_id, &user_email.user_id, &name).await {
+                dest.redact_secrets();
+            }
+            MetaHttpResponse::json(dest)
+        }
+        Err(e) => MetaHttpResponse::not_found(e),
+    }
+}
+
+/// ListDestinations
+#[utoipa::path(
+    get,
+    path = "/{org_id}/alerts/destinations",
+    context_path = "/api",
+    tag = "Alerts",
+    operation_id = "ListDestinations",
+    summary = "List alert destinations",
+    description = "Retrieves a list of all alert destinations configured for an organization. Optionally filter by module \
+                   type (alert or pipeline) to get specific destination categories. Returns destination names, types, and \
+                   basic configuration details to help administrators manage notification routing and review available \
+                   delivery options. Destinations the caller may not PUT come with the URL cut to its origin and header \
+                   values and credential metadata blanked.",
+    security(
+        ("Authorization"= [])
+    ),
+    params(
+        ("org_id" = String, Path, description = "Organization name"),
+        ("module" = Option<String>, Query, description = "Destination module filter, none, alert, or pipeline"),
+        ("include_usage" = Option<bool>, Query, description = "When true, each destination carries the consumers that reference it"),
+      ),
+    responses(
+        (status = 200, description = "Success", content_type = "application/json", body = inline(Vec<Destination>)),
+        (status = 400, description = "Error",   content_type = "application/json", body = ()),
+    ),
+    extensions(
+        ("x-o2-ratelimit" = json!({"module": "Destinations", "operation": "list"})),
+        ("x-o2-mcp" = json!({
+            "description": "List all alert destinations",
+            "category": "alerts",
+            "summary_fields": ["name", "type", "template"]
+        }))
+    )
+)]
+pub async fn list_destinations(
+    Path(org_id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+    Headers(user_email): Headers<UserEmail>,
+) -> Response {
+    let module = query.get("module").map(|s| s.as_str());
+    // Opt-in, mirroring ListAlerts' `include_dependencies`: off the hot list path by default.
+    let include_usage = query.get("include_usage").is_some_and(|v| v == "true");
+
+    let mut _permitted = None;
+    // Get List of allowed objects
+    #[cfg(feature = "enterprise")]
+    {
+        let user_id = &user_email.user_id;
+        match openobserve_api_common::auth::validator::list_objects_for_user(
+            &org_id,
+            user_id,
+            "GET",
+            "destination",
+        )
+        .await
+        {
+            Ok(list) => {
+                _permitted = list;
+            }
+            Err(e) => {
+                return common::meta::http::HttpResponse::forbidden(e.to_string());
+            }
+        }
+        // Get List of allowed objects ends
+    }
+
+    match destinations::list(&org_id, module, _permitted).await {
+        Ok(data) => {
+            let mut items: Vec<Destination> = data.into_iter().map(Destination::from).collect();
+            redact_unwritable(&org_id, &user_email.user_id, &mut items).await;
+            if include_usage {
+                // Same all_usage() the delete guard uses, attached only to this response's rows.
+                match destinations::all_usage(&org_id).await {
+                    Ok(mut by_destination) => {
+                        for item in &mut items {
+                            item.uses = Some(
+                                by_destination
+                                    .remove(&item.name)
+                                    .unwrap_or_default()
+                                    .into_iter()
+                                    .map(DestinationUseResponse::from)
+                                    .collect(),
+                            );
+                        }
+                    }
+                    Err(e) => return MetaHttpResponse::bad_request(e),
+                }
+            }
+            MetaHttpResponse::json(items)
+        }
+        Err(e) => MetaHttpResponse::bad_request(e),
+    }
+}
+
+/// DeleteDestination
+#[utoipa::path(
+    delete,
+    path = "/{org_id}/alerts/destinations/{destination_name}",
+    context_path = "/api",
+    tag = "Alerts",
+    operation_id = "DeleteAlertDestination",
+    summary = "Delete alert destination",
+    description = "Removes an alert destination configuration from the organization. The destination must not be in use by \
+                   any alert, pipeline, synthetic check, escalation policy, team channel, composite alert, workflow, or \
+                   anomaly detection config before deletion. Once deleted, any alerts previously configured to use \
+                   this destination will need to be updated with alternative notification methods to continue functioning.",
+    security(
+        ("Authorization"= [])
+    ),
+    params(
+        ("org_id" = String, Path, description = "Organization name"),
+        ("destination_name" = String, Path, description = "Destination name"),
+    ),
+    responses(
+        (status = 200, description = "Success", content_type = "application/json", body = MetaHttpResponse),
+        (status = 409, description = "Conflict", content_type = "application/json", body = ()),
+        (status = 404, description = "NotFound",  content_type = "application/json", body = ()),
+        (status = 500, description = "Failure",   content_type = "application/json", body = ()),
+    ),
+    extensions(
+        ("x-o2-ratelimit" = json!({"module": "Destinations", "operation": "delete"})),
+        ("x-o2-mcp" = json!({"description": "Delete alert destination", "category": "alerts", "requires_confirmation": true}))
+    )
+)]
+pub async fn delete_destination(Path((org_id, name)): Path<(String, String)>) -> Response {
+    match destinations::delete(&org_id, &name).await {
+        Ok(_) => MetaHttpResponse::ok("Alert destination deleted"),
+        Err(e) => destination_error_response(e),
+    }
+}
+
+/// DeleteDestinationBulk
+#[utoipa::path(
+    delete,
+    path = "/{org_id}/alerts/destinations/bulk",
+    context_path = "/api",
+    tag = "Alerts",
+    operation_id = "DeleteAlertDestinationBulk",
+    summary = "Delete multiple alert destination",
+    description = "Removes multiple alert destination configuration from the organization. The destinations must not be in use by \
+                   any alert, pipeline, synthetic check, escalation policy, team channel, composite alert, workflow, or \
+                   anomaly detection config before deletion. Once deleted, any alerts previously configured to use \
+                   these destination will need to be updated with alternative notification methods to continue functioning.",
+    security(
+        ("Authorization"= [])
+    ),
+    params(
+        ("org_id" = String, Path, description = "Organization name"),
+    ),
+    request_body(content = BulkDeleteRequest, description = "Destination ids", content_type = "application/json"),
+    responses(
+        (status = 200, description = "Success", content_type = "application/json", body = BulkDeleteResponse),
+        (status = 500, description = "Failure",   content_type = "application/json", body = ()),
+    ),
+    extensions(
+        ("x-o2-ratelimit" = json!({"module": "Destinations", "operation": "delete"})),
+        ("x-o2-mcp" = json!({"enabled": false}))
+    )
+)]
+pub async fn delete_destination_bulk(
+    Path(org_id): Path<String>,
+    Headers(user_email): Headers<UserEmail>,
+    Json(req): Json<BulkDeleteRequest>,
+) -> Response {
+    let _user_id = user_email.user_id;
+
+    #[cfg(feature = "enterprise")]
+    for name in &req.ids {
+        if !check_permissions(
+            name,
+            &org_id,
+            &_user_id,
+            "destinations",
+            "DELETE",
+            None,
+            false,
+            false,
+            true,
+        )
+        .await
+        {
+            return MetaHttpResponse::forbidden("Unauthorized Access");
+        }
+    }
+
+    let mut successful = Vec::with_capacity(req.ids.len());
+    let mut unsuccessful = Vec::with_capacity(req.ids.len());
+    let mut err = None;
+
+    for name in req.ids {
+        match destinations::delete(&org_id, &name).await {
+            Ok(_) => {
+                successful.push(name);
+            }
+            Err(e) => {
+                log::error!("error deleting destination {org_id}/{name} : {e}");
+                unsuccessful.push(name);
+                err = Some(e.to_string());
+            }
+        }
+    }
+    MetaHttpResponse::json(BulkDeleteResponse {
+        successful,
+        unsuccessful,
+        err,
+    })
+}
+
+/// ListPrebuiltDestinations
+#[utoipa::path(
+    get,
+    path = "/{org_id}/alerts/destinations/prebuilt",
+    context_path = "/api",
+    tag = "Alerts",
+    operation_id = "ListPrebuiltDestinations",
+    summary = "List prebuilt alert destination templates",
+    description = "Retrieves a list of prebuilt alert destination templates that can be used as starting points \
+                   for creating alert destinations. These templates include popular services like Slack, Microsoft \
+                   Teams, PagerDuty, Discord, and generic webhooks with preconfigured settings. Users can customize \
+                   these templates with their own URLs and credentials to quickly set up alert notifications.",
+    security(
+        ("Authorization"= [])
+    ),
+    params(
+        ("org_id" = String, Path, description = "Organization name"),
+      ),
+    responses(
+        (status = 200, description = "Success", content_type = "application/json", body = inline(Vec<Destination>)),
+        (status = 400, description = "Error",   content_type = "application/json", body = ()),
+    ),
+    extensions(
+        ("x-o2-ratelimit" = json!({"module": "Destinations", "operation": "get"})),
+        ("x-o2-mcp" = json!({"enabled": false, "description": "List prebuilt alert destination templates", "category": "alerts"}))
+    )
+)]
+pub async fn list_prebuilt_destinations(Path(org_id): Path<String>) -> Response {
+    // Get prebuilt destinations from config and set the org_id
+    let prebuilt_destinations = config::meta::destinations::Destination::prebuilt_destinations()
+        .into_iter()
+        .map(|mut dest| {
+            dest.org_id = org_id.clone();
+            Destination::from(dest)
+        })
+        .collect::<Vec<_>>();
+
+    MetaHttpResponse::json(prebuilt_destinations)
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, utoipa::ToSchema)]
+pub struct TestSendRequest {
+    /// A draft content-template spec to test-send. Exactly one of
+    /// `definition` / `template_name` must be set.
+    pub definition: Option<ContentSpec>,
+    /// The name of an already-saved template to test-send. Exactly one of
+    /// `definition` / `template_name` must be set.
+    pub template_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+pub struct TestSendResponse {
+    pub success: bool,
+    pub message: String,
+}
+
+/// TestSendNotification
+///
+/// **Safety note:** this posts a REAL message to the destination's real
+/// channel — a Slack channel, a PagerDuty service, an inbox — marked
+/// `[TEST] `. It is gated on destination WRITE (not template read), so
+/// reading a template can never by itself grant the ability to post into a
+/// channel, and it is rate-capped per user.
+#[utoipa::path(
+    post,
+    path = "/{org_id}/alerts/destinations/{destination_name}/test_send",
+    context_path = "/api",
+    tag = "Alerts",
+    operation_id = "TestSendNotification",
+    summary = "Test-send a content template to a real destination",
+    description = "Renders a content-template definition (draft, via `definition`, or saved, via `template_name`) \
+                   against a deterministic synthetic sample and DISPATCHES it to the named destination's real \
+                   channel, with every title/subject prefixed `[TEST] `. Requires destination write permission. \
+                   Rate-capped per user (`ZO_ALERT_TEST_SEND_PER_MINUTE`, default 6/min) — returns 429 when exceeded.",
+    security(
+        ("Authorization"= [])
+    ),
+    params(
+        ("org_id" = String, Path, description = "Organization name"),
+        ("destination_name" = String, Path, description = "Destination name"),
+    ),
+    request_body(content = inline(TestSendRequest), description = "Test-send request data", content_type = "application/json"),
+    responses(
+        (status = 200, description = "Success", content_type = "application/json", body = inline(TestSendResponse)),
+        (status = 400, description = "Error",   content_type = "application/json", body = ()),
+        (status = 403, description = "Forbidden", content_type = "application/json", body = ()),
+        (status = 404, description = "NotFound", content_type = "application/json", body = ()),
+        (status = 429, description = "Rate limited", content_type = "application/json", body = ()),
+    ),
+    extensions(
+        ("x-o2-ratelimit" = json!({"module": "Destinations", "operation": "create"})),
+        ("x-o2-mcp" = json!({"enabled": false}))
+    )
+)]
+pub async fn test_send(
+    Path((org_id, destination_name)): Path<(String, String)>,
+    Headers(user_email): Headers<UserEmail>,
+    Json(req): Json<TestSendRequest>,
+) -> Response {
+    let user_id = &user_email.user_id;
+
+    // Permission: destination WRITE, not template read — reading a template
+    // must never by itself grant the ability to post into a channel.
+    #[cfg(feature = "enterprise")]
+    if !check_permissions(
+        &destination_name,
+        &org_id,
+        user_id,
+        "destinations",
+        "PUT",
+        None,
+        false,
+        false,
+        false,
+    )
+    .await
+    {
+        return MetaHttpResponse::forbidden("Unauthorized Access");
+    }
+
+    // Rate cap: per-user, config `ZO_ALERT_TEST_SEND_PER_MINUTE` (default 6).
+    if let Err(e @ TestSendError::RateLimited { .. }) = check_rate_limit(user_id) {
+        return MetaHttpResponse::too_many_requests(e.to_string());
+    }
+
+    // Exactly one of definition / template_name.
+    let spec = match (&req.definition, &req.template_name) {
+        (Some(_), Some(_)) => {
+            return MetaHttpResponse::bad_request(
+                "Exactly one of `definition` or `template_name` must be set, not both",
+            );
+        }
+        (None, None) => {
+            return MetaHttpResponse::bad_request(
+                "Exactly one of `definition` or `template_name` must be set",
+            );
+        }
+        (Some(definition), None) => definition.clone(),
+        (None, Some(template_name)) => {
+            let template = match db::alerts::templates::get(&org_id, template_name).await {
+                Ok(t) => t,
+                Err(_) => {
+                    return MetaHttpResponse::not_found(format!(
+                        "Template {template_name} not found"
+                    ));
+                }
+            };
+            match db::alerts::templates::get_parsed_content(&template) {
+                Ok(spec) => (*spec).clone(),
+                Err(e) => {
+                    return MetaHttpResponse::bad_request(format!(
+                        "Template {template_name} is not a valid content template: {e}"
+                    ));
+                }
+            }
+        }
+    };
+
+    let dest = match destinations::get(&org_id, &destination_name).await {
+        Ok(d) => d,
+        Err(e) => return destination_error_response(e),
+    };
+    let Module::Alert {
+        destination_type, ..
+    } = &dest.module
+    else {
+        return MetaHttpResponse::bad_request("Test-send is only supported for alert destinations");
+    };
+
+    match core_test_send(&org_id, destination_type, &spec).await {
+        Ok(message) => MetaHttpResponse::json(TestSendResponse {
+            success: true,
+            message,
+        }),
+        Err(e) => MetaHttpResponse::bad_request(e.to_string()),
+    }
+}
+
+/// The URL and headers can post as the org, so only a destination writer reads them whole.
+async fn can_write_destination(org_id: &str, user_id: &str, name: &str) -> bool {
+    #[cfg(feature = "enterprise")]
+    {
+        check_permissions(
+            name,
+            org_id,
+            user_id,
+            "destinations",
+            "PUT",
+            None,
+            false,
+            false,
+            true,
+        )
+        .await
+    }
+    #[cfg(not(feature = "enterprise"))]
+    {
+        let _ = (org_id, user_id, name);
+        true
+    }
+}
+
+/// Blanks the secrets of each destination the caller may not PUT, with one org-wide check first.
+async fn redact_unwritable(org_id: &str, user_id: &str, items: &mut [Destination]) {
+    use futures::StreamExt;
+
+    let names: Vec<String> = items
+        .iter()
+        .filter(|d| d.has_secrets())
+        .map(|d| d.name.clone())
+        .collect();
+    if names.is_empty() || can_write_every_destination(org_id, user_id).await {
+        return;
+    }
+    let writable: std::collections::HashSet<String> = futures::stream::iter(names)
+        .map(|name| async move {
+            can_write_destination(org_id, user_id, &name)
+                .await
+                .then_some(name)
+        })
+        .buffer_unordered(PERMISSION_CONCURRENCY)
+        .filter_map(|name| async move { name })
+        .collect()
+        .await;
+    for item in items
+        .iter_mut()
+        .filter(|d| d.has_secrets() && !writable.contains(&d.name))
+    {
+        item.redact_secrets();
+    }
+}
+
+/// One check for standard writers and `_all_` grants.
+async fn can_write_every_destination(org_id: &str, user_id: &str) -> bool {
+    #[cfg(feature = "enterprise")]
+    {
+        check_permissions(
+            org_id,
+            org_id,
+            user_id,
+            "destinations",
+            "PUT",
+            None,
+            true,
+            false,
+            false,
+        )
+        .await
+    }
+    #[cfg(not(feature = "enterprise"))]
+    {
+        let _ = (org_id, user_id);
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+
+    use axum::{Json, extract::Path, http::StatusCode};
+    use db::alerts::destinations::DestinationError;
+    use openobserve_core::http::destination_error_response;
+
+    use super::{TestDestinationRequest, jira, saved_token_refusal, test_destination};
+    use crate::models::destinations::DestinationType;
+
+    fn status(err: DestinationError) -> StatusCode {
+        destination_error_response(err).status()
+    }
+
+    /// Runs the test at `path` once per env set, each in a child process, as the URL policy is
+    /// read once per process.
+    fn isolated<F: Future<Output = ()>>(
+        path: &str,
+        env_sets: &[&[(&str, &str)]],
+        task: impl FnOnce() -> F,
+    ) {
+        let test = path.split_once("::").map_or(path, |(_, test)| test);
+        if std::env::var("O2_SSRF_ISOLATED_TEST").as_deref() == Ok(test) {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(task());
+            return;
+        }
+        for envs in env_sets {
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            for (name, _) in std::env::vars().filter(|(name, _)| name.contains("SSRF")) {
+                command.env_remove(name);
+            }
+            let output = command
+                .args(["--exact", test, "--nocapture"])
+                .env("O2_SSRF_ISOLATED_TEST", test)
+                .envs(envs.iter().copied())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{test} failed in its child process with {envs:?}:\n{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+
+    /// The JSON the destination test returns for a GET to a local server that answers
+    /// `status_line` with the body `secret`.
+    async fn tested_secret_server(status_line: &str) -> serde_json::Value {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let reply = format!("HTTP/1.1 {status_line}\r\nContent-Length: 6\r\n\r\nsecret");
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock.write_all(reply.as_bytes()).await;
+            }
+        });
+        let req = TestDestinationRequest {
+            url: format!("http://127.0.0.1:{port}/"),
+            method: Some("GET".to_string()),
+            headers: None,
+            body: None,
+            skip_tls_verify: None,
+            destination_type: DestinationType::Http,
+            recipients: None,
+            template: None,
+            slack_app: None,
+        };
+        let resp = test_destination(Path("default".to_string()), Json(req)).await;
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[test]
+    fn test_destination_test_returns_status_only() {
+        isolated(
+            concat!(
+                module_path!(),
+                "::test_destination_test_returns_status_only"
+            ),
+            &[
+                &[("ZO_SSRF_ALLOWED_CIDRS", "127.0.0.1/32")],
+                &[("ZO_SKIP_SSRF_CHECKS", "true")],
+            ],
+            || async {
+                for (status_line, code) in [("200 OK", 200), ("503 Service Unavailable", 503)] {
+                    let res = tested_secret_server(status_line).await;
+                    assert!(!res.to_string().contains("secret"), "{res}");
+                    assert_eq!(res["statusCode"], code, "{res}");
+                    assert_eq!(res["success"], code == 200, "{res}");
+                    let error = res["error"].as_str();
+                    assert_eq!(error.is_none(), code == 200, "{res}");
+                    assert!(error.is_none_or(|e| e.contains("503")), "{res}");
+                }
+            },
+        );
+    }
+
+    // 404 Not Found
+    #[test]
+    fn test_not_found_is_not_found() {
+        assert_eq!(status(DestinationError::NotFound), StatusCode::NOT_FOUND);
+    }
+
+    // 409 Conflict
+    #[test]
+    fn test_in_use_is_conflict() {
+        assert_eq!(
+            status(DestinationError::InUse(
+                "'x' is used by 1 alert".to_string()
+            )),
+            StatusCode::CONFLICT
+        );
+    }
+
+    // 400 Bad Request
+    #[test]
+    fn test_unsupported_type_is_bad_request() {
+        assert_eq!(
+            status(DestinationError::UnsupportedType),
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[test]
+    fn test_empty_name_is_bad_request() {
+        assert_eq!(status(DestinationError::EmptyName), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn test_invalid_name_is_bad_request() {
+        assert_eq!(
+            status(DestinationError::InvalidName),
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[test]
+    fn test_empty_url_is_bad_request() {
+        assert_eq!(status(DestinationError::EmptyUrl), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn test_invalid_sns_is_bad_request() {
+        assert_eq!(
+            status(DestinationError::InvalidSns),
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[test]
+    fn test_empty_email_is_bad_request() {
+        assert_eq!(
+            status(DestinationError::EmptyEmail),
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[test]
+    fn test_user_not_permitted_is_bad_request() {
+        assert_eq!(
+            status(DestinationError::UserNotPermitted("a@x.com".to_string())),
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[test]
+    fn test_smtp_unavailable_is_bad_request() {
+        assert_eq!(
+            status(DestinationError::SMTPUnavailable),
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[test]
+    fn test_template_not_found_is_bad_request() {
+        assert_eq!(
+            status(DestinationError::TemplateNotFound),
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[test]
+    fn test_empty_pipeline_id_is_bad_request() {
+        assert_eq!(
+            status(DestinationError::EmptyPipelineId),
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[test]
+    fn test_already_exists_is_bad_request() {
+        assert_eq!(
+            status(DestinationError::AlreadyExists),
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[test]
+    fn test_not_supported_alert_destination_type_is_bad_request() {
+        assert_eq!(
+            status(DestinationError::NotSupportedAlertDestinationType),
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[test]
+    fn test_prebuilt_template_not_found_is_bad_request() {
+        assert_eq!(
+            status(DestinationError::PrebuiltTemplateNotFound(
+                "email".to_string()
+            )),
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[test]
+    fn test_jira_token_refusals_are_bad_request() {
+        assert_eq!(
+            status(DestinationError::JiraTokenMissing),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            status(DestinationError::JiraTokenChanged),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            status(DestinationError::JiraAlertsUnsupported(
+                "'x' cannot become a Jira destination".to_string()
+            )),
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[test]
+    fn test_email_send_failed_is_bad_request() {
+        assert_eq!(
+            status(DestinationError::EmailSendFailed("timeout".to_string())),
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[tokio::test]
+    async fn jira_setup_refuses_a_saved_token_the_caller_may_not_edit() {
+        let req = |token: &str| -> jira::SetupRequest {
+            serde_json::from_value(serde_json::json!({
+                "url": "https://acme.atlassian.net", "deployment": "cloud",
+                "email": "ops@acme.com", "token": token, "destination": "Jira OPS",
+                "action": "test_issue",
+            }))
+            .unwrap()
+        };
+        let denied = saved_token_refusal(&req(" "), async |name: &str| {
+            assert_eq!(name, "Jira OPS");
+            false
+        })
+        .await;
+        assert_eq!(denied.map(|r| r.status()), Some(StatusCode::FORBIDDEN));
+        assert!(
+            saved_token_refusal(&req(""), async |_: &str| true)
+                .await
+                .is_none()
+        );
+        // A typed token uses no saved one, so the org-level route check covers it.
+        assert!(
+            saved_token_refusal(&req("typed"), async |_: &str| false)
+                .await
+                .is_none()
+        );
+    }
+}

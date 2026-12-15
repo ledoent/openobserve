@@ -14,14 +14,11 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 import { describe, it, expect, beforeEach, vi } from "vitest";
-import { mount } from "@vue/test-utils";
+import { flushPromises, mount } from "@vue/test-utils";
 import Recommended from "./Recommended.vue";
-import { installQuasar } from "@/test/unit/helpers/install-quasar-plugin";
 import i18n from "@/locales";
 import { createStore } from "vuex";
-import { createRouter, createWebHistory } from "vue-router";
-
-installQuasar();
+import { createMemoryHistory, createRouter, createWebHistory } from "vue-router";
 
 // Mock getImageURL
 vi.mock("@/utils/zincutils", () => ({
@@ -42,6 +39,9 @@ describe("Recommended", () => {
         userInfo: {
           email: "test@example.com",
         },
+        zoConfig: {
+          ai_enabled: false,
+        },
       },
     });
 
@@ -49,7 +49,11 @@ describe("Recommended", () => {
       history: createWebHistory(),
       routes: [
         { path: "/", name: "recommended", component: { template: "<div>Recommended</div>" } },
-        { path: "/kubernetes", name: "ingestFromKubernetes", component: { template: "<div>Kubernetes</div>" } },
+        {
+          path: "/kubernetes",
+          name: "ingestFromKubernetes",
+          component: { template: "<div>Kubernetes</div>" },
+        },
       ],
     });
 
@@ -63,7 +67,7 @@ describe("Recommended", () => {
       global: {
         plugins: [i18n, store, router],
         stubs: {
-          'router-view': true,
+          "router-view": true,
         },
       },
     });
@@ -76,12 +80,12 @@ describe("Recommended", () => {
       global: {
         plugins: [i18n, store, router],
         stubs: {
-          'router-view': true,
+          "router-view": true,
         },
       },
     });
 
-    const splitter = wrapper.findComponent({ name: "QSplitter" });
+    const splitter = wrapper.findComponent({ name: "OSplitter" });
     expect(splitter.exists()).toBe(true);
   });
 
@@ -90,12 +94,12 @@ describe("Recommended", () => {
       global: {
         plugins: [i18n, store, router],
         stubs: {
-          'router-view': true,
+          "router-view": true,
         },
       },
     });
 
-    const tabs = wrapper.findComponent({ name: "QTabs" });
+    const tabs = wrapper.findComponent({ name: "OTabs" });
     expect(tabs.exists()).toBe(true);
   });
 
@@ -104,13 +108,13 @@ describe("Recommended", () => {
       global: {
         plugins: [i18n, store, router],
         stubs: {
-          'router-view': true,
+          "router-view": true,
         },
       },
     });
 
-    const tabs = wrapper.findComponent({ name: "QTabs" });
-    expect(tabs.props("vertical")).toBe(true);
+    const tabs = wrapper.findComponent({ name: "OTabs" });
+    expect(tabs.props("orientation")).toBe("vertical");
   });
 
   it("should render router-view for content", () => {
@@ -118,7 +122,7 @@ describe("Recommended", () => {
       global: {
         plugins: [i18n, store, router],
         stubs: {
-          'router-view': true,
+          "router-view": true,
         },
       },
     });
@@ -131,7 +135,7 @@ describe("Recommended", () => {
       global: {
         plugins: [i18n, store, router],
         stubs: {
-          'router-view': true,
+          "router-view": true,
         },
       },
     });
@@ -144,7 +148,7 @@ describe("Recommended", () => {
       global: {
         plugins: [i18n, store, router],
         stubs: {
-          'router-view': true,
+          "router-view": true,
         },
       },
     });
@@ -157,7 +161,7 @@ describe("Recommended", () => {
       global: {
         plugins: [i18n, store, router],
         stubs: {
-          'router-view': true,
+          "router-view": true,
         },
       },
     });
@@ -172,13 +176,13 @@ describe("Recommended", () => {
       global: {
         plugins: [i18n, store, router],
         stubs: {
-          'router-view': true,
+          "router-view": true,
         },
       },
     });
 
     const kubernetesTab = wrapper.vm.recommendedTabs.find(
-      (tab: any) => tab.name === "ingestFromKubernetes"
+      (tab: any) => tab.name === "ingestFromKubernetes",
     );
     expect(kubernetesTab).toBeDefined();
   });
@@ -188,13 +192,13 @@ describe("Recommended", () => {
       global: {
         plugins: [i18n, store, router],
         stubs: {
-          'router-view': true,
+          "router-view": true,
         },
       },
     });
 
     const windowsTab = wrapper.vm.recommendedTabs.find(
-      (tab: any) => tab.name === "ingestFromWindows"
+      (tab: any) => tab.name === "ingestFromWindows",
     );
     expect(windowsTab).toBeDefined();
   });
@@ -204,14 +208,12 @@ describe("Recommended", () => {
       global: {
         plugins: [i18n, store, router],
         stubs: {
-          'router-view': true,
+          "router-view": true,
         },
       },
     });
 
-    const linuxTab = wrapper.vm.recommendedTabs.find(
-      (tab: any) => tab.name === "ingestFromLinux"
-    );
+    const linuxTab = wrapper.vm.recommendedTabs.find((tab: any) => tab.name === "ingestFromLinux");
     expect(linuxTab).toBeDefined();
   });
 
@@ -220,14 +222,12 @@ describe("Recommended", () => {
       global: {
         plugins: [i18n, store, router],
         stubs: {
-          'router-view': true,
+          "router-view": true,
         },
       },
     });
 
-    const awsTab = wrapper.vm.recommendedTabs.find(
-      (tab: any) => tab.name === "AWSConfig"
-    );
+    const awsTab = wrapper.vm.recommendedTabs.find((tab: any) => tab.name === "AWSConfig");
     expect(awsTab).toBeDefined();
   });
 
@@ -236,15 +236,30 @@ describe("Recommended", () => {
       global: {
         plugins: [i18n, store, router],
         stubs: {
-          'router-view': true,
+          "router-view": true,
         },
       },
     });
 
     const tracesTab = wrapper.vm.recommendedTabs.find(
-      (tab: any) => tab.name === "ingestFromTraces"
+      (tab: any) => tab.name === "ingestFromTraces",
     );
     expect(tracesTab).toBeDefined();
+  });
+
+  // MCP is served by every edition, so the tab is not build- or ai_enabled-gated.
+  it("should include the MCP tab regardless of edition", () => {
+    const wrapper = mount(Recommended, {
+      global: {
+        plugins: [i18n, store, router],
+        stubs: {
+          "router-view": true,
+        },
+      },
+    });
+
+    const mcpTab = wrapper.vm.recommendedTabs.find((tab: any) => tab.name === "recommendedMcp");
+    expect(mcpTab).toBeDefined();
   });
 
   it("should have card container styling", () => {
@@ -252,39 +267,214 @@ describe("Recommended", () => {
       global: {
         plugins: [i18n, store, router],
         stubs: {
-          'router-view': true,
+          "router-view": true,
         },
       },
     });
 
-    const cardContainer = wrapper.find(".card-container");
+    const cardContainer = wrapper.find(".bg-card-glass-bg");
     expect(cardContainer.exists()).toBe(true);
   });
+});
 
-  it("should set splitter model", () => {
-    const wrapper = mount(Recommended, {
-      global: {
-        plugins: [i18n, store, router],
-        stubs: {
-          'router-view': true,
-        },
+describe("Recommended: Get started pick", () => {
+  const ORG = "org123";
+  const guides = [
+    "recommended",
+    "ingestFromKubernetes",
+    "ingestFromWindows",
+    "ingestFromLinux",
+    "ingestFromMacOS",
+    "ingestFromGpu",
+    "AWSConfig",
+    "GCPConfig",
+    "AzureConfig",
+    "ingestFromTraces",
+    "frontendMonitoring",
+    "recommendedMcp",
+    "nginx",
+    "curl",
+  ];
+
+  const mountRail = async () => {
+    const store = createStore({
+      state: {
+        selectedOrganization: { identifier: ORG },
+        userInfo: { email: "test@example.com" },
+        zoConfig: { ai_enabled: false },
       },
     });
+    const router = createRouter({
+      history: createWebHistory(),
+      routes: guides.map((name) => ({
+        path: `/${name}`,
+        name,
+        component: { template: "<div />" },
+      })),
+    });
+    await router.push("/ingestFromLinux");
+    await router.isReady();
+    const wrapper = mount(Recommended, {
+      global: { plugins: [i18n, store, router], stubs: { "router-view": true } },
+    });
+    await flushPromises();
+    return wrapper;
+  };
 
-    expect(wrapper.vm.splitterModel).toBe(270);
+  const railNames = (wrapper: ReturnType<typeof mount>) =>
+    wrapper
+      .findAll('[data-test^="ingestion-recommended-"]')
+      .map((el) => el.attributes("data-test"))
+      .filter((id) => id !== "ingestion-recommended-tab-" && !id?.endsWith("-group"));
+
+  beforeEach(() => {
+    localStorage.clear();
   });
 
-  it("should compute filtered list correctly", () => {
-    const wrapper = mount(Recommended, {
-      global: {
-        plugins: [i18n, store, router],
-        stubs: {
-          'router-view': true,
+  it("renders today's rail, with no groups, when there is no pick", async () => {
+    const wrapper = await mountRail();
+    expect(wrapper.find('[data-test="ingestion-recommended-pick-group"]').exists()).toBe(false);
+    expect(
+      wrapper.find('[data-test="ingestion-recommended-tab-ingestFromKubernetes"]').exists(),
+    ).toBe(true);
+    wrapper.unmount();
+  });
+
+  it("pins a recommended pick under Your pick and drops it from the list below", async () => {
+    localStorage.setItem(`o2.onboarding.firstSource.${ORG}`, "kubernetes");
+    const wrapper = await mountRail();
+    expect(wrapper.find('[data-test="ingestion-recommended-pick-group"]').text()).toBe("Your pick");
+    expect(wrapper.find('[data-test="ingestion-recommended-rest-group"]').text()).toBe(
+      "Recommended",
+    );
+    const ids = railNames(wrapper);
+    expect(ids[0]).toBe("ingestion-recommended-pick-tab-ingestFromKubernetes");
+    expect(ids).not.toContain("ingestion-recommended-tab-ingestFromKubernetes");
+    expect(ids).toContain("ingestion-recommended-tab-ingestFromLinux");
+    wrapper.unmount();
+  });
+
+  it("pins a pick from another category, linking across to its guide", async () => {
+    localStorage.setItem(`o2.onboarding.firstSource.${ORG}`, "webserver");
+    const wrapper = await mountRail();
+    const pin = wrapper.find('[data-test="ingestion-recommended-pick-tab-nginx"]');
+    expect(pin.exists()).toBe(true);
+    expect(pin.text()).toContain("Web server logs");
+    expect(railNames(wrapper)).toContain("ingestion-recommended-tab-ingestFromKubernetes");
+    wrapper.unmount();
+  });
+
+  describe("license-gated guides", () => {
+    const mountLicensed = async (features: Record<string, string>) => {
+      const store = createStore({
+        state: {
+          selectedOrganization: { identifier: ORG },
+          userInfo: { email: "test@example.com" },
+          zoConfig: { ai_enabled: false, features },
         },
-      },
+      });
+      const router = createRouter({
+        history: createWebHistory(),
+        routes: guides.map((name) => ({
+          path: `/${name}`,
+          name,
+          component: { template: "<div />" },
+        })),
+      });
+      await router.push("/ingestFromLinux");
+      await router.isReady();
+      const wrapper = mount(Recommended, {
+        global: { plugins: [i18n, store, router], stubs: { "router-view": true } },
+      });
+      await flushPromises();
+      return wrapper;
+    };
+    const tab = (wrapper: ReturnType<typeof mount>, name: string) =>
+      wrapper.find(`[data-test="ingestion-recommended-tab-${name}"]`);
+
+    it.each([
+      ["frontendMonitoring", "rum"],
+      ["recommendedMcp", "mcp"],
+    ])("keeps the %s tab with a lock when %s is locked", async (name, feature) => {
+      localStorage.clear();
+      const wrapper = await mountLicensed({ [feature]: "locked" });
+      expect(tab(wrapper, name).exists()).toBe(true);
+      expect(tab(wrapper, name).find(".lock-chip").exists()).toBe(true);
+      expect(tab(wrapper, "ingestFromLinux").find(".lock-chip").exists()).toBe(false);
+      wrapper.unmount();
     });
 
-    expect(wrapper.vm.filteredList).toBeDefined();
-    expect(Array.isArray(wrapper.vm.filteredList)).toBe(true);
+    it.each([
+      ["rum", "frontendMonitoring"],
+      ["agent", "recommendedMcp"],
+    ])("keeps the lock on a pinned %s pick", async (pick, name) => {
+      localStorage.setItem(`o2.onboarding.firstSource.${ORG}`, pick);
+      const wrapper = await mountLicensed({ [pick === "rum" ? "rum" : "mcp"]: "locked" });
+      const pinned = wrapper.find(`[data-test="ingestion-recommended-pick-tab-${name}"]`);
+      expect(pinned.find(".lock-chip").exists()).toBe(true);
+      wrapper.unmount();
+    });
+
+    it.each([
+      ["frontendMonitoring", "rum"],
+      ["recommendedMcp", "mcp"],
+    ])("drops the %s tab when %s is hidden", async (name, feature) => {
+      localStorage.clear();
+      const wrapper = await mountLicensed({ [feature]: "hidden" });
+      expect(tab(wrapper, name).exists()).toBe(false);
+      wrapper.unmount();
+    });
+
+    it("shows both guides without a lock when the license enables them", async () => {
+      localStorage.clear();
+      const wrapper = await mountLicensed({});
+      for (const name of ["frontendMonitoring", "recommendedMcp"]) {
+        expect(tab(wrapper, name).exists()).toBe(true);
+        expect(tab(wrapper, name).find(".lock-chip").exists()).toBe(false);
+      }
+      // No pick: no route name leaks as a native tooltip.
+      expect(wrapper.findAll('[data-test^="ingestion-recommended-tab-"][title]')).toHaveLength(0);
+      wrapper.unmount();
+    });
+  });
+
+  it("pins nothing for Not sure yet or a pick stored for another org", async () => {
+    localStorage.setItem(`o2.onboarding.firstSource.${ORG}`, "unsure");
+    localStorage.setItem("o2.onboarding.firstSource.other", "kubernetes");
+    const wrapper = await mountRail();
+    expect(wrapper.find('[data-test="ingestion-recommended-pick-group"]').exists()).toBe(false);
+    wrapper.unmount();
+  });
+});
+
+describe("Recommended default child", () => {
+  it("replaces the bare section URL with its default child, so Back skips it", async () => {
+    const store = createStore({
+      state: {
+        selectedOrganization: { identifier: "org123" },
+        userInfo: { email: "test@example.com" },
+        zoConfig: { ai_enabled: false },
+      },
+    });
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { path: "/", name: "recommended", component: { template: "<div />" } },
+        { path: "/kubernetes", name: "ingestFromKubernetes", component: { template: "<div />" } },
+      ],
+    });
+    await router.push({ name: "recommended", query: { org_identifier: "org123", ref: "nav" } });
+    const push = vi.spyOn(router, "push");
+    const replace = vi.spyOn(router, "replace");
+    const wrapper = mount(Recommended, {
+      global: { plugins: [i18n, store, router], stubs: { "router-view": true } },
+    });
+    await flushPromises();
+    expect(replace).toHaveBeenCalledWith({
+      name: "ingestFromKubernetes",
+      query: { org_identifier: "org123" },
+    });
+    expect(push).not.toHaveBeenCalled();
+    wrapper.unmount();
   });
 });
