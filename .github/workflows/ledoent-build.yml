@@ -121,9 +121,12 @@ jobs:
 
       - name: Build binary
         env:
-          # Upstream builds on 8-core/32 GB runners. On this 4-core/16 GB one the
-          # final crate was killed at 4 codegen units; 16 keeps each of the four
-          # parallel LLVM jobs to a quarter of the size.
+          # Upstream builds on 8-core/32 GB runners. On this 4-core/16 GB one, four
+          # parallel rustc jobs on the last workspace crates (api-*, report_server,
+          # openobserve) filled RAM and all 24 GB of swap, and the job was killed.
+          # Two at a time keeps that peak inside RAM plus swap; 16 codegen units
+          # keep each LLVM job small.
+          CARGO_BUILD_JOBS: "2"
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
         run: |
           # Plain --release (no LTO, strip=true), not release-prod (thin LTO, one
