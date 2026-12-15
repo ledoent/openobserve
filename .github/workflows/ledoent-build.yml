@@ -102,16 +102,21 @@ jobs:
           prefix-key: ledoent-amd64
           workspaces: ". -> /mnt/target"
 
+      # Upstream's hosted-runner recipe (build-fork-pr-image.yml). .github/protoc.sh
+      # keys off `uname -p`, which is "unknown" on GitHub-hosted runners.
       - name: Install Protoc
-        run: bash ./.github/protoc.sh
+        uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0
+        with:
+          version: "21.12"
+          repo-token: ${{ github.token }}
 
       - uses: actions/setup-node@v5
         with:
-          node-version: 22
+          node-version: 24
 
       - name: Build frontend
-        # `npm install`, as upstream's release Dockerfiles do: v1.2.0's lock file
-        # is out of step with package.json, so `npm ci` refuses it.
+        # Node 24 and `npm install`, as upstream's release Dockerfiles do: under
+        # Node 22's npm, v1.2.0's lock file is out of step and `npm ci` refuses it.
         run: cd web && npm install --no-audit --no-fund && NODE_OPTIONS="--max-old-space-size=8192" npm run build
 
       - name: Build binary
