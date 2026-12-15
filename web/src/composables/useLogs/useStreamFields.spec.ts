@@ -363,6 +363,62 @@ describe("useStreamFields Composable", () => {
     });
   });
 
+  describe("updateGridColumns for an aggregate SQL query (#2914)", () => {
+    const { searchObj } = searchState();
+
+    beforeEach(() => {
+      searchObj.meta.sqlMode = true;
+      searchObj.data.stream.selectedFields = [];
+      searchObj.data.stream.selectedStream = ["app"];
+    });
+
+    afterEach(() => {
+      searchObj.meta.sqlMode = false;
+      searchObj.data.query = "";
+    });
+
+    const columnIds = () => searchObj.data.resultGrid.columns.map((column: any) => column.id);
+
+    it("shows one column per result key instead of the source JSON", () => {
+      searchObj.data.query = 'SELECT COUNT(*) AS cnt, level FROM "app" GROUP BY level';
+      searchObj.data.queryResults = { hits: [{ cnt: 3, level: "info" }] } as any;
+
+      wrapper.vm.updateGridColumns();
+
+      expect(columnIds()).toEqual(["cnt", "level"]);
+      const cnt = searchObj.data.resultGrid.columns[0] as any;
+      expect(cnt.accessorFn({ cnt: 7, level: "warn" })).toBe(7);
+    });
+
+    it("keeps an aggregate's own timestamp as the timestamp column", () => {
+      searchObj.data.query =
+        'SELECT histogram(_timestamp) AS _timestamp, COUNT(*) AS cnt FROM "app" GROUP BY _timestamp';
+      searchObj.data.queryResults = { hits: [{ _timestamp: 1, cnt: 3 }] } as any;
+
+      wrapper.vm.updateGridColumns();
+
+      expect(columnIds()).toEqual(["_timestamp", "cnt"]);
+    });
+
+    it("leaves a non-aggregate SQL query on the source column", () => {
+      searchObj.data.query = 'SELECT * FROM "app"';
+      searchObj.data.queryResults = { hits: [{ _timestamp: 1, message: "a" }] } as any;
+
+      wrapper.vm.updateGridColumns();
+
+      expect(columnIds()).toEqual(["_timestamp", "source"]);
+    });
+
+    it("falls back to source when an aggregate returns no rows", () => {
+      searchObj.data.query = 'SELECT COUNT(*) AS cnt FROM "app"';
+      searchObj.data.queryResults = { hits: [] } as any;
+
+      wrapper.vm.updateGridColumns();
+
+      expect(columnIds()).toEqual(["source"]);
+    });
+  });
+
   describe("updateGridColumns with a shared link's columns (4c C7)", () => {
     const { searchObj } = searchState();
     const org = () => store.state.selectedOrganization.identifier;

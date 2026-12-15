@@ -132,7 +132,7 @@ export const useStreamFields = () => {
     schemaRequestToken,
   } = searchState();
 
-  const { fnParsedSQL, getColumnWidth } = logsUtils();
+  const { fnParsedSQL, getColumnWidth, hasAggregation } = logsUtils();
 
   const correlationFilters = useCorrelationFilters({
     orgId: () => store.state.selectedOrganization.identifier,
@@ -1290,7 +1290,40 @@ export const useStreamFields = () => {
           searchObj.data.resultGrid.columns.push(buildStreamNameColumn());
         }
 
-        if (selectedFields.length == 0) {
+        // An aggregate SQL query (COUNT(*) AS cnt ... GROUP BY x) returns rows that
+        // are its own result columns, with no timestamp. Without this they render
+        // as one "source" JSON column (openobserve#2914): show a column per key.
+        const aggregateKeys =
+          selectedFields.length == 0 &&
+          searchObj.meta.sqlMode == true &&
+          (hasAggregation(parsedSQL?.columns) || parsedSQL?.groupby != null)
+            ? Object.keys(searchObj.data.queryResults?.hits?.[0] ?? {}).filter(
+                (key) =>
+                  key !== store.state.zoConfig.timestamp_column &&
+                  !(showStreamName && key === "_stream_name"),
+              )
+            : [];
+
+        if (aggregateKeys.length > 0) {
+          const context = document.createElement("canvas").getContext("2d");
+          for (const field of aggregateKeys) {
+            searchObj.data.resultGrid.columns.push({
+              name: field,
+              id: field,
+              accessorFn: (row: any) => row[field],
+              header: raw(field),
+              sortable: true,
+              enableResizing: true,
+              meta: {
+                closable: false,
+                showWrap: true,
+                wrapContent: false,
+              },
+              size: context ? getColumnWidth(context, field) : 150,
+              maxSize: window.innerWidth,
+            });
+          }
+        } else if (selectedFields.length == 0) {
           searchObj.data.resultGrid.columns.push({
             name: "source",
             id: "source",
