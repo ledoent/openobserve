@@ -120,16 +120,25 @@ jobs:
         run: cd web && npm install --no-audit --no-fund && NODE_OPTIONS="--max-old-space-size=8192" npm run build
 
       - name: Build binary
+        env:
+          # Upstream builds on 8-core/32 GB runners. On this 4-core/16 GB one the
+          # final crate was killed at 4 codegen units; 16 keeps each of the four
+          # parallel LLVM jobs to a quarter of the size.
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
         run: |
-          # Plain --release (no LTO, codegen-units=4, strip=true), not
-          # release-prod (thin LTO, one codegen unit), to keep the link's memory
-          # and time within this runner.
+          # Plain --release (no LTO, strip=true), not release-prod (thin LTO, one
+          # codegen unit), to keep the link's memory and time within this runner.
+          ( while sleep 30; do echo "mem $(date -u +%T) $(free -m | awk '/^Mem/{u=$3} /^Swap/{s=$3} END{print "used=" u "M swap=" s "M"}')"; done ) &
           cargo build --features mimalloc --release --target x86_64-unknown-linux-gnu
           mkdir -p bin
           mv "$CARGO_TARGET_DIR/x86_64-unknown-linux-gnu/release/openobserve" bin/openobserve
           ls -lh bin/openobserve
           free -h
           df -h
+
+      - name: Kernel log on failure
+        if: failure()
+        run: sudo dmesg -T | grep -iE 'oom|killed process|out of memory|sigterm' | tail -20 || true
 
       - uses: docker/setup-buildx-action@v3
 
