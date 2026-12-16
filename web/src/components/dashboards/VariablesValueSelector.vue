@@ -14,99 +14,116 @@ You should have received a copy of the GNU Affero General Public License
 along with this program.  If not, see <http://www.gnu.org/licenses/>.
 -->
 <template>
-  <div
-    v-if="variablesData.values?.length > 0"
-    :key="variablesData.isVariablesLoading"
-    class="flex q-mt-xs q-ml-xs"
-  >
+  <div v-if="variablesData.values?.length > 0" class="mt-1 flex flex-wrap gap-y-1">
     <div
       v-for="(item, index) in variablesData.values"
+      v-show="!isVariableOffTab(item)"
       :key="item.name + index"
       :data-test="`dashboard-variable-${item.name}-container`"
     >
-      <div v-if="item.type == 'query_values'">
+      <div
+        v-if="item.type == 'query_values'"
+        class="max-w-[40rem] min-w-37.5"
+        v-show="!isVariableOmitted(item)"
+      >
         <VariableQueryValueSelector
-          class="q-mr-lg q-mt-xs"
+          class="me-4 mt-1"
           v-show="!item.hideOnDashboard"
           v-model="item.value"
           :variableItem="item"
-          @update:model-value="onVariablesValueUpdated(index)"
+          :clearable="isVariableClearable(item)"
+          @update:model-value="onVariablesValueUpdated(Number(index))"
           :loadOptions="loadVariableOptions"
-          @search="onVariableSearch(index, $event)"
+          @search="onVariableSearch(Number(index), $event)"
           :data-test="`variable-selector-${item.name}`"
         />
+        <div
+          v-if="isVariableCapped(item)"
+          class="text-text-muted text-xs"
+          :data-test="`variable-values-capped-${item.name}`"
+        >
+          {{
+            t("infra.curated.valuesCapped", {
+              count: item.query_data?.max_record_size ?? 0,
+              parent: item.curatedNarrowBy || item.label || item.name,
+            })
+          }}
+        </div>
       </div>
-      <div v-else-if="item.type == 'constant'">
-        <q-input
+      <div v-else-if="item.type == 'constant'" class="max-w-[40rem] min-w-37.5">
+        <OInput
           v-show="!item.hideOnDashboard"
-          class="q-mr-lg q-mt-xs"
-          style="max-width: 150px !important"
+          class="me-4 mt-1 max-w-37.5!"
           v-model="item.value"
           :label="item.label || item.name"
-          dense
+          label-position="inside"
           readonly
           :data-test="`variable-selector-${item.name}`"
-          @update:model-value="onVariablesValueUpdated(index)"
-          borderless
-          hide-bottom-space
-        ></q-input>
+          @update:model-value="onVariablesValueUpdated(Number(index))"
+        />
       </div>
-      <div v-else-if="item.type == 'textbox'">
-        <q-input
+      <div v-else-if="item.type == 'textbox'" class="max-w-[40rem] min-w-37.5">
+        <OInput
           v-show="!item.hideOnDashboard"
-          class="q-mr-lg q-mt-xs"
-          style="max-width: 150px !important"
-          debounce="1000"
+          class="me-4 mt-1 max-w-37.5!"
+          :debounce="textboxDebounce"
           v-model="item.value"
           :label="item.label || item.name"
-          dense
+          label-position="inside"
           :data-test="`variable-selector-${item.name}`"
-          @update:model-value="onVariablesValueUpdated(index)"
-          borderless
-          hide-bottom-space
-        ></q-input>
+          @update:model-value="onVariablesValueUpdated(Number(index))"
+        />
       </div>
-      <div v-else-if="item.type == 'custom'">
+      <div v-else-if="item.type == 'date'" class="max-w-[40rem] min-w-37.5">
+        <ODate
+          v-show="!item.hideOnDashboard"
+          class="me-4 mt-1 w-37.5!"
+          v-model="item.value"
+          :label="item.label || item.name"
+          label-position="inside"
+          :clearable="!item.readOnly"
+          :readonly="item.readOnly === true"
+          :data-test="`variable-selector-${item.name}`"
+          @update:model-value="onVariablesValueUpdated(Number(index))"
+        />
+      </div>
+      <div v-else-if="item.type == 'custom'" class="max-w-[40rem] min-w-37.5">
         <VariableCustomValueSelector
           v-show="!item.hideOnDashboard"
-          class="q-mr-lg q-mt-xs"
+          class="me-4 mt-1"
           v-model="item.value"
           :variableItem="item"
-          @update:model-value="onVariablesValueUpdated(index)"
+          @update:model-value="onVariablesValueUpdated(Number(index))"
           :data-test="`variable-selector-${item.name}`"
         />
       </div>
-      <div v-else-if="item.type == 'dynamic_filters'">
+      <div v-else-if="item.type == 'dynamic_filters'" class="max-w-max">
         <VariableAdHocValueSelector
-          class="q-mr-lg q-mt-xs"
+          class="me-4 mt-1"
           v-model="item.value"
           :variableItem="item"
-          @update:model-value="onVariablesValueUpdated(index)"
+          @update:model-value="onVariablesValueUpdated(Number(index))"
           :data-test="`variable-selector-${item.name}`"
         />
       </div>
-
     </div>
-      <!-- Add Variable Button -->
-      <div v-if="showAddVariableButton" class="q-ml-xs q-mt-sm">
-        <q-btn
-          outline
-          no-caps
-          icon="add"
-          label="Add Variable"
-          color="primary"
-          size="md"
-          class="el-border"
-          @click="openAddVariable"
-          data-test="dashboard-add-variable-btn"
-        />
-      </div>
+    <!-- Add Variable Button -->
+    <div v-if="showAddVariableButton" class="ms-1 mt-1">
+      <OButton
+        variant="outline"
+        size="sm"
+        @click="openAddVariable"
+        data-test="dashboard-add-variable-btn"
+        icon-left="add"
+      >
+        {{ t("dashboard.newVariable") }}
+      </OButton>
+    </div>
   </div>
 </template>
 
 <script lang="ts">
 import {
-  getCurrentInstance,
   onMounted,
   onUnmounted,
   ref,
@@ -115,28 +132,33 @@ import {
   inject,
   computed,
   nextTick,
+  defineComponent,
+  reactive,
 } from "vue";
-import { defineComponent, reactive } from "vue";
 import { useStore } from "vuex";
+import { useI18nTyped } from "@/types/i18n";
 import VariableQueryValueSelector from "./settings/VariableQueryValueSelector.vue";
 import VariableCustomValueSelector from "./settings/VariableCustomValueSelector.vue";
 import VariableAdHocValueSelector from "./settings/VariableAdHocValueSelector.vue";
+import OButton from "@/lib/core/Button/OButton.vue";
+import OInput from "@/lib/forms/Input/OInput.vue";
+import ODate from "@/lib/forms/Date/ODate.vue";
 import { isInvalidDate } from "@/utils/date";
 import { addLabelsToSQlQuery } from "@/utils/query/sqlUtils";
-import {
-  b64EncodeUnicode,
-  escapeSingleQuotes,
-  generateTraceContext,
-} from "@/utils/zincutils";
+import { b64EncodeUnicode, escapeSingleQuotes, generateTraceContext } from "@/utils/zincutils";
 import { buildVariablesDependencyGraph } from "@/utils/dashboard/variables/variablesDependencyUtils";
-import { normalizeVariableSyntax } from "@/utils/dashboard/variables/variablesUtils";
+import {
+  normalizeVariableSyntax,
+  replaceVariablePlaceholders,
+  formatDateVariable,
+} from "@/utils/dashboard/variables/variablesUtils";
 import useHttpStreaming from "@/composables/useStreamingSearch";
 import { SELECT_ALL_VALUE } from "@/utils/dashboard/constants";
-import { getVariableKey } from "@/composables/dashboard/useVariablesManager";
 import {
-  useVariablesWatcher,
-  variableLog,
-} from "@/composables/dashboard/useVariableDebugger";
+  getVariableKey,
+  LIVE_COMMIT_DEBOUNCE_MS,
+} from "@/composables/dashboard/useVariablesManager";
+import { useVariablesWatcher, variableLog } from "@/composables/dashboard/useVariableDebugger";
 
 export default defineComponent({
   name: "VariablesValueSelector",
@@ -157,7 +179,7 @@ export default defineComponent({
       type: Boolean,
       default: false,
     },
-    // New props for scoped variables
+    // Props for scoped variables
     scope: {
       type: String as PropType<"global" | "tabs" | "panels">,
       default: "global",
@@ -189,17 +211,25 @@ export default defineComponent({
     VariableQueryValueSelector,
     VariableAdHocValueSelector,
     VariableCustomValueSelector,
+    OButton,
+    OInput,
+    ODate,
   },
   setup(props: any, { emit }) {
     const store = useStore();
-    // Try to inject variablesManager from parent (for backward compatibility)
-
+    const { t } = useI18nTyped();
+    // Alias preserves the same prop reference for in-place mutation.
+    const initialVariableValuesModel = computed(() => props.initialVariableValues);
     // Try to inject variablesManager from parent (for backward compatibility)
     const injectedManager = inject<any>("variablesManager", undefined);
     const manager = props.variablesManager || injectedManager;
 
     // Determine if we're using the new manager-based approach
     const useManager = !!manager;
+
+    const textboxDebounce = computed(() =>
+      manager?.isLiveMode?.value ? LIVE_COMMIT_DEBOUNCE_MS : 1000,
+    );
 
     // Computed property to get filtered variables from manager
     const managerVariables = computed(() => {
@@ -210,8 +240,7 @@ export default defineComponent({
       // If showAllVisible is true, return all visible variables for this context
       // This includes global + tab + panel variables
       if (props.showAllVisible) {
-        variables =
-          manager.getAllVisibleVariables(props.tabId, props.panelId) || [];
+        variables = manager.getAllVisibleVariables(props.tabId, props.panelId) || [];
       } else {
         // Otherwise, return only variables from the specified scope
         const scopeKey = props.scope;
@@ -226,12 +255,8 @@ export default defineComponent({
       }
 
       // Sort: dynamic filters should always appear at the end
-      const dynamicFilters = variables.filter(
-        (v) => v.type === "dynamic_filters",
-      );
-      const otherVariables = variables.filter(
-        (v) => v.type !== "dynamic_filters",
-      );
+      const dynamicFilters = variables.filter((v) => v.type === "dynamic_filters");
+      const otherVariables = variables.filter((v) => v.type !== "dynamic_filters");
 
       return [...otherVariables, ...dynamicFilters];
     });
@@ -287,8 +312,7 @@ export default defineComponent({
     const variableFirstResponseProcessed = ref<{ [key: string]: boolean }>({});
 
     // ------------- Start HTTP2/Streaming Implementation -------------
-    const { fetchQueryDataWithHttpStream, cancelStreamQueryBasedOnRequestId } =
-      useHttpStreaming();
+    const { fetchQueryDataWithHttpStream, cancelStreamQueryBasedOnRequestId } = useHttpStreaming();
 
     // Utility functions
     const addTraceId = (field: string, traceId: string) => {
@@ -300,9 +324,7 @@ export default defineComponent({
 
     const removeTraceId = (field: string, traceId: string) => {
       if (traceIdMapper.value[field]) {
-        traceIdMapper.value[field] = traceIdMapper.value[field].filter(
-          (id) => id !== traceId,
-        );
+        traceIdMapper.value[field] = traceIdMapper.value[field].filter((id) => id !== traceId);
       }
     };
 
@@ -321,8 +343,11 @@ export default defineComponent({
       }
     };
 
+    let isUnmounted = false;
+
     // onUnmounted want to cancel the values api call for all http2, and streaming
     onUnmounted(() => {
+      isUnmounted = true;
       // Cancel all active trace IDs for all variables
       Object.keys(traceIdMapper.value).forEach((field) => {
         cancelTraceId(field);
@@ -333,13 +358,33 @@ export default defineComponent({
       Object.keys(currentlyExecutingPromises).forEach((key) => {
         currentlyExecutingPromises[key] = null;
       });
+
+      // A cancelled stream may never call back, and a variable left loading is never fetched again.
+      variablesData.values.forEach((v: any) => {
+        if (v.isLoading && !v.isVariablePartialLoaded) v.isLoading = false;
+      });
     });
 
-    const handleSearchClose = (
-      payload: any,
-      response: any,
-      variableObject: any,
-    ) => {
+    // A load that ended without a stream still running counts as finished, so it never holds panels back.
+    const markLoadEnded = (variableObject: any) => {
+      // Unmounting released this load, and a late callback must not touch the next selector's load.
+      if (isUnmounted) return;
+      if (traceIdMapper.value[variableObject.name]?.length) return;
+      variableObject.isLoading = false;
+      variableObject.isVariableLoadingPending = false;
+      if (!useManager || !manager || variableObject.isVariablePartialLoaded) return;
+      variableObject.isVariablePartialLoaded = true;
+      manager.onVariablePartiallyLoaded(
+        getVariableKey(
+          variableObject.name,
+          variableObject.scope || "global",
+          variableObject.tabId,
+          variableObject.panelId,
+        ),
+      );
+    };
+
+    const handleSearchClose = (payload: any, response: any, variableObject: any) => {
       variableObject.isLoading = false;
       variableObject.isVariableLoadingPending = false;
 
@@ -361,6 +406,7 @@ export default defineComponent({
       }
 
       removeTraceId(variableObject.name, payload.traceId);
+      markLoadEnded(variableObject);
     };
 
     const handleSearchError = (request: any, err: any, variableObject: any) => {
@@ -370,7 +416,7 @@ export default defineComponent({
       removeTraceId(variableObject.name, request.traceId);
 
       // Mark as done on error so manager's isLoading resolves and panels are not blocked
-      if (!variableObject.isVariablePartialLoaded) {
+      if (!isUnmounted && !variableObject.isVariablePartialLoaded) {
         variableObject.isVariablePartialLoaded = true;
         if (useManager && manager) {
           const variableKey = getVariableKey(
@@ -393,18 +439,46 @@ export default defineComponent({
         variableObject.isLoading = true;
         variableFirstResponseProcessed.value[variableObject.name] = false;
 
-        fetchFieldValuesWithWebsocket(
-          variableObject,
-          data.queryReq.query_context,
-        );
+        fetchFieldValuesWithWebsocket(variableObject, data.queryReq.query_context);
       }
     };
 
-    const handleSearchResponse = (
-      payload: any,
-      response: any,
-      variableObject: any,
-    ) => {
+    const isEmptyValue = (value: any) =>
+      value === null || value === undefined || (Array.isArray(value) && value.length === 0);
+
+    const selectQueryValuesValue = (variableObject: any) => {
+      if (oldVariablesData[variableObject.name] !== undefined) {
+        variableLog(
+          variableObject.name,
+          `Old values before processing: ${JSON.stringify(oldVariablesData[variableObject.name])}`,
+        );
+
+        const oldValues = Array.isArray(oldVariablesData[variableObject.name])
+          ? oldVariablesData[variableObject.name]
+          : [oldVariablesData[variableObject.name]];
+
+        handleQueryValuesLogic(variableObject, oldValues);
+        return;
+      }
+
+      variableLog(variableObject.name, `Old values not found - keeping existing value if set`);
+
+      if (!isEmptyValue(variableObject.value)) return;
+
+      // Don't auto-select a blank option as default. Find the first non-blank option.
+      const firstNonBlankOption = variableObject.options.find(
+        (opt: any) => opt.value !== "" && opt.label !== "<blank>",
+      );
+      if (firstNonBlankOption) {
+        variableObject.value = variableObject.multiSelect
+          ? [firstNonBlankOption.value]
+          : firstNonBlankOption.value;
+      } else {
+        variableObject.value = variableObject.multiSelect ? [] : null;
+      }
+    };
+
+    const handleSearchResponse = (payload: any, response: any, variableObject: any) => {
       variableLog(variableObject.name, `Received response...`);
 
       if (!variableObject) {
@@ -414,20 +488,26 @@ export default defineComponent({
       // Check if this operation was cancelled before processing
       if (currentlyExecutingPromises[variableObject.name] === null) {
         removeTraceId(variableObject.name, payload.traceId);
+        markLoadEnded(variableObject);
         return;
       }
 
       if (response.type === "cancel_response") {
         removeTraceId(variableObject.name, response.content.trace_id);
+        markLoadEnded(variableObject);
         return;
       }
 
       // Handle completion
       if (
-        (response.type === "event_progress" &&
-          response.content.percent === 100) ||
+        (response.type === "event_progress" && response.content.percent === 100) ||
         response.type === "end"
       ) {
+        // A cached query streams its empty newest delta first, which settled the value before any rows arrived.
+        if (isEmptyValue(variableObject.value) && variableObject.options?.length) {
+          selectQueryValuesValue(variableObject);
+        }
+
         // Mark as partially loaded
         variableObject.isVariablePartialLoaded = true;
 
@@ -443,17 +523,19 @@ export default defineComponent({
         if (valueChanged) {
           // Update oldVariablesData
           oldVariablesData[variableObject.name] = currentValue;
+        }
 
-          // Notify manager if using manager mode - this ensures children get updated even with no data
-          if (useManager && manager) {
-            const variableKey = getVariableKey(
-              variableObject.name,
-              variableObject.scope || "global",
-              variableObject.tabId,
-              variableObject.panelId,
-            );
-            manager.onVariablePartiallyLoaded(variableKey);
-          }
+        // Notified on COMPLETION, not on a changed value: an all-sentinel parent
+        // holds `_o2_all_` across its own fetch, so gating this left its children
+        // never triggered and their pickers permanently empty.
+        if (useManager && manager) {
+          const variableKey = getVariableKey(
+            variableObject.name,
+            variableObject.scope || "global",
+            variableObject.tabId,
+            variableObject.panelId,
+          );
+          manager.onVariablePartiallyLoaded(variableKey);
         }
 
         finalizeVariableLoading(variableObject, true);
@@ -463,8 +545,7 @@ export default defineComponent({
       try {
         if (
           response.content?.results?.hits &&
-          (response.type === "search_response" ||
-            response.type === "search_response_hits")
+          (response.type === "search_response" || response.type === "search_response_hits")
         ) {
           // variableObject.isVariablePartialLoaded = true;
 
@@ -473,9 +554,7 @@ export default defineComponent({
           // Resolve field name for searching in response
           const resolvedFieldName = resolveVariableValue(variableObject.query_data.field);
 
-          const fieldHit = hits.find(
-            (field: any) => field.field === resolvedFieldName,
-          );
+          const fieldHit = hits.find((field: any) => field.field === resolvedFieldName);
 
           variableLog(
             variableObject.name,
@@ -499,19 +578,13 @@ export default defineComponent({
             const newOptions = fieldHit.values
               .filter((value: any) => value.zo_sql_key !== undefined)
               .map((value: any) => ({
-                label:
-                  value.zo_sql_key !== ""
-                    ? value.zo_sql_key.toString()
-                    : "<blank>",
+                label: value.zo_sql_key !== "" ? value.zo_sql_key.toString() : "<blank>",
                 value: value.zo_sql_key.toString(),
               }));
             // For first response or subsequent responses, merge with existing options and keep selected values
             if (isFirstResponse) {
               // Add missing selected values to newOptions
-              if (
-                variableObject.multiSelect &&
-                Array.isArray(variableObject.value)
-              ) {
+              if (variableObject.multiSelect && Array.isArray(variableObject.value)) {
                 variableObject.value.forEach((val: string) => {
                   if (
                     !newOptions.some((opt: any) => opt.value === val) &&
@@ -523,14 +596,9 @@ export default defineComponent({
                     });
                   }
                 });
-              } else if (
-                !variableObject.multiSelect &&
-                variableObject.value !== null
-              ) {
+              } else if (!variableObject.multiSelect && variableObject.value !== null) {
                 if (
-                  !newOptions.some(
-                    (opt: any) => opt.value === variableObject.value,
-                  ) &&
+                  !newOptions.some((opt: any) => opt.value === variableObject.value) &&
                   variableObject.value !== SELECT_ALL_VALUE
                 ) {
                   newOptions.push({
@@ -542,10 +610,7 @@ export default defineComponent({
               variableObject.options = newOptions;
             } else {
               // For subsequent responses, merge with existing options
-              variableObject.options = [
-                ...newOptions,
-                ...variableObject.options,
-              ];
+              variableObject.options = [...newOptions, ...variableObject.options];
             }
             // Remove duplicates
             variableObject.options = variableObject.options.filter(
@@ -553,84 +618,22 @@ export default defineComponent({
                 index === self.findIndex((o) => o.value === option.value),
             );
             // Sort options
-            variableObject.options.sort((a: any, b: any) =>
-              a.label.localeCompare(b.label),
-            );
+            variableObject.options.sort((a: any, b: any) => a.label.localeCompare(b.label));
 
             variableLog(
               variableObject.name,
               `Received options being set: ${JSON.stringify(variableObject.options)}`,
             );
 
-            const originalValue = JSON.parse(
-              JSON.stringify(variableObject.value),
-            );
+            const originalValue = JSON.parse(JSON.stringify(variableObject.value));
 
             if (isFirstResponse) {
-              // Update options and handle first response
-              if (oldVariablesData[variableObject.name] !== undefined) {
-                variableLog(
-                  variableObject.name,
-                  `Old values before processing: ${JSON.stringify(oldVariablesData[variableObject.name])}`,
-                );
-
-                const oldValues = Array.isArray(
-                  oldVariablesData[variableObject.name],
-                )
-                  ? oldVariablesData[variableObject.name]
-                  : [oldVariablesData[variableObject.name]];
-
-                handleQueryValuesLogic(variableObject, oldValues);
-              } else {
-                // Don't auto-set value to first option if dropdown was just opened
-                // Only set default value during initial load or when explicitly needed
-                variableLog(
-                  variableObject.name,
-                  `Old values not found - keeping existing value if set`,
-                );
-
-                // Only set to first option if current value is null/undefined/empty
-                if (
-                  variableObject.value === null ||
-                  variableObject.value === undefined ||
-                  (Array.isArray(variableObject.value) &&
-                    variableObject.value.length === 0)
-                ) {
-                  // Don't auto-select a blank option as default. Find the first non-blank option.
-                  if (variableObject.options.length) {
-                    // Find the first non-blank option
-                    const firstNonBlankOption = variableObject.options.find(
-                      (opt: any) => opt.value !== "" && opt.label !== "<blank>",
-                    );
-
-                    if (firstNonBlankOption) {
-                      // For multi-select, wrap in array; for single-select, use the value directly
-                      variableObject.value = variableObject.multiSelect
-                        ? [firstNonBlankOption.value]
-                        : firstNonBlankOption.value;
-                    } else {
-                      // All options are blank - keep value unset
-                      variableObject.value = variableObject.multiSelect ? [] : null;
-                    }
-                  } else {
-                    variableObject.value = variableObject.multiSelect ? [] : null;
-                  }
-                }
-              }
+              selectQueryValuesValue(variableObject);
 
               const hasValueChanged =
-                Array.isArray(originalValue) &&
-                Array.isArray(variableObject.value)
-                  ? JSON.stringify(originalValue) !==
-                    JSON.stringify(variableObject.value)
+                Array.isArray(originalValue) && Array.isArray(variableObject.value)
+                  ? JSON.stringify(originalValue) !== JSON.stringify(variableObject.value)
                   : originalValue !== variableObject.value;
-
-              // Check if variable now has a valid value (not null/undefined/empty)
-              const hasValidValue =
-                variableObject.value !== null &&
-                variableObject.value !== undefined &&
-                (!Array.isArray(variableObject.value) ||
-                  variableObject.value.length > 0);
 
               // Mark as partially loaded
               variableObject.isVariablePartialLoaded = true;
@@ -642,20 +645,22 @@ export default defineComponent({
                 // Update oldVariablesData ONLY when value changes
                 // This prevents duplicate child loads when value hasn't actually changed
                 oldVariablesData[variableObject.name] = variableObject.value;
+              }
 
-                // Notify manager if using manager mode
-                if (useManager && manager) {
-                  const variableKey = getVariableKey(
-                    variableObject.name,
-                    variableObject.scope || "global",
-                    variableObject.tabId,
-                    variableObject.panelId,
-                  );
-                  manager.onVariablePartiallyLoaded(variableKey);
-                } else {
-                  // Only use legacy child loading if not using manager
-                  finalizePartialVariableLoading(variableObject, true);
-                }
+              // Same completion-not-change rule as the streaming path above: an
+              // all-sentinel parent never changes value, and its children would
+              // otherwise never be told the options had arrived.
+              if (useManager && manager) {
+                const variableKey = getVariableKey(
+                  variableObject.name,
+                  variableObject.scope || "global",
+                  variableObject.tabId,
+                  variableObject.panelId,
+                );
+                manager.onVariablePartiallyLoaded(variableKey);
+              } else if (hasValueChanged) {
+                // Only use legacy child loading if not using manager
+                finalizePartialVariableLoading(variableObject, true);
               }
             }
           } else {
@@ -677,10 +682,7 @@ export default defineComponent({
       emitVariablesData();
     };
 
-    const initializeStreamingConnection = (
-      payload: any,
-      variableObject: any,
-    ): any => {
+    const initializeStreamingConnection = (payload: any, variableObject: any): any => {
       // Use HTTP2/streaming for all dashboard variable values
 
       fetchQueryDataWithHttpStream(payload, {
@@ -693,7 +695,7 @@ export default defineComponent({
     // Helper function to resolve variable references in a string.
     // Uses the cached resolvedVarLookup computed (scope precedence: global → tab → current).
     const resolveVariableValue = (value: string): string => {
-      if (!value || typeof value !== 'string') return value ?? "";
+      if (!value || typeof value !== "string") return value ?? "";
 
       const varLookup = resolvedVarLookup.value;
 
@@ -710,10 +712,10 @@ export default defineComponent({
             // Handle array values (multi-select)
             // Stream and field must be single tokens, use first element only
             if (Array.isArray(varValue)) {
-              varValue = String(varValue[0] ?? '');
+              varValue = String(varValue[0] ?? "");
             }
 
-            return varValue ?? '';
+            return varValue ?? "";
           }
 
           // Keep original reference if variable not found
@@ -722,10 +724,7 @@ export default defineComponent({
       );
     };
 
-    const fetchFieldValuesWithWebsocket = (
-      variableObject: any,
-      queryContext: string,
-    ) => {
+    const fetchFieldValuesWithWebsocket = (variableObject: any, queryContext: string) => {
       if (!variableObject?.query_data?.field) {
         return;
       }
@@ -740,6 +739,7 @@ export default defineComponent({
 
       // Check if this operation was cancelled before proceeding
       if (currentlyExecutingPromises[variableObject.name] === null) {
+        markLoadEnded(variableObject);
         return;
       }
 
@@ -780,8 +780,7 @@ export default defineComponent({
         initializeStreamingConnection(wsPayload, variableObject);
         addTraceId(variableObject.name, wsPayload.traceId);
       } catch (error) {
-        variableObject.isLoading = false;
-        variableObject.isVariableLoadingPending = false;
+        markLoadEnded(variableObject);
       }
     };
 
@@ -849,8 +848,7 @@ export default defineComponent({
           item.type === "query_values" &&
           item.selectAllValueForMultiSelect === "custom" &&
           item.customMultiSelectValue?.length > 0 &&
-          ((Array.isArray(initialValue) && initialValue.length === 0) ||
-            !initialValue) // Only set custom value if no URL value exists
+          ((Array.isArray(initialValue) && initialValue.length === 0) || !initialValue) // Only set custom value if no URL value exists
         ) {
           variableData.value = item.multiSelect
             ? item.customMultiSelectValue
@@ -858,30 +856,45 @@ export default defineComponent({
         } else if (
           item.type === "query_values" &&
           item.selectAllValueForMultiSelect === "all" &&
-          ((Array.isArray(initialValue) && initialValue.length === 0) ||
-            !initialValue)
+          ((Array.isArray(initialValue) && initialValue.length === 0) || !initialValue)
         ) {
-          variableData.value = item.multiSelect
-            ? [SELECT_ALL_VALUE]
-            : SELECT_ALL_VALUE;
+          variableData.value = item.multiSelect ? [SELECT_ALL_VALUE] : SELECT_ALL_VALUE;
         } else if (item.type === "custom") {
-          // For custom type variables, set first option as default if no initial value
-          if (initialValue !== null && initialValue !== undefined &&
-              (Array.isArray(initialValue) ? initialValue.length > 0 : true)) {
+          // For custom type variables, honor the per-option default (the "Default"
+          // checkbox in variable settings, stored as `option.selected`) if no initial value
+          if (
+            initialValue !== null &&
+            initialValue !== undefined &&
+            (Array.isArray(initialValue) ? initialValue.length > 0 : true)
+          ) {
             // Use initial value if it exists
             variableData.value = initialValue;
           } else if (variableData.options && variableData.options.length > 0) {
-            // Set first option as default value
-            variableData.value = item.multiSelect
-              ? [variableData.options[0].value]
-              : variableData.options[0].value;
+            // Collect options explicitly marked as default
+            const defaultOptionValues = variableData.options
+              .filter((option: any) => option.selected)
+              .map((option: any) => option.value);
+
+            if (item.multiSelect) {
+              // Use all default-marked options, fall back to first option
+              variableData.value =
+                defaultOptionValues.length > 0
+                  ? defaultOptionValues
+                  : [variableData.options[0].value];
+            } else {
+              // Use the default-marked option, fall back to first option
+              variableData.value =
+                defaultOptionValues.length > 0
+                  ? defaultOptionValues[0]
+                  : variableData.options[0].value;
+            }
           } else {
             // No options available, set to null/empty array
             variableData.value = item.multiSelect ? [] : null;
           }
         } else if (item.type != "constant") {
-          // for textbox type variable, if initial value is not exist, use the default value
-          if (item.type == "textbox") {
+          // for textbox/date type variable, if initial value is not exist, use the default value
+          if (item.type == "textbox" || item.type == "date") {
             variableData.value = initialValue ?? variableData.value;
           } else {
             // use the initial value
@@ -898,7 +911,8 @@ export default defineComponent({
         variablesData.values.push(variableData);
 
         // set old variables data - use the actual value that was set (which might be custom value, not just initialValue)
-        oldVariablesData[item.name] = variableData.value !== undefined ? variableData.value : initialValue;
+        oldVariablesData[item.name] =
+          variableData.value !== undefined ? variableData.value : initialValue;
 
         variableLog(
           variableData.name,
@@ -922,7 +936,7 @@ export default defineComponent({
         variablesData.values.push({
           name: "Dynamic filters",
           type: "dynamic_filters",
-          label: "Dynamic filters",
+          label: t("dashboard.dashboards.dynamicFilters"),
           value: initialValue,
           isLoading: false,
           isVariableLoadingPending: false,
@@ -935,9 +949,7 @@ export default defineComponent({
       }
 
       // need to build variables dependency graph on variables config list change
-      variablesDependencyGraph = buildVariablesDependencyGraph(
-        variablesData.values,
-      );
+      variablesDependencyGraph = buildVariablesDependencyGraph(variablesData.values);
     };
 
     const rejectAllPromises = () => {
@@ -966,9 +978,7 @@ export default defineComponent({
 
       // REBUILD dependency graph from updated variables
       // This is needed for the logic below (isChildVariable) and other component functions
-      variablesDependencyGraph = buildVariablesDependencyGraph(
-        variablesData.values,
-      );
+      variablesDependencyGraph = buildVariablesDependencyGraph(variablesData.values);
 
       // Synchronize oldVariablesData with current manager state
       // This is critical for child variables that get reset by the manager
@@ -980,14 +990,20 @@ export default defineComponent({
 
         // Check if variable has custom or "all" default selection configured
         const hasCustomOrAllDefault =
-          v.selectAllValueForMultiSelect === "custom" ||
-          v.selectAllValueForMultiSelect === "all";
+          v.selectAllValueForMultiSelect === "custom" || v.selectAllValueForMultiSelect === "all";
 
         // CRITICAL FIX: If manager has reset a variable's value to null/empty array,
         // we MUST clear oldVariablesData immediately, otherwise the old value will be
         // restored when API response arrives
         // HOWEVER: If variable has custom/all default, set it to that value instead
+        // A variable the manager has just scheduled to load is NOT a reset to be
+        // undone: restoring its all-default here also cleared isVariableLoadingPending
+        // and marked it loaded, cancelling that load, so a chained child never
+        // queried and its picker stayed empty forever.
+        const managerScheduledLoad = v.isVariableLoadingPending === true || v.isLoading === true;
+
         const managerHasResetValue =
+          !managerScheduledLoad &&
           (currentValue === null || (Array.isArray(currentValue) && currentValue.length === 0)) &&
           oldValue !== undefined &&
           oldValue !== null &&
@@ -997,7 +1013,10 @@ export default defineComponent({
           // Manager reset this variable
           if (hasCustomOrAllDefault) {
             // Variable has custom/all default - set it to the configured value
-            if (v.selectAllValueForMultiSelect === "custom" && v.customMultiSelectValue?.length > 0) {
+            if (
+              v.selectAllValueForMultiSelect === "custom" &&
+              v.customMultiSelectValue?.length > 0
+            ) {
               const customValue = v.multiSelect
                 ? v.customMultiSelectValue
                 : v.customMultiSelectValue[0];
@@ -1010,18 +1029,11 @@ export default defineComponent({
 
               // Notify manager that this variable is loaded so it can trigger children
               if (useManager && manager) {
-                const variableKey = getVariableKey(
-                  v.name,
-                  v.scope || "global",
-                  v.tabId,
-                  v.panelId,
-                );
+                const variableKey = getVariableKey(v.name, v.scope || "global", v.tabId, v.panelId);
                 manager.onVariablePartiallyLoaded(variableKey);
               }
             } else if (v.selectAllValueForMultiSelect === "all") {
-              const allValue = v.multiSelect
-                ? [SELECT_ALL_VALUE]
-                : SELECT_ALL_VALUE;
+              const allValue = v.multiSelect ? [SELECT_ALL_VALUE] : SELECT_ALL_VALUE;
               oldVariablesData[v.name] = allValue;
               v.value = allValue;
               // Mark as partially loaded so child variables know this variable is ready
@@ -1031,12 +1043,7 @@ export default defineComponent({
 
               // Notify manager that this variable is loaded so it can trigger children
               if (useManager && manager) {
-                const variableKey = getVariableKey(
-                  v.name,
-                  v.scope || "global",
-                  v.tabId,
-                  v.panelId,
-                );
+                const variableKey = getVariableKey(v.name, v.scope || "global", v.tabId, v.panelId);
                 manager.onVariablePartiallyLoaded(variableKey);
               }
             }
@@ -1049,8 +1056,7 @@ export default defineComponent({
 
         // Check if variable is in reset state (null or empty array)
         const isCurrentlyReset =
-          currentValue === null ||
-          (Array.isArray(currentValue) && currentValue.length === 0);
+          currentValue === null || (Array.isArray(currentValue) && currentValue.length === 0);
 
         // Check if variable has a valid value (was set from URL or user selection)
         const hasValidValue =
@@ -1059,8 +1065,7 @@ export default defineComponent({
           (!Array.isArray(currentValue) || currentValue.length > 0);
 
         // Check if this is a child variable
-        const isChildVariable =
-          variablesDependencyGraph[v.name]?.parentVariables?.length > 0;
+        const isChildVariable = variablesDependencyGraph[v.name]?.parentVariables?.length > 0;
 
         // If currently reset AND variable is marked as pending (about to load)
         // OR if options are empty (was reset), then clear oldVariablesData
@@ -1068,10 +1073,7 @@ export default defineComponent({
         // UNLESS the variable has a valid value (from URL or user), in which case preserve it
         // IMPORTANT: For child variables, ALWAYS clear oldVariablesData when reset, even if custom/all is configured
         // This ensures child variables update based on parent changes, not initial custom/all values
-        if (
-          isCurrentlyReset &&
-          (v.isVariableLoadingPending || v.options.length === 0)
-        ) {
+        if (isCurrentlyReset && (v.isVariableLoadingPending || v?.options?.length === 0)) {
           // For child variables, always clear oldVariablesData on reset regardless of custom/all config
           // For parent variables, only clear if not custom/all default
           if (isChildVariable || !hasCustomOrAllDefault) {
@@ -1082,7 +1084,11 @@ export default defineComponent({
           // If variable has a valid value (e.g., from URL) and oldVariablesData is undefined,
           // sync it so the value is preserved when API response arrives
           oldVariablesData[v.name] = currentValue;
-        } else if (hasCustomOrAllDefault && oldVariablesData[v.name] === undefined && !isChildVariable) {
+        } else if (
+          hasCustomOrAllDefault &&
+          oldVariablesData[v.name] === undefined &&
+          !isChildVariable
+        ) {
           // If variable has custom or "all" default configured but oldVariablesData is undefined,
           // set it to the configured default value so it gets applied when API response arrives
           // BUT only for parent variables (non-child), not for child variables
@@ -1091,9 +1097,7 @@ export default defineComponent({
               ? v.customMultiSelectValue
               : v.customMultiSelectValue[0];
           } else if (v.selectAllValueForMultiSelect === "all") {
-            oldVariablesData[v.name] = v.multiSelect
-              ? [SELECT_ALL_VALUE]
-              : SELECT_ALL_VALUE;
+            oldVariablesData[v.name] = v.multiSelect ? [SELECT_ALL_VALUE] : SELECT_ALL_VALUE;
           }
         }
       });
@@ -1171,7 +1175,7 @@ export default defineComponent({
         if (!useManager) return;
 
         syncManagerVariablesToLocal();
-        
+
         // Check for pending variables that need to be loaded
         // Use nextTick to ensure DOM and state are updated
         nextTick(() => {
@@ -1226,10 +1230,7 @@ export default defineComponent({
     };
 
     // it is used to change/update initial variables values from outside the component
-    // NOTE: right now, it is not used after variables in variables feature
-    const changeInitialVariableValues = async (
-      newInitialVariableValues: any,
-    ) => {
+    const changeInitialVariableValues = async (newInitialVariableValues: any) => {
       // reject all promises
       rejectAllPromises();
 
@@ -1237,7 +1238,7 @@ export default defineComponent({
       resetVariablesData();
 
       // set initial variables values
-      props.initialVariableValues.value = newInitialVariableValues;
+      initialVariableValuesModel.value.value = newInitialVariableValues;
 
       // make list of variables using variables config list
       initializeVariablesData();
@@ -1252,22 +1253,15 @@ export default defineComponent({
      * @param {array} oldVariableSelectedValues - old selected values of the variable
      * @returns {void}
      */
-    const handleQueryValuesLogic = (
-      currentVariable: any,
-      oldVariableSelectedValues: any[],
-    ) => {
+    const handleQueryValuesLogic = (currentVariable: any, oldVariableSelectedValues: any[]) => {
       // Check if this is a child variable (declare at the beginning to avoid scoping issues)
       const isChildVariable =
-        variablesDependencyGraph[currentVariable.name]?.parentVariables
-          ?.length > 0;
+        variablesDependencyGraph[currentVariable.name]?.parentVariables?.length > 0;
 
       // For multiSelect, preserve existing values even if they're not in current options
       if (currentVariable.multiSelect) {
         // If we have existing values and they're not empty, keep them
-        if (
-          Array.isArray(currentVariable.value) &&
-          currentVariable.value.length > 0
-        ) {
+        if (Array.isArray(currentVariable.value) && currentVariable.value.length > 0) {
           // Don't add missing values to options, just keep the existing values
           return;
         }
@@ -1275,7 +1269,7 @@ export default defineComponent({
         // Check if old values should be preserved based on selectAllValueForMultiSelect setting
         // Filter out undefined values - when oldVariablesData is cleared, it becomes [undefined]
         const validOldValues = Array.isArray(oldVariableSelectedValues)
-          ? oldVariableSelectedValues.filter(v => v !== undefined && v !== null)
+          ? oldVariableSelectedValues.filter((v) => v !== undefined && v !== null)
           : [];
         const hasOldValues = validOldValues.length > 0;
 
@@ -1287,7 +1281,8 @@ export default defineComponent({
             if (
               currentVariable?.selectAllValueForMultiSelect === "custom" &&
               currentVariable?.customMultiSelectValue?.length > 0 &&
-              JSON.stringify(validOldValues.sort()) === JSON.stringify(currentVariable.customMultiSelectValue.sort())
+              JSON.stringify(validOldValues.sort()) ===
+                JSON.stringify(currentVariable.customMultiSelectValue.sort())
             ) {
               // Preserve custom values even if not in options
               currentVariable.value = currentVariable.customMultiSelectValue;
@@ -1306,8 +1301,7 @@ export default defineComponent({
           }
         }
 
-        const optionsValues =
-          currentVariable.options.map((option: any) => option.value) ?? [];
+        const optionsValues = currentVariable.options.map((option: any) => option.value) ?? [];
         // If we have no values, handle default selection
         switch (currentVariable?.selectAllValueForMultiSelect) {
           case "custom":
@@ -1322,16 +1316,12 @@ export default defineComponent({
             break;
           default:
             // Default to first option if nothing else is set
-            currentVariable.value =
-              optionsValues.length > 0 ? [optionsValues[0]] : [];
+            currentVariable.value = optionsValues.length > 0 ? [optionsValues[0]] : [];
         }
         return;
       } else {
         // For single select, we need to ensure the value is valid
-        if (
-          currentVariable.value !== null &&
-          currentVariable.value !== undefined
-        ) {
+        if (currentVariable.value !== null && currentVariable.value !== undefined) {
           return;
         }
       }
@@ -1377,16 +1367,10 @@ export default defineComponent({
         oldVariablesData[currentVariable.name] === undefined &&
         currentVariable?.selectAllValueForMultiSelect === "all"
       ) {
-        currentVariable.value = currentVariable.multiSelect
-          ? [SELECT_ALL_VALUE]
-          : SELECT_ALL_VALUE;
+        currentVariable.value = currentVariable.multiSelect ? [SELECT_ALL_VALUE] : SELECT_ALL_VALUE;
         currentVariable.isVariableLoadingPending = true;
         return;
       }
-
-      // Pre-calculate the options values array
-      const optionsValues =
-        currentVariable.options.map((option: any) => option.value) ?? [];
 
       // For single select, handle old value selection
       if (!currentVariable.multiSelect) {
@@ -1424,13 +1408,14 @@ export default defineComponent({
           if (currentVariable.selectAllValueForMultiSelect === "custom") {
             const customValue = currentVariable.options.find(
               (variableOption: any) =>
-                variableOption.value ===
-                currentVariable.customMultiSelectValue?.[0],
+                variableOption.value === currentVariable.customMultiSelectValue?.[0],
             );
 
             // customValue can be undefined or default value
             currentVariable.value =
-              customValue?.value ?? currentVariable.customMultiSelectValue?.[0] ?? currentVariable.options[0].value;
+              customValue?.value ??
+              currentVariable.customMultiSelectValue?.[0] ??
+              currentVariable.options[0].value;
           } else if (currentVariable.selectAllValueForMultiSelect === "all") {
             // Use SELECT_ALL_VALUE for single-select "all"
             currentVariable.value = SELECT_ALL_VALUE;
@@ -1449,10 +1434,7 @@ export default defineComponent({
      * @param {array} oldVariableSelectedValues - old selected values of the variable
      * @returns {void}
      */
-    const handleCustomVariablesLogic = (
-      currentVariable: any,
-      oldVariableSelectedValues: any[],
-    ) => {
+    const handleCustomVariablesLogic = (currentVariable: any, oldVariableSelectedValues: any[]) => {
       // Pre-calculate the selected options values array
       const selectedOptionsValues =
         currentVariable.options
@@ -1478,9 +1460,7 @@ export default defineComponent({
                 currentVariable.value = currentVariable.customMultiSelectValue;
               } else {
                 currentVariable.value =
-                  currentVariable.options.length > 0
-                    ? [currentVariable.options[0].value]
-                    : [];
+                  currentVariable.options.length > 0 ? [currentVariable.options[0].value] : [];
               }
               break;
             case "all":
@@ -1490,18 +1470,13 @@ export default defineComponent({
             default:
               // Default to first option
               currentVariable.value =
-                currentVariable.options.length > 0
-                  ? [currentVariable.options[0].value]
-                  : [];
+                currentVariable.options.length > 0 ? [currentVariable.options[0].value] : [];
           }
         }
       } else {
         // here, multi select is false
         // Keep old value if it exists, regardless of whether it's in current options
-        if (
-          oldVariableSelectedValues[0] !== undefined &&
-          oldVariableSelectedValues[0] !== null
-        ) {
+        if (oldVariableSelectedValues[0] !== undefined && oldVariableSelectedValues[0] !== null) {
           currentVariable.value = oldVariableSelectedValues[0];
         } else if (currentVariable.options.length > 0) {
           // here, multi select is false and old value not exist
@@ -1563,104 +1538,93 @@ export default defineComponent({
       isInitialLoad: boolean = false,
       searchText?: string,
     ) => {
-      return new Promise(async (resolve, reject) => {
-        const { name } = variableObject;
+      return new Promise((resolve, reject) => {
+        // Async body hoisted into an IIFE so the executor stays synchronous
+        void (async () => {
+          const { name } = variableObject;
 
-        if (!name || !variableObject) {
-          // console.error("Invalid variable object", variableObject);
-          resolve(false);
-          return;
-        }
-
-        // For search operations, use comprehensive cancellation
-        if (searchText) {
-          cancelAllVariableOperations(name);
-        } else {
-          // If the variable is already being processed, cancel the previous request
-          if (currentlyExecutingPromises[name]) {
-            variableLog(name, "Canceling previous request");
-            currentlyExecutingPromises[name](false);
-          }
-        }
-
-        currentlyExecutingPromises[name] = reject;
-
-        // Check if this variable has any dependencies
-        const hasParentVariables =
-          variablesDependencyGraph[name]?.parentVariables;
-        const areDatesValid =
-          !isInvalidDate(props.selectedTimeDate?.start_time) &&
-          !isInvalidDate(props.selectedTimeDate?.end_time); // Check dates for all query_values type
-        if (variableObject.type === "query_values") {
-          if (!areDatesValid) {
-            variableObject.isLoading = false;
-            variableObject.isVariableLoadingPending = false;
-            variableLog(
-              variableObject.name,
-              `Invalid date range for variable ${name}, skipping load`,
-            );
+          if (!name || !variableObject) {
+            // console.error("Invalid variable object", variableObject);
             resolve(false);
             return;
           }
-        }
 
-        // For variables with dependencies, check if they are ready
-        // SKIP dependency check if using manager - manager already handled this
-        if (hasParentVariables && !useManager) {
-          variableLog(
-            variableObject.name,
-            `Checking parent variables readiness (legacy mode)`,
-          );
+          // For search operations, use comprehensive cancellation
+          if (searchText) {
+            cancelAllVariableOperations(name);
+          } else {
+            // If the variable is already being processed, cancel the previous request
+            if (currentlyExecutingPromises[name]) {
+              variableLog(name, "Canceling previous request");
+              currentlyExecutingPromises[name](false);
+            }
+          }
 
-          const parentVariables =
-            variablesDependencyGraph[name].parentVariables;
+          currentlyExecutingPromises[name] = reject;
 
-          // Check if any parent has no data (empty options)
-          const hasParentWithNoData = parentVariables.some(
-            (parentName: string) => {
-              const parentVariable = variablesData.values.find(
-                (v: any) => v.name === parentName,
+          // Check if this variable has any dependencies
+          const hasParentVariables = variablesDependencyGraph[name]?.parentVariables;
+          const areDatesValid =
+            !isInvalidDate(props.selectedTimeDate?.start_time) &&
+            !isInvalidDate(props.selectedTimeDate?.end_time); // Check dates for all query_values type
+          if (variableObject.type === "query_values") {
+            if (!areDatesValid) {
+              variableObject.isLoading = false;
+              variableObject.isVariableLoadingPending = false;
+              variableLog(
+                variableObject.name,
+                `Invalid date range for variable ${name}, skipping load`,
               );
+              resolve(false);
+              return;
+            }
+          }
+
+          // For variables with dependencies, check if they are ready
+          // SKIP dependency check if using manager - manager already handled this
+          if (hasParentVariables && !useManager) {
+            variableLog(variableObject.name, `Checking parent variables readiness (legacy mode)`);
+
+            const parentVariables = variablesDependencyGraph[name].parentVariables;
+
+            // Check if any parent has no data (empty options)
+            const hasParentWithNoData = parentVariables.some((parentName: string) => {
+              const parentVariable = variablesData.values.find((v: any) => v.name === parentName);
 
               return (
                 parentVariable &&
                 (parentVariable.value === null ||
                   parentVariable.value === undefined ||
-                  (Array.isArray(parentVariable.value) &&
-                    parentVariable.value.length === 0))
+                  (Array.isArray(parentVariable.value) && parentVariable.value.length === 0))
               );
-            },
-          );
+            });
 
-          // If any parent has no data, skip API and set child value to null
-          if (hasParentWithNoData) {
-            variableLog(
-              variableObject.name,
-              `Parent variable has no data, skipping API call and resetting child value`,
-            );
-
-            // Reset the child variable value
-            resetVariableState(variableObject);
-            const nullValue = variableObject.multiSelect ? [] : null;
-            variableObject.value = nullValue;
-            variableObject.options = [];
-            variableObject.isLoading = false;
-            variableObject.isVariablePartialLoaded = true;
-            variableObject.isVariableLoadingPending = false;
-
-            // Update old variables data to reflect the reset
-            oldVariablesData[variableObject.name] = variableObject.value;
-
-            emitVariablesData();
-            resolve(true);
-            return;
-          }
-
-          const areParentsReady = parentVariables.every(
-            (parentName: string) => {
-              const parentVariable = variablesData.values.find(
-                (v: any) => v.name === parentName,
+            // If any parent has no data, skip API and set child value to null
+            if (hasParentWithNoData) {
+              variableLog(
+                variableObject.name,
+                `Parent variable has no data, skipping API call and resetting child value`,
               );
+
+              // Reset the child variable value
+              resetVariableState(variableObject);
+              const nullValue = variableObject.multiSelect ? [] : null;
+              variableObject.value = nullValue;
+              variableObject.options = [];
+              variableObject.isLoading = false;
+              variableObject.isVariablePartialLoaded = true;
+              variableObject.isVariableLoadingPending = false;
+
+              // Update old variables data to reflect the reset
+              oldVariablesData[variableObject.name] = variableObject.value;
+
+              emitVariablesData();
+              resolve(true);
+              return;
+            }
+
+            const areParentsReady = parentVariables.every((parentName: string) => {
+              const parentVariable = variablesData.values.find((v: any) => v.name === parentName);
 
               variableLog(
                 variableObject.name,
@@ -1672,8 +1636,7 @@ export default defineComponent({
                 parentVariable.isVariablePartialLoaded &&
                 parentVariable.value !== null &&
                 parentVariable.value !== undefined &&
-                (!Array.isArray(parentVariable.value) ||
-                  parentVariable.value.length > 0);
+                (!Array.isArray(parentVariable.value) || parentVariable.value.length > 0);
 
               if (!isReady && parentVariable) {
                 // Reset this variable since parent is not ready
@@ -1683,64 +1646,56 @@ export default defineComponent({
                 variableObject.isLoading = false;
               }
               return isReady;
-            },
-          );
+            });
 
-          variableLog(
-            variableObject.name,
-            `Parent variables readiness: ${areParentsReady}`,
-          );
+            variableLog(variableObject.name, `Parent variables readiness: ${areParentsReady}`);
 
-          if (!areParentsReady) {
-            variableLog(
-              variableObject.name,
-              `Parent variables are not ready, skipping variable load`,
-            );
-            // Just update loading states but don't reset value if already set
-            variableObject.isLoading = false;
-            variableObject.isVariablePartialLoaded = false;
-            variableObject.isVariableLoadingPending = true;
+            if (!areParentsReady) {
+              variableLog(
+                variableObject.name,
+                `Parent variables are not ready, skipping variable load`,
+              );
+              // Just update loading states but don't reset value if already set
+              variableObject.isLoading = false;
+              variableObject.isVariablePartialLoaded = false;
+              variableObject.isVariableLoadingPending = true;
+              resolve(false);
+              return;
+            }
+          }
+
+          // Set loading state
+          variableObject.isLoading = true;
+          variableObject.isVariablePartialLoaded = false;
+
+          // Update oldVariablesData to reflect the current (possibly reset) value
+          // This ensures handleQueryValuesLogic uses the correct baseline
+          // IMPORTANT: Don't overwrite if it's undefined (signals first-time load)
+          // syncManagerVariablesToLocal sets it to undefined to indicate variables should auto-select first option
+          // ALSO: Don't overwrite to null/empty - keep it undefined so first option gets selected
+          if (oldVariablesData[name] !== undefined) {
+            // Only update if the value is not null/empty (i.e., was explicitly set by user)
+            const hasValue =
+              variableObject.value !== null &&
+              variableObject.value !== undefined &&
+              (!Array.isArray(variableObject.value) || variableObject.value.length > 0);
+            if (hasValue) {
+              oldVariablesData[name] = variableObject.value;
+            }
+          }
+
+          emitVariablesData();
+
+          try {
+            const success = await handleVariableType(variableObject, isInitialLoad, searchText);
+            // await finalizeVariableLoading(variableObject, success);
+            resolve(success);
+          } catch (error) {
+            // console.error(`Error loading variable ${name}:`, error);
+            await finalizeVariableLoading(variableObject, false);
             resolve(false);
-            return;
           }
-        }
-
-        // Set loading state
-        variableObject.isLoading = true;
-        variableObject.isVariablePartialLoaded = false;
-
-        // Update oldVariablesData to reflect the current (possibly reset) value
-        // This ensures handleQueryValuesLogic uses the correct baseline
-        // IMPORTANT: Don't overwrite if it's undefined (signals first-time load)
-        // syncManagerVariablesToLocal sets it to undefined to indicate variables should auto-select first option
-        // ALSO: Don't overwrite to null/empty - keep it undefined so first option gets selected
-        if (oldVariablesData[name] !== undefined) {
-          // Only update if the value is not null/empty (i.e., was explicitly set by user)
-          const hasValue =
-            variableObject.value !== null &&
-            variableObject.value !== undefined &&
-            (!Array.isArray(variableObject.value) ||
-              variableObject.value.length > 0);
-          if (hasValue) {
-            oldVariablesData[name] = variableObject.value;
-          }
-        }
-
-        emitVariablesData();
-
-        try {
-          const success = await handleVariableType(
-            variableObject,
-            isInitialLoad,
-            searchText,
-          );
-          // await finalizeVariableLoading(variableObject, success);
-          resolve(success);
-        } catch (error) {
-          // console.error(`Error loading variable ${name}:`, error);
-          await finalizeVariableLoading(variableObject, false);
-          resolve(false);
-        }
+        })();
       });
     };
 
@@ -1773,8 +1728,7 @@ export default defineComponent({
             const currentValueIsEmpty =
               variableObject.value === null ||
               variableObject.value === undefined ||
-              (Array.isArray(variableObject.value) &&
-                variableObject.value.length === 0);
+              (Array.isArray(variableObject.value) && variableObject.value.length === 0);
 
             if (currentValueIsEmpty) {
               variableLog(
@@ -1821,8 +1775,10 @@ export default defineComponent({
               );
 
               // Ensure value is set according to the configuration
-              if (variableObject.selectAllValueForMultiSelect === "custom" &&
-                  variableObject.customMultiSelectValue?.length > 0) {
+              if (
+                variableObject.selectAllValueForMultiSelect === "custom" &&
+                variableObject.customMultiSelectValue?.length > 0
+              ) {
                 variableObject.value = variableObject.multiSelect
                   ? variableObject.customMultiSelectValue
                   : variableObject.customMultiSelectValue[0];
@@ -1837,11 +1793,7 @@ export default defineComponent({
               oldVariablesData[variableObject.name] = variableObject.value;
 
               // Mark as loaded without making API call
-              finalizePartialVariableLoading(
-                variableObject,
-                true,
-                isInitialLoad,
-              );
+              finalizePartialVariableLoading(variableObject, true, isInitialLoad);
               finalizeVariableLoading(variableObject, true);
               emitVariablesData();
               return true;
@@ -1853,8 +1805,7 @@ export default defineComponent({
             const hasValue =
               variableObject.value !== null &&
               variableObject.value !== undefined &&
-              (!Array.isArray(variableObject.value) ||
-                variableObject.value.length > 0);
+              (!Array.isArray(variableObject.value) || variableObject.value.length > 0);
 
             const hasOptions =
               variableObject.options &&
@@ -1863,11 +1814,7 @@ export default defineComponent({
 
             if (hasValue && hasOptions) {
               // Has both value and options - no need to reload
-              finalizePartialVariableLoading(
-                variableObject,
-                true,
-                isInitialLoad,
-              );
+              finalizePartialVariableLoading(variableObject, true, isInitialLoad);
               finalizeVariableLoading(variableObject, true);
               emitVariablesData();
               return true;
@@ -1876,10 +1823,7 @@ export default defineComponent({
           }
 
           try {
-            const queryContext: any = await buildQueryContext(
-              variableObject,
-              searchText,
-            );
+            const queryContext: any = await buildQueryContext(variableObject, searchText);
 
             // Use HTTP2/streaming for all dashboard variable values
             // We don't need to wait for the response here as it will be handled by the streaming handlers
@@ -1900,6 +1844,7 @@ export default defineComponent({
         }
         case "constant":
         case "textbox":
+        case "date":
         case "dynamic_filters": {
           finalizePartialVariableLoading(variableObject, true, isInitialLoad);
           finalizeVariableLoading(variableObject, true);
@@ -1959,17 +1904,13 @@ export default defineComponent({
      * @param variableObject The variable object containing the query data.
      * @returns The query context as a string.
      */
-    const buildQueryContext = async (
-      variableObject: any,
-      searchText?: string,
-    ) => {
+    const buildQueryContext = async (variableObject: any, searchText?: string) => {
       variableLog(
         variableObject.name,
         `Building query context for variable: ${variableObject.name}${searchText ? ` with search: ${searchText}` : ""}`,
       );
 
-      const timestamp_column =
-        store.state.zoConfig.timestamp_column || "_timestamp";
+      const timestamp_column = store.state.zoConfig.timestamp_column || "_timestamp";
 
       // Resolve variable references in stream and field names for SQL query
       const resolvedStream = resolveVariableValue(variableObject.query_data.stream);
@@ -1984,13 +1925,11 @@ export default defineComponent({
       }
 
       // Construct the filter from the query data
-      const constructedFilter = (variableObject.query_data?.filter || []).map(
-        (condition: any) => ({
-          name: condition.name,
-          operator: condition.operator,
-          value: condition.value,
-        }),
-      );
+      const constructedFilter = (variableObject.query_data?.filter || []).map((condition: any) => ({
+        name: condition.name,
+        operator: condition.operator,
+        value: condition.value,
+      }));
 
       // Add labels to the dummy query
       let queryContext = constructedFilter.length
@@ -2005,65 +1944,42 @@ export default defineComponent({
         // Get all visible variables for this scope
         // This includes global, tab-scoped (if in a tab), and panel-scoped (if in a panel)
         variablesToResolve =
-          manager.getAllVisibleVariables(props.tabId, props.panelId) ||
-          variablesData.values;
+          manager.getAllVisibleVariables(props.tabId, props.panelId) || variablesData.values;
       }
 
       // Normalize spaces inside variable syntax before replacement
       queryContext = normalizeVariableSyntax(queryContext);
 
+      const variablesByName = new Map<string, any>();
       for (const variable of variablesToResolve) {
-        // Skip dynamic_filters as they don't participate in standard variable replacement
-        // and their value structure (array of objects) causes issues with escapeSingleQuotes
-        if (variable.type === "dynamic_filters") continue;
-
-        if (variable.isVariablePartialLoaded) {
-          // Escape special regex characters in variable name
-          const escapedVarName = variable.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-
-          // Replace array values
-          if (Array.isArray(variable.value)) {
-            const arrayValues = variable.value
-              .map((value: any) => `'${escapeSingleQuotes(value)}'`)
-              .join(", ");
-
-            // Mustache patterns: {{variable}} and {{variable:format}}
-            const mustachePattern = new RegExp(`\\{\\{${escapedVarName}(?::[a-zA-Z]+)?\\}\\}`, 'g');
-            queryContext = queryContext.replace(mustachePattern, arrayValues);
-
-            // Dollar-sign patterns (existing)
-            // Pattern 1: Unquoted placeholder like IN($variable) -> IN('val1', 'val2')
-            const unquotedPattern = new RegExp(`\\$${escapedVarName}(?!')`, 'g');
-            // Pattern 2: Quoted placeholder like '$variable' -> 'val1', 'val2'
-            const quotedPattern = new RegExp(`'\\$${escapedVarName}'`, 'g');
-
-            // First replace unquoted patterns (for IN clauses)
-            queryContext = queryContext.replace(
-              unquotedPattern,
-              arrayValues,
-            );
-            // Then replace quoted patterns
-            queryContext = queryContext.replace(
-              quotedPattern,
-              arrayValues,
-            );
-          } else if (variable.value !== null && variable.value !== undefined) {
-            // Replace single values with regex to replace all occurrences
-            const replacedValue = escapeSingleQuotes(variable.value);
-
-            // Mustache pattern
-            const mustachePattern = new RegExp(`\\{\\{${escapedVarName}(?::[a-zA-Z]+)?\\}\\}`, 'g');
-            queryContext = queryContext.replace(mustachePattern, replacedValue);
-
-            // Dollar-sign pattern (existing)
-            const pattern = new RegExp(`\\$${escapedVarName}`, 'g');
-            queryContext = queryContext.replace(
-              pattern,
-              replacedValue,
-            );
-          }
+        // dynamic_filters values are arrays of objects, never placeholder values
+        if (variable.type === "dynamic_filters" || !variable.name) continue;
+        const existing = variablesByName.get(variable.name);
+        if (!existing || (!existing.isVariablePartialLoaded && variable.isVariablePartialLoaded)) {
+          variablesByName.set(variable.name, variable);
         }
       }
+
+      queryContext = replaceVariablePlaceholders(
+        queryContext,
+        variablesByName.keys(),
+        ({ name, quoted, format }) => {
+          const variable = variablesByName.get(name);
+          // an unloaded variable keeps its placeholder rather than resolving as a shorter name
+          if (!variable.isVariablePartialLoaded) return undefined;
+
+          if (Array.isArray(variable.value)) {
+            const values = variable.value.map((value: any) => escapeSingleQuotes(value));
+            // '$name' already supplies the outer quotes: '$name' -> 'a', 'b'
+            return quoted
+              ? values.join("', '")
+              : values.map((value: any) => `'${value}'`).join(", ");
+          }
+          if (variable.value === null || variable.value === undefined) return undefined;
+          // a date variable passes its effective format, like a scalar value
+          return `${escapeSingleQuotes(formatDateVariable(variable, format) ?? variable.value)}`;
+        },
+      );
 
       // Base64 encode the query context
       return b64EncodeUnicode(queryContext);
@@ -2074,10 +1990,7 @@ export default defineComponent({
      * @param {object} variableObject - The variable object containing query data.
      * @param {boolean} success - Whether the variable load was successful or not.
      */
-    const finalizeVariableLoading = async (
-      variableObject: any,
-      success: boolean,
-    ) => {
+    const finalizeVariableLoading = async (variableObject: any, success: boolean) => {
       const { name } = variableObject;
 
       // Clear the currently executing promise
@@ -2113,8 +2026,7 @@ export default defineComponent({
         // Emit updated data
         emitVariablesData();
       } else {
-        variableObject.isLoading = false;
-        variableObject.isVariableLoadingPending = false;
+        markLoadEnded(variableObject);
       }
     };
 
@@ -2141,8 +2053,7 @@ export default defineComponent({
         variableObject.isVariablePartialLoaded = success;
 
         // Update old variables data and determine whether to load children
-        const childVariables =
-          variablesDependencyGraph[name]?.childVariables || [];
+        const childVariables = variablesDependencyGraph[name]?.childVariables || [];
 
         variableLog(
           variableObject.name,
@@ -2163,18 +2074,15 @@ export default defineComponent({
         );
 
         if (childVariables.length > 0 && (isInitialLoad || valueChanged)) {
-          const childVariableObjects = variablesData.values.filter(
-            (variable: any) => childVariables.includes(variable.name),
+          const childVariableObjects = variablesData.values.filter((variable: any) =>
+            childVariables.includes(variable.name),
           );
 
           for (const childVariable of childVariableObjects) {
             await loadSingleVariableDataByName(childVariable, false);
           }
         } else {
-          variableLog(
-            variableObject.name,
-            "Skipping child load: no change and not initial load",
-          );
+          variableLog(variableObject.name, "Skipping child load: no change and not initial load");
         }
 
         // Finally, update the old variable value snapshot
@@ -2197,10 +2105,11 @@ export default defineComponent({
 
       try {
         await loadSingleVariableDataByName(variableObject);
-      } catch (error) {
+      } catch (error: unknown) {
+        const message = error instanceof Error ? error.message : String(error);
         variableLog(
           variableObject.name,
-          `Error loading variable options for ${variableObject.name}: ${error.message}`,
+          `Error loading variable options for ${variableObject.name}: ${message}`,
         );
       }
     };
@@ -2251,8 +2160,7 @@ export default defineComponent({
 
       // Find all independent variables (variables with no dependencies)
       const independentVariables = variablesData.values.filter(
-        (variable: any) =>
-          !variablesDependencyGraph[variable.name]?.parentVariables?.length,
+        (variable: any) => !variablesDependencyGraph[variable.name]?.parentVariables?.length,
       );
 
       // console.groupCollapsed("Loading independent variables:");
@@ -2268,9 +2176,7 @@ export default defineComponent({
         );
       } catch (error) {
         await Promise.all(
-          independentVariables.map((variable: any) =>
-            finalizeVariableLoading(variable, false),
-          ),
+          independentVariables.map((variable: any) => finalizeVariableLoading(variable, false)),
         );
       }
 
@@ -2302,6 +2208,7 @@ export default defineComponent({
       // If using manager, delegate to manager's updateVariableValue
       if (useManager && manager) {
         try {
+          oldVariablesData[currentVariable.name] = currentVariable.value;
           await manager.updateVariableValue(
             currentVariable.name,
             currentVariable.scope || "global",
@@ -2332,9 +2239,7 @@ export default defineComponent({
           return;
         }
 
-        const optionValues = currentVariable.options.map(
-          (opt: any) => opt.value,
-        );
+        const optionValues = currentVariable.options.map((opt: any) => opt.value);
 
         const customTypedValues = currentVariable.value.filter(
           (val: any) => !optionValues.includes(val) && val !== SELECT_ALL_VALUE,
@@ -2346,7 +2251,7 @@ export default defineComponent({
 
         const merged = [
           ...filtered,
-          ...customTypedValues.filter((v) => !filtered.includes(v)),
+          ...customTypedValues.filter((v: unknown) => !filtered.includes(v)),
         ];
 
         if (merged.length !== currentVariable.value.length) {
@@ -2363,15 +2268,11 @@ export default defineComponent({
       oldVariablesData[currentVariable.name] = currentVariable.value;
 
       // Get all affected variables recursively
-      const getAllAffectedVariables = (
-        varName: string,
-        visited = new Set<string>(),
-      ): string[] => {
+      const getAllAffectedVariables = (varName: string, visited = new Set<string>()): string[] => {
         if (visited.has(varName)) return []; // Prevent circular dependencies
         visited.add(varName);
 
-        const immediateChildren =
-          variablesDependencyGraph[varName]?.childVariables || [];
+        const immediateChildren = variablesDependencyGraph[varName]?.childVariables || [];
         const allChildren: string[] = [...immediateChildren];
 
         for (const childName of immediateChildren) {
@@ -2408,9 +2309,7 @@ export default defineComponent({
 
       // Load variables in dependency order, even if parent value is empty
       for (const varName of affectedVariables) {
-        const variable = variablesData.values.find(
-          (v: any) => v.name === varName,
-        );
+        const variable = variablesData.values.find((v: any) => v.name === varName);
         if (variable) {
           await loadSingleVariableDataByName(variable);
         }
@@ -2433,9 +2332,7 @@ export default defineComponent({
       cancelTraceId(variableName);
 
       // 3. Reset loading states for the variable only if not in search mode
-      const variableObject = variablesData.values.find(
-        (v: any) => v.name === variableName,
-      );
+      const variableObject = variablesData.values.find((v: any) => v.name === variableName);
 
       if (variableObject) {
         variableObject.isLoading = false;
@@ -2443,73 +2340,96 @@ export default defineComponent({
       }
     };
 
-    const onVariableSearch = async (
-      index: number,
-      { variableItem, filterText }: any,
-    ) => {
-      if (
-        typeof index !== "number" ||
-        !variableItem ||
-        variableItem.type !== "query_values"
-      )
+    const onVariableSearch = async (index: number, { variableItem, filterText }: any) => {
+      if (typeof index !== "number" || !variableItem || variableItem.type !== "query_values")
         return;
 
       const variableName = variableItem.name;
 
-      // If variables are still loading (either manager-level or local), defer search until loading finishes
-      const managerLoading =
-        useManager &&
-        manager &&
-        (manager as any).isLoading &&
-        (manager as any).isLoading.value;
-      const localLoading = variablesData.values.some(
-        (v: any) => v.isLoading === true || v.isVariablePartialLoaded === false,
-      );
-
-      if (managerLoading || localLoading) {
-        const stop = watch(
-          () =>
-            useManager && manager && (manager as any).isLoading
-              ? (manager as any).isLoading.value
-              : variablesData.values.some(
-                  (v: any) =>
-                    v.isLoading === true || v.isVariablePartialLoaded === false,
-                ),
-          (val) => {
-            if (!val) {
-              stop();
-              // Re-run the search once loading has completed
-              cancelAllVariableOperations(variableName);
-              loadSingleVariableDataByName(
-                variableItem,
-                false,
-                filterText,
-              ).catch(() => {});
-            }
-          },
-        );
-        return;
-      }
-
-      // If there's no filter text (user did not type), treat this as an open event.
-      // In that case, only load options if they are not already present/loaded.
-      if (
-        !filterText ||
-        (typeof filterText === "string" && filterText.trim() === "")
-      ) {
-        // Delegate to loadVariableOptions which contains the logic to avoid unnecessary fetches
-        cancelAllVariableOperations(variableName);
-        await loadVariableOptions(variableItem);
-        return;
-      }
-
-      // Cancel any previous API calls for this variable immediately
+      // For both search (non-empty filterText) and clear (empty filterText) events,
+      // cancel any ongoing operations and fire the values API immediately.
+      // - non-empty: fires a filtered query (str_match) for typeahead
+      // - empty: fires an unfiltered query to reload all options
+      // We never defer here — the user is actively interacting with an open dropdown
+      // and expects immediate feedback. Deferring causes the API to either never fire
+      // or fire with stale text when a previous streaming request is still running.
       cancelAllVariableOperations(variableName);
-      await loadSingleVariableDataByName(variableItem, false, filterText);
+      await loadSingleVariableDataByName(
+        variableItem,
+        false,
+        filterText && typeof filterText === "string" && filterText.trim() !== ""
+          ? filterText
+          : undefined,
+      );
     };
 
+    // ACCEPTED, not enforced: the dashboard import path does not strip unknown
+    // config keys, so a hand-edited JSON carrying curated* on a stored dashboard
+    // gets curated behaviour. Import is already a trusted-JSON path (author and
+    // victim are the same person) and filtering it risks dropping legitimate
+    // forward-compatible keys, so the invariant is documented rather than policed.
+    //
+    // No truncation signal exists in the response (`no_count: true`), so an
+    // exactly-at-cap list is the only inference available and it errs to disclosure.
+    const isVariableCapped = (item: any) => {
+      const cap = item?.query_data?.max_record_size ?? 0;
+      // `>=`, not `===`: options accumulate across paged responses (:505 merges the
+      // previous page in) and the selected value is appended when absent, so a
+      // capped list can exceed the cap — where `===` silently dropped the notice.
+      return Boolean(item?.curatedCapNotice && cap && (item?.options?.length ?? 0) >= cap);
+    };
+
+    // The all-sentinel is the absence of a scope choice, so it is not a held value.
+    const holdsSelection = (item: any) => {
+      const value = item?.value;
+      if (Array.isArray(value))
+        return value.some((entry) => entry !== "" && entry != null && entry !== SELECT_ALL_VALUE);
+      return value !== "" && value != null && value !== SELECT_ALL_VALUE;
+    };
+
+    // Schema presence is not resolvability, so a zero-values picker is removed
+    // rather than left enabled and blank — but only once its load has settled.
+    // "Settled" is the codebase's own three-flag test (useVariablesManager.ts:221),
+    // not isLoading alone: a parent change clears a chained child's options WITH
+    // isLoading already false (:643/:650, :695-706), so a one-flag test read that
+    // reload window as "genuinely empty" and flickered the Pod picker out of the
+    // DOM on every Namespace change.
+    const isVariableOmitted = (item: any) =>
+      Boolean(
+        item?.curatedOmitWhenValuesEmpty &&
+        !item?.isLoading &&
+        !item?.isVariableLoadingPending &&
+        item?.isVariablePartialLoaded &&
+        Array.isArray(item?.options) &&
+        item.options.length === 0 &&
+        // loadFromUrl marks a URL-restored picker loaded WITHOUT fetching options
+        // (useVariablesManager :880-885), so on a hard refresh a held value is
+        // indistinguishable from a settled-empty list — and hiding it strands a
+        // filter the user cannot see or undo.
+        !holdsSelection(item),
+      );
+
+    // Curated pickers only: a stored dashboard's variables are authored state, and
+    // clearing one there would silently diverge the view from the saved dashboard.
+    const isVariableClearable = (item: any) => Boolean(item?.curatedOmitWhenValuesEmpty);
+
+    // `curatedTabs` narrows a GLOBAL variable to the tabs that declare it, so an
+    // inapplicable picker is not rendered rather than shown disabled. It gates
+    // RENDERING only: the variable stays in variablesData.values so it still
+    // loads and still feeds panel queries on the tabs that do use it.
+    const isVariableOffTab = (item: any) =>
+      Boolean(
+        Array.isArray(item?.curatedTabs) && props.tabId && !item.curatedTabs.includes(props.tabId),
+      );
+
     return {
+      t,
       props,
+      textboxDebounce,
+      isVariableCapped,
+      isVariableOmitted,
+      isVariableOffTab,
+      isVariableClearable,
       variablesData,
       changeInitialVariableValues,
       onVariablesValueUpdated,

@@ -1,7 +1,51 @@
 
 import logsdata from "../../../test-data/logs_data.json";
+import { ingestBase } from '../../playwright-tests/utils/ingest-url.js';
+const http = require('http');
+const https = require('https');
+const nodeFetch = require('node-fetch');
 const testLogger = require('../../playwright-tests/utils/test-logger.js');
 const { getAuthHeaders, getOrgIdentifier } = require('../../playwright-tests/utils/cloud-auth.js');
+
+// node-fetch v2 keep-alive pooling + gzip decompression is the root cause of
+// "Premature close" / ECONNRESET flakiness in CI.
+// Pick the agent by protocol so both local (http://localhost) and cloud/alpha
+// (https://) ingestion URLs work — an http.Agent rejects https:// URLs.
+const noKeepAliveHttpAgent = new http.Agent({ keepAlive: false });
+const noKeepAliveHttpsAgent = new https.Agent({ keepAlive: false });
+const selectAgent = (parsedURL) =>
+  parsedURL.protocol === 'https:' ? noKeepAliveHttpsAgent : noKeepAliveHttpAgent;
+
+async function fetchWithRetry(url, options, maxRetries = 3) {
+  const requestOpts = { ...options, compress: false, agent: selectAgent };
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      const response = await nodeFetch(url, requestOpts);
+      // Retry transient 5xx (alpha returns 503/502 on ingestion during load spikes) —
+      // a bare fetch treats those as success and the caller throws on the first one.
+      // A persistent 5xx still returns after maxRetries, so nothing is masked.
+      if (response.status >= 500 && attempt < maxRetries) {
+        const backoffMs = 800 * (attempt + 1);
+        testLogger.warn('Transient 5xx from ingestion, retrying', { url, status: response.status, attempt: attempt + 1, maxRetries, backoffMs });
+        await new Promise((resolve) => setTimeout(resolve, backoffMs));
+        continue;
+      }
+      return response;
+    } catch (err) {
+      const message = String(err && err.message ? err.message : err);
+      const isTransient = /premature close|ECONNRESET|socket hang up|network|EPIPE|other side closed/i.test(message);
+      if (!isTransient) {
+        testLogger.warn('Non-transient fetch error (not retrying)', { url, error: message });
+        throw err;
+      }
+      if (attempt === maxRetries) throw err;
+      const backoffMs = 500 * (attempt + 1);
+      testLogger.warn('Transient fetch error, retrying ingestion', { url, attempt: attempt + 1, maxRetries, error: message, backoffMs });
+      await new Promise((resolve) => setTimeout(resolve, backoffMs));
+    }
+  }
+}
+
 export class IngestionPage {
   constructor(page) {
     this.page = page;
@@ -10,8 +54,8 @@ export class IngestionPage {
     const orgId = getOrgIdentifier();
     const streamName = "e2e_automate";
     const headers = getAuthHeaders();
-    const fetchResponse = await fetch(
-      `${process.env.INGESTION_URL}/api/${orgId}/${streamName}/_json`,
+    const fetchResponse = await fetchWithRetry(
+      `${ingestBase(process.env.INGESTION_URL)}/api/${orgId}/${streamName}/_json`,
       {
         method: "POST",
         headers: headers,
@@ -43,7 +87,7 @@ export class IngestionPage {
 
     for (const streamName of streams) {
       const fetchResponse = await fetch(
-        `${process.env.INGESTION_URL}/api/${orgId}/${streamName}/_json`,
+        `${ingestBase(process.env.INGESTION_URL)}/api/${orgId}/${streamName}/_json`,
         {
           method: "POST",
           headers: headers,
@@ -70,8 +114,8 @@ export class IngestionPage {
   async ingestionMultiOrg(orgId) {
     const streamName = "e2e_automate";
     const headers = getAuthHeaders();
-    const fetchResponse = await fetch(
-      `${process.env.INGESTION_URL}/api/${orgId}/${streamName}/_json`,
+    const fetchResponse = await fetchWithRetry(
+      `${ingestBase(process.env.INGESTION_URL)}/api/${orgId}/${streamName}/_json`,
       {
         method: "POST",
         headers: headers,
@@ -96,8 +140,8 @@ export class IngestionPage {
 
   async ingestionMultiOrgStream(orgId, streamName) {
     const headers = getAuthHeaders();
-    const fetchResponse = await fetch(
-      `${process.env.INGESTION_URL}/api/${orgId}/${streamName}/_json`,
+    const fetchResponse = await fetchWithRetry(
+      `${ingestBase(process.env.INGESTION_URL)}/api/${orgId}/${streamName}/_json`,
       {
         method: "POST",
         headers: headers,
@@ -154,11 +198,11 @@ export class IngestionPage {
 
     // Ingest data to each stream
     for (const streamName of streams) {
-      const url = `${ingestionUrl}/api/${orgId}/${streamName}/_json`;
+      const url = `${ingestBase(ingestionUrl)}/api/${orgId}/${streamName}/_json`;
       testLogger.debug(`ingestionJoinUnion: Ingesting to stream '${streamName}' at ${url}`);
 
       try {
-        const response = await fetch(url, {
+        const response = await fetchWithRetry(url, {
           method: "POST",
           headers: headers,
           body: JSON.stringify(logsdata),

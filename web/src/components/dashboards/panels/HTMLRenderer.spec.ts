@@ -14,28 +14,31 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { mount, VueWrapper } from "@vue/test-utils";
-import { Quasar } from "quasar";
+import { mount, VueWrapper, flushPromises } from "@vue/test-utils";
 import DOMPurify from "dompurify";
 import HTMLRenderer from "./HTMLRenderer.vue";
+import i18n from "@/locales";
+import { htmlPanelPurifier } from "@/utils/dashboard/htmlPanelSanitizer";
 
-// Mock external dependencies
+// Mock external dependencies.
+// Mutable hoisted state so individual tests can drive the theme that
+// useTheme() -> useStore() reads (the component no longer exposes `store`).
+const mockStoreState = vi.hoisted(() => ({ theme: "light" }));
 vi.mock("vuex", () => ({
   useStore: () => ({
-    state: {
-      theme: "light",
-    },
+    state: mockStoreState,
   }),
 }));
 
 vi.mock("@/utils/dashboard/variables/variablesUtils", () => ({
-  processVariableContent: vi.fn((content, variables, context) => {
+  escapeHtmlValue: vi.fn((value) => value),
+  processVariableContent: vi.fn((content, variables) => {
     // Simple mock implementation that replaces {{variable}} patterns
-    if (!content || typeof content !== 'string') return content;
+    if (!content || typeof content !== "string") return content;
 
     let processedContent = content;
     for (const [key, value] of Object.entries(variables || {})) {
-      const regex = new RegExp(`{{\\s*${key}\\s*}}`, 'g');
+      const regex = new RegExp(`{{\\s*${key}\\s*}}`, "g");
       processedContent = processedContent.replace(regex, String(value));
     }
     return processedContent;
@@ -43,15 +46,7 @@ vi.mock("@/utils/dashboard/variables/variablesUtils", () => ({
 }));
 
 const addHookSpy = vi.spyOn(DOMPurify, "addHook");
-const sanitizeSpy = vi.spyOn(DOMPurify, "sanitize");
-
-const getAfterSanitizeAttributesHook = () => {
-  const hookCall = addHookSpy.mock.calls.find(
-    ([hookName]) => hookName === "afterSanitizeAttributes",
-  );
-
-  return hookCall ? hookCall[1] : undefined;
-};
+const sanitizeSpy = vi.spyOn(htmlPanelPurifier, "sanitize");
 
 describe("HTMLRenderer", () => {
   let wrapper: VueWrapper<any>;
@@ -60,7 +55,7 @@ describe("HTMLRenderer", () => {
     return mount(HTMLRenderer, {
       props,
       global: {
-        plugins: [Quasar],
+        plugins: [i18n],
       },
     });
   };
@@ -73,6 +68,7 @@ describe("HTMLRenderer", () => {
     addHookSpy.mockClear();
     sanitizeSpy.mockClear();
     vi.clearAllMocks();
+    mockStoreState.theme = "light";
   });
 
   afterEach(() => {
@@ -84,41 +80,41 @@ describe("HTMLRenderer", () => {
   describe("Component Initialization", () => {
     it("should render correctly with default props", () => {
       wrapper = createWrapper();
-      
+
       expect(wrapper.exists()).toBe(true);
       expect(wrapper.find('[data-test="html-renderer"]').exists()).toBe(true);
     });
 
     it("should have correct component name", () => {
       wrapper = createWrapper();
-      
+
       expect(wrapper.vm.$options.name).toBe("HTMLRenderer");
     });
 
     it("should initialize with default prop values", () => {
       wrapper = createWrapper();
-      
-      expect(wrapper.props('htmlContent')).toBe("");
-      expect(wrapper.props('variablesData')).toEqual({});
+
+      expect(wrapper.props("htmlContent")).toBe("");
+      expect(wrapper.props("variablesData")).toEqual({});
     });
 
     it("should accept custom prop values", () => {
       const customProps = {
         htmlContent: "<h1>Test Content</h1>",
-        variablesData: { title: "Test Title" }
+        variablesData: { title: "Test Title" },
       };
-      
+
       wrapper = createWrapper(customProps);
-      
-      expect(wrapper.props('htmlContent')).toBe("<h1>Test Content</h1>");
-      expect(wrapper.props('variablesData')).toEqual({ title: "Test Title" });
+
+      expect(wrapper.props("htmlContent")).toBe("<h1>Test Content</h1>");
+      expect(wrapper.props("variablesData")).toEqual({ title: "Test Title" });
     });
   });
 
   describe("HTML Content Rendering", () => {
     it("should render empty content by default", () => {
       wrapper = createWrapper();
-      
+
       const rendererElement = wrapper.find('[data-test="html-renderer"]');
       expect(rendererElement.exists()).toBe(true);
       expect(rendererElement.text()).toBe("");
@@ -126,9 +122,9 @@ describe("HTMLRenderer", () => {
 
     it("should render provided HTML content", () => {
       wrapper = createWrapper({
-        htmlContent: "<h1>Test Heading</h1><p>Test paragraph</p>"
+        htmlContent: "<h1>Test Heading</h1><p>Test paragraph</p>",
       });
-      
+
       const rendererElement = wrapper.find('[data-test="html-renderer"]');
       expect(rendererElement.html()).toContain("<h1>Test Heading</h1>");
       expect(rendererElement.html()).toContain("<p>Test paragraph</p>");
@@ -136,13 +132,13 @@ describe("HTMLRenderer", () => {
 
     it("should update content when htmlContent prop changes", async () => {
       wrapper = createWrapper({
-        htmlContent: "<p>Initial content</p>"
+        htmlContent: "<p>Initial content</p>",
       });
-      
+
       expect(wrapper.find('[data-test="html-renderer"]').html()).toContain("Initial content");
-      
+
       await wrapper.setProps({ htmlContent: "<p>Updated content</p>" });
-      
+
       expect(wrapper.find('[data-test="html-renderer"]').html()).toContain("Updated content");
     });
 
@@ -157,9 +153,9 @@ describe("HTMLRenderer", () => {
           <img src="test.jpg" alt="Test Image" />
         </div>
       `;
-      
+
       wrapper = createWrapper({ htmlContent: complexHtml });
-      
+
       const rendererElement = wrapper.find('[data-test="html-renderer"]');
       expect(rendererElement.html()).toContain('class="container"');
       expect(rendererElement.html()).toContain("<h1>Title</h1>");
@@ -169,7 +165,7 @@ describe("HTMLRenderer", () => {
 
     it("should handle empty or null HTML content", () => {
       wrapper = createWrapper({ htmlContent: null });
-      
+
       const rendererElement = wrapper.find('[data-test="html-renderer"]');
       expect(rendererElement.exists()).toBe(true);
       expect(rendererElement.text()).toBe("");
@@ -178,26 +174,28 @@ describe("HTMLRenderer", () => {
 
   describe("Variable Processing", () => {
     it("should process variables in HTML content", async () => {
-      const { processVariableContent } = await import("@/utils/dashboard/variables/variablesUtils");
+      const { escapeHtmlValue, processVariableContent } =
+        await import("@/utils/dashboard/variables/variablesUtils");
 
       wrapper = createWrapper({
         htmlContent: "<h1>{{title}}</h1><p>Welcome {{userName}}</p>",
-        variablesData: { title: "Dashboard", userName: "John" }
+        variablesData: { title: "Dashboard", userName: "John" },
       });
 
       expect(processVariableContent).toHaveBeenCalledWith(
         "<h1>{{title}}</h1><p>Welcome {{userName}}</p>",
         { title: "Dashboard", userName: "John" },
-        { panelId: undefined, tabId: undefined }
+        { panelId: undefined, tabId: undefined },
+        { escapeValue: escapeHtmlValue },
       );
     });
 
     it("should handle variables with no substitution data", () => {
       wrapper = createWrapper({
         htmlContent: "<p>Hello {{name}}</p>",
-        variablesData: {}
+        variablesData: {},
       });
-      
+
       const rendererElement = wrapper.find('[data-test="html-renderer"]');
       expect(rendererElement.html()).toContain("Hello {{name}}");
     });
@@ -205,14 +203,14 @@ describe("HTMLRenderer", () => {
     it("should update processed content when variables change", async () => {
       wrapper = createWrapper({
         htmlContent: "<h1>{{title}}</h1>",
-        variablesData: { title: "Original" }
+        variablesData: { title: "Original" },
       });
-      
+
       const rendererElement = wrapper.find('[data-test="html-renderer"]');
       expect(rendererElement.html()).toContain("Original");
-      
+
       await wrapper.setProps({ variablesData: { title: "Updated" } });
-      
+
       expect(rendererElement.html()).toContain("Updated");
     });
 
@@ -221,10 +219,10 @@ describe("HTMLRenderer", () => {
         htmlContent: "<div>{{user.name}} - {{user.email}} - {{count}}</div>",
         variablesData: {
           user: { name: "John", email: "john@test.com" },
-          count: 42
-        }
+          count: 42,
+        },
       });
-      
+
       // Variable processing is handled by the mocked function
       expect(wrapper.find('[data-test="html-renderer"]').exists()).toBe(true);
     });
@@ -232,9 +230,9 @@ describe("HTMLRenderer", () => {
     it("should handle undefined variables data", () => {
       wrapper = createWrapper({
         htmlContent: "<p>{{title}}</p>",
-        variablesData: undefined
+        variablesData: undefined,
       });
-      
+
       const rendererElement = wrapper.find('[data-test="html-renderer"]');
       expect(rendererElement.exists()).toBe(true);
     });
@@ -243,69 +241,54 @@ describe("HTMLRenderer", () => {
   describe("Theme Support", () => {
     it("should apply light theme classes by default", () => {
       wrapper = createWrapper();
-      
+
       const rendererElement = wrapper.find('[data-test="html-renderer"]');
-      expect(rendererElement.classes()).toContain('tw:prose');
-      expect(rendererElement.classes()).toContain('tw:prose-sm');
-      expect(rendererElement.classes()).toContain('tw:max-w-none');
-      expect(rendererElement.classes()).not.toContain('tw:prose-invert');
+      expect(rendererElement.classes()).toContain("prose");
+      expect(rendererElement.classes()).toContain("prose-sm");
+      expect(rendererElement.classes()).toContain("max-w-none");
+      expect(rendererElement.classes()).not.toContain("prose-invert");
     });
 
     it("should apply dark theme classes when theme is dark", () => {
-      // Create wrapper with dark theme store from the start
-      wrapper = mount(HTMLRenderer, {
-        global: {
-          plugins: [Quasar],
-          mocks: {
-            store: {
-              state: { theme: "dark" }
-            }
-          }
-        }
-      });
-      
+      // Drive theme via the mocked store before mounting so useTheme()'s
+      // isDark resolves to true on initial render.
+      mockStoreState.theme = "dark";
+      wrapper = createWrapper();
+
       const rendererElement = wrapper.find('[data-test="html-renderer"]');
-      expect(rendererElement.classes()).toContain('tw:prose');
-      expect(rendererElement.classes()).toContain('tw:prose-invert');
+      expect(rendererElement.classes()).toContain("prose");
+      expect(rendererElement.classes()).toContain("prose-invert");
     });
 
     it("should toggle theme classes when theme changes", async () => {
       // Test light theme first
       wrapper = createWrapper();
-      
+
       let rendererElement = wrapper.find('[data-test="html-renderer"]');
-      expect(rendererElement.classes()).not.toContain('tw:prose-invert');
-      
+      expect(rendererElement.classes()).not.toContain("prose-invert");
+
       // Unmount and recreate with dark theme to test the toggle effect
       wrapper.unmount();
-      
-      wrapper = mount(HTMLRenderer, {
-        global: {
-          plugins: [Quasar],
-          mocks: {
-            store: {
-              state: { theme: "dark" }
-            }
-          }
-        }
-      });
-      
+
+      mockStoreState.theme = "dark";
+      wrapper = createWrapper();
+
       rendererElement = wrapper.find('[data-test="html-renderer"]');
-      expect(rendererElement.classes()).toContain('tw:prose-invert');
+      expect(rendererElement.classes()).toContain("prose-invert");
     });
 
     it("should maintain theme classes with content updates", async () => {
+      // Mount already in dark theme, then update content and verify the
+      // prose-invert class persists across the content change.
+      mockStoreState.theme = "dark";
       wrapper = createWrapper({
-        htmlContent: "<p>Initial content</p>"
+        htmlContent: "<p>Initial content</p>",
       });
-      
-      wrapper.vm.store.state.theme = "dark";
-      await wrapper.vm.$nextTick();
-      
+
       await wrapper.setProps({ htmlContent: "<p>Updated content</p>" });
-      
+
       const rendererElement = wrapper.find('[data-test="html-renderer"]');
-      expect(rendererElement.classes()).toContain('tw:prose-invert');
+      expect(rendererElement.classes()).toContain("prose-invert");
       expect(rendererElement.html()).toContain("Updated content");
     });
   });
@@ -313,7 +296,7 @@ describe("HTMLRenderer", () => {
   describe("DOMPurify Integration", () => {
     it("should sanitize HTML content using DOMPurify", async () => {
       wrapper = createWrapper({
-        htmlContent: "<script>alert('xss')</script><p>Safe content</p>"
+        htmlContent: "<script>alert('xss')</script><p>Safe content</p>",
       });
 
       expect(sanitizeSpy).toHaveBeenCalled();
@@ -321,11 +304,11 @@ describe("HTMLRenderer", () => {
 
     it("should sanitize content on every render", async () => {
       wrapper = createWrapper({
-        htmlContent: "<p>Initial</p>"
+        htmlContent: "<p>Initial</p>",
       });
 
       const initialCallCount = sanitizeSpy.mock.calls.length;
-      
+
       await wrapper.setProps({ htmlContent: "<p>Updated</p>" });
 
       expect(sanitizeSpy.mock.calls.length).toBeGreaterThan(initialCallCount);
@@ -334,7 +317,7 @@ describe("HTMLRenderer", () => {
     it("should handle DOMPurify sanitization of processed variables", async () => {
       wrapper = createWrapper({
         htmlContent: "<p>{{content}}</p>",
-        variablesData: { content: "<script>alert('test')</script>Safe text" }
+        variablesData: { content: "<script>alert('test')</script>Safe text" },
       });
 
       expect(sanitizeSpy).toHaveBeenCalled();
@@ -342,120 +325,262 @@ describe("HTMLRenderer", () => {
   });
 
   describe("Iframe Support", () => {
-    const createIframeNode = (attrs: Record<string, string>) => {
-      const attributes = new Map(Object.entries(attrs));
-
-      return {
-        nodeName: "IFRAME",
-        getAttribute: (name: string) => attributes.get(name) || null,
-        setAttribute: (name: string, value: string) => {
-          attributes.set(name, value);
-        },
-        removeAttribute: (name: string) => {
-          attributes.delete(name);
-        },
-        get attributes() {
-          return attributes;
-        },
-      };
-    };
-
     it("should allow iframe tags and attributes through sanitizer", async () => {
       wrapper = createWrapper({
-        htmlContent: "<iframe src=\"https://example.com\" allowfullscreen></iframe>",
+        htmlContent: '<iframe src="https://example.com" allowfullscreen></iframe>',
       });
 
       expect(sanitizeSpy).toHaveBeenCalledWith(
-        "<iframe src=\"https://example.com\" allowfullscreen></iframe>",
+        '<iframe src="https://example.com" allowfullscreen></iframe>',
         expect.objectContaining({
-          ADD_TAGS: ["iframe"],
-          ADD_ATTR: ["allow", "allowfullscreen", "frameborder", "loading", "csp"],
-        })
+          ADD_TAGS: ["iframe", "style"],
+          ADD_ATTR: ["allowfullscreen", "frameborder", "loading", "csp", "target"],
+          FORCE_BODY: true,
+        }),
       );
     });
 
-    it("should enforce iframe hook restrictions", () => {
+    it("should preserve top-level <style> blocks so authors can style content", () => {
       wrapper = createWrapper({
-        htmlContent: "<iframe src=\"http://example.com\" srcdoc=\"<p>X</p>\"></iframe>",
+        htmlContent: '<style>.big { color: red; }</style><div class="big">styled</div>',
       });
 
-      const afterSanitizeAttributesHook = getAfterSanitizeAttributesHook();
-      expect(afterSanitizeAttributesHook).toBeTypeOf("function");
-
-      const node = createIframeNode({
-        src: "http://example.com",
-        srcdoc: "<p>X</p>",
-      });
-
-      afterSanitizeAttributesHook?.(node);
-
-      expect(node.getAttribute("srcdoc")).toBeNull();
-      expect(node.getAttribute("src")).toBeNull();
-      expect(node.getAttribute("sandbox")).toBe("allow-scripts allow-same-origin");
+      const html = wrapper.find('[data-test="html-renderer"]').element.innerHTML;
+      expect(html).toContain(".big { color: red; }");
+      expect(html).toContain('<div class="big">styled</div>');
     });
 
-    it("should preserve https iframe src", () => {
+    it("should prefix author selectors with the panel id so CSS cannot leak outside", () => {
       wrapper = createWrapper({
-        htmlContent: "<iframe src=\"https://example.com\"></iframe>",
+        panelId: "p1",
+        htmlContent: '<style>.big { color: red; }</style><div class="big">styled</div>',
       });
 
-      const afterSanitizeAttributesHook = getAfterSanitizeAttributesHook();
+      const rendererElement = wrapper.find('[data-test="html-renderer"]');
+      expect(rendererElement.attributes("id")).toBe("o2-html-panel-p1");
 
-      const node = createIframeNode({
-        src: "https://example.com",
+      const style = rendererElement.element.querySelector("style");
+      expect(style?.textContent).toContain("#o2-html-panel-p1 .big");
+    });
+
+    it("should remap body/html/:root selectors onto the panel container", () => {
+      wrapper = createWrapper({
+        panelId: "p1",
+        htmlContent:
+          "<style>body { background: black; } html { font-size: 14px; }</style><p>content</p>",
       });
 
-      afterSanitizeAttributesHook?.(node);
+      const style = wrapper.find('[data-test="html-renderer"]').element.querySelector("style");
+      expect(style?.textContent).toContain("#o2-html-panel-p1 { background: black; }");
+      expect(style?.textContent).toContain("#o2-html-panel-p1 { font-size: 14px; }");
+      expect(style?.textContent).not.toMatch(/(^|\s)body\s*\{/);
+    });
 
-      expect(node.getAttribute("src")).toBe("https://example.com");
-      expect(node.getAttribute("sandbox")).toBe("allow-scripts allow-same-origin");
+    it("should prefix selectors inside @media and leave @keyframes untouched", () => {
+      wrapper = createWrapper({
+        panelId: "p1",
+        htmlContent:
+          "<style>@media (min-width: 100px) { .a { color: blue; } } @keyframes spin { from { opacity: 0; } to { opacity: 1; } }</style><p>content</p>",
+      });
+
+      const style = wrapper.find('[data-test="html-renderer"]').element.querySelector("style");
+      expect(style?.textContent).toContain("#o2-html-panel-p1 .a");
+      expect(style?.textContent).toContain("from { opacity: 0; }");
+      expect(style?.textContent).not.toContain("#o2-html-panel-p1 from");
+    });
+
+    it("should still strip script tags when style tags are allowed", () => {
+      wrapper = createWrapper({
+        htmlContent: "<style>.a{}</style><script>alert(1)</scr" + "ipt><p>safe</p>",
+      });
+
+      const html = wrapper.find('[data-test="html-renderer"]').element.innerHTML;
+      expect(html).not.toContain("script");
+      expect(html).toContain("<p>safe</p>");
+    });
+
+    it("should give the content wrapper min-height 100% so it fills the panel yet grows with content", () => {
+      wrapper = createWrapper();
+
+      // Was inline `style="min-height:100%"`; now the `min-h-full` utility.
+      expect(wrapper.find('[data-test="html-renderer"]').classes()).toContain("min-h-full");
+    });
+  });
+
+  describe("Style rewriting and iframe hardening", () => {
+    const CONTENT_PAYLOAD =
+      '<style>a{content:"\\3c/style\\3e\\3cimg src=x onerror=alert(1)\\3e"}</style><p>hi</p>';
+    const SELECTOR_PAYLOAD =
+      '<style>a[title="\\3c/style\\3e\\3cimg src=x onerror=alert(1)\\3e"]{color:red}</style>';
+
+    const cssUnescape = (text: string) =>
+      text.replace(/\\([0-9a-fA-F]{1,6})\s?/g, (_m, hex: string) =>
+        String.fromCodePoint(parseInt(hex, 16)),
+      );
+
+    // jsdom keeps string escapes on serialize, while Chromium decodes them; this mimics Chromium.
+    class ChromiumLikeSheet {
+      cssRules: { type: number; selectorText: string; body: string; cssText: string }[] = [];
+
+      replaceSync(text: string) {
+        const decoded = cssUnescape(text);
+        const open = decoded.indexOf("{");
+        const rule = {
+          type: CSSRule.STYLE_RULE,
+          selectorText: decoded.slice(0, open).trim(),
+          body: decoded.slice(open + 1, decoded.lastIndexOf("}")).trim(),
+          get cssText() {
+            return `${this.selectorText} { ${this.body} }`;
+          },
+        };
+        this.cssRules = [rule];
+      }
+    }
+
+    const expectNoMarkupEscape = (root: Element) => {
+      expect(root.querySelector("img")).toBeNull();
+      root.querySelectorAll("style").forEach((styleEl) => {
+        expect(styleEl.textContent ?? "").not.toMatch(/<\/style/i);
+      });
+    };
+
+    afterEach(() => {
+      vi.unstubAllGlobals();
+    });
+
+    it("never lets a decoded CSS string close the style element", () => {
+      vi.stubGlobal("CSSStyleSheet", ChromiumLikeSheet);
+      wrapper = createWrapper({ panelId: "p1", htmlContent: CONTENT_PAYLOAD });
+
+      expectNoMarkupEscape(wrapper.find('[data-test="html-renderer"]').element);
+      expect(wrapper.find('[data-test="html-renderer"]').text()).toContain("hi");
+    });
+
+    it("never lets a decoded attribute selector close the style element", () => {
+      wrapper = createWrapper({ panelId: "p1", htmlContent: SELECTOR_PAYLOAD });
+
+      expectNoMarkupEscape(wrapper.find('[data-test="html-renderer"]').element);
+    });
+
+    it("does not register hooks on the shared DOMPurify instance", () => {
+      for (let i = 0; i < 3; i++) {
+        createWrapper({ htmlContent: '<iframe src="https://example.com"></iframe>' }).unmount();
+      }
+
+      expect(addHookSpy).not.toHaveBeenCalled();
+      const shared = DOMPurify.sanitize('<iframe src="https://example.com"></iframe>', {
+        ADD_TAGS: ["iframe"],
+      });
+      expect(shared).not.toContain("sandbox");
+    });
+
+    it("strips the allow attribute so an iframe cannot be delegated device permissions", () => {
+      wrapper = createWrapper({
+        htmlContent: '<iframe src="https://example.com" allow="camera; microphone"></iframe>',
+      });
+
+      const iframe = wrapper.find('[data-test="html-renderer"]').element.querySelector("iframe");
+      expect(iframe).not.toBeNull();
+      expect(iframe?.hasAttribute("allow")).toBe(false);
+    });
+
+    it("sandboxes a cross-origin https iframe and keeps its src", () => {
+      wrapper = createWrapper({
+        htmlContent: '<iframe src="https://example.com/embed" allowfullscreen></iframe>',
+      });
+
+      const iframe = wrapper.find('[data-test="html-renderer"]').element.querySelector("iframe");
+      expect(iframe?.getAttribute("src")).toBe("https://example.com/embed");
+      expect(iframe?.getAttribute("sandbox")).toBe("allow-scripts allow-same-origin");
+      expect(iframe?.hasAttribute("allowfullscreen")).toBe(true);
+    });
+
+    it("removes srcdoc from an iframe that has no src", () => {
+      wrapper = createWrapper({
+        htmlContent: '<iframe srcdoc="<p>X</p>"></iframe>',
+      });
+
+      const iframe = wrapper.find('[data-test="html-renderer"]').element.querySelector("iframe");
+      expect(iframe?.hasAttribute("srcdoc")).toBe(false);
+      expect(iframe?.getAttribute("sandbox")).toBe("allow-scripts allow-same-origin");
+    });
+
+    it("shows a notice in place of an iframe whose src is refused", async () => {
+      wrapper = createWrapper({
+        htmlContent:
+          `<p>before</p><iframe src="${window.location.origin}/web/logs"></iframe>` +
+          '<iframe src="http://example.com" srcdoc="<p>X</p>"></iframe><p>after</p>',
+      });
+      await flushPromises();
+
+      const content = wrapper.find('[data-test="html-renderer"]').element;
+      const notices = content.querySelectorAll('[data-test="html-renderer-blocked-embed"]');
+      expect(content.querySelector("iframe")).toBeNull();
+      expect(notices).toHaveLength(2);
+      expect(notices[0].textContent?.trim()).toBe(i18n.global.t("dashboard.htmlPanelEmbedBlocked"));
+      expect(content.textContent).toMatch(/before[\s\S]*after/);
+    });
+
+    it("shows no notice for an allowed embed and drops notices when the content changes", async () => {
+      wrapper = createWrapper({
+        htmlContent: `<iframe src="${window.location.origin}/web"></iframe>`,
+      });
+      await flushPromises();
+      expect(wrapper.findAll('[data-test="html-renderer-blocked-embed"]')).toHaveLength(1);
+
+      await wrapper.setProps({ htmlContent: '<iframe src="https://example.com/embed"></iframe>' });
+      await flushPromises();
+
+      expect(wrapper.findAll('[data-test="html-renderer-blocked-embed"]')).toHaveLength(0);
+      expect(wrapper.find("iframe").attributes("src")).toBe("https://example.com/embed");
     });
   });
 
   describe("Layout and Styling", () => {
     it("should have correct container styling", () => {
       wrapper = createWrapper();
-      
-      const container = wrapper.find('.scroll');
+
+      const container = wrapper.find('[data-test="html-renderer-scroll-container"]');
       expect(container.exists()).toBe(true);
-      expect(container.attributes('style')).toContain('width: 100%');
-      expect(container.attributes('style')).toContain('height: 100%');
-      expect(container.attributes('style')).toContain('overflow: auto');
+      // Sizing/overflow moved from an inline style to Tailwind utilities.
+      expect(container.classes()).toContain("w-full");
+      expect(container.classes()).toContain("h-full");
+      expect(container.classes()).toContain("overflow-auto");
     });
 
     it("should maintain responsive design classes", () => {
       wrapper = createWrapper();
-      
+
       const rendererElement = wrapper.find('[data-test="html-renderer"]');
-      expect(rendererElement.classes()).toContain('tw:prose');
-      expect(rendererElement.classes()).toContain('tw:prose-sm');
-      expect(rendererElement.classes()).toContain('tw:max-w-none');
+      expect(rendererElement.classes()).toContain("prose");
+      expect(rendererElement.classes()).toContain("prose-sm");
+      expect(rendererElement.classes()).toContain("max-w-none");
     });
 
     it("should handle overflow content properly", () => {
       const longContent = "<p>".repeat(100) + "Long content</p>".repeat(100);
-      
+
       wrapper = createWrapper({ htmlContent: longContent });
-      
-      const container = wrapper.find('.scroll');
-      expect(container.attributes('style')).toContain('overflow: auto');
+
+      const container = wrapper.find('[data-test="html-renderer-scroll-container"]');
+      expect(container.classes()).toContain("overflow-auto");
     });
   });
 
   describe("Props Validation and Edge Cases", () => {
     it("should handle string htmlContent prop", () => {
       wrapper = createWrapper({
-        htmlContent: "<p>String content</p>"
+        htmlContent: "<p>String content</p>",
       });
-      
-      expect(wrapper.props('htmlContent')).toBe("<p>String content</p>");
+
+      expect(wrapper.props("htmlContent")).toBe("<p>String content</p>");
     });
 
     it("should handle empty string htmlContent", () => {
       wrapper = createWrapper({
-        htmlContent: ""
+        htmlContent: "",
       });
-      
+
       const rendererElement = wrapper.find('[data-test="html-renderer"]');
       expect(rendererElement.text()).toBe("");
     });
@@ -464,35 +589,35 @@ describe("HTMLRenderer", () => {
       const variablesData = {
         title: "Test",
         count: 123,
-        nested: { value: "deep" }
+        nested: { value: "deep" },
       };
-      
+
       wrapper = createWrapper({ variablesData });
-      
-      expect(wrapper.props('variablesData')).toEqual(variablesData);
+
+      expect(wrapper.props("variablesData")).toEqual(variablesData);
     });
 
     it("should handle empty variablesData object", () => {
       wrapper = createWrapper({
-        variablesData: {}
+        variablesData: {},
       });
-      
-      expect(wrapper.props('variablesData')).toEqual({});
+
+      expect(wrapper.props("variablesData")).toEqual({});
     });
 
     it("should handle rapid prop changes", async () => {
       wrapper = createWrapper({
         htmlContent: "<p>Initial</p>",
-        variablesData: { value: "initial" }
+        variablesData: { value: "initial" },
       });
-      
+
       for (let i = 0; i < 5; i++) {
         await wrapper.setProps({
           htmlContent: `<p>Content ${i}</p>`,
-          variablesData: { value: `value${i}` }
+          variablesData: { value: `value${i}` },
         });
       }
-      
+
       expect(wrapper.find('[data-test="html-renderer"]').html()).toContain("Content 4");
     });
   });
@@ -501,32 +626,32 @@ describe("HTMLRenderer", () => {
     it("should initialize computed properties correctly", () => {
       wrapper = createWrapper({
         htmlContent: "<p>{{test}}</p>",
-        variablesData: { test: "value" }
+        variablesData: { test: "value" },
       });
-      
+
       expect(wrapper.vm.processedContent).toBeDefined();
-      expect(wrapper.vm.DOMPurify).toBeDefined();
-      expect(wrapper.vm.store).toBeDefined();
+      // Component now exposes useTheme()'s isDark instead of a raw store.
+      expect(wrapper.vm.isDark).toBe(false);
     });
 
     it("should handle component unmounting cleanly", () => {
       wrapper = createWrapper();
-      
+
       expect(() => wrapper.unmount()).not.toThrow();
     });
 
     it("should maintain reactivity for computed properties", async () => {
       wrapper = createWrapper({
         htmlContent: "<p>{{title}}</p>",
-        variablesData: { title: "Initial" }
+        variablesData: { title: "Initial" },
       });
-      
+
       const initialProcessed = wrapper.vm.processedContent;
-      
+
       await wrapper.setProps({
-        variablesData: { title: "Updated" }
+        variablesData: { title: "Updated" },
       });
-      
+
       expect(wrapper.vm.processedContent).not.toBe(initialProcessed);
     });
   });
@@ -534,11 +659,11 @@ describe("HTMLRenderer", () => {
   describe("Error Handling", () => {
     it("should handle malformed HTML gracefully", () => {
       const malformedHtml = "<div><p>Unclosed tags<div><span>";
-      
+
       expect(() => {
         wrapper = createWrapper({ htmlContent: malformedHtml });
       }).not.toThrow();
-      
+
       expect(wrapper.exists()).toBe(true);
     });
 
@@ -546,28 +671,28 @@ describe("HTMLRenderer", () => {
       expect(() => {
         wrapper = createWrapper({
           htmlContent: null,
-          variablesData: null
+          variablesData: null,
         });
       }).not.toThrow();
-      
+
       expect(wrapper.exists()).toBe(true);
     });
 
     it("should handle very large content", () => {
       const largeContent = "<p>Large content</p>".repeat(1000);
-      
+
       expect(() => {
         wrapper = createWrapper({ htmlContent: largeContent });
       }).not.toThrow();
-      
+
       expect(wrapper.exists()).toBe(true);
     });
 
     it("should handle special characters in content", () => {
       const specialContent = "<p>Special characters: &amp; &lt; &gt;</p>";
-      
+
       wrapper = createWrapper({ htmlContent: specialContent });
-      
+
       expect(wrapper.exists()).toBe(true);
       expect(wrapper.find('[data-test="html-renderer"]').exists()).toBe(true);
     });

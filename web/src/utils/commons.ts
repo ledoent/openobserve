@@ -15,15 +15,48 @@
 
 //Dashboard Manipulation Functions
 
+import { dashboardsByFolderQuery } from "@/services/dashboards.queries";
+import { foldersQuery } from "@/services/common.queries";
+import { dashboardKeys } from "@/services/dashboards.querykeys";
+import { folderKeys } from "@/services/common.querykeys";
+import { queryClient } from "@/composables/query/queryClient";
+import { fetchInto } from "@/composables/query/fetchInto";
+import { dropDashboardPanelCache, dropPanelCache } from "@/composables/dashboard/usePanelCache";
 import dashboardService from "../services/dashboards";
-import { toRaw } from "vue";
-import { date } from "quasar";
-import { convertDashboardSchemaVersion } from "./dashboard/convertDashboardSchemaVersion";
+import { subtractRelativeTime } from "@/utils/date";
+import {
+  CURRENT_DASHBOARD_SCHEMA_VERSION,
+  convertDashboardSchemaVersion,
+} from "./dashboard/convertDashboardSchemaVersion";
+import { same } from "./dashboard/saveConflict";
+import { normalizeReservedTimestampAlias } from "./dashboard/timestampAliasRewrite";
 import commonService from "../services/common";
-
+import { gt, type TranslateFn } from "@/types/i18n";
+import { findPanelById } from "./dashboard/findPanel";
+import { deletePanelDraftsFor } from "@/composables/dashboard/usePanelDraft";
+import { deleteEditorDraftsFor } from "@/utils/drafts/editorDraftStore";
+import { toRaw, type Ref } from "vue";
+import { dashboardSaveConflictState } from "@/composables/dashboard/dashboardSaveConflictState";
+import { pruneAnnotationSourcePanels } from "@/utils/dashboard/pruneAnnotationSourcePanels";
 
 let moment: any;
 let momentInitialized = false;
+
+export interface LoadedDashboardVersion {
+  hash: string;
+  updatedAt: number | null;
+  /** The schema version the server stores, before the browser upgrades it on load. */
+  storedVersion: number;
+  snapshot: any;
+}
+
+const loadedDashboardVersions = new Map<string, LoadedDashboardVersion>();
+
+// A dashboard object that lost a save conflict keeps saving against its own base hash, so a stale screen can never silently overwrite.
+const staleDashboardHashes = new WeakMap<object, string>();
+
+// A conflict closed without a choice keeps every later save on the old base hash, so it reopens the dialog instead of saving silently.
+const unresolvedDashboardConflicts = new Map<string, LoadedDashboardVersion>();
 
 const importMoment = async () => {
   if (!momentInitialized) {
@@ -41,12 +74,8 @@ export const modifySQLQuery = async (
 ) => {
   await importMoment();
 
-  const startTime = moment(String(currentTimeObj.start_time)).format(
-    "YYYY-MM-DDThh:mm:ssZ",
-  );
-  const endTime = moment(String(currentTimeObj.end_time)).format(
-    "YYYY-MM-DDThh:mm:ssZ",
-  );
+  const startTime = moment(String(currentTimeObj.start_time)).format("YYYY-MM-DDThh:mm:ssZ");
+  const endTime = moment(String(currentTimeObj.end_time)).format("YYYY-MM-DDThh:mm:ssZ");
   const replaceString = `time_range(${timestampColumn},'${startTime}', '${endTime}')`;
   let modString: String = "";
 
@@ -62,7 +91,7 @@ export const modifySQLQuery = async (
   return modString;
 };
 
-// ----------- NEW Methods to retrieve dashboard data
+// ----------- Methods to retrieve dashboard data
 export function getConsumableDateTime(dateObj: any) {
   if (dateObj.tab == "relative") {
     // watcher issue based on changeRelativeDate() in logs/Index.vue
@@ -72,7 +101,7 @@ export function getConsumableDateTime(dateObj: any) {
 
     let period = "";
     let periodValue = 0;
-    // quasar does not support arithmetic on weeks. convert to days.
+    // arithmetic on weeks is not supported; convert to days.
 
     if (dateObj.relative.period.label.toLowerCase() == "weeks") {
       period = "days";
@@ -90,10 +119,7 @@ export function getConsumableDateTime(dateObj: any) {
     //   searchObj.data.resultGrid.currentDateTime = endTimeStamp;
     // }
 
-    const startTimeStamp = date.subtractFromDate(
-      endTimeStamp,
-      JSON.parse(subtractObject),
-    );
+    const startTimeStamp = subtractRelativeTime(endTimeStamp, JSON.parse(subtractObject));
 
     return {
       start_time: startTimeStamp,
@@ -104,9 +130,7 @@ export function getConsumableDateTime(dateObj: any) {
     if (dateObj.absolute.date.from == "" && dateObj.absolute.startTime == "") {
       start = new Date();
     } else {
-      start = new Date(
-        dateObj.absolute.date.from + " " + dateObj.absolute.startTime,
-      );
+      start = new Date(dateObj.absolute.date.from + " " + dateObj.absolute.startTime);
     }
     if (dateObj.absolute.date.to == "" && dateObj.absolute.endTime == "") {
       end = new Date();
@@ -127,94 +151,104 @@ export function getConsumableDateTime(dateObj: any) {
 //get all dashboards by folderId
 //api call
 //save to store
-export const getAllDashboards = async (store: any, folderId: any) => {
+const applyDashboards = (store: any, folderId: any, dashboards: any[]) => {
+  const migratedDashboards = dashboards.map((dashboard: any) => ({
+    dashboard: {
+      version: dashboard.version,
+      folderId: dashboard.folder_id,
+      folderName: dashboard.folder_name,
+      dashboardId: dashboard.dashboard_id,
+      title: dashboard.title,
+      description: dashboard.description,
+      role: dashboard.role,
+      owner: dashboard.owner,
+      created: dashboard.created,
+    },
+    hash: dashboard.hash.toString(),
+  }));
+
+  const sorted = migratedDashboards
+    .map((dashboard: any) => dashboard.dashboard)
+    .sort((a: any, b: any) => b.created.localeCompare(a.created));
+
+  // save to store
+  store.dispatch("setAllDashboardList", {
+    ...store.state.organizationData.allDashboardList,
+    [folderId]: sorted,
+  });
+
+  // Returned as well as stored: Dashboards.vue assigns the result straight to
+  // its table rows.
+  return sorted;
+};
+
+export const getAllDashboards = async (store: any, folderId: any, force = false) => {
   //call only if we have folderId
   if (!folderId) return;
-  try {
-    // api call
-    const res = await dashboardService.list(
-      0,
-      1000,
-      "name",
-      false,
-      "",
-      store.state.selectedOrganization.identifier,
-      folderId,
-      //adding empty string to avoid undefined error as we have added title param in api
-      "",
-    );
-
-    const migratedDashboards = res.data.dashboards.map((dashboard: any) => ({
-      dashboard: {
-        version: dashboard.version,
-        folderId: dashboard.folder_id,
-        folderName: dashboard.folder_name,
-        dashboardId: dashboard.dashboard_id,
-        title: dashboard.title,
-        description: dashboard.description,
-        role: dashboard.role,
-        owner: dashboard.owner,
-        created: dashboard.created,
-      },
-      hash: dashboard.hash.toString(),
-    }));
-
-    // save to store
-    store.dispatch("setAllDashboardList", {
-      ...store.state.organizationData.allDashboardList,
-      [folderId]: migratedDashboards
-        .map((dashboard: any) => dashboard.dashboard)
-        .sort((a: any, b: any) => b.created.localeCompare(a.created)),
+  const org = store.state.selectedOrganization.identifier;
+  // Reads the query cache; `force` is for post-mutation reloads, which must
+  // reach the server.
+  const options = dashboardsByFolderQuery(org, folderId);
+  if (force) {
+    await queryClient.invalidateQueries({
+      queryKey: options.queryKey,
+      exact: true,
+      refetchType: "none",
     });
-  } catch (error) {
-    // handle error
-    throw error;
   }
+  const dashboards = await queryClient.fetchQuery(options);
+
+  return applyDashboards(store, folderId, dashboards);
+};
+
+/**
+ * Read a folder's dashboards into the page.
+ *
+ * Wraps the query's own `load` so the mapping and the Vuex bridge happen once,
+ * here. The extra step over a plain `load` is the fallback: when the query
+ * entry has been evicted but the store still holds the folder, that copy paints
+ * rather than the table going empty while the request runs.
+ */
+export const loadDashboardsByFolderId = (
+  store: any,
+  folderId: any,
+  opts: { apply: (rows: any[]) => void; loading?: Ref<boolean> },
+) => {
+  const org = store.state.selectedOrganization.identifier;
+  const fallback =
+    queryClient.getQueryData(dashboardKeys.byFolder(org, folderId)) === undefined
+      ? store.state.organizationData.allDashboardList[String(folderId)]
+      : undefined;
+  if (fallback) {
+    opts.apply(fallback);
+    if (opts.loading) opts.loading.value = false;
+  }
+
+  return fetchInto(dashboardsByFolderQuery(org, folderId), {
+    apply: (list: any[]) => opts.apply(applyDashboards(store, folderId, list)),
+    ...(fallback ? {} : { loading: opts.loading }),
+  });
 };
 export const getFoldersListByType = async (store: any, type: any) => {
-  try {
-    let folders = (
-      await commonService.list_Folders(
-        store.state.selectedOrganization.identifier,
-        type
-      )
-    ).data.list;
+  // Reads the query cache: within the tier's staleTime a remount is a cache hit
+  // instead of a request, and concurrent callers share one in-flight fetch.
+  const folders = await queryClient.fetchQuery(
+    foldersQuery(store.state.selectedOrganization.identifier, type),
+  );
 
-    // get default folder and append it to top
-    let defaultFolder = folders.find((it: any) => it.folderId == "default");
-    folders = folders.filter((it: any) => it.folderId != "default");
+  // Bridge for consumers still reading Vuex directly. Deleted with the last one.
+  store.dispatch("setFoldersByType", { [type]: folders });
 
-    if (!defaultFolder) {
-      defaultFolder = {
-        name: "default",
-        folderId: "default",
-        description: "default",
-      };
-    }
-
-    store.dispatch("setFoldersByType", {
-      [type]: [
-        defaultFolder,
-        ...folders.sort((a: any, b: any) => a.name.localeCompare(b.name)),
-      ],
-    });
-
-    return store.state.organizationData.foldersByType[type];
-  } catch (error) {
-    throw error;
-  }
+  return store.state.organizationData.foldersByType[type];
 };
 
 //get all dashboards by folderId if not there then call api else return from store
 export const getAllDashboardsByFolderId = async (store: any, folderId: any) => {
-  try {
-    if (!store.state.organizationData.allDashboardList[folderId]) {
-      await getAllDashboards(store, folderId);
-    }
-    return store.state.organizationData.allDashboardList[folderId];
-  } catch (error) {
-    throw error;
-  }
+  // No Vuex short-circuit: that made the store a second cache layer that never
+  // revalidated, so a folder fetched once stayed frozen for the session. The
+  // query's own staleTime governs instead.
+  await getAllDashboards(store, folderId);
+  return store.state.organizationData.allDashboardList[folderId];
 };
 
 export const getTabDataFromTabId = (dashboardData: any, tabId: any) => {
@@ -243,91 +277,66 @@ export const addPanel = async (
   panelData: any,
   folderId: any,
   tabId: any,
-  variablesToUpdate?: { variableNames: string[], newPanelId: string },
+  variablesToUpdate?: { variableNames: string[]; newPanelId: string },
   newVariables?: any[],
 ) => {
-  try {
-    // get the object of panel data
-    // find the dashboard and add the panel data to dashboard object
-    // call the update dashboard function
+  // get the object of panel data
+  // find the dashboard and add the panel data to dashboard object
+  // call the update dashboard function
 
-    const currentDashboard = await getDashboard(store, dashboardId, folderId);
+  const currentDashboard = await getDashboard(store, dashboardId, folderId);
 
-    // Add new variables first (from Add Panel session)
-    if (newVariables && newVariables.length > 0) {
-      if (!currentDashboard.variables) {
-        currentDashboard.variables = { list: [] };
+  // Add new variables first (from Add Panel session)
+  if (newVariables && newVariables.length > 0) {
+    if (!currentDashboard.variables) {
+      currentDashboard.variables = { list: [] };
+    }
+    if (!currentDashboard.variables.list) {
+      currentDashboard.variables.list = [];
+    }
+
+    newVariables.forEach((v: any) => {
+      // Check for duplicates
+      const index = currentDashboard.variables.list.findIndex(
+        (existing: any) => existing.name === v.name,
+      );
+      if (index === -1) {
+        currentDashboard.variables.list.push(v);
+      } else {
+        // If it exists, overwrite it (in case it was updated)
+        currentDashboard.variables.list[index] = v;
       }
-      if (!currentDashboard.variables.list) {
-        currentDashboard.variables.list = [];
-      }
+    });
+  }
 
-      newVariables.forEach((v: any) => {
-        // Check for duplicates
-        const index = currentDashboard.variables.list.findIndex(
-          (existing: any) => existing.name === v.name,
-        );
-        if (index === -1) {
-          currentDashboard.variables.list.push(v);
-        } else {
-          // If it exists, overwrite it (in case it was updated)
-          currentDashboard.variables.list[index] = v;
+  // Update variables if needed (for variables created from Add Panel that use "current_panel")
+  if (variablesToUpdate && variablesToUpdate.variableNames.length > 0) {
+    currentDashboard.variables?.list?.forEach((variable: any) => {
+      if (variablesToUpdate.variableNames.includes(variable.name)) {
+        // Check if variable has "current_panel" in panels array
+        if (variable.panels?.includes("current_panel")) {
+          // Replace "current_panel" with the actual panel ID
+          variable.panels = variable.panels.map((id: string) =>
+            id === "current_panel" ? variablesToUpdate.newPanelId : id,
+          );
         }
-      });
-    }
-
-    // Update variables if needed (for variables created from Add Panel that use "current_panel")
-    if (variablesToUpdate && variablesToUpdate.variableNames.length > 0) {
-      currentDashboard.variables?.list?.forEach((variable: any) => {
-        if (variablesToUpdate.variableNames.includes(variable.name)) {
-          // Check if variable has "current_panel" in panels array
-          if (variable.panels?.includes("current_panel")) {
-            // Replace "current_panel" with the actual panel ID
-            variable.panels = variable.panels.map((id: string) =>
-              id === "current_panel" ? variablesToUpdate.newPanelId : id,
-            );
-          }
-        }
-      });
-    }
-
-    // find tab from tabId
-    const tab = getTabDataFromTabId(currentDashboard, tabId);
-
-    if (!tab.panels) {
-      tab.panels = [];
-    }
-
-    const { maxI, maxY, lastPanel } = getMaxIAndMaxYFromTab(tab);
-
-    const newLayoutObj = {
-      x: 0,
-      y: tab.panels?.length > 0 ? maxY + 20 : 0,
-      w: 96,
-      h: 18,
-      i: maxI + 1,
-      panelId: panelData.id,
-      static: false,
-    };
-
-    // check if last panel has enthough space to add new panel
-    if (tab.panels.length > 0) {
-      //check if new panel can be added
-      if (192 - (lastPanel.layout.x + lastPanel.layout.w) >= newLayoutObj.w) {
-        newLayoutObj.y = lastPanel.layout.y;
-        newLayoutObj.x = lastPanel.layout.x + lastPanel.layout.w;
       }
-    }
+    });
+  }
 
-    // if (!currentDashboard.layouts) {
-    //   currentDashboard.layouts = [];
-    // }
-    // currentDashboard.layouts.push(newLayoutObj);
+  // find tab from tabId
+  const tab = getTabDataFromTabId(currentDashboard, tabId);
+  if (!tab) return;
 
-    //set layout of new panel
-    panelData.layout = newLayoutObj;
-    tab.panels.push(panelData);
+  if (!tab.panels) {
+    tab.panels = [];
+  }
 
+  // A save that lost a conflict left this panel in the working copy; saving it again replaces it instead of adding a twin.
+  const existingIndex = tab.panels.findIndex((panel: any) => panel.id === panelData.id);
+  if (existingIndex !== -1) {
+    panelData.layout = tab.panels[existingIndex].layout;
+    tab.panels[existingIndex] = panelData;
     return await updateDashboard(
       store,
       store.state.selectedOrganization.identifier,
@@ -335,49 +344,78 @@ export const addPanel = async (
       currentDashboard,
       folderId ?? "default",
     );
-  } catch (error) {
-    throw error;
   }
+
+  const { maxI, maxY, lastPanel } = getMaxIAndMaxYFromTab(tab);
+
+  const newLayoutObj = {
+    x: 0,
+    y: tab.panels?.length > 0 ? maxY + 20 : 0,
+    w: 96,
+    h: 18,
+    i: maxI + 1,
+    panelId: panelData.id,
+    static: false,
+  };
+
+  // check if last panel has enthough space to add new panel
+  if (tab.panels.length > 0) {
+    //check if new panel can be added
+    if (192 - (lastPanel.layout.x + lastPanel.layout.w) >= newLayoutObj.w) {
+      newLayoutObj.y = lastPanel.layout.y;
+      newLayoutObj.x = lastPanel.layout.x + lastPanel.layout.w;
+    }
+  }
+
+  // if (!currentDashboard.layouts) {
+  //   currentDashboard.layouts = [];
+  // }
+  // currentDashboard.layouts.push(newLayoutObj);
+
+  //set layout of new panel
+  panelData.layout = newLayoutObj;
+  tab.panels.push(panelData);
+
+  return await updateDashboard(
+    store,
+    store.state.selectedOrganization.identifier,
+    dashboardId,
+    currentDashboard,
+    folderId ?? "default",
+  );
 };
 
 export const addVariable = async (
+  t: TranslateFn,
   store: any,
   dashboardId: any,
   variableData: any,
   folderId: any,
 ) => {
-  try {
-    const currentDashboard: any = await getDashboard(
-      store,
-      dashboardId,
-      folderId,
-    );
-    if (!currentDashboard.variables) {
-      currentDashboard.variables = {};
-      currentDashboard.variables.showDynamicFilters = false;
-      currentDashboard.variables.list = [];
-    }
-
-    const variableExists = currentDashboard.variables.list.filter(
-      (it: any) => it.name == variableData.name,
-    );
-
-    if (variableExists.length) {
-      throw new Error("Variable with same name already exists");
-    }
-
-    currentDashboard.variables.list.push(variableData);
-
-    return await updateDashboard(
-      store,
-      store.state.selectedOrganization.identifier,
-      dashboardId,
-      currentDashboard,
-      folderId ?? "default",
-    );
-  } catch (error) {
-    throw error;
+  const currentDashboard: any = await getDashboard(store, dashboardId, folderId);
+  if (!currentDashboard.variables) {
+    currentDashboard.variables = {};
+    currentDashboard.variables.showDynamicFilters = false;
+    currentDashboard.variables.list = [];
   }
+
+  const variableExists = currentDashboard.variables.list.filter(
+    (it: any) => it.name == variableData.name,
+  );
+
+  if (variableExists.length) {
+    throw new Error(t("dashboard.variableNameAlreadyExists"));
+  }
+
+  currentDashboard.variables.list.push(variableData);
+
+  return await updateDashboard(
+    store,
+    store.state.selectedOrganization.identifier,
+    dashboardId,
+    currentDashboard,
+    folderId ?? "default",
+  );
 };
 
 export const deleteVariable = async (
@@ -386,29 +424,25 @@ export const deleteVariable = async (
   variableName: any,
   folderId: any,
 ) => {
-  try {
-    // get the object of panel id
-    // find the dashboard and remove the panel data to dashboard object
-    // call the update dashboard function
-    const currentDashboard = await getDashboard(store, dashboardId, folderId);
+  // get the object of panel id
+  // find the dashboard and remove the panel data to dashboard object
+  // call the update dashboard function
+  const currentDashboard = await getDashboard(store, dashboardId, folderId);
 
-    //remove panel from current dashboard
-    const variableIndex = currentDashboard.variables.list.findIndex(
-      (variable: any) => variable.name == variableName,
-    );
-    currentDashboard.variables.list.splice(variableIndex, 1);
-    currentDashboard.variables.list = currentDashboard.variables.list;
+  //remove panel from current dashboard
+  const variableIndex = currentDashboard.variables.list.findIndex(
+    (variable: any) => variable.name == variableName,
+  );
+  if (variableIndex === -1) return;
+  currentDashboard.variables.list.splice(variableIndex, 1);
 
-    return await updateDashboard(
-      store,
-      store.state.selectedOrganization.identifier,
-      dashboardId,
-      currentDashboard,
-      folderId ?? "default",
-    );
-  } catch (error) {
-    throw error;
-  }
+  return await updateDashboard(
+    store,
+    store.state.selectedOrganization.identifier,
+    dashboardId,
+    currentDashboard,
+    folderId ?? "default",
+  );
 };
 
 export const deletePanel = async (
@@ -418,80 +452,83 @@ export const deletePanel = async (
   folderId: any,
   tabId: any,
 ) => {
-  try {
-    // get the object of panel id
-    // find the dashboard and remove the panel data to dashboard object
-    // call the update dashboard function
-    const currentDashboard = await getDashboard(store, dashboardId, folderId);
+  // get the object of panel id
+  // find the dashboard and remove the panel data to dashboard object
+  // call the update dashboard function
+  const currentDashboard = await getDashboard(store, dashboardId, folderId);
 
-    // find tab from tabId
-    const tab = getTabDataFromTabId(currentDashboard, tabId);
+  // find tab from tabId
+  const tab = getTabDataFromTabId(currentDashboard, tabId);
 
-    //remove panel from current dashboard
-    const panelIndex = tab.panels.findIndex(
-      (panel: any) => panel.id == panelId,
-    );
-    tab.panels.splice(panelIndex, 1);
-    // currentDashboard.panels = currentDashboard.panels;
+  //remove panel from current dashboard
+  const panelIndex = tab?.panels?.findIndex((panel: any) => panel.id == panelId) ?? -1;
+  // The panel may already be gone from this copy; splice(-1, 1) would drop the last panel instead.
+  if (panelIndex === -1) return;
+  tab.panels.splice(panelIndex, 1);
+  // currentDashboard.panels = currentDashboard.panels;
 
-    //remove layout from current dashboard
-    // const layoutIndex = currentDashboard.layouts.findIndex(
-    //   (layout: any) => layout.panelId == panelId
-    // );
-    // currentDashboard.layouts.splice(layoutIndex, 1);
-    // currentDashboard.layouts = currentDashboard.layouts;
+  //remove layout from current dashboard
+  // const layoutIndex = currentDashboard.layouts.findIndex(
+  //   (layout: any) => layout.panelId == panelId
+  // );
+  // currentDashboard.layouts.splice(layoutIndex, 1);
+  // currentDashboard.layouts = currentDashboard.layouts;
 
-    await updateDashboard(
-      store,
-      store.state.selectedOrganization.identifier,
-      dashboardId,
-      currentDashboard,
-      folderId,
-    );
-  } catch (error) {
-    throw error;
-  }
+  await updateDashboard(
+    store,
+    store.state.selectedOrganization.identifier,
+    dashboardId,
+    currentDashboard,
+    folderId,
+  );
+
+  // The panel is gone, so its cached results are unreachable — without this they
+  // sit in IndexedDB until the 24 h TTL or the record cap reclaims them.
+  await dropPanelCache(store.state.selectedOrganization.identifier, folderId, dashboardId, panelId);
+  deletePanelDraftsFor({
+    org: store.state.selectedOrganization.identifier,
+    dashboardId: String(dashboardId),
+    panelId: String(panelId),
+  });
 };
 
 export const updateVariable = async (
+  t: TranslateFn,
   store: any,
   dashboardId: any,
   variableName: any,
   variableData: any,
   folderId?: any,
 ) => {
-  try {
-    // get the object of panel id
-    // find the dashboard and remove the panel data to dashboard object
-    // call the update dashboard function
-    // Get the current dashboard from the store
-    const currentDashboard = await getDashboard(store, dashboardId, folderId);
-    // Find the index of the variable in the list
-    const variableIndex = currentDashboard.variables.list.findIndex(
-      (variable: any) => variable.name == variableName,
-    );
-    //if name already exists
-    const variableExists = currentDashboard.variables.list.filter(
-      (it: any) => it.name == variableData.name,
-    );
+  // get the object of panel id
+  // find the dashboard and remove the panel data to dashboard object
+  // call the update dashboard function
+  // Get the current dashboard from the store
+  const currentDashboard = await getDashboard(store, dashboardId, folderId);
+  // Find the index of the variable in the list
+  const variableIndex = currentDashboard.variables.list.findIndex(
+    (variable: any) => variable.name == variableName,
+  );
+  if (variableIndex === -1) return;
+  //if name already exists
+  const variableExists = currentDashboard.variables.list.filter(
+    (it: any) => it.name == variableData.name,
+  );
 
-    if (variableName != variableData.name && variableExists.length) {
-      throw new Error("Variable with same name already exists");
-    }
-
-    // Update the variable data in the list
-    currentDashboard.variables.list[variableIndex] = variableData;
-    // Update the dashboard in the store
-    await updateDashboard(
-      store,
-      store.state.selectedOrganization.identifier,
-      dashboardId,
-      currentDashboard,
-      folderId,
-    );
-  } catch (error) {
-    throw error;
+  if (variableName != variableData.name && variableExists.length) {
+    throw new Error(t("dashboard.variableNameAlreadyExists"));
   }
+
+  // Update the variable data in the list
+  currentDashboard.variables.list[variableIndex] = variableData;
+  // Update the dashboard in the store
+  await updateDashboard(
+    store,
+    store.state.selectedOrganization.identifier,
+    dashboardId,
+    currentDashboard,
+    folderId,
+  );
 };
 
 export const updatePanel = async (
@@ -501,29 +538,40 @@ export const updatePanel = async (
   folderId: any,
   tabId: any,
 ) => {
-  try {
-    // get the object of panel id
-    // find the dashboard and remove the panel data to dashboard object
-    // call the update dashboard function
-    const currentDashboard = await getDashboard(store, dashboardId, folderId);
+  // get the object of panel id
+  // find the dashboard and remove the panel data to dashboard object
+  // call the update dashboard function
+  const currentDashboard = await getDashboard(store, dashboardId, folderId);
 
-    // find tab from tabId
-    const tab = getTabDataFromTabId(currentDashboard, tabId);
+  // A teammate may have moved the panel to another tab since the editor opened.
+  const found = findPanelById(currentDashboard, panelData.id, tabId);
+  if (!found) throw new Error(gt("dashboard.panelDraft.panelMissingOnSave"));
+  found.tab.panels[found.index] = panelData;
+  return await updateDashboard(
+    store,
+    store.state.selectedOrganization.identifier,
+    dashboardId,
+    currentDashboard,
+    folderId,
+  );
+};
 
-    const panelIndex = tab.panels.findIndex(
-      (panel: any) => panel.id == panelData.id,
-    );
-    tab.panels[panelIndex] = panelData;
-    return await updateDashboard(
-      store,
-      store.state.selectedOrganization.identifier,
-      dashboardId,
-      currentDashboard,
-      folderId,
-    );
-  } catch (error) {
-    throw error;
-  }
+const clearUnresolvedDashboardConflict = (dashboardId: any) => {
+  unresolvedDashboardConflicts.delete(String(dashboardId));
+  if (dashboardSaveConflictState.unresolvedDashboardId === String(dashboardId))
+    dashboardSaveConflictState.unresolvedDashboardId = "";
+};
+
+// The dashboard model serialises camelCase; snake_case is kept for older servers.
+const updatedAtOf = (data: any): number | null =>
+  Number(data?.updatedAt ?? data?.updated_at) || null;
+
+// An inherited key such as `constructor` must never resolve to a shared prototype object.
+const ownDashboard = (store: any, dashboardId: any) => {
+  if (dashboardId === "__proto__" || dashboardId === "constructor" || dashboardId === "prototype")
+    return undefined;
+  const all = store.state.organizationData.allDashboardData;
+  return Object.prototype.hasOwnProperty.call(all, dashboardId) ? all[dashboardId] : undefined;
 };
 
 const retrieveAndStoreDashboardData = async (
@@ -532,27 +580,31 @@ const retrieveAndStoreDashboardData = async (
   folderId: any,
   apiResponse: any,
 ) => {
-  try {
-    const version = apiResponse.data.version;
-    const dashboardKey = `v${version}`;
-    const dashboardData = apiResponse.data[dashboardKey];
-    const hash = apiResponse.data.hash.toString();
+  const version = apiResponse.data.version;
+  const dashboardKey = `v${version}`;
+  const dashboardData = apiResponse.data[dashboardKey];
+  const hash = apiResponse.data.hash.toString();
 
-    const convertedData = convertDashboardSchemaVersion(dashboardData);
+  const convertedData = convertDashboardSchemaVersion(dashboardData);
 
-    store.dispatch("setAllDashboardListHash", {
-      [dashboardId]: hash,
-    });
+  loadedDashboardVersions.clear();
+  loadedDashboardVersions.set(String(dashboardId), {
+    hash,
+    updatedAt: updatedAtOf(apiResponse.data),
+    storedVersion: version,
+    snapshot: structuredClone(toRaw(convertedData ?? null)),
+  });
 
-    store.dispatch("setDashboardData", {
-      [dashboardId]: convertedData,
-      hash: hash,
-    });
+  store.dispatch("setAllDashboardListHash", {
+    [dashboardId]: hash,
+  });
 
-    return store.state.organizationData.allDashboardData[dashboardId];
-  } catch (error) {
-    throw error;
-  }
+  store.dispatch("setDashboardData", {
+    [dashboardId]: convertedData,
+    hash: hash,
+  });
+
+  return ownDashboard(store, dashboardId);
 };
 
 export const updateDashboard = async (
@@ -561,34 +613,121 @@ export const updateDashboard = async (
   dashboardId: any,
   currentDashboardData: any,
   folderId: any,
+  hash?: string,
 ) => {
-  try {
-    const res = await dashboardService.save(
-      org,
-      dashboardId,
-      currentDashboardData,
-      folderId,
+  // Every panel deletion path ends here, so a deleted panel never lingers in an annotation source.
+  pruneAnnotationSourcePanels(currentDashboardData);
+  const isObject = !!currentDashboardData && typeof currentDashboardData === "object";
+  // The server only stamps updatedAt on create and stores the client's value on update, so the save carries its own time.
+  const body = isObject
+    ? { ...toRaw(currentDashboardData), updatedAt: Date.now() * 1000 }
+    : currentDashboardData;
+  const res = await dashboardService.save(
+    org,
+    dashboardId,
+    body,
+    folderId,
+    hash ??
+      (isObject ? staleDashboardHashes.get(toRaw(currentDashboardData)) : undefined) ??
+      unresolvedDashboardConflicts.get(String(dashboardId))?.hash ??
       store.state.organizationData.allDashboardListHash[dashboardId],
-    );
+  );
+  if (isObject) staleDashboardHashes.delete(toRaw(currentDashboardData));
+  clearUnresolvedDashboardConflict(dashboardId);
 
-    const apiResponse = await dashboardService.get_Dashboard(
-      store.state.selectedOrganization.identifier,
-      dashboardId,
-      folderId,
-    );
+  const apiResponse = await dashboardService.get_Dashboard(
+    store.state.selectedOrganization.identifier,
+    dashboardId,
+    folderId,
+  );
 
-    await retrieveAndStoreDashboardData(
-      store,
-      dashboardId,
-      folderId,
-      apiResponse,
-    );
-    await getAllDashboards(store, folderId);
+  await retrieveAndStoreDashboardData(store, dashboardId, folderId, apiResponse);
+  await getAllDashboards(store, folderId, true);
 
-    return res;
-  } catch (error) {
-    throw error;
+  return res;
+};
+
+/** The server version the cached dashboard was last loaded from, captured before any in-place edit. */
+export const getLoadedDashboardVersion = (dashboardId: any): LoadedDashboardVersion | null =>
+  loadedDashboardVersions.get(String(dashboardId)) ?? null;
+
+/** True when the server still stores the loaded dashboard at an older schema than the one it is shown in. */
+export const isDashboardStoredAtOldVersion = (dashboardId: any): boolean =>
+  (getLoadedDashboardVersion(dashboardId)?.storedVersion ?? CURRENT_DASHBOARD_SCHEMA_VERSION) <
+  CURRENT_DASHBOARD_SCHEMA_VERSION;
+
+/** Whether the working copy differs from the loaded version, beyond key order and the defaults getDashboard fills in. */
+export const hasUnsavedDashboardEdits = (dashboardId: any, workingCopy: any): boolean => {
+  const loaded = getLoadedDashboardVersion(dashboardId)?.snapshot;
+  if (!loaded) return false;
+  const base = structuredClone(loaded);
+  ensureVariablesStructure(base);
+  return !same(base, toRaw(workingCopy));
+};
+
+/** This object keeps saving with its old hash, so it conflicts again instead of overwriting. */
+export const markDashboardStale = (dashboardData: any, hash: string | undefined) => {
+  if (!dashboardData || typeof dashboardData !== "object" || !hash) return;
+  staleDashboardHashes.set(toRaw(dashboardData), hash);
+};
+
+export const getUnresolvedDashboardConflict = (dashboardId: any) =>
+  unresolvedDashboardConflicts.get(String(dashboardId)) ?? null;
+
+/** Records the base an unresolved conflict saves against; null clears it. */
+export const setUnresolvedDashboardConflict = (
+  dashboardId: any,
+  base: LoadedDashboardVersion | null,
+) => {
+  if (base) unresolvedDashboardConflicts.set(String(dashboardId), base);
+  else clearUnresolvedDashboardConflict(dashboardId);
+};
+
+/** Reads the server's current version without touching the cache, which stays the user's working copy. */
+export const fetchServerDashboard = async (store: any, dashboardId: any, folderId: any) => {
+  const apiResponse = await dashboardService.get_Dashboard(
+    store.state.selectedOrganization.identifier,
+    dashboardId,
+    folderId,
+  );
+  const version = apiResponse.data.version;
+  return {
+    data: convertDashboardSchemaVersion(apiResponse.data[`v${version}`]),
+    hash: apiResponse.data.hash.toString() as string,
+    updatedAt: updatedAtOf(apiResponse.data),
+    storedVersion: version as number,
+  };
+};
+
+/** Makes the cached dashboard equal to `source` in place, so views holding the cached object show it too. */
+export const adoptDashboardWorkingCopy = (store: any, dashboardId: any, source: any) => {
+  const target = ownDashboard(store, dashboardId);
+  if (!target || !source || toRaw(target) === toRaw(source)) return;
+  const next = JSON.parse(JSON.stringify(toRaw(source)));
+  // The source can be JSON-editor input, so keys that reach Object.prototype are never copied or deleted.
+  for (const key of Object.keys(target)) {
+    if (key === "__proto__" || key === "constructor" || key === "prototype") continue;
+    if (!Object.prototype.hasOwnProperty.call(next, key)) delete target[key];
   }
+  for (const key of Object.keys(next)) {
+    if (key === "__proto__" || key === "constructor" || key === "prototype") continue;
+    target[key] = next[key];
+  }
+};
+
+/** Re-fetches a dashboard into the store, replacing the cached copy and its hash. */
+export const fetchLatestDashboard = async (store: any, dashboardId: any, folderId: any) => {
+  const apiResponse = await dashboardService.get_Dashboard(
+    store.state.selectedOrganization.identifier,
+    dashboardId,
+    folderId,
+  );
+  const data = await retrieveAndStoreDashboardData(store, dashboardId, folderId, apiResponse);
+  return {
+    data,
+    hash: apiResponse.data.hash.toString() as string,
+    updatedAt: updatedAtOf(apiResponse.data),
+  };
 };
 
 // Helper function to ensure variables structure exists with proper defaults
@@ -596,7 +735,7 @@ const ensureVariablesStructure = (dashboard: any): void => {
   if (!dashboard.variables) {
     dashboard.variables = {
       showDynamicFilters: false,
-      list: []
+      list: [],
     };
   } else {
     // Ensure showDynamicFilters has a default value
@@ -610,28 +749,23 @@ const ensureVariablesStructure = (dashboard: any): void => {
   }
 };
 
-export const getDashboard = async (
-  store: any,
-  dashboardId: any,
-  folderId: any,
-) => {
+export const getDashboard = async (store: any, dashboardId: any, folderId: any) => {
+  // The id comes from the URL, and a prototype key would hand back Object.prototype to be mutated.
+  if (dashboardId === "__proto__" || dashboardId === "constructor" || dashboardId === "prototype")
+    return {};
+
   // check if dashboard data is present in store
-  let dashboardJson =
-    store.state.organizationData.allDashboardData[dashboardId];
+  let dashboardJson = ownDashboard(store, dashboardId);
 
   if (!dashboardJson && dashboardId) {
+    clearUnresolvedDashboardConflict(dashboardId);
     const apiResponse = await dashboardService.get_Dashboard(
       store.state.selectedOrganization.identifier,
       dashboardId,
       folderId,
     );
 
-    dashboardJson = await retrieveAndStoreDashboardData(
-      store,
-      dashboardId,
-      folderId,
-      apiResponse,
-    );
+    dashboardJson = await retrieveAndStoreDashboardData(store, dashboardId, folderId, apiResponse);
   }
 
   if (!dashboardJson) {
@@ -641,12 +775,18 @@ export const getDashboard = async (
   // Ensure variables structure always exists (fix for dashboards with no variables)
   ensureVariablesStructure(dashboardJson);
 
-  // Fix duplicate panel IDs and check if any were found
-  const hasDuplicates = fixDuplicatePanelIds(dashboardJson);
+  // Fix duplicate panel IDs and layout IDs (layout.i) and check if any were found
+  const hasDuplicateIds = dedupeDashboardIds(dashboardJson);
 
-  // If duplicates were found, save the dashboard and retrieve it with new IDs
-  if (hasDuplicates) {
-    // Save the dashboard with fixed IDs
+  // The reserved timestamp column is not allowed as a SQL output alias —
+  // normalize it to `ts`. Returns true when anything was rewritten, so we
+  // persist it (save + re-fetch) exactly like duplicate panel IDs.
+  const timestampColumn = store.state.zoConfig?.timestamp_column ?? "_timestamp";
+  const hasReservedAlias = normalizeReservedTimestampAlias(dashboardJson, timestampColumn);
+
+  // If any fix changed the dashboard, save it and retrieve the updated version
+  if (hasDuplicateIds || hasReservedAlias) {
+    // Save the dashboard with the applied fixes
     await updateDashboard(
       store,
       store.state.selectedOrganization.identifier,
@@ -662,12 +802,7 @@ export const getDashboard = async (
       folderId,
     );
 
-    dashboardJson = await retrieveAndStoreDashboardData(
-      store,
-      dashboardId,
-      folderId,
-      apiResponse,
-    );
+    dashboardJson = await retrieveAndStoreDashboardData(store, dashboardId, folderId, apiResponse);
 
     // Ensure variables structure exists after re-fetching too
     ensureVariablesStructure(dashboardJson);
@@ -711,54 +846,156 @@ const generateUniquePanelId = (existingIds: Set<string>): string => {
   return id;
 };
 
-export const deleteDashboardById = async (
-  store: any,
-  dashboardId: any,
-  folderId: any,
-) => {
-  try {
-    // Delete the dashboard using the dashboardService
-    await dashboardService.delete(
-      store.state.selectedOrganization.identifier,
-      dashboardId,
-      folderId,
+/**
+ * Drop deleted ids from the *query* cache entry for a folder.
+ *
+ * The Vuex copy is a bridge; the list paints from the query cache, and a cached
+ * paint happens before any refetch. Pruning only Vuex left the deleted rows to
+ * flash back on the next visit — and inside the tier's staleTime the refetch
+ * that would have corrected them never went out at all.
+ *
+ * The cached entry holds the raw API shape, so ids are `dashboard_id`.
+ */
+const pruneDashboardQueryCache = (store: any, folderId: string, ids: string[]) => {
+  const org = store.state.selectedOrganization?.identifier;
+  if (!org) return;
+  const cached = queryClient.getQueryData(dashboardKeys.byFolder(org, folderId));
+  if (!Array.isArray(cached)) return;
+  const remaining = cached.filter((d: any) => !ids.includes(d.dashboard_id ?? d.dashboardId));
+  if (remaining.length !== cached.length) {
+    queryClient.setQueryData(dashboardKeys.byFolder(org, folderId), remaining);
+  }
+};
+
+// Fix duplicate panel layout ids (layout.i). layout.i is a numeric grid-slot
+// id scoped to a tab, so dedupe per-tab and continue from the tab's max i.
+const fixDuplicateLayoutIds = (dashboardJson: any): boolean => {
+  let hasDuplicates = false;
+
+  for (const tab of dashboardJson?.tabs || []) {
+    if (!Array.isArray(tab?.panels)) continue;
+
+    const usedIds = new Set<number>();
+    let maxI = 0;
+    for (const panel of tab.panels) {
+      if (typeof panel?.layout?.i === "number") {
+        maxI = Math.max(maxI, panel.layout.i);
+      }
+    }
+
+    for (const panel of tab.panels) {
+      if (!panel?.layout) continue;
+
+      const currentId = panel.layout.i;
+      if (typeof currentId !== "number" || usedIds.has(currentId)) {
+        panel.layout.i = ++maxI;
+        hasDuplicates = true;
+      }
+
+      usedIds.add(panel.layout.i);
+    }
+  }
+
+  return hasDuplicates;
+};
+
+// Dedupe both panel ids and layout ids in place. Used on dashboard load and at
+// import time (post schema migration). Returns true if anything was changed.
+export const dedupeDashboardIds = (dashboardJson: any): boolean => {
+  const fixedPanelIds = fixDuplicatePanelIds(dashboardJson);
+  const fixedLayoutIds = fixDuplicateLayoutIds(dashboardJson);
+  return fixedPanelIds || fixedLayoutIds;
+};
+
+export const deleteDashboardById = async (store: any, dashboardId: any, folderId: any) => {
+  // Delete the dashboard using the dashboardService
+  await dashboardService.delete(store.state.selectedOrganization.identifier, dashboardId, folderId);
+
+  // Get list of all dashboard of all folders
+  const allDashboardList = store.state.organizationData.allDashboardList;
+
+  if (allDashboardList[folderId]) {
+    // Filter out the deleted dashboard from the list
+    const newDashboards = allDashboardList[folderId].filter(
+      (dashboard: any) => dashboard.dashboardId !== dashboardId,
     );
 
-    // Get list of all dashboard of all folders
-    const allDashboardList = store.state.organizationData.allDashboardList;
-
-    if (allDashboardList[folderId]) {
-      // Filter out the deleted dashboard from the list
-      const newDashboards = allDashboardList[folderId].filter(
-        (dashboard: any) => dashboard.dashboardId !== dashboardId,
-      );
-
-      // Update the allDashboardList in the store with the new list
-      store.dispatch("setAllDashboardList", {
-        ...allDashboardList,
-        [folderId]: newDashboards,
-      });
-    }
-
-    const allDashboardData = store.state.organizationData.allDashboardData;
-
-    if (allDashboardData[dashboardId]) {
-      const newDashboardData = { ...allDashboardData };
-      delete newDashboardData[dashboardId];
-
-      store.dispatch("setDashboardData", newDashboardData);
-
-      // remove current dashboard hash from allDashboardListHash
-      delete store.state.organizationData.allDashboardListHash[dashboardId];
-
-      // update the allDashboardList in the store
-      store.dispatch("setAllDashboardListHash", {
-        ...store.state.organizationData.allDashboardListHash,
-      });
-    }
-  } catch (error) {
-    throw error;
+    // Update the allDashboardList in the store with the new list
+    store.dispatch("setAllDashboardList", {
+      ...allDashboardList,
+      [folderId]: newDashboards,
+    });
   }
+
+  pruneDashboardQueryCache(store, folderId, [dashboardId]);
+
+  await dropDashboardPanelCache(store.state.selectedOrganization.identifier, folderId, dashboardId);
+  deletePanelDraftsFor({
+    org: store.state.selectedOrganization.identifier,
+    dashboardId: String(dashboardId),
+  });
+  deleteEditorDraftsFor({
+    kind: "dashboard_settings",
+    org: store.state.selectedOrganization.identifier,
+    entityId: String(dashboardId),
+  });
+
+  const allDashboardData = store.state.organizationData.allDashboardData;
+
+  if (allDashboardData[dashboardId]) {
+    const newDashboardData = { ...allDashboardData };
+    delete newDashboardData[dashboardId];
+
+    store.dispatch("setDashboardData", newDashboardData);
+
+    // remove current dashboard hash from allDashboardListHash
+    delete store.state.organizationData.allDashboardListHash[dashboardId];
+
+    // update the allDashboardList in the store
+    store.dispatch("setAllDashboardListHash", {
+      ...store.state.organizationData.allDashboardListHash,
+    });
+  }
+};
+
+/**
+ * Evict already-deleted dashboards from the cached per-folder lists.
+ *
+ * `deleteDashboardById` does this for the single-delete path. Bulk delete goes
+ * straight to the service, so without this the source folder keeps serving a
+ * stale list from cache (folder navigation is cache-first via
+ * `getAllDashboardsByFolderId`) and the deleted rows reappear until a manual
+ * refresh.
+ *
+ * @param idsByFolder folder id → dashboard ids deleted from that folder
+ */
+export const evictDashboardsFromCache = (store: any, idsByFolder: Map<string, string[]>) => {
+  const allDashboardList = store.state.organizationData?.allDashboardList ?? {};
+  const next = { ...allDashboardList };
+  let changed = false;
+
+  idsByFolder.forEach((ids, folderId) => {
+    pruneDashboardQueryCache(store, folderId, ids);
+    for (const id of ids) {
+      void dropDashboardPanelCache(store.state.selectedOrganization.identifier, folderId, id);
+      deletePanelDraftsFor({ org: store.state.selectedOrganization.identifier, dashboardId: id });
+      deleteEditorDraftsFor({
+        kind: "dashboard_settings",
+        org: store.state.selectedOrganization.identifier,
+        entityId: id,
+      });
+    }
+
+    const cached = next[folderId];
+    if (!Array.isArray(cached)) return; // folder never fetched — nothing stale
+    const remaining = cached.filter((dashboard: any) => !ids.includes(dashboard.dashboardId));
+    if (remaining.length !== cached.length) {
+      next[folderId] = remaining;
+      changed = true;
+    }
+  });
+
+  if (changed) store.dispatch("setAllDashboardList", next);
 };
 
 export const getPanel = async (
@@ -768,18 +1005,9 @@ export const getPanel = async (
   folderId: any,
   tabId: any,
 ) => {
-  try {
-    const currentDashboard = await getDashboard(store, dashboardId, folderId);
+  const currentDashboard = await getDashboard(store, dashboardId, folderId);
 
-    // find tab from tabId
-    const tab = getTabDataFromTabId(currentDashboard, tabId);
-
-    const paneldata = tab?.panels?.find((it: any) => it?.id == panelId);
-
-    return paneldata;
-  } catch (error) {
-    throw error;
-  }
+  return findPanelById(currentDashboard, panelId, tabId)?.panel;
 };
 
 export const getPanelId = () => {
@@ -805,40 +1033,48 @@ export const deleteTab = async (
   deleteTabId: any,
   moveToTabId?: any,
 ) => {
-  try {
-    const currentDashboard = await getDashboard(store, dashboardId, folderId);
+  const currentDashboard = await getDashboard(store, dashboardId, folderId);
+  const deleteTabData = getTabDataFromTabId(currentDashboard, deleteTabId);
+  if (!deleteTabData) return;
 
-    if (moveToTabId) {
-      const deleteTabData = getTabDataFromTabId(currentDashboard, deleteTabId);
-      // move panels to other tab
-      const moveToTabData = getTabDataFromTabId(currentDashboard, moveToTabId);
+  if (moveToTabId) {
+    // move panels to other tab
+    const moveToTabData = getTabDataFromTabId(currentDashboard, moveToTabId);
+    if (!moveToTabData) return;
+    if (!moveToTabData.panels) moveToTabData.panels = [];
 
-      let { maxI, maxY } = getMaxIAndMaxYFromTab(moveToTabData);
+    let { maxI, maxY } = getMaxIAndMaxYFromTab(moveToTabData);
 
-      // for each panel, need to recalculate layout object
-      deleteTabData.panels.forEach((panel: any) => {
-        maxY += 20;
-        panel.layout.i = ++maxI;
-        panel.layout.y = maxY;
-      });
+    // for each panel, need to recalculate layout object
+    (deleteTabData.panels ?? []).forEach((panel: any) => {
+      maxY += 20;
+      panel.layout.i = ++maxI;
+      panel.layout.y = maxY;
+    });
 
-      moveToTabData.panels.push(...deleteTabData.panels);
-    }
-    // delete the tab
-    currentDashboard.tabs = currentDashboard.tabs.filter(
-      (tab: any) => tab.tabId != deleteTabId,
-    );
-
-    return await updateDashboard(
-      store,
-      store.state.selectedOrganization.identifier,
-      dashboardId,
-      currentDashboard,
-      folderId ?? "default",
-    );
-  } catch (error) {
-    throw error;
+    moveToTabData.panels.push(...(deleteTabData.panels ?? []));
   }
+  // delete the tab
+  currentDashboard.tabs = currentDashboard.tabs.filter((tab: any) => tab.tabId != deleteTabId);
+
+  const result = await updateDashboard(
+    store,
+    store.state.selectedOrganization.identifier,
+    dashboardId,
+    currentDashboard,
+    folderId ?? "default",
+  );
+  // Moved panels live on in the other tab, so only panels deleted with the tab lose their drafts.
+  if (!moveToTabId) {
+    (deleteTabData.panels ?? []).forEach((panel: any) =>
+      deletePanelDraftsFor({
+        org: store.state.selectedOrganization.identifier,
+        dashboardId: String(dashboardId),
+        panelId: String(panel.id),
+      }),
+    );
+  }
+  return result;
 };
 
 export const editTab = async (
@@ -848,63 +1084,43 @@ export const editTab = async (
   tabId: any,
   tabData: any,
 ) => {
-  try {
-    const currentDashboardData = await getDashboard(
-      store,
-      dashboardId,
-      folderId,
-    );
-    const tab = getTabDataFromTabId(currentDashboardData, tabId);
+  const currentDashboardData = await getDashboard(store, dashboardId, folderId);
+  const tab = getTabDataFromTabId(currentDashboardData, tabId);
+  if (!tab) return;
 
-    // only name will change
-    tab.name = tabData.name;
+  // only name will change
+  tab.name = tabData.name;
 
-    await updateDashboard(
-      store,
-      store.state.selectedOrganization.identifier,
-      dashboardId,
-      currentDashboardData,
-      folderId ?? "default",
-    );
+  await updateDashboard(
+    store,
+    store.state.selectedOrganization.identifier,
+    dashboardId,
+    currentDashboardData,
+    folderId ?? "default",
+  );
 
-    // return updated tab
-    return tab;
-  } catch (error) {
-    throw error;
-  }
+  // return updated tab
+  return tab;
 };
 
-export const addTab = async (
-  store: any,
-  dashboardId: any,
-  folderId: any,
-  newTabData: any,
-) => {
-  try {
-    // generate tab id
-    newTabData.tabId = getTabId();
+export const addTab = async (store: any, dashboardId: any, folderId: any, newTabData: any) => {
+  // generate tab id
+  newTabData.tabId = getTabId();
 
-    const currentDashboardData = await getDashboard(
-      store,
-      dashboardId,
-      folderId,
-    );
+  const currentDashboardData = await getDashboard(store, dashboardId, folderId);
 
-    currentDashboardData.tabs.push(newTabData);
+  currentDashboardData.tabs.push(newTabData);
 
-    await updateDashboard(
-      store,
-      store.state.selectedOrganization.identifier,
-      dashboardId,
-      currentDashboardData,
-      folderId ?? "default",
-    );
+  await updateDashboard(
+    store,
+    store.state.selectedOrganization.identifier,
+    dashboardId,
+    currentDashboardData,
+    folderId ?? "default",
+  );
 
-    // return new tab data with new tab id
-    return newTabData;
-  } catch (error) {
-    throw error;
-  }
+  // return new tab data with new tab id
+  return newTabData;
 };
 
 // move panel to another tab
@@ -916,153 +1132,110 @@ export const movePanelToAnotherTab = async (
   currentTabId: any,
   moveToTabId?: any,
 ) => {
-  try {
-    const currentDashboard = await getDashboard(store, dashboardId, folderId);
+  const currentDashboard = await getDashboard(store, dashboardId, folderId);
 
-    const currentTabData = getTabDataFromTabId(currentDashboard, currentTabId);
-    const moveToTabData = getTabDataFromTabId(currentDashboard, moveToTabId);
+  const currentTabData = getTabDataFromTabId(currentDashboard, currentTabId);
+  const moveToTabData = getTabDataFromTabId(currentDashboard, moveToTabId);
 
-    // panel data
-    const panelData = currentTabData.panels.find((it: any) => it.id == panelId);
+  // panel data
+  const panelData = currentTabData?.panels?.find((it: any) => it.id == panelId);
+  if (!moveToTabData || !panelData) return;
 
-    // delete panel in currentTab
-    currentTabData.panels = currentTabData.panels.filter(
-      (panel: any) => panel.id != panelId,
-    );
+  // delete panel in currentTab
+  currentTabData.panels = currentTabData.panels.filter((panel: any) => panel.id != panelId);
 
-    // Now, add panel to moveToTab
-    if (!moveToTabData.panels) {
-      moveToTabData.panels = [];
-    }
-
-    // need to change layout object
-    const { maxI, maxY } = getMaxIAndMaxYFromTab(moveToTabData);
-
-    //set layout of new panel
-    panelData.layout.i = maxI + 1;
-    panelData.layout.y = maxY + 20;
-    moveToTabData.panels.push(panelData);
-
-    return await updateDashboard(
-      store,
-      store.state.selectedOrganization.identifier,
-      dashboardId,
-      currentDashboard,
-      folderId ?? "default",
-    );
-  } catch (error) {
-    throw error;
+  // Now, add panel to moveToTab
+  if (!moveToTabData.panels) {
+    moveToTabData.panels = [];
   }
+
+  // need to change layout object
+  const { maxI, maxY } = getMaxIAndMaxYFromTab(moveToTabData);
+
+  //set layout of new panel
+  panelData.layout.i = maxI + 1;
+  panelData.layout.y = maxY + 20;
+  moveToTabData.panels.push(panelData);
+
+  return await updateDashboard(
+    store,
+    store.state.selectedOrganization.identifier,
+    dashboardId,
+    currentDashboard,
+    folderId ?? "default",
+  );
 };
 
+/**
+ * Legacy `organizationData.folders` list. Same endpoint and same ordering as
+ * `getFoldersListByType(store, "dashboards")`, so it shares that query key —
+ * loading the dashboards page no longer issues the request twice.
+ */
 export const getFoldersList = async (store: any) => {
-  try {
-    let folders = (
-      await dashboardService.list_Folders(
-        store.state.selectedOrganization.identifier,
-      )
-    ).data.list;
+  const folders = await queryClient.fetchQuery(
+    foldersQuery(store.state.selectedOrganization.identifier, "dashboards"),
+  );
 
-    // get default folder and append it to top
-    let defaultFolder = folders.find((it: any) => it.folderId == "default");
-    folders = folders.filter((it: any) => it.folderId != "default");
+  store.dispatch("setFolders", folders);
 
-    if (!defaultFolder) {
-      defaultFolder = {
-        name: "default",
-        folderId: "default",
-        description: "default",
-      };
-    }
-
-    store.dispatch("setFolders", [
-      defaultFolder,
-      ...folders.sort((a: any, b: any) => a.name.localeCompare(b.name)),
-    ]);
-
-    return store.state.organizationData.folders;
-  } catch (error) {
-    throw error;
-  }
+  return store.state.organizationData.folders;
 };
 
 export const deleteFolderById = async (store: any, folderId: any) => {
-  try {
-    await dashboardService.delete_Folder(
-      store.state.selectedOrganization.identifier,
-      folderId,
-    );
-    await getFoldersList(store);
-  } catch (error) {
-    throw error;
-  }
+  await dashboardService.delete_Folder(store.state.selectedOrganization.identifier, folderId);
+  // `getFoldersList` alone reads the cache back, so the deleted folder returns; the five sibling folder writes all go through this.
+  await refreshFolderLists(store, "dashboards");
+};
+
+const refreshFolderLists = async (store: any, type: any) => {
+  const scope = folderKeys.all(store.state.selectedOrganization.identifier);
+  // The list just changed on the server, so invalidate first —
+  // `getFoldersListByType` reads the query cache and would otherwise return the
+  // still-fresh pre-mutation entry.
+  await queryClient.invalidateQueries({ queryKey: scope });
+  return Promise.all([
+    getFoldersListByType(store, type),
+    ...(type === "dashboards" ? [getFoldersList(store)] : []),
+  ]);
 };
 
 export const deleteFolderByIdByType = async (store: any, folderId: any, type: any) => {
-  try {
-    await commonService.delete_Folder(
-      store.state.selectedOrganization.identifier,
-      type,
-      folderId,
-    );
-    await getFoldersListByType(store, type);
-  } catch (error) {
-    throw error;
-  }
+  await commonService.delete_Folder(store.state.selectedOrganization.identifier, type, folderId);
+  await refreshFolderLists(store, type);
 };
 
 export const createFolder = async (store: any, data: any) => {
-  try {
-    const newFolder = await dashboardService.new_Folder(
-      store.state.selectedOrganization.identifier,
-      data,
-    );
-    await getFoldersList(store);
-    return newFolder;
-  } catch (error) {
-    throw error;
-  }
+  const newFolder = await dashboardService.new_Folder(
+    store.state.selectedOrganization.identifier,
+    data,
+  );
+  await refreshFolderLists(store, "dashboards");
+  return newFolder;
 };
 
 export const createFolderByType = async (store: any, data: any, type: any) => {
-  try {
-    const newFolder = await commonService.new_Folder(
-      store.state.selectedOrganization.identifier,
-      type,
-      data,
-    );
-    await getFoldersListByType(store,type);
-    return newFolder;
-  } catch (error) {
-    throw error;
-  }
+  const newFolder = await commonService.new_Folder(
+    store.state.selectedOrganization.identifier,
+    type,
+    data,
+  );
+  await refreshFolderLists(store, type);
+  return newFolder;
 };
 
 export const updateFolder = async (store: any, folderId: any, data: any) => {
-  try {
-    await dashboardService.edit_Folder(
-      store.state.selectedOrganization.identifier,
-      folderId,
-      data,
-    );
-    await getFoldersList(store);
-  } catch (error) {
-    throw error;
-  }
+  await dashboardService.edit_Folder(store.state.selectedOrganization.identifier, folderId, data);
+  await refreshFolderLists(store, "dashboards");
 };
 
 export const updateFolderByType = async (store: any, folderId: any, data: any, type: any) => {
-  try {
-    await commonService.edit_Folder(
-      store.state.selectedOrganization.identifier,
-      type,
-      folderId,
-      data,
-    );
-    await getFoldersListByType(store, type);
-  } catch (error) {
-    throw error;
-  }
+  await commonService.edit_Folder(
+    store.state.selectedOrganization.identifier,
+    type,
+    folderId,
+    data,
+  );
+  await refreshFolderLists(store, type);
 };
 //from dashboard id is the folder id from where the dashboard will be moved
 //to dashboard id is the folder id to where the dashboard will be moved
@@ -1075,50 +1248,38 @@ export const moveDashboardToAnotherFolder = async (
   from: any,
   to: any,
 ) => {
-  try {
-    //move dashboard
-    await dashboardService.move_Dashboard(
-      store.state.selectedOrganization.identifier,
-      dashboardIds,
-      from,
-      to
-    );
+  //move dashboard
+  await dashboardService.move_Dashboard(
+    store.state.selectedOrganization.identifier,
+    dashboardIds,
+    from,
+    to,
+  );
 
-    //update both folders dashboard
-    await getAllDashboards(store, to);
-    await getAllDashboards(store, from);
-  } catch (error) {
-    throw error;
-  }
+  //update both folders dashboard
+  await getAllDashboards(store, to, true);
+  await getAllDashboards(store, from, true);
 };
 
 export const moveModuleToAnotherFolder = async (
   store: any,
   data: any,
   type: any,
-  folder_id?: any
+  folder_id?: any,
 ) => {
-  try {
-    //move alerts
-    await commonService.move_across_folders(
-      store.state.selectedOrganization.identifier,
-      type,
-      data,
-      folder_id
-
-    );
-
-  } catch (error) {
-    throw error;
-  }
+  //move alerts
+  await commonService.move_across_folders(
+    store.state.selectedOrganization.identifier,
+    type,
+    data,
+    folder_id,
+  );
 };
 
 export const checkIfVariablesAreLoaded = (variablesData: any): boolean => {
   if (
     variablesData?.values?.length > 0 &&
-    variablesData?.values?.every(
-      (it: any) => !it.isLoading && !it.isVariableLoadingPending,
-    ) &&
+    variablesData?.values?.every((it: any) => !it.isLoading && !it.isVariableLoadingPending) &&
     !variablesData?.isVariablesLoading
   ) {
     return true;

@@ -13,7 +13,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, vi, afterEach } from "vitest";
 
 // vi.mock calls are hoisted — must appear before any imports of the tested module.
 
@@ -31,9 +31,7 @@ vi.mock("vuex", () => ({
 }));
 
 vi.mock("@/utils/zincutils", () => ({
-  timestampToTimezoneDate: vi.fn(
-    (ms: number, _tz: string, _fmt: string) => `formatted:${ms}`,
-  ),
+  timestampToTimezoneDate: vi.fn((ms: number) => `formatted:${ms}`),
 }));
 
 vi.mock("@/utils/traces/constants", () => ({
@@ -47,7 +45,12 @@ vi.mock("@/utils/traces/constants", () => ({
   },
 }));
 
-import { useTracesTableColumns, LLM_COLUMN_IDS } from "./useTracesTableColumns";
+import {
+  useTracesTableColumns,
+  fillLastColumn,
+  LLM_COLUMN_IDS,
+  SPAN_DERIVED_COLUMN_IDS,
+} from "./useTracesTableColumns";
 import { timestampToTimezoneDate } from "@/utils/zincutils";
 
 // Default ordered field lists (mirror DEFAULT_TRACE_COLUMNS in useTraces.ts)
@@ -69,6 +72,10 @@ const DEFAULT_TRACES_FIELDS = [
   "status",
   "service_latency",
 ];
+
+/** Column ids that come from selectedFields, without the Spans-view derived columns. */
+const fieldIds = (cols: { id: string }[]) =>
+  cols.map((c) => c.id).filter((id) => !SPAN_DERIVED_COLUMN_IDS.has(id));
 
 /** Helper: create composable and immediately call buildColumns. Returns columns.value. */
 function buildCols(
@@ -100,21 +107,17 @@ describe("useTracesTableColumns", () => {
   describe("spans mode — default fields", () => {
     it("should return 7 columns matching the default spans field order", () => {
       const cols = buildCols(false, "spans", [...DEFAULT_SPANS_FIELDS]);
-      expect(cols.map((c) => c.id)).toEqual(DEFAULT_SPANS_FIELDS);
+      expect(fieldIds(cols)).toEqual(DEFAULT_SPANS_FIELDS);
     });
 
     it("should NOT include spans or service_latency", () => {
-      const ids = buildCols(false, "spans", [...DEFAULT_SPANS_FIELDS]).map(
-        (c) => c.id,
-      );
+      const ids = buildCols(false, "spans", [...DEFAULT_SPANS_FIELDS]).map((c) => c.id);
       expect(ids).not.toContain("spans");
       expect(ids).not.toContain("service_latency");
     });
 
     it("should NOT include LLM columns even when showLlmColumns is true", () => {
-      const ids = buildCols(true, "spans", [...DEFAULT_SPANS_FIELDS]).map(
-        (c) => c.id,
-      );
+      const ids = buildCols(true, "spans", [...DEFAULT_SPANS_FIELDS]).map((c) => c.id);
       expect(ids).not.toContain("input_tokens");
       expect(ids).not.toContain("output_tokens");
       expect(ids).not.toContain("cost");
@@ -126,13 +129,13 @@ describe("useTracesTableColumns", () => {
       const fields = DEFAULT_SPANS_FIELDS.filter((f) => f !== "status_code");
       const cols = buildCols(false, "spans", fields);
       expect(cols.map((c) => c.id)).not.toContain("status_code");
-      expect(cols).toHaveLength(6);
+      expect(fieldIds(cols)).toHaveLength(6);
     });
   });
 
   describe("spans mode — empty selectedFields", () => {
     it("should return 1 column with timestamp", () => {
-      expect(buildCols(false, "spans", [])).toHaveLength(1);
+      expect(fieldIds(buildCols(false, "spans", []))).toHaveLength(1);
     });
   });
 
@@ -161,9 +164,7 @@ describe("useTracesTableColumns", () => {
         "span_status",
         "method",
       ];
-      expect(buildCols(false, "spans", reordered).map((c) => c.id)).toEqual(
-        reordered,
-      );
+      expect(fieldIds(buildCols(false, "spans", reordered))).toEqual(reordered);
     });
   });
 
@@ -171,23 +172,22 @@ describe("useTracesTableColumns", () => {
 
   describe("span_kind column metadata and accessorFn", () => {
     function getSpanKindCol() {
-      return buildCols(false, "spans", ["span_kind"]).find(
-        (c) => c.id === "span_kind",
-      );
+      return buildCols(false, "spans", ["span_kind"]).find((c) => c.id === "span_kind");
     }
 
-    it("should use 'Span Kind' as the header", () => {
-      expect(getSpanKindCol()?.header).toBe("Span Kind");
+    // The mocked `t` above echoes keys back, so the header comes out as its key.
+    it("should translate the Span Kind header key", () => {
+      expect(getSpanKindCol()?.header).toBe("traces.tableColumns.spanKind");
     });
 
     it("should use size 120", () => {
       expect(getSpanKindCol()?.size).toBe(120);
     });
 
-    it("should have meta.align=center, slot=false, closable=true", () => {
+    it("should have meta.align=left, closable=true (OTable auto-detects cell slots — no meta.slot)", () => {
       const meta = getSpanKindCol()?.meta as Record<string, unknown>;
-      expect(meta?.align).toBe("center");
-      expect(meta?.slot).toBe(false);
+      expect(meta?.align).toBe("left");
+      expect(meta?.slot).toBeUndefined();
       expect(meta?.closable).toBe(true);
     });
 
@@ -196,37 +196,27 @@ describe("useTracesTableColumns", () => {
     });
 
     it("should return 'Server' when span_kind is '2'", () => {
-      const accessorFn = (getSpanKindCol() as any)?.accessorFn as (
-        row: any,
-      ) => string;
+      const accessorFn = (getSpanKindCol() as any)?.accessorFn as (row: any) => string;
       expect(accessorFn({ span_kind: "2" })).toBe("Server");
     });
 
     it("should return 'Unspecified' when span_kind is '0'", () => {
-      const accessorFn = (getSpanKindCol() as any)?.accessorFn as (
-        row: any,
-      ) => string;
+      const accessorFn = (getSpanKindCol() as any)?.accessorFn as (row: any) => string;
       expect(accessorFn({ span_kind: "0" })).toBe("Unspecified");
     });
 
     it("should pass through the raw value when span_kind is unknown (e.g. '99')", () => {
-      const accessorFn = (getSpanKindCol() as any)?.accessorFn as (
-        row: any,
-      ) => string;
+      const accessorFn = (getSpanKindCol() as any)?.accessorFn as (row: any) => string;
       expect(accessorFn({ span_kind: "99" })).toBe("99");
     });
 
     it("should return empty string when span_kind is undefined", () => {
-      const accessorFn = (getSpanKindCol() as any)?.accessorFn as (
-        row: any,
-      ) => string;
+      const accessorFn = (getSpanKindCol() as any)?.accessorFn as (row: any) => string;
       expect(accessorFn({ span_kind: undefined })).toBe("");
     });
 
     it("should return empty string when span_kind is missing from the row", () => {
-      const accessorFn = (getSpanKindCol() as any)?.accessorFn as (
-        row: any,
-      ) => string;
+      const accessorFn = (getSpanKindCol() as any)?.accessorFn as (row: any) => string;
       expect(accessorFn({})).toBe("");
     });
   });
@@ -240,9 +230,7 @@ describe("useTracesTableColumns", () => {
     });
 
     it("should NOT include input_tokens, output_tokens, cost", () => {
-      const ids = buildCols(false, "traces", [...DEFAULT_TRACES_FIELDS]).map(
-        (c) => c.id,
-      );
+      const ids = buildCols(false, "traces", [...DEFAULT_TRACES_FIELDS]).map((c) => c.id);
       expect(ids).not.toContain("input_tokens");
       expect(ids).not.toContain("output_tokens");
       expect(ids).not.toContain("cost");
@@ -251,9 +239,7 @@ describe("useTracesTableColumns", () => {
 
   describe("traces mode — with LLM columns", () => {
     it("should inject LLM columns before service_latency", () => {
-      const ids = buildCols(true, "traces", [...DEFAULT_TRACES_FIELDS]).map(
-        (c) => c.id,
-      );
+      const ids = buildCols(true, "traces", [...DEFAULT_TRACES_FIELDS]).map((c) => c.id);
       const latencyIdx = ids.indexOf("service_latency");
       const inputIdx = ids.indexOf("input_tokens");
       const outputIdx = ids.indexOf("output_tokens");
@@ -265,25 +251,17 @@ describe("useTracesTableColumns", () => {
     });
 
     it("should keep service_latency as the last column", () => {
-      const ids = buildCols(true, "traces", [...DEFAULT_TRACES_FIELDS]).map(
-        (c) => c.id,
-      );
+      const ids = buildCols(true, "traces", [...DEFAULT_TRACES_FIELDS]).map((c) => c.id);
       expect(ids[ids.length - 1]).toBe("service_latency");
     });
 
     it("should return 10 columns total", () => {
-      expect(
-        buildCols(true, "traces", [...DEFAULT_TRACES_FIELDS]),
-      ).toHaveLength(10);
+      expect(buildCols(true, "traces", [...DEFAULT_TRACES_FIELDS])).toHaveLength(10);
     });
 
     it("should append LLM columns at the end when service_latency is absent", () => {
-      const fieldsWithoutLatency = DEFAULT_TRACES_FIELDS.filter(
-        (f) => f !== "service_latency",
-      );
-      const ids = buildCols(true, "traces", fieldsWithoutLatency).map(
-        (c) => c.id,
-      );
+      const fieldsWithoutLatency = DEFAULT_TRACES_FIELDS.filter((f) => f !== "service_latency");
+      const ids = buildCols(true, "traces", fieldsWithoutLatency).map((c) => c.id);
       expect(ids[ids.length - 1]).toBe("cost");
       expect(ids).toContain("input_tokens");
     });
@@ -300,9 +278,7 @@ describe("useTracesTableColumns", () => {
         "status",
         "service_latency",
       ];
-      expect(buildCols(false, "traces", reordered).map((c) => c.id)).toEqual(
-        reordered,
-      );
+      expect(buildCols(false, "traces", reordered).map((c) => c.id)).toEqual(reordered);
     });
   });
 
@@ -312,32 +288,24 @@ describe("useTracesTableColumns", () => {
 
   describe("span_status column metadata", () => {
     it("should include span_status in default spans fields", () => {
-      const ids = buildCols(false, "spans", [...DEFAULT_SPANS_FIELDS]).map(
-        (c) => c.id,
-      );
+      const ids = buildCols(false, "spans", [...DEFAULT_SPANS_FIELDS]).map((c) => c.id);
       expect(ids).toContain("span_status");
     });
 
-    it("should use 'Span Status' as the header for span_status", () => {
-      const col = buildCols(false, "spans", ["span_status"]).find(
-        (c) => c.id === "span_status",
-      );
-      expect(col?.header).toBe("Span Status");
+    it("should translate the Span Status header key for span_status", () => {
+      const col = buildCols(false, "spans", ["span_status"]).find((c) => c.id === "span_status");
+      expect(col?.header).toBe("traces.tableColumns.spanStatus");
     });
 
     it("should use size 120 for span_status", () => {
-      const col = buildCols(false, "spans", ["span_status"]).find(
-        (c) => c.id === "span_status",
-      );
+      const col = buildCols(false, "spans", ["span_status"]).find((c) => c.id === "span_status");
       expect(col?.size).toBe(120);
     });
 
-    it("should have slot:true and disableCellAction:true in meta for span_status", () => {
-      const col = buildCols(false, "spans", ["span_status"]).find(
-        (c) => c.id === "span_status",
-      );
+    it("should have disableCellAction:true in meta for span_status (no meta.slot — OTable auto-detects)", () => {
+      const col = buildCols(false, "spans", ["span_status"]).find((c) => c.id === "span_status");
       const meta = col?.meta as Record<string, unknown>;
-      expect(meta?.slot).toBe(true);
+      expect(meta?.slot).toBeUndefined();
       expect(meta?.disableCellAction).toBe(true);
     });
   });
@@ -345,26 +313,24 @@ describe("useTracesTableColumns", () => {
   // ── spans mode: all columns have meta.sortable = true ─────────────────────
 
   describe("spans mode — all columns have meta.sortable = true", () => {
-    it("should set meta.sortable=true on every column in spans mode", () => {
+    it("should set meta.sortable=true on every field column in spans mode", () => {
       const cols = buildCols(false, "spans", [...DEFAULT_SPANS_FIELDS]);
-      cols.forEach((col) => {
-        const meta = col.meta as Record<string, unknown>;
-        expect(meta?.sortable).toBe(true);
-      });
+      cols
+        .filter((col) => !SPAN_DERIVED_COLUMN_IDS.has(col.id))
+        .forEach((col) => {
+          const meta = col.meta as Record<string, unknown>;
+          expect(meta?.sortable).toBe(true);
+        });
     });
 
     it("should set meta.sortable=true on span_status column in spans mode", () => {
-      const col = buildCols(false, "spans", ["span_status"]).find(
-        (c) => c.id === "span_status",
-      );
+      const col = buildCols(false, "spans", ["span_status"]).find((c) => c.id === "span_status");
       const meta = col?.meta as Record<string, unknown>;
       expect(meta?.sortable).toBe(true);
     });
 
     it("should set meta.sortable=true on custom unknown columns in spans mode", () => {
-      const col = buildCols(false, "spans", ["http_url"]).find(
-        (c) => c.id === "http_url",
-      );
+      const col = buildCols(false, "spans", ["http_url"]).find((c) => c.id === "http_url");
       const meta = col?.meta as Record<string, unknown>;
       expect(meta?.sortable).toBe(true);
     });
@@ -384,18 +350,14 @@ describe("useTracesTableColumns", () => {
 
   describe("status column — no top-level sortable property", () => {
     it("should not have a top-level sortable property on the status column in traces mode", () => {
-      const col = buildCols(false, "traces", ["status"]).find(
-        (c) => c.id === "status",
-      );
+      const col = buildCols(false, "traces", ["status"]).find((c) => c.id === "status");
       // sortable is not set at the column-def level (only in meta when in spans mode)
       expect((col as any)?.sortable).toBeUndefined();
     });
 
     it("should have meta.sortable=true on status column when in spans mode", () => {
       // spans mode sets meta.sortable on all columns
-      const col = buildCols(false, "spans", ["status"]).find(
-        (c) => c.id === "status",
-      );
+      const col = buildCols(false, "spans", ["status"]).find((c) => c.id === "status");
       const meta = col?.meta as Record<string, unknown>;
       expect(meta?.sortable).toBe(true);
     });
@@ -418,7 +380,7 @@ describe("useTracesTableColumns", () => {
       const { columns, buildColumns } = useTracesTableColumns();
 
       buildColumns(false, "spans", [...DEFAULT_SPANS_FIELDS]);
-      expect(columns.value.map((c) => c.id)).toEqual(DEFAULT_SPANS_FIELDS);
+      expect(fieldIds(columns.value)).toEqual(DEFAULT_SPANS_FIELDS);
 
       buildColumns(false, "traces", [...DEFAULT_TRACES_FIELDS]);
       expect(columns.value.map((c) => c.id)).toEqual(DEFAULT_TRACES_FIELDS);
@@ -474,18 +436,10 @@ describe("useTracesTableColumns", () => {
       const { columns, buildColumns } = useTracesTableColumns();
 
       buildColumns(false, "spans", ["_timestamp", "service", "status_code"]);
-      expect(columns.value.map((c) => c.id)).toEqual([
-        "_timestamp",
-        "service",
-        "status_code",
-      ]);
+      expect(fieldIds(columns.value)).toEqual(["_timestamp", "service", "status_code"]);
 
       buildColumns(false, "spans", ["status_code", "_timestamp", "service"]);
-      expect(columns.value.map((c) => c.id)).toEqual([
-        "status_code",
-        "_timestamp",
-        "service",
-      ]);
+      expect(fieldIds(columns.value)).toEqual(["status_code", "_timestamp", "service"]);
     });
   });
 
@@ -494,46 +448,34 @@ describe("useTracesTableColumns", () => {
   describe("timestamp column — auto-prepended when absent from selectedFields", () => {
     it("should have header containing the i18n key and timezone when auto-prepended", () => {
       // With the mock: t("traces.timestamp") returns "traces.timestamp", timezone is "UTC"
-      const col = buildCols(false, "spans", []).find(
-        (c) => c.id === "_timestamp",
-      );
+      const col = buildCols(false, "spans", []).find((c) => c.id === "_timestamp");
       expect(col?.header).toBe("traces.timestamp (UTC)");
     });
 
     it("should have size 210 when auto-prepended", () => {
-      const col = buildCols(false, "spans", []).find(
-        (c) => c.id === "_timestamp",
-      );
+      const col = buildCols(false, "spans", []).find((c) => c.id === "_timestamp");
       expect(col?.size).toBe(210);
     });
 
     it("should have accessorFn defined when auto-prepended", () => {
-      const col = buildCols(false, "spans", []).find(
-        (c) => c.id === "_timestamp",
-      );
+      const col = buildCols(false, "spans", []).find((c) => c.id === "_timestamp");
       expect(typeof (col as any)?.accessorFn).toBe("function");
     });
 
-    it("should have meta.class set to 'tw:capitalize!' when auto-prepended", () => {
-      const col = buildCols(false, "spans", []).find(
-        (c) => c.id === "_timestamp",
-      );
+    it("should have meta.headerClass set to 'capitalize!' when auto-prepended", () => {
+      const col = buildCols(false, "spans", []).find((c) => c.id === "_timestamp");
       const meta = col?.meta as Record<string, unknown>;
-      expect(meta?.class).toBe("tw:capitalize!");
+      expect(meta?.headerClass).toBe("capitalize!");
     });
 
     it("should have meta.sortable=true on timestamp column", () => {
-      const col = buildCols(false, "spans", []).find(
-        (c) => c.id === "_timestamp",
-      );
+      const col = buildCols(false, "spans", []).find((c) => c.id === "_timestamp");
       const meta = col?.meta as Record<string, unknown>;
       expect(meta?.sortable).toBe(true);
     });
 
     it("should call timestampToTimezoneDate with primary field value divided by 1000", () => {
-      const col = buildCols(false, "spans", []).find(
-        (c) => c.id === "_timestamp",
-      );
+      const col = buildCols(false, "spans", []).find((c) => c.id === "_timestamp");
       const accessorFn = (col as any)?.accessorFn as (row: any) => string;
       const row = { _timestamp: 1700000000000000 };
 
@@ -547,9 +489,7 @@ describe("useTracesTableColumns", () => {
     });
 
     it("should use zo_sql_timestamp as fallback when primary timestamp field is absent from row", () => {
-      const col = buildCols(false, "spans", []).find(
-        (c) => c.id === "_timestamp",
-      );
+      const col = buildCols(false, "spans", []).find((c) => c.id === "_timestamp");
       const accessorFn = (col as any)?.accessorFn as (row: any) => string;
       // Row has no _timestamp — accessorFn must fall back to zo_sql_timestamp
       const row = { zo_sql_timestamp: 1600000000000000 };
@@ -564,9 +504,7 @@ describe("useTracesTableColumns", () => {
     });
 
     it("should return the formatted string from timestampToTimezoneDate", () => {
-      const col = buildCols(false, "spans", []).find(
-        (c) => c.id === "_timestamp",
-      );
+      const col = buildCols(false, "spans", []).find((c) => c.id === "_timestamp");
       const accessorFn = (col as any)?.accessorFn as (row: any) => string;
       const result = accessorFn({ _timestamp: 5000 });
       expect(result).toBe("formatted:5");
@@ -574,11 +512,115 @@ describe("useTracesTableColumns", () => {
 
     it("should NOT auto-prepend timestamp when _timestamp is already in selectedFields", () => {
       // _timestamp is in the list — the guard must prevent a duplicate prepend
-      const ids = buildCols(false, "spans", ["_timestamp", "service"]).map(
-        (c) => c.id,
-      );
+      const ids = buildCols(false, "spans", ["_timestamp", "service"]).map((c) => c.id);
       expect(ids.filter((id) => id === "_timestamp")).toHaveLength(1);
       expect(ids[0]).toBe("_timestamp");
+    });
+  });
+
+  // ── Spans view Error / Events columns ─────────────────────────────────────
+
+  describe("Spans view Error and Events columns", () => {
+    const ERROR_ID = "_span_error";
+    const EVENTS_ID = "_span_events";
+
+    it("places Error then Events right after the status column", () => {
+      const ids = buildCols(false, "spans", ["service_name", "span_status", "duration"]).map(
+        (c) => c.id,
+      );
+      expect(ids).toEqual([
+        "_timestamp",
+        "service_name",
+        "span_status",
+        ERROR_ID,
+        EVENTS_ID,
+        "duration",
+      ]);
+    });
+
+    it("appends them when the status column is not shown", () => {
+      const ids = buildCols(false, "spans", ["service_name"]).map((c) => c.id);
+      expect(ids.slice(-2)).toEqual([ERROR_ID, EVENTS_ID]);
+    });
+
+    it("never shows them in the Traces view", () => {
+      const ids = buildCols(false, "traces", [...DEFAULT_TRACES_FIELDS]).map((c) => c.id);
+      expect(ids).not.toContain(ERROR_ID);
+      expect(ids).not.toContain(EVENTS_ID);
+    });
+
+    it("does not duplicate them when a saved order already lists them", () => {
+      const ids = buildCols(false, "spans", ["span_status", EVENTS_ID, ERROR_ID]).map((c) => c.id);
+      expect(ids.filter((id) => id === ERROR_ID)).toHaveLength(1);
+      expect(ids.filter((id) => id === EVENTS_ID)).toHaveLength(1);
+    });
+
+    it("is not sortable and offers no cell actions, since neither is a stream field", () => {
+      const cols = buildCols(false, "spans", ["span_status"]);
+      for (const id of [ERROR_ID, EVENTS_ID]) {
+        const meta = cols.find((c) => c.id === id)?.meta as Record<string, unknown>;
+        expect(meta?.sortable).not.toBe(true);
+        expect(meta?.disableCellAction).toBe(true);
+      }
+    });
+
+    it("uses translated headers", () => {
+      const cols = buildCols(false, "spans", ["span_status"]);
+      expect(cols.find((c) => c.id === ERROR_ID)?.header).toBe("traces.results.errorColumn");
+      expect(cols.find((c) => c.id === EVENTS_ID)?.header).toBe("traces.results.eventsColumn");
+    });
+  });
+
+  describe("Traces view Spans column", () => {
+    it("explains the count in a header tooltip", () => {
+      const col = buildCols(false, "traces", [...DEFAULT_TRACES_FIELDS]).find(
+        (c) => c.id === "spans",
+      );
+      expect((col?.meta as Record<string, unknown>)?.headerTooltip).toBe(
+        "traces.results.spansColumnTooltip",
+      );
+    });
+  });
+
+  describe("column widths do not follow the data", () => {
+    const fillIds = (cols: { id: string; meta?: unknown }[]) =>
+      cols
+        .filter((c) => (c.meta as Record<string, unknown> | undefined)?.fillRemaining)
+        .map((c) => c.id);
+
+    it("makes the last Traces view column fill the remaining width", () => {
+      const cols = buildCols(false, "traces", [...DEFAULT_TRACES_FIELDS]);
+      expect(fillIds(cols)).toEqual(["service_latency"]);
+      const last = cols.at(-1)!;
+      expect((last.meta as Record<string, unknown>).autoWidth).toBe(true);
+      expect(last.minSize).toBe(160);
+    });
+
+    it("makes the last Spans view column fill the remaining width", () => {
+      const cols = buildCols(false, "spans", [...DEFAULT_SPANS_FIELDS]);
+      expect(fillIds(cols)).toEqual(["method"]);
+    });
+
+    it("moves the fill to a user-added last column", () => {
+      const cols = buildCols(false, "spans", [...DEFAULT_SPANS_FIELDS, "http_url"]);
+      expect(fillIds(cols)).toEqual(["http_url"]);
+      expect(cols.at(-1)!.minSize).toBe(160);
+    });
+
+    it("never makes the timestamp column fill", () => {
+      expect(fillIds(buildCols(false, "traces", ["_timestamp"]))).toEqual([]);
+    });
+
+    it("takes the fill off a column that is no longer last", () => {
+      const cols = [
+        { id: "method", size: 160, minSize: 160, meta: { autoWidth: true, fillRemaining: true } },
+        { id: "duration", size: 120, meta: {} },
+      ];
+      fillLastColumn(cols, "_timestamp");
+
+      expect(fillIds(cols)).toEqual(["duration"]);
+      expect(cols[0].minSize).toBeUndefined();
+      expect((cols[0].meta as Record<string, unknown>).autoWidth).toBeUndefined();
     });
   });
 });

@@ -1,5 +1,109 @@
 import { SELECT_ALL_VALUE } from "@/utils/dashboard/constants";
 
+/** List formats, for multi-value variables. */
+export const LIST_VARIABLE_FORMATS = ["csv", "pipe", "doublequote", "singlequote"] as const;
+
+/** Date formats, for `date` variables. Longer epoch names first so the placeholder regex tries them before `epoch`. */
+export const DATE_VARIABLE_FORMATS = ["iso", "dmy", "mdy", "epochms", "epochus", "epoch"] as const;
+
+export type DateVariableFormat = (typeof DATE_VARIABLE_FORMATS)[number];
+
+export const DEFAULT_DATE_VARIABLE_FORMAT: DateVariableFormat = "iso";
+
+export const VARIABLE_FORMATS = [...LIST_VARIABLE_FORMATS, ...DATE_VARIABLE_FORMATS] as const;
+
+const HTML_ENTITIES: Record<string, string> = {
+  "&": "&amp;",
+  "<": "&lt;",
+  ">": "&gt;",
+  '"': "&quot;",
+  "'": "&#39;",
+};
+
+export type VariableFormat = (typeof VARIABLE_FORMATS)[number];
+
+// Text panels only: queries and drilldown would parse these and fall back to SQL quoting.
+const CONTENT_VARIABLE_FORMATS = [...VARIABLE_FORMATS, "percentencode", "queryparam"] as const;
+
+type ContentVariableFormat = (typeof CONTENT_VARIABLE_FORMATS)[number];
+
+const QUERY_VALUE_PREFIX = /(?:[?&]|&amp;)[\w.-]+=$/;
+
+type TimeBound = Date | number | string | null;
+
+interface ContentVariable {
+  name?: string;
+  [key: string]: unknown;
+}
+
+export interface VariablePlaceholder<F extends string = VariableFormat> {
+  name: string;
+  format?: F;
+  /** True when the placeholder sits directly inside single quotes, e.g. `'$name'`. */
+  quoted: boolean;
+  /** Index of the placeholder in the text. */
+  offset: number;
+}
+
+export const isDateVariableFormat = (format: unknown): format is DateVariableFormat =>
+  (DATE_VARIABLE_FORMATS as readonly unknown[]).includes(format);
+
+const DATE_VALUE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+
+/** Formats a stored `YYYY-MM-DD` value; the epoch formats are 00:00 UTC of that day. Undefined when the value is not a real calendar date. */
+export const formatDateVariableValue = (
+  value: unknown,
+  format: DateVariableFormat | string | undefined,
+): string | undefined => {
+  if (typeof value !== "string") return undefined;
+  const match = DATE_VALUE_RE.exec(value);
+  if (!match) return undefined;
+  const [year, month, day] = [Number(match[1]), Number(match[2]), Number(match[3])];
+  const check = new Date(Date.UTC(year, month - 1, day));
+  // Date.UTC rolls 02-30 over to March, so compare the parts back
+  if (
+    check.getUTCFullYear() !== year ||
+    check.getUTCMonth() !== month - 1 ||
+    check.getUTCDate() !== day
+  ) {
+    return undefined;
+  }
+
+  switch (format) {
+    case "dmy":
+      return `${match[3]}/${match[2]}/${match[1]}`;
+    case "mdy":
+      return `${match[2]}/${match[3]}/${match[1]}`;
+    case "epoch":
+    case "epochms":
+    case "epochus": {
+      const ms = check.getTime();
+      if (format === "epoch") return String(Math.floor(ms / 1000));
+      return format === "epochms" ? String(ms) : String(ms * 1000);
+    }
+    default:
+      return value;
+  }
+};
+
+/**
+ * The text a date variable prints at a placeholder, or undefined when it is not a date variable
+ * or its value is empty or malformed (callers then render the value as they always did).
+ * A date format on the placeholder wins; any other placeholder format uses the variable's own `dateFormat`.
+ */
+export const formatDateVariable = (
+  variable: { type?: string; value?: unknown; dateFormat?: string } | null | undefined,
+  placeholderFormat?: string,
+): string | undefined => {
+  if (variable?.type !== "date") return undefined;
+  const format = isDateVariableFormat(placeholderFormat)
+    ? placeholderFormat
+    : isDateVariableFormat(variable.dateFormat)
+      ? variable.dateFormat
+      : DEFAULT_DATE_VARIABLE_FORMAT;
+  return formatDateVariableValue(variable.value, format);
+};
+
 export const formatInterval = (interval: any) => {
   switch (true) {
     // 0.01s
@@ -179,14 +283,8 @@ const resolveVariablesWithPrecedence = (
         // Old format: value is array of {panelId, value}
         const panelVarOld = variables.find((v: any) => v.scope === "panels");
         if (panelVarOld && Array.isArray(panelVarOld.value)) {
-          const panelValue = panelVarOld.value.find(
-            (pv: any) => pv.panelId === context.panelId,
-          );
-          if (
-            panelValue &&
-            panelValue.value !== null &&
-            panelValue.value !== undefined
-          ) {
+          const panelValue = panelVarOld.value.find((pv: any) => pv.panelId === context.panelId);
+          if (panelValue && panelValue.value !== null && panelValue.value !== undefined) {
             effectiveValue = panelValue.value;
             found = true;
           }
@@ -197,9 +295,7 @@ const resolveVariablesWithPrecedence = (
     // 2. Check tab-level next
     if (!found && context.tabId) {
       // New format: variable has tabId property directly
-      const tabVar = variables.find(
-        (v: any) => v.scope === "tabs" && v.tabId === context.tabId,
-      );
+      const tabVar = variables.find((v: any) => v.scope === "tabs" && v.tabId === context.tabId);
       if (tabVar && tabVar.value !== null && tabVar.value !== undefined) {
         effectiveValue = tabVar.value;
         found = true;
@@ -207,14 +303,8 @@ const resolveVariablesWithPrecedence = (
         // Old format: value is array of {tabId, value}
         const tabVarOld = variables.find((v: any) => v.scope === "tabs");
         if (tabVarOld && Array.isArray(tabVarOld.value)) {
-          const tabValue = tabVarOld.value.find(
-            (tv: any) => tv.tabId === context.tabId,
-          );
-          if (
-            tabValue &&
-            tabValue.value !== null &&
-            tabValue.value !== undefined
-          ) {
+          const tabValue = tabVarOld.value.find((tv: any) => tv.tabId === context.tabId);
+          if (tabValue && tabValue.value !== null && tabValue.value !== undefined) {
             effectiveValue = tabValue.value;
             found = true;
           }
@@ -224,14 +314,8 @@ const resolveVariablesWithPrecedence = (
 
     // 3. Fall back to global
     if (!found) {
-      const globalVar = variables.find(
-        (v: any) => v.scope === "global" || !v.scope,
-      );
-      if (
-        globalVar &&
-        globalVar.value !== null &&
-        globalVar.value !== undefined
-      ) {
+      const globalVar = variables.find((v: any) => v.scope === "global" || !v.scope);
+      if (globalVar && globalVar.value !== null && globalVar.value !== undefined) {
         effectiveValue = globalVar.value;
         found = true;
       }
@@ -243,105 +327,216 @@ const resolveVariablesWithPrecedence = (
   return resolvedVariables;
 };
 
+const escapeRegExp = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+const buildPlaceholderRegex = (
+  names: Iterable<string>,
+  formats: readonly string[] = VARIABLE_FORMATS,
+): RegExp | null => {
+  const unique = [...new Set(names)].filter((name) => typeof name === "string" && name !== "");
+  if (!unique.length) return null;
+  // Longest first: alternation takes the first branch that matches, so $traceid_sql never resolves as $traceid + "_sql".
+  const alternation = unique
+    .sort((a, b) => b.length - a.length)
+    .map(escapeRegExp)
+    .join("|");
+  const format = `(?::\\s*(${formats.join("|")})\\s*)?`;
+  return new RegExp(
+    `\\{\\{\\s*(${alternation})\\s*${format}\\}\\}` +
+      `|\\$\\{\\s*(${alternation})\\s*${format}\\}` +
+      `|\\$(${alternation})`,
+    "g",
+  );
+};
+
 /**
  * Normalize variable syntax by stripping whitespace inside {{ }}, ${ }, and around format specifiers.
  * e.g., "{{ hello }}" → "{{hello}}", "${ hello : csv }" → "${hello:csv}"
  */
 export const normalizeVariableSyntax = (str: string): string => {
   // Normalize mustache: {{ varName }} or {{ varName : format }}
-  str = str.replace(
-    /\{\{\s*([a-zA-Z0-9_-]+)\s*(?::\s*([a-zA-Z]+)\s*)?\}\}/g,
-    (_, name, format) => (format ? `{{${name}:${format}}}` : `{{${name}}}`),
+  str = str.replace(/\{\{\s*([a-zA-Z0-9_-]+)\s*(?::\s*([a-zA-Z]+)\s*)?\}\}/g, (_, name, format) =>
+    format ? `{{${name}:${format}}}` : `{{${name}}}`,
   );
   // Normalize dollar-brace: ${ varName } or ${ varName : format }
-  str = str.replace(
-    /\$\{\s*([a-zA-Z0-9_-]+)\s*(?::\s*([a-zA-Z]+)\s*)?\}/g,
-    (_, name, format) => (format ? `\${${name}:${format}}` : `\${${name}}`),
+  str = str.replace(/\$\{\s*([a-zA-Z0-9_-]+)\s*(?::\s*([a-zA-Z]+)\s*)?\}/g, (_, name, format) =>
+    format ? `\${${name}:${format}}` : `\${${name}}`,
   );
   return str;
 };
 
+/**
+ * Replaces `{{name}}`, `${name}` and `$name` placeholders of the given variable names in one pass; a `resolve` result of undefined leaves the placeholder untouched.
+ */
+export const replaceVariablePlaceholders = <F extends string = VariableFormat>(
+  text: string,
+  names: Iterable<string>,
+  resolve: (placeholder: VariablePlaceholder<F>) => string | undefined,
+  formats: readonly F[] = VARIABLE_FORMATS as readonly string[] as readonly F[],
+): string => {
+  const regex = typeof text === "string" ? buildPlaceholderRegex(names, formats) : null;
+  if (!regex) return text;
+
+  return text.replace(
+    regex,
+    (match, mustacheName, mustacheFormat, bracedName, bracedFormat, bareName, offset: number) => {
+      const replacement = resolve({
+        name: mustacheName ?? bracedName ?? bareName,
+        format: mustacheFormat ?? bracedFormat,
+        quoted: text[offset - 1] === "'" && text[offset + match.length] === "'",
+        offset,
+      });
+      return replacement ?? match;
+    },
+  );
+};
+
+export const getReferencedVariableNames = (
+  texts: (string | null | undefined)[],
+  names: Iterable<string>,
+): Set<string> => {
+  const referenced = new Set<string>();
+  const regex = buildPlaceholderRegex(names);
+  if (!regex) return referenced;
+
+  texts.forEach((text) => {
+    if (typeof text !== "string") return;
+    for (const match of text.matchAll(regex)) {
+      referenced.add(match[1] ?? match[3] ?? match[5]);
+    }
+  });
+  return referenced;
+};
+
+/**
+ * Returns the non ad hoc variables whose placeholders appear in any of the panel queries.
+ */
+export const getVariablesReferencedInQueries = (
+  variables: any[] | undefined,
+  queries: any[] | undefined,
+) => {
+  if (!variables) return undefined;
+  // ad hoc filters are not considered as dependent filters as they are globally applied
+  const candidates = variables.filter((it: any) => it.type != "dynamic_filters");
+  const referenced = getReferencedVariableNames(
+    (queries ?? []).flatMap((q: any) => [q?.query, q?.config?.formula]),
+    candidates.map((it: any) => it.name),
+  );
+  return candidates.filter((it: any) => referenced.has(it.name));
+};
+
+/** Escape a value for HTML text or any attribute; whitespace is encoded too, so an unquoted attribute cannot gain new ones. */
+export const escapeHtmlValue = (value: string): string =>
+  value.replace(/[&<>"'`=\s]/g, (ch) => HTML_ENTITIES[ch] ?? `&#${ch.charCodeAt(0)};`);
+
+/** Appends `start_time` / `end_time` (the drilldown names and unit) for text panels, unless a dashboard variable already uses the name. */
+export const withTimeRangeVariables = <T extends { values?: ContentVariable[] }>(
+  variablesData: T,
+  timeObj: { start_time?: TimeBound; end_time?: TimeBound } | null | undefined,
+): T => {
+  const start = timeObj?.start_time ? new Date(timeObj.start_time).getTime() : NaN;
+  const end = timeObj?.end_time ? new Date(timeObj.end_time).getTime() : NaN;
+  if (!Number.isFinite(start) || !Number.isFinite(end)) return variablesData;
+  const values = variablesData?.values ?? [];
+  const taken = new Set(values.map((v) => v?.name));
+  const builtins = [
+    { name: "start_time", value: start },
+    { name: "end_time", value: end },
+  ].filter((v) => !taken.has(v.name));
+  return { ...variablesData, values: [...values, ...builtins] };
+};
+
+const formatContentValue = (
+  name: string,
+  value: any,
+  format?: ContentVariableFormat,
+  listSeparator = ",",
+): string => {
+  if (format === "percentencode") {
+    return encodeURIComponent(Array.isArray(value) ? value.join(",") : String(value));
+  }
+  if (format === "queryparam") {
+    const key = `var-${encodeURIComponent(name)}`;
+    return (Array.isArray(value) ? value : [value])
+      .map((v) => `${key}=${encodeURIComponent(String(v))}`)
+      .join("&");
+  }
+  if (!Array.isArray(value)) return String(value);
+
+  switch (format) {
+    case "pipe":
+      return value.join("|");
+    case "doublequote":
+      return value.map((v) => `"${v}"`).join(",");
+    case "singlequote":
+      return value.map((v) => `'${v}'`).join(",");
+    case "csv":
+      return value.join(",");
+    default:
+      return value.join(listSeparator);
+  }
+};
+
+/** Substitutes variables into html/markdown panel content; with `allLabel`, the All sentinel prints that label and a cleared value prints "", except in URL formats and URL query values, which keep the sentinel so links round-trip; `escapeValue` applies to every substituted string. */
 export const processVariableContent = (
   content: string,
   variablesData: any,
   context?: { tabId?: string; panelId?: string },
+  options?: {
+    allLabel?: string;
+    escapeValue?: (value: string) => string;
+    /** Joins an unformatted multi-value variable; defaults to ",". */
+    listSeparator?: string;
+  },
 ) => {
-  let processedContent: string = normalizeVariableSyntax(content);
+  const processedContent: string = normalizeVariableSyntax(content);
 
   if (!variablesData || !variablesData.values) {
     return processedContent;
   }
 
   // Build a map of resolved variable values with scope precedence
-  const resolvedVariables = resolveVariablesWithPrecedence(
-    variablesData,
-    context,
-  );
+  const resolvedVariables = resolveVariablesWithPrecedence(variablesData, context);
 
-  // Process each variable for replacement
+  const valuesByName = new Map<string, any>();
+  const variablesByName = new Map<string, any>();
   variablesData.values.forEach((variable: any) => {
-    if (!variable.name) return;
-
-    // Get effective value based on context or use direct value
-    let effectiveValue =
-      context && resolvedVariables.hasOwnProperty(variable.name)
+    if (!variable.name || valuesByName.has(variable.name)) return;
+    variablesByName.set(variable.name, variable);
+    valuesByName.set(
+      variable.name,
+      context && Object.prototype.hasOwnProperty.call(resolvedVariables, variable.name)
         ? resolvedVariables[variable.name]
-        : variable.value;
-
-    const placeholders = [
-      // Mustache forms
-      "{{" + variable.name + "}}",
-      "{{" + variable.name + ":csv}}",
-      "{{" + variable.name + ":pipe}}",
-      "{{" + variable.name + ":doublequote}}",
-      "{{" + variable.name + ":singlequote}}",
-      // Dollar-sign forms (existing)
-      "${" + variable.name + "}",
-      "${" + variable.name + ":csv}",
-      "${" + variable.name + ":pipe}",
-      "${" + variable.name + ":doublequote}",
-      "${" + variable.name + ":singlequote}",
-      "$" + variable.name,
-    ];
-
-    placeholders.forEach((placeholder) => {
-      // Check if value is null or empty array (use sentinel value)
-      const isNullValue =
-        effectiveValue === null ||
-        effectiveValue === undefined ||
-        (Array.isArray(effectiveValue) && effectiveValue.length === 0);
-
-      let value = isNullValue ? SELECT_ALL_VALUE : effectiveValue;
-
-      // Handle array formatting (only if not null)
-      if (!isNullValue && Array.isArray(value)) {
-        if (placeholder.includes(":csv")) {
-          value = value.join(",");
-        } else if (placeholder.includes(":pipe")) {
-          value = value.join("|");
-        } else if (placeholder.includes(":doublequote")) {
-          value = value.map((v) => `"${v}"`).join(",");
-        } else if (placeholder.includes(":singlequote")) {
-          value = value.map((v) => `'${v}'`).join(",");
-        } else {
-          value = value.join(",");
-        }
-      }
-
-      processedContent = processedContent.replace(
-        new RegExp(
-          placeholder
-            .replace(/\\/g, "\\\\")
-            .replace(/\$/g, "\\$")
-            .replace(/\{/g, "\\{")
-            .replace(/\}/g, "\\}")
-            .replace(/\|/g, "\\|"),
-          "g",
-        ),
-        String(value),
-      );
-    });
+        : variable.value,
+    );
   });
 
-  return processedContent;
+  const escapeValue = options?.escapeValue ?? ((value: string) => value);
+  return replaceVariablePlaceholders<ContentVariableFormat>(
+    processedContent,
+    valuesByName.keys(),
+    ({ name, format, offset }) => {
+      let value = valuesByName.get(name);
+      // a date variable prints in its effective format, then the rest applies to that text
+      value = formatDateVariable({ ...variablesByName.get(name), value }, format) ?? value;
+      const isUrlFormat = format === "percentencode" || format === "queryparam";
+      const inQueryValue = QUERY_VALUE_PREFIX.test(
+        processedContent.slice(Math.max(0, offset - 256), offset),
+      );
+      const allLabel = isUrlFormat || inQueryValue ? undefined : options?.allLabel;
+      const isEmpty =
+        value === null || value === undefined || (Array.isArray(value) && value.length === 0);
+      if (allLabel !== undefined && isEmpty) return escapeValue("");
+      if (isEmpty) value = SELECT_ALL_VALUE;
+      // Legacy formats never applied to the sentinel, so saved panels keep rendering it unformatted.
+      if (value === SELECT_ALL_VALUE && !isUrlFormat) {
+        return escapeValue(allLabel ?? SELECT_ALL_VALUE);
+      }
+      if (allLabel !== undefined && Array.isArray(value)) {
+        value = value.map((v) => (v === SELECT_ALL_VALUE ? allLabel : v));
+      }
+      return escapeValue(formatContentValue(name, value, format, options?.listSeparator));
+    },
+    CONTENT_VARIABLE_FORMATS,
+  );
 };

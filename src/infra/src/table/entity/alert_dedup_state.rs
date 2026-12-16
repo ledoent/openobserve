@@ -20,13 +20,14 @@ use sea_orm::entity::prelude::*;
 #[derive(Clone, Debug, PartialEq, DeriveEntityModel, Eq)]
 #[sea_orm(table_name = "alert_dedup_state")]
 pub struct Model {
-    /// Fingerprint hash (primary key)
+    /// Part of the key because the fingerprint itself carries no org.
+    #[sea_orm(primary_key, auto_increment = false)]
+    pub org_id: String,
+    /// Fingerprint hash
     #[sea_orm(primary_key, auto_increment = false)]
     pub fingerprint: String,
     /// Alert ID reference
     pub alert_id: String,
-    /// Organization ID
-    pub org_id: String,
     /// First time this fingerprint was seen (microseconds)
     pub first_seen_at: i64,
     /// Last time this fingerprint was seen (microseconds)
@@ -69,11 +70,11 @@ mod tests {
             fingerprint: "test_fingerprint_123".to_string(),
             alert_id: "alert_id_456".to_string(),
             org_id: "org_123".to_string(),
-            first_seen_at: 1234567890_000000,
-            last_seen_at: 1234567890_000000,
+            first_seen_at: 1_234_567_890_000_000,
+            last_seen_at: 1_234_567_890_000_000,
             occurrence_count: 1,
             notification_sent: false,
-            created_at: 1234567890_000000,
+            created_at: 1_234_567_890_000_000,
         };
 
         assert_eq!(model.fingerprint, "test_fingerprint_123");

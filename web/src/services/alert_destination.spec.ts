@@ -16,6 +16,9 @@
 import { describe, expect, it, beforeEach, vi } from "vitest";
 import destination from "@/services/alert_destination";
 import http from "@/services/http";
+import analytics from "@/services/product_analytics";
+
+vi.mock("@/services/product_analytics", () => ({ default: { track: vi.fn() } }));
 
 vi.mock("@/services/http", () => ({
   default: vi.fn(() => ({
@@ -56,7 +59,7 @@ describe("alert_destination service", () => {
 
       expect(mockHttpInstance.post).toHaveBeenCalledWith(
         `/api/${params.org_identifier}/alerts/destinations`,
-        params.data
+        params.data,
       );
     });
 
@@ -74,7 +77,7 @@ describe("alert_destination service", () => {
 
       expect(mockHttpInstance.post).toHaveBeenCalledWith(
         `/api/${params.org_identifier}/alerts/destinations?module=${params.module}`,
-        params.data
+        params.data,
       );
     });
 
@@ -92,7 +95,7 @@ describe("alert_destination service", () => {
 
       expect(mockHttpInstance.post).toHaveBeenCalledWith(
         `/api/${params.org_identifier}/alerts/destinations`,
-        params.data
+        params.data,
       );
     });
   });
@@ -111,7 +114,7 @@ describe("alert_destination service", () => {
 
       expect(mockHttpInstance.put).toHaveBeenCalledWith(
         `/api/${params.org_identifier}/alerts/destinations/${encodeURIComponent(params.destination_name)}`,
-        params.data
+        params.data,
       );
     });
 
@@ -129,7 +132,7 @@ describe("alert_destination service", () => {
 
       expect(mockHttpInstance.put).toHaveBeenCalledWith(
         `/api/${params.org_identifier}/alerts/destinations/${encodeURIComponent(params.destination_name)}?module=${params.module}`,
-        params.data
+        params.data,
       );
     });
 
@@ -146,7 +149,7 @@ describe("alert_destination service", () => {
 
       expect(mockHttpInstance.put).toHaveBeenCalledWith(
         `/api/${params.org_identifier}/alerts/destinations/${encodeURIComponent(params.destination_name)}`,
-        params.data
+        params.data,
       );
     });
   });
@@ -166,7 +169,7 @@ describe("alert_destination service", () => {
       await destination.list(params);
 
       expect(mockHttpInstance.get).toHaveBeenCalledWith(
-        `/api/${params.org_identifier}/alerts/destinations?page_num=${params.page_num}&page_size=${params.page_size}&sort_by=${params.sort_by}&desc=${params.desc}`
+        `/api/${params.org_identifier}/alerts/destinations?page_num=${params.page_num}&page_size=${params.page_size}&sort_by=${params.sort_by}&desc=${params.desc}`,
       );
     });
 
@@ -185,7 +188,7 @@ describe("alert_destination service", () => {
       await destination.list(params);
 
       expect(mockHttpInstance.get).toHaveBeenCalledWith(
-        `/api/${params.org_identifier}/alerts/destinations?page_num=${params.page_num}&page_size=${params.page_size}&sort_by=${params.sort_by}&desc=${params.desc}&module=${params.module}`
+        `/api/${params.org_identifier}/alerts/destinations?page_num=${params.page_num}&page_size=${params.page_size}&sort_by=${params.sort_by}&desc=${params.desc}&module=${params.module}`,
       );
     });
 
@@ -204,7 +207,7 @@ describe("alert_destination service", () => {
       await destination.list(params);
 
       expect(mockHttpInstance.get).toHaveBeenCalledWith(
-        `/api/${params.org_identifier}/alerts/destinations?page_num=${params.page_num}&page_size=${params.page_size}&sort_by=${params.sort_by}&desc=${params.desc}`
+        `/api/${params.org_identifier}/alerts/destinations?page_num=${params.page_num}&page_size=${params.page_size}&sort_by=${params.sort_by}&desc=${params.desc}`,
       );
     });
 
@@ -222,8 +225,44 @@ describe("alert_destination service", () => {
       await destination.list(params);
 
       expect(mockHttpInstance.get).toHaveBeenCalledWith(
-        `/api/${params.org_identifier}/alerts/destinations?page_num=3&page_size=100&sort_by=name&desc=true`
+        `/api/${params.org_identifier}/alerts/destinations?page_num=3&page_size=100&sort_by=name&desc=true`,
       );
+    });
+
+    it("should append include_usage when requested", async () => {
+      const params = {
+        org_identifier: "org123",
+        page_num: 1,
+        page_size: 100000,
+        desc: false,
+        sort_by: "name",
+        module: "alert",
+        include_usage: true,
+      };
+
+      mockHttpInstance.get.mockResolvedValue({ data: [] });
+
+      await destination.list(params);
+
+      expect(mockHttpInstance.get).toHaveBeenCalledWith(
+        `/api/${params.org_identifier}/alerts/destinations?page_num=${params.page_num}&page_size=${params.page_size}&sort_by=${params.sort_by}&desc=${params.desc}&module=${params.module}&include_usage=true`,
+      );
+    });
+
+    it("should not append include_usage when not requested", async () => {
+      const params = {
+        org_identifier: "org123",
+        page_num: 1,
+        page_size: 100,
+        desc: false,
+        sort_by: "name",
+      };
+
+      mockHttpInstance.get.mockResolvedValue({ data: [] });
+
+      await destination.list(params);
+
+      expect(mockHttpInstance.get.mock.calls[0][0]).not.toContain("include_usage");
     });
   });
 
@@ -239,7 +278,7 @@ describe("alert_destination service", () => {
       await destination.get_by_name(params);
 
       expect(mockHttpInstance.get).toHaveBeenCalledWith(
-        `/api/${params.org_identifier}/alerts/destinations/${encodeURIComponent(params.destination_name)}`
+        `/api/${params.org_identifier}/alerts/destinations/${encodeURIComponent(params.destination_name)}`,
       );
     });
 
@@ -254,7 +293,7 @@ describe("alert_destination service", () => {
       await destination.get_by_name(params);
 
       expect(mockHttpInstance.get).toHaveBeenCalledWith(
-        `/api/${params.org_identifier}/alerts/destinations/${encodeURIComponent(params.destination_name)}`
+        `/api/${params.org_identifier}/alerts/destinations/${encodeURIComponent(params.destination_name)}`,
       );
     });
   });
@@ -271,7 +310,7 @@ describe("alert_destination service", () => {
       await destination.delete(params);
 
       expect(mockHttpInstance.delete).toHaveBeenCalledWith(
-        `/api/${params.org_identifier}/alerts/destinations/${encodeURIComponent(params.destination_name)}`
+        `/api/${params.org_identifier}/alerts/destinations/${encodeURIComponent(params.destination_name)}`,
       );
     });
 
@@ -286,7 +325,7 @@ describe("alert_destination service", () => {
       await destination.delete(params);
 
       expect(mockHttpInstance.delete).toHaveBeenCalledWith(
-        `/api/${params.org_identifier}/alerts/destinations/my%20slack%20destination`
+        `/api/${params.org_identifier}/alerts/destinations/my%20slack%20destination`,
       );
     });
   });
@@ -302,7 +341,7 @@ describe("alert_destination service", () => {
 
       expect(mockHttpInstance.delete).toHaveBeenCalledWith(
         `/api/${org_identifier}/alerts/destinations/bulk`,
-        { data }
+        { data },
       );
     });
 
@@ -316,7 +355,7 @@ describe("alert_destination service", () => {
 
       expect(mockHttpInstance.delete).toHaveBeenCalledWith(
         `/api/${org_identifier}/alerts/destinations/bulk`,
-        { data }
+        { data },
       );
     });
   });
@@ -338,7 +377,7 @@ describe("alert_destination service", () => {
 
       expect(mockHttpInstance.post).toHaveBeenCalledWith(
         `/api/${params.org_identifier}/alerts/destinations/test`,
-        params.data
+        params.data,
       );
     });
 
@@ -358,8 +397,37 @@ describe("alert_destination service", () => {
 
       expect(mockHttpInstance.post).toHaveBeenCalledWith(
         `/api/${params.org_identifier}/alerts/destinations/test`,
-        params.data
+        params.data,
       );
+    });
+  });
+
+  describe("Slack OAuth", () => {
+    it("starts OAuth for the selected organization", async () => {
+      mockHttpInstance.post.mockResolvedValue({ data: { authorizationUrl: "https://slack.com" } });
+
+      await destination.startSlackOAuth({ org_identifier: "org 123" });
+
+      expect(mockHttpInstance.post).toHaveBeenCalledWith(
+        "/api/org%20123/alerts/destinations/slack/oauth/start",
+      );
+    });
+
+    it("exchanges the callback code and state without putting either in the URL", async () => {
+      mockHttpInstance.post.mockResolvedValue({ data: { channel: "alerts" } });
+
+      await destination.exchangeSlackOAuth({
+        org_identifier: "org123",
+        code: "temporary-code",
+        state: "signed-state",
+      });
+
+      expect(mockHttpInstance.post).toHaveBeenCalledWith(
+        "/api/org123/alerts/destinations/slack/oauth/exchange",
+        { code: "temporary-code", state: "signed-state" },
+      );
+      expect(mockHttpInstance.post.mock.calls[0][0]).not.toContain("temporary-code");
+      expect(mockHttpInstance.post.mock.calls[0][0]).not.toContain("signed-state");
     });
   });
 
@@ -369,7 +437,7 @@ describe("alert_destination service", () => {
       mockHttpInstance.post.mockRejectedValue(error);
 
       await expect(
-        destination.create({ org_identifier: "org123", destination_name: "d1", data: {} })
+        destination.create({ org_identifier: "org123", destination_name: "d1", data: {} }),
       ).rejects.toThrow("Validation error");
     });
 
@@ -378,7 +446,7 @@ describe("alert_destination service", () => {
       mockHttpInstance.put.mockRejectedValue(error);
 
       await expect(
-        destination.update({ org_identifier: "org123", destination_name: "d1", data: {} })
+        destination.update({ org_identifier: "org123", destination_name: "d1", data: {} }),
       ).rejects.toThrow("Not found");
     });
 
@@ -387,7 +455,13 @@ describe("alert_destination service", () => {
       mockHttpInstance.get.mockRejectedValue(error);
 
       await expect(
-        destination.list({ org_identifier: "org123", page_num: 1, page_size: 20, desc: false, sort_by: "name" })
+        destination.list({
+          org_identifier: "org123",
+          page_num: 1,
+          page_size: 20,
+          desc: false,
+          sort_by: "name",
+        }),
       ).rejects.toThrow("Unauthorized");
     });
 
@@ -396,7 +470,7 @@ describe("alert_destination service", () => {
       mockHttpInstance.delete.mockRejectedValue(error);
 
       await expect(
-        destination.delete({ org_identifier: "org123", destination_name: "d1" })
+        destination.delete({ org_identifier: "org123", destination_name: "d1" }),
       ).rejects.toThrow("Forbidden");
     });
 
@@ -405,8 +479,92 @@ describe("alert_destination service", () => {
       mockHttpInstance.post.mockRejectedValue(error);
 
       await expect(
-        destination.test({ org_identifier: "org123", data: { type: "webhook" } })
+        destination.test({ org_identifier: "org123", data: { type: "webhook" } }),
       ).rejects.toThrow("Connection refused");
     });
+  });
+
+  describe("product analytics", () => {
+    const cases: Array<[string, string, () => Promise<unknown>, unknown[]]> = [
+      [
+        "create",
+        "post",
+        () => destination.create({ org_identifier: "org1", data: {} }),
+        ["alert_destination_created", { module: "alert" }],
+      ],
+      [
+        "create pipeline",
+        "post",
+        () => destination.create({ org_identifier: "org1", data: {}, module: "pipeline" }),
+        ["alert_destination_created", { module: "pipeline" }],
+      ],
+      [
+        "update",
+        "put",
+        () => destination.update({ org_identifier: "org1", destination_name: "d", data: {} }),
+        ["alert_destination_updated", { module: "alert" }],
+      ],
+      [
+        "delete",
+        "delete",
+        () => destination.delete({ org_identifier: "org1", destination_name: "d" }),
+        ["alert_destination_deleted", { count: 1 }],
+      ],
+      [
+        "bulkDelete",
+        "delete",
+        () => destination.bulkDelete("org1", { ids: ["a", "b"] }),
+        ["alert_destination_deleted", { count: 2 }],
+      ],
+      [
+        "test",
+        "post",
+        () => destination.test({ org_identifier: "org1", data: {} }),
+        ["alert_destination_test_completed", { success: true }],
+      ],
+      [
+        "exchangeSlackOAuth",
+        "post",
+        () => destination.exchangeSlackOAuth({ org_identifier: "org1", code: "c", state: "s" }),
+        ["alert_destination_slack_connected"],
+      ],
+      [
+        "testSend",
+        "post",
+        () => destination.testSend({ org_identifier: "org1", destination_name: "d", data: {} }),
+        ["alert_template_test_sent"],
+      ],
+    ];
+
+    it.each(cases)("%s tracks once the request resolves", async (_label, verb, call, args) => {
+      const response = { data: { successful: ["a", "b"], unsuccessful: [], success: true } };
+      mockHttpInstance[verb].mockResolvedValue(response);
+
+      await expect(call()).resolves.toBe(response);
+
+      expect(analytics.track).toHaveBeenCalledTimes(1);
+      expect(analytics.track).toHaveBeenCalledWith(...args);
+    });
+
+    it.each(cases)("%s does not track when the request rejects", async (_label, verb, call) => {
+      mockHttpInstance[verb].mockRejectedValue(new Error("boom"));
+
+      await expect(call()).rejects.toThrow("boom");
+
+      expect(analytics.track).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["bulkDelete", "delete", () => destination.bulkDelete("org1", { ids: ["a"] })],
+    ] as Array<[string, string, () => Promise<unknown>]>)(
+      "%s does not track when nothing was affected",
+      async (_label, verb, call) => {
+        mockHttpInstance[verb].mockResolvedValue({ data: { successful: [], unsuccessful: ["a"] } });
+
+        await call();
+
+        expect(analytics.track).not.toHaveBeenCalled();
+      },
+    );
   });
 });

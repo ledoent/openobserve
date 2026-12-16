@@ -1,47 +1,35 @@
-# git-aggregator config — source for the weekly `build/deploy` refresh.
+# git-aggregator config: the source of the `build/deploy` branch that
+# ledoent-build.yml turns into the image prod runs.
 #
-# Consumed by `.github/workflows/aggregate-deploy.yml` (runs on cron from the
-# `ledoent` branch). For local / manual runs from a fresh checkout of
+# Consumed by `.github/workflows/aggregate-deploy.yml`, which runs when this
+# file changes on `ledoent` (or by hand). For a local check from a checkout of
 # `ledoent`:
 #
 #   pip install git-aggregator
-#   gitaggregate -c repos.yaml -p     # merge + push to fork build/deploy
+#   gitaggregate -c repos.yaml        # merge only; add -p to push build/deploy
 #
 # Merge order (top-down):
-#   1. `fork main` — strict upstream mirror, updated daily by
-#      `sync-upstream.yml`. Forms the base tree.
-#   2. `fork ledoent` — this branch (CI, repos.yaml, dev-proxy chore).
-#   3. `fork upstream/mobile-friendly-ui` — upstream PR #11834 (mobile UX
-#      foundation + shell + card lists; supersedes mobile-ui-upstream as
-#      the prod-rotation source; temporary, remove once merged upstream).
-#   4. `fork fix/sql-aggregate-columns` — PR #4 SQL aggregate column fix
-#      (temporary, remove once PR is merged upstream).
-#   5. `fork upstream/fix-audit-ignore-yanked-deps` — upstream PR #11832
-#      (lettre CVE bump + rustls-pemfile migration + core2 ignore;
-#      temporary, remove once merged upstream).
-#   6. `fork upstream/fix-orphan-generate-unit-tests-workflow` — upstream
-#      PR #11833 (CI noise removal; temporary, remove once merged
-#      upstream).
+#   1. `upstream vX.Y.Z` - a pinned upstream RELEASE, not main. ledoent-build.yml
+#      reads this line for the image tag (vX.Y.Z-ledo-<sha>), so change the
+#      version here and nowhere else.
+#   2. `fork ledoent` - this branch: our two workflows and this file. It must
+#      already contain the release above (merge the tag into `ledoent` first),
+#      or this step conflicts.
+#   3. `fork fix/sql-aggregate-columns-v1.2` - aggregate SQL results get one
+#      column per result key instead of a raw "source" JSON column. Upstream
+#      closed the issue (openobserve#2914) as not planned, so this stays ours;
+#      rebase it onto each new release.
 #
-# NOTE: `fork mobile-ui-upstream` (former staging branch / fork PR #3)
-# is intentionally NOT in this list. Its content lives on
-# upstream/mobile-friendly-ui above. The staging branch remains on the
-# fork as a historical record; swap the two lines here to roll prod
-# back to the staging version if ever needed.
-#
-# The push to `build/deploy` triggers `ledoent-build.yml`, which produces
-# `v0.70.0-mobile-<shortsha>` in GAR. Milestone tags (e.g. `-r2`) are cut
-# manually via `workflow_dispatch` on `ledoent-build.yml`.
+# Bumping the release: merge the new tag into `ledoent`, rebase the fix branch
+# onto it, change the version below, and run `gitaggregate -c repos.yaml`
+# locally before pushing.
 
 ./aggregated:
   remotes:
     upstream: https://github.com/openobserve/openobserve.git
     fork: https://github.com/ledoent/openobserve.git
   merges:
-    - fork main
+    - upstream v1.2.0
     - fork ledoent
-    - fork upstream/mobile-friendly-ui
-    - fork fix/sql-aggregate-columns
-    - fork upstream/fix-audit-ignore-yanked-deps
-    - fork upstream/fix-orphan-generate-unit-tests-workflow
+    - fork fix/sql-aggregate-columns-v1.2
   target: fork build/deploy

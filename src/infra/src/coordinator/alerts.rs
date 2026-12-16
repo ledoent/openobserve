@@ -35,7 +35,7 @@ pub async fn emit_put_event(
     cluster_coordinator
         .put(
             &key,
-            bytes::Bytes::from(folder_id.unwrap_or("default".to_string())),
+            bytes::Bytes::from(folder_id.unwrap_or_else(|| "default".to_string())),
             true,
             None,
         )
@@ -47,8 +47,7 @@ pub async fn emit_put_event(
 /// deleted from the database.
 pub async fn emit_delete_event(org: &str, alert_id: &str) -> Result<(), Error> {
     let key = alert_key(org, alert_id);
-    let cluster_coordinator = super::get_coordinator().await;
-    cluster_coordinator.delete(&key, false, true, None).await
+    super::emit_delete(&key).await
 }
 
 /// Watch for alert events published to the cluster coordinator.
@@ -77,7 +76,7 @@ where
         match ev {
             Event::Put(ev) => {
                 let Some((org, alert_id)) = parse_alert_key(&ev.key) else {
-                    log::error!("watch_alerts: failed to parse event key {}", &ev.key);
+                    log::error!("watch_alerts: failed to parse event key {}", ev.key);
                     continue;
                 };
                 let folder_id = ev.value.map(|v| String::from_utf8_lossy(&v).to_string());
@@ -87,7 +86,7 @@ where
             }
             Event::Delete(ev) => {
                 let Some((org, alert_id)) = parse_alert_key(&ev.key) else {
-                    log::error!("watch_alerts: failed to parse event key {}", &ev.key);
+                    log::error!("watch_alerts: failed to parse event key {}", ev.key);
                     continue;
                 };
                 let _ = (on_delete)(org, alert_id).await;

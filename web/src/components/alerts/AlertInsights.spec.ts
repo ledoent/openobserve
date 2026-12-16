@@ -15,12 +15,9 @@
 
 import { describe, expect, it, beforeEach, vi } from "vitest";
 import { mount, flushPromises } from "@vue/test-utils";
-import { installQuasar } from "@/test/unit/helpers/install-quasar-plugin";
-import { Dialog, Notify } from "quasar";
 import i18n from "@/locales";
 import store from "@/test/unit/helpers/store";
-
-installQuasar({ plugins: [Dialog, Notify] });
+import { useEnterpriseUpgradeDialog } from "@/composables/useEnterpriseUpgradeDialog";
 
 const mockPush = vi.fn();
 vi.mock("vue-router", () => ({
@@ -28,18 +25,21 @@ vi.mock("vue-router", () => ({
   useRoute: () => ({ params: {}, query: {} }),
 }));
 
-vi.mock("@/services/alerts", () => ({
-  default: {
-    listByFolderId: vi.fn().mockResolvedValue({
-      data: {
-        list: [
-          { alert_id: "a1", name: "TestAlert", folder_id: "default" },
-          { alert_id: "a2", name: "OtherAlert", folder_id: "default" },
-        ],
-      },
-    }),
-  },
-}));
+vi.mock("@/services/alerts", async (importOriginal) => {
+  const { overlayServiceMock } = await import("@/test/unit/helpers/mockService");
+  return overlayServiceMock(await importOriginal(), {
+    default: {
+      listByFolderId: vi.fn().mockResolvedValue({
+        data: {
+          list: [
+            { alert_id: "a1", name: "TestAlert", folder_id: "default" },
+            { alert_id: "a2", name: "OtherAlert", folder_id: "default" },
+          ],
+        },
+      }),
+    },
+  });
+});
 
 vi.mock("@/composables/useAlertInsights", async () => {
   const { ref } = await import("vue");
@@ -71,7 +71,9 @@ vi.mock("@/utils/alerts/insights-metrics.json", () => ({
           {
             id: "p1",
             title: "Overview Panel",
-            queries: [{ query: "SELECT [WHERE_CLAUSE]", fields: { stream: "logs", stream_type: "logs" } }],
+            queries: [
+              { query: "SELECT [WHERE_CLAUSE]", fields: { stream: "logs", stream_type: "logs" } },
+            ],
           },
         ],
       },
@@ -85,6 +87,7 @@ vi.mock("@/aws-exports", () => ({
 
 import AlertInsights from "@/components/alerts/AlertInsights.vue";
 import alertsService from "@/services/alerts";
+import OTooltip from "@/lib/overlay/Tooltip/OTooltip.vue";
 
 async function mountComp(props: Record<string, any> = {}) {
   return mount(AlertInsights, {
@@ -105,7 +108,7 @@ async function mountComp(props: Record<string, any> = {}) {
         AlertInsightsContextMenu: {
           template: '<div data-test="context-menu-stub"></div>',
           props: ["x", "y", "value", "panelTitle", "panelId"],
-          emits: ["close", "filter", "configure-dedup", "edit-alert", "view-history"],
+          emits: ["close", "filter", "edit-alert", "view-history"],
         },
       },
     },
@@ -141,10 +144,24 @@ describe("AlertInsights - rendering", () => {
     expect(w.find('[data-test="tab-overview"]').exists()).toBe(true);
   });
 
-  it("does not render enterprise tabs when isEnterprise is false", async () => {
+  it("shows enterprise tabs locked (not hidden) when isEnterprise is false, as clickable (not disabled) controls", async () => {
     const w = await mountComp();
-    expect(w.find('[data-test="tab-frequency"]').exists()).toBe(false);
-    expect(w.find('[data-test="tab-correlation"]').exists()).toBe(false);
+    const frequencyTab = w.find('[data-test="tab-frequency"]');
+    const correlationTab = w.find('[data-test="tab-correlation"]');
+    expect(frequencyTab.exists()).toBe(true);
+    expect(correlationTab.exists()).toBe(true);
+    // No longer a disabled control — it's clickable, and opens the upgrade
+    // dialog (via onTabsChange) instead of switching tabs.
+    expect(frequencyTab.attributes("aria-disabled")).toBeUndefined();
+    expect(correlationTab.attributes("aria-disabled")).toBeUndefined();
+  });
+
+  it("opens the upgrade dialog instead of switching when a locked tab is selected", async () => {
+    const w = await mountComp();
+    const { isOpen, close } = useEnterpriseUpgradeDialog();
+    close();
+    (w.vm as any).onTabsChange("frequency");
+    expect(isOpen.value).toBe(true);
   });
 
   it("renders the quality tab", async () => {
@@ -201,9 +218,7 @@ describe("AlertInsights - goBack", () => {
   it("calls router.push with alertList", async () => {
     const w = await mountComp();
     (w.vm as any).goBack();
-    expect(mockPush).toHaveBeenCalledWith(
-      expect.objectContaining({ name: "alertList" }),
-    );
+    expect(mockPush).toHaveBeenCalledWith(expect.objectContaining({ name: "alertList" }));
   });
 
   it("clicking back button calls goBack", async () => {
@@ -292,7 +307,10 @@ describe("AlertInsights - handleEditAlert", () => {
     await flushPromises();
     await (w.vm as any).handleEditAlert("TestAlert");
     expect(mockPush).toHaveBeenCalledWith(
-      expect.objectContaining({ name: "alertList", query: expect.objectContaining({ action: "update" }) }),
+      expect.objectContaining({
+        name: "alertList",
+        query: expect.objectContaining({ action: "update" }),
+      }),
     );
   });
 });
@@ -334,6 +352,22 @@ describe("AlertInsights - handleChartContextMenu", () => {
       panel: {},
     });
     expect((w.vm as any).contextMenu.show).toBe(false);
+  });
+});
+
+describe("AlertInsights - filter toggle tooltips", () => {
+  it.each([
+    ["failed-only-toggle", "alerts.insights.filters.failedOnlyTooltip"],
+    ["silenced-only-toggle", "alerts.insights.filters.silencedTooltip"],
+  ])("renders the %s tooltip through the OSwitch tooltip slot", async (dataTest, key) => {
+    const w = await mountComp();
+    await flushPromises();
+    const info = w.find(`[data-test="${dataTest}-info"]`);
+    expect(info.exists()).toBe(true);
+    const tooltip = info.findComponent(OTooltip);
+    expect(tooltip.exists()).toBe(true);
+    expect(tooltip.props("content")).toBe(i18n.global.t(key));
+    expect(tooltip.props("content")).not.toBe(key);
   });
 });
 

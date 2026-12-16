@@ -15,9 +15,8 @@
 
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { useSearchHistogramManager } from "./useSearchHistogramManager";
-import { searchState } from "./searchState";
+import { gt } from "@/types/i18n";
 import { logsUtils } from "./logsUtils";
-import { useHistogram } from "./useHistogram";
 
 // Create a shared mock state
 const createMockState = () => ({
@@ -26,10 +25,6 @@ const createMockState = () => ({
       stream: { selectedStream: ["stream1"] },
       queryResults: { hits: [], aggs: [], histogram_interval: 0 },
       histogramQuery: { query: { sql: "SELECT * FROM stream1" } },
-      histogramInterval: 60000,
-      customDownloadQueryObj: {
-        query: { start_time: 0, end_time: 1000000 },
-      },
     },
     meta: {
       sqlMode: false,
@@ -50,7 +45,6 @@ let mockState: ReturnType<typeof createMockState>;
 const mockHistogramFunctions = {
   resetHistogramWithError: vi.fn(),
   generateHistogramSkeleton: vi.fn(),
-  setMultiStreamHistogramQuery: vi.fn(() => "mocked SQL"),
   isHistogramEnabled: vi.fn(() => true),
 };
 
@@ -81,10 +75,6 @@ vi.mock("./useHistogram", () => ({
   useHistogram: vi.fn(() => mockHistogramFunctions),
 }));
 
-vi.mock("@/utils/date", () => ({
-  convertDateToTimestamp: vi.fn(() => ({ timestamp: 1000000 })),
-}));
-
 describe("useSearchHistogramManager", () => {
   let histogramManager: ReturnType<typeof useSearchHistogramManager>;
 
@@ -94,9 +84,8 @@ describe("useSearchHistogramManager", () => {
     // Reset mock functions
     mockHistogramFunctions.resetHistogramWithError.mockClear();
     mockHistogramFunctions.generateHistogramSkeleton.mockClear();
-    mockHistogramFunctions.setMultiStreamHistogramQuery.mockClear();
     mockHistogramFunctions.isHistogramEnabled.mockReturnValue(true);
-    histogramManager = useSearchHistogramManager();
+    histogramManager = useSearchHistogramManager(gt);
   });
 
   describe("isHistogramDataMissing", () => {
@@ -139,29 +128,29 @@ describe("useSearchHistogramManager", () => {
       expect(result).toBe(true);
     });
 
-    it("should return true for multi-stream non-SQL mode", () => {
+    it("should return false for multi-stream, which has no histogram", () => {
       // Use mockState directly
       mockState.searchObj.data.stream.selectedStream = ["stream1", "stream2"];
       mockState.searchObj.meta.sqlMode = false;
 
       const parsedSQL = {};
       const result = histogramManager.shouldShowHistogram(parsedSQL);
-      expect(result).toBe(true);
+      expect(result).toBe(false);
     });
   });
 
-  describe("resetHistogramResults", () => {
-    it("should clear histogram results", () => {
-      histogramManager.resetHistogramResults();
-      expect(histogramManager.getHistogramResults()).toEqual([]);
+  describe("EXPLAIN statements", () => {
+    beforeEach(() => {
+      mockState.searchObj.data.stream.selectedStream = ["stream1"];
+      mockState.searchObj.meta.sqlMode = true;
+      mockState.searchObj.data.query = 'explain analyze select * from "stream1"';
     });
-  });
 
-  describe("getHistogramResults", () => {
-    it("should return current histogram results", () => {
-      histogramManager.resetHistogramResults();
-      const results = histogramManager.getHistogramResults();
-      expect(Array.isArray(results)).toBe(true);
+    it("shows no histogram and requests no page count", () => {
+      expect(histogramManager.shouldShowHistogram({})).toBe(false);
+      expect(histogramManager.shouldGetPageCount({ query: { from: 0, size: 100 } }, {})).toBe(
+        false,
+      );
     });
   });
 
@@ -192,124 +181,6 @@ describe("useSearchHistogramManager", () => {
     });
   });
 
-  describe("handleHistogramResponse", () => {
-    it("should process histogram response correctly", () => {
-      // Use mockState directly
-      mockState.searchObj.data.queryResults = {
-        aggs: [],
-        scan_size: 0,
-        took: 0,
-        result_cache_ratio: 0,
-        hits: [],
-        histogram_interval: 0,
-      };
-
-      const queryReq = { query: { from: 0, size: 100 } };
-      const response = {
-        content: {
-          results: {
-            hits: [
-              { zo_sql_key: "2024-01-01T00:00:00", zo_sql_num: 100 },
-              { zo_sql_key: "2024-01-01T01:00:00", zo_sql_num: 150 },
-            ],
-            scan_size: 1000,
-            took: 50,
-            result_cache_ratio: 0.5,
-          },
-        },
-      };
-
-      const refreshPagination = vi.fn();
-
-      histogramManager.handleHistogramResponse(
-        queryReq,
-        "trace-123",
-        response,
-        {},
-        refreshPagination
-      );
-
-      expect(mockState.searchObj.loading).toBe(false);
-      expect(mockState.searchObj.data.queryResults.aggs.length).toBe(2);
-      expect(mockState.searchObj.data.queryResults.scan_size).toBe(1000);
-      expect(mockState.searchObj.data.queryResults.took).toBe(50);
-    });
-
-    it("should initialize aggs array if null", () => {
-      // Use mockState directly
-      mockState.searchObj.data.queryResults = {
-        aggs: null as any,
-        scan_size: 0,
-        took: 0,
-        result_cache_ratio: 0,
-        hits: [],
-        histogram_interval: 0,
-      };
-
-      const queryReq = { query: { from: 0, size: 100 } };
-      const response = {
-        content: {
-          results: {
-            hits: [],
-            scan_size: 0,
-            took: 0,
-            result_cache_ratio: 0,
-          },
-        },
-      };
-
-      histogramManager.handleHistogramResponse(
-        queryReq,
-        "trace-123",
-        response,
-        {},
-        vi.fn()
-      );
-
-      expect(Array.isArray(mockState.searchObj.data.queryResults.aggs)).toBe(true);
-    });
-
-    it("should not call refreshPagination when isHistogramOnly is true", () => {
-      // Use mockState directly
-      mockState.searchObj.data.queryResults = {
-        aggs: [],
-        scan_size: 0,
-        took: 0,
-        result_cache_ratio: 0,
-        hits: [],
-        histogram_interval: 0,
-      };
-
-      const queryReq = { query: { from: 0, size: 100 } };
-      const response = {
-        content: {
-          results: {
-            hits: [],
-            scan_size: 0,
-            took: 0,
-            result_cache_ratio: 0,
-          },
-        },
-      };
-
-      const refreshPagination = vi.fn();
-
-      histogramManager.handleHistogramResponse(
-        queryReq,
-        "trace-123",
-        response,
-        { isHistogramOnly: true },
-        refreshPagination
-      );
-
-      // The refreshPagination call happens in an async IIFE, so we need to wait
-      // In this case, it shouldn't be called due to isHistogramOnly
-      setTimeout(() => {
-        expect(refreshPagination).not.toHaveBeenCalled();
-      }, 10);
-    });
-  });
-
   describe("processHistogramRequest", () => {
     it("should return early if no query results hits", async () => {
       // Use mockState directly
@@ -322,14 +193,14 @@ describe("useSearchHistogramManager", () => {
       await histogramManager.processHistogramRequest(
         queryReq,
         buildWebSocketPayload,
-        initializeSearchConnection
+        initializeSearchConnection,
       );
 
       expect(buildWebSocketPayload).not.toHaveBeenCalled();
       expect(initializeSearchConnection).not.toHaveBeenCalled();
     });
 
-    it("should show error for multi-stream SQL mode", async () => {
+    it("should show the unavailable notice for any multi-stream search", async () => {
       // Use mockState directly
       mockState.searchObj.data.stream.selectedStream = ["stream1", "stream2"];
       mockState.searchObj.meta.sqlMode = true;
@@ -346,12 +217,12 @@ describe("useSearchHistogramManager", () => {
       await histogramManager.processHistogramRequest(
         queryReq,
         buildWebSocketPayload,
-        initializeSearchConnection
+        initializeSearchConnection,
       );
 
       expect(mockHistogramFunctions.resetHistogramWithError).toHaveBeenCalledWith(
-        "Histogram is not available for multi-stream SQL mode search.",
-        0
+        "Histogram unavailable for CTEs, DISTINCT, UNION, JOIN and LIMIT queries.",
+        -1,
       );
     });
 
@@ -387,12 +258,56 @@ describe("useSearchHistogramManager", () => {
         queryReq,
         buildWebSocketPayload,
         initializeSearchConnection,
-        callbacks
+        callbacks,
       );
 
       expect(mockHistogramFunctions.generateHistogramSkeleton).toHaveBeenCalled();
       expect(buildWebSocketPayload).toHaveBeenCalled();
       expect(initializeSearchConnection).toHaveBeenCalled();
+    });
+  });
+
+  describe("page-count follow-up without a histogram", () => {
+    const runWithoutHistogram = (total: number) => {
+      mockHistogramFunctions.isHistogramEnabled.mockReturnValue(false);
+      mockState.searchObj.data.queryResults = { hits: [{ id: 1 }], total } as any;
+      const build = vi.fn(() => ({ traceId: "t-count", queryReq: { query: {} } }));
+      const init = vi.fn();
+      histogramManager.processHistogramRequest({ query: { from: 0, size: 51 } }, build, init);
+      return { build, init };
+    };
+
+    it("marks the count as loading before the deferred request goes out", () => {
+      const { init } = runWithoutHistogram(51);
+      expect(init).not.toHaveBeenCalled();
+      expect(mockState.searchObj.loadingHistogram).toBe(true);
+    });
+
+    it("sends the deferred count request and keeps the count loading", async () => {
+      const { init } = runWithoutHistogram(51);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(init).toHaveBeenCalledTimes(1);
+      expect(mockState.searchObj.loadingHistogram).toBe(true);
+    });
+
+    it("settles the count when building the deferred request throws", async () => {
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      mockHistogramFunctions.isHistogramEnabled.mockReturnValue(false);
+      mockState.searchObj.data.queryResults = { hits: [{ id: 1 }], total: 51 } as any;
+      const build = vi.fn(() => {
+        throw new Error("bad payload");
+      });
+      histogramManager.processHistogramRequest({ query: { from: 0, size: 51 } }, build, vi.fn());
+      expect(mockState.searchObj.loadingHistogram).toBe(true);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(mockState.searchObj.loadingHistogram).toBe(false);
+    });
+
+    it("settles the count when the hits already prove the total", async () => {
+      const { init } = runWithoutHistogram(500);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(init).not.toHaveBeenCalled();
+      expect(mockState.searchObj.loadingHistogram).toBe(false);
     });
   });
 
@@ -408,7 +323,7 @@ describe("useSearchHistogramManager", () => {
       await histogramManager.getPageCountThroughSocket(
         queryReq,
         buildWebSocketPayload,
-        initializeSearchConnection
+        initializeSearchConnection,
       );
 
       expect(buildWebSocketPayload).not.toHaveBeenCalled();
@@ -433,7 +348,7 @@ describe("useSearchHistogramManager", () => {
       await histogramManager.getPageCountThroughSocket(
         queryReq,
         buildWebSocketPayload,
-        initializeSearchConnection
+        initializeSearchConnection,
       );
 
       expect(queryReq.query.size).toBe(0);
@@ -471,7 +386,7 @@ describe("useSearchHistogramManager", () => {
       await histogramManager.getPageCountThroughSocket(
         queryReq,
         buildWebSocketPayload,
-        initializeSearchConnection
+        initializeSearchConnection,
       );
 
       expect(queryReq.query.start_time).toBe(1000);

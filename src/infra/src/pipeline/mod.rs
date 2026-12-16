@@ -43,11 +43,13 @@ pub trait PipelineTable: Sync + Send + 'static {
     async fn drop_table(&self) -> Result<()>;
     async fn put(&self, pipeline: &Pipeline) -> Result<()>;
     async fn update(&self, pipeline: &Pipeline) -> Result<()>;
-    async fn get_by_stream(&self, stream_params: &StreamParams) -> Result<Pipeline>;
+    async fn get_by_stream(&self, stream_params: &StreamParams) -> Result<Vec<Pipeline>>;
     async fn get_by_id(&self, pipeline_id: &str) -> Result<Pipeline>;
-    async fn get_with_same_source_stream(&self, pipeline: &Pipeline) -> Result<Pipeline>;
+    async fn get_with_same_source_stream(&self, pipeline: &Pipeline) -> Result<Vec<Pipeline>>;
     async fn list(&self) -> Result<Vec<Pipeline>>;
     async fn list_by_org(&self, org: &str) -> Result<Vec<Pipeline>>;
+    /// Deletes every pipeline of the org and returns their ids.
+    async fn delete_by_org(&self, org: &str) -> Result<Vec<String>>;
     async fn list_streams_with_pipeline(&self, org: &str) -> Result<Vec<Pipeline>>;
     async fn delete(&self, pipeline_id: &str) -> Result<Pipeline>;
 }
@@ -69,13 +71,15 @@ pub async fn put(pipeline: &Pipeline) -> Result<()> {
     }
 }
 
-/// Finds the pipeline associated with the StreamParams within an organization
+/// Finds the pipelines associated with the StreamParams within an organization.
+/// User pipelines are ordered first, followed by evaluation pipelines.
 #[inline]
-pub async fn get_by_stream(stream_params: &StreamParams) -> Result<Pipeline> {
+pub async fn get_by_stream(stream_params: &StreamParams) -> Result<Vec<Pipeline>> {
     CLIENT.get_by_stream(stream_params).await
 }
 
-/// Finds all streams with existing pipelines.
+/// Finds all streams with existing user pipelines.
+/// Evaluation pipelines are excluded from this list.
 #[inline]
 pub async fn list_streams_with_pipeline(org: &str) -> Result<Vec<StreamParams>> {
     CLIENT
@@ -85,8 +89,8 @@ pub async fn list_streams_with_pipeline(org: &str) -> Result<Vec<StreamParams>> 
             pipelines
                 .into_iter()
                 .filter_map(|pl| match pl.source {
-                    PipelineSource::Realtime(stream_params) => Some(stream_params),
-                    PipelineSource::Scheduled(_) => None,
+                    PipelineSource::Realtime(stream_params) if pl.is_user() => Some(stream_params),
+                    PipelineSource::Realtime(_) | PipelineSource::Scheduled(_) => None,
                 })
                 .collect()
         })
@@ -98,9 +102,9 @@ pub async fn get_by_id(pipeline_id: &str) -> Result<Pipeline> {
     CLIENT.get_by_id(pipeline_id).await
 }
 
-/// Finds the pipeline with the same source and structure
+/// Finds the pipelines with the same source and structure
 #[inline]
-pub async fn get_with_same_source_stream(pipeline: &Pipeline) -> Result<Pipeline> {
+pub async fn get_with_same_source_stream(pipeline: &Pipeline) -> Result<Vec<Pipeline>> {
     CLIENT.get_with_same_source_stream(pipeline).await
 }
 
@@ -114,6 +118,12 @@ pub async fn list() -> Result<Vec<Pipeline>> {
 #[inline]
 pub async fn list_by_org(org: &str) -> Result<Vec<Pipeline>> {
     CLIENT.list_by_org(org).await
+}
+
+/// Deletes every pipeline of the organization and returns the removed ids
+#[inline]
+pub async fn delete_by_org(org: &str) -> Result<Vec<String>> {
+    CLIENT.delete_by_org(org).await
 }
 
 /// Deletes the pipeline by id

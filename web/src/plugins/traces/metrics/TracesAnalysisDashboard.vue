@@ -15,237 +15,175 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 -->
 
 <template>
-  <q-dialog
-    v-model="isOpen"
-    position="right"
-    full-height
-    :maximized="true"
-    transition-show="slide-left"
-    transition-hide="slide-right"
-    @hide="onClose"
+  <!-- Renders in place as the Logs Drill down mode. -->
+  <component
+    :is="AnalysisPage"
+    data-test="traces-analysis-dashboard-drawer"
+    v-model:open="isOpen"
+    :title="raw(drawerTitle)"
+    @update:open="(v: boolean) => !v && onClose()"
   >
-    <q-card class="analysis-dashboard-card">
-      <!-- Header -->
-      <q-card-section
-        class="analysis-header tw:flex tw:items-center tw:justify-between tw:py-3 tw:px-[0.675rem]"
-      >
-        <div class="tw:flex tw:items-center tw:gap-1 tw:flex-wrap">
-          <q-icon name="timeline" size="1.5rem" color="primary" />
-          <span
-            class="tw:text-[var(--o2-text-4)]! tw:text-lg tw:font-semibold tw:whitespace-nowrap"
-          >
-            <template v-if="props.analysisType === 'duration'">{{
-              t("latencyInsights.title")
-            }}</template>
-            <template v-else-if="props.analysisType === 'volume'">{{
-              t("volumeInsights.title")
-            }}</template>
-            <template v-else-if="props.analysisType === 'error'">{{
-              t("errorInsights.title")
-            }}</template>
-          </span>
+    <template #header-left>
+      <OIcon name="timeline" size="md" />
+      <!-- Time Range Display: Inline chips -->
+      <div class="ms-2 flex flex-wrap items-center gap-2">
+        <!-- Baseline Chip -->
+        <div
+          class="time-range-chip baseline-chip rounded-default flex items-center gap-1 px-2 py-1.5 text-sm"
+          :style="{ '--chip-color': chipColors.baseline }"
+        >
+          <span class="tracking-wide uppercase opacity-70">{{
+            t("traces.tracesAnalysisDashboard.baseline")
+          }}</span>
+          <span class="text-2xs whitespace-nowrap">{{
+            formatSmartTimestamp(baselineTimeRange.startTime, baselineTimeRange.endTime).start
+          }}</span>
+          <span class="text-3xs opacity-60">{{ t("latencyInsights.arrowSeparator") }}</span>
+          <span class="text-2xs whitespace-nowrap">{{
+            formatSmartTimestamp(baselineTimeRange.startTime, baselineTimeRange.endTime).end
+          }}</span>
+        </div>
 
-          <!-- Time Range Display: Inline chips -->
-          <div
-            class="tw:flex tw:items-center tw:gap-2 tw:flex-wrap tw:ml-[1rem]"
-          >
-            <!-- Baseline Chip -->
-            <div
-              class="time-range-chip baseline-chip tw:flex tw:items-center tw:gap-1 tw:px-2 tw:py-[0.375rem] tw:rounded tw:text-[0.85rem]"
-              :style="{ '--chip-color': chipColors.baseline }"
-            >
-              <span class="tw:uppercase tw:tracking-wide tw:opacity-70"
-                >Baseline:</span
-              >
-              <span class="tw:whitespace-nowrap tw:text-[0.7rem]">{{
-                formatSmartTimestamp(
-                  baselineTimeRange.startTime,
-                  baselineTimeRange.endTime,
-                ).start
-              }}</span>
-              <span class="tw:opacity-60 tw:text-[0.65rem]">→</span>
-              <span class="tw:whitespace-nowrap tw:text-[0.7rem]">{{
-                formatSmartTimestamp(
-                  baselineTimeRange.startTime,
-                  baselineTimeRange.endTime,
-                ).end
-              }}</span>
-            </div>
+        <!-- Selected Chip -->
+        <div
+          v-if="hasSelectedTimeRange"
+          class="time-range-chip selected-chip rounded-default flex items-center gap-1 px-2 py-1.5 text-sm"
+          :style="{ '--chip-color': chipColors.selected }"
+        >
+          <span class="tracking-wide uppercase opacity-70">{{
+            t("traces.tracesAnalysisDashboard.selected")
+          }}</span>
+          <span class="text-2xs whitespace-nowrap">{{
+            formatSmartTimestamp(
+              selectedTimeRangeDisplay!.startTime,
+              selectedTimeRangeDisplay!.endTime,
+            ).start
+          }}</span>
+          <span class="text-3xs opacity-70">{{ t("latencyInsights.arrowSeparator") }}</span>
+          <span class="text-2xs whitespace-nowrap">{{
+            formatSmartTimestamp(
+              selectedTimeRangeDisplay!.startTime,
+              selectedTimeRangeDisplay!.endTime,
+            ).end
+          }}</span>
+        </div>
 
-            <!-- Selected Chip -->
-            <div
-              v-if="hasSelectedTimeRange"
-              class="time-range-chip selected-chip tw:flex tw:items-center tw:gap-1 tw:px-2 tw:py-[0.375rem] tw:rounded tw:text-[0.85rem]"
-              :style="{ '--chip-color': chipColors.selected }"
-            >
-              <span class="tw:uppercase tw:tracking-wide tw:opacity-70"
-                >Selected:</span
-              >
-              <span class="tw:whitespace-nowrap tw:text-[0.7rem]">{{
-                formatSmartTimestamp(
-                  selectedTimeRangeDisplay.startTime,
-                  selectedTimeRangeDisplay.endTime,
-                ).start
-              }}</span>
-              <span class="tw:opacity-70 tw:text-[0.65rem]">→</span>
-              <span class="tw:whitespace-nowrap tw:text-[0.7rem]">{{
-                formatSmartTimestamp(
-                  selectedTimeRangeDisplay.startTime,
-                  selectedTimeRangeDisplay.endTime,
-                ).end
-              }}</span>
-            </div>
+        <!-- Additional filter info -->
+        <span v-if="filterMetadata" class="text-3xs ms-1 opacity-60">
+          {{ filterMetadata }}
+        </span>
+      </div>
+    </template>
 
-            <!-- Additional filter info -->
-            <span
-              v-if="filterMetadata"
-              class="tw:opacity-60 tw:text-[0.65rem] tw:ml-1"
-            >
-              {{ filterMetadata }}
-            </span>
+    <!-- Wrapper gives the drawer's own (block-level) scroll body a definite
+         height so the flex/min-h-0 sizing below actually bounds analysis-content
+         instead of growing to fit all content — otherwise the dimension list and
+         the charts share the drawer's outer scrollbar instead of scrolling independently. -->
+    <div class="flex h-full min-h-0 flex-col">
+      <!-- Dashboard Content with Sidebar -->
+      <div class="analysis-content bg-surface-subtle flex min-h-0 flex-1 overflow-hidden pt-2">
+        <!-- Collapsed dimension sidebar bar (shown when hidden) -->
+        <div
+          v-if="!showDimensionSelector"
+          class="bg-surface-panel! flex h-full w-12.5 shrink-0 cursor-pointer flex-col items-center justify-start gap-1.5 overflow-y-auto pt-2"
+          data-test="dimension-selector-collapsed-bar"
+          @click="toggleDimensionSelector"
+        >
+          <OIcon name="expand-all" size="sm" class="mt-2.5 rotate-90 text-xl" />
+          <div class="text-xs font-bold [text-orientation:mixed] [writing-mode:vertical-rl]">
+            {{ t("traces.tracesAnalysisDashboard.dimensions") }}
           </div>
         </div>
 
-        <div class="tw:flex tw:items-center tw:gap-3">
-          <!-- Refresh button (shown when percentile changes on duration tab) -->
-          <q-btn
-            v-if="showRefreshButton"
-            dense
-            no-caps
-            color="primary"
-            icon="refresh"
-            @click="refreshAfterPercentileChange"
-            data-test="percentile-refresh-button"
-            class="tw:px-[0.5rem]!"
-          >
-            <q-tooltip>{{ t("latencyInsights.refreshTooltip") }}</q-tooltip>
-          </q-btn>
-
-          <q-btn
-            flat
-            round
-            dense
-            size="sm"
-            :icon="outlinedClose"
-            @click="isOpen = false"
-            data-test="analysis-dashboard-close"
-            class="traces-analysis-close-btn"
-          />
-        </div>
-      </q-card-section>
-
-      <!-- Tabs (only shown if multiple analysis types available) -->
-      <q-tabs
-        v-if="showTabs"
-        v-model="activeAnalysisType"
-        dense
-        inline-label
-        class="tw:border-b tw:border-solid tw:border-[var(--o2-border-color)] tw:text-[var(--o2-text-1)]! insights-dashboard-tabs"
-        active-color="primary"
-        indicator-color="primary"
-        align="left"
-      >
-        <q-tab
-          v-for="tab in availableTabs"
-          :key="tab.name"
-          :name="tab.name"
-          :label="tab.label"
-          :icon="tab.icon"
-          class="tw:min-h-[3rem]"
-        />
-      </q-tabs>
-
-      <!-- Dashboard Content with Sidebar -->
-      <q-card-section class="analysis-content tw:flex-1 tw:p-0">
-        <q-splitter
+        <OSplitter
           v-model="splitterModel"
           :limits="splitterLimits"
-          class="full-height full-width analysis-splitter-smooth"
+          :style="{
+            width: showDimensionSelector ? '100%' : 'calc(100% - 3.125rem)',
+            height: '100%',
+          }"
+          class="analysis-splitter-smooth [transition:all_0.3s_ease]"
           @update:model-value="onSplitterUpdate"
         >
           <!-- LEFT: Dimension Selector Sidebar -->
           <template #before>
-            <div class="relative-position tw:h-full">
+            <div class="relative-position h-full">
               <div
                 v-if="showDimensionSelector"
-                class="dimension-sidebar card-container tw:h-full tw:flex tw:flex-col"
+                class="dimension-sidebar bg-card-glass-bg flex h-full flex-col"
                 data-test="dimension-selector-sidebar"
               >
-                <!-- Sidebar Header -->
+                <!-- Sidebar Header with collapse button -->
                 <div
-                  class="tw:p-[0.625rem] tw:border-solid tw:border-[var(--o2-border-color)]"
+                  class="border-card-glass-border flex shrink-0 items-center justify-between border-b border-solid px-3 py-2"
                 >
-                  <!-- Search Input -->
-                  <q-input
+                  <span class="text-sm font-semibold">{{
+                    t("traces.tracesAnalysisDashboard.dimensions")
+                  }}</span>
+                  <OButton
+                    variant="outline"
+                    size="icon-xs-sq"
+                    class="rotate-90"
+                    icon-left="unfold-less"
+                    :title="t('traces.tracesAnalysisDashboard.collapseDimensions')"
+                    data-test="dimension-selector-collapse-btn"
+                    @click="toggleDimensionSelector"
+                  />
+                </div>
+                <!-- Search Input -->
+                <div class="border-card-glass-border border-solid p-2.5">
+                  <OSearchInput
                     v-model="dimensionSearchText"
-                    dense
-                    borderless
                     :placeholder="t('search.searchDimension')"
                     clearable
-                    class="tw:w-full"
+                    class="w-full"
                     data-test="dimension-search-input"
-                  >
-                    <template #prepend>
-                      <q-icon
-                        name="search"
-                        class="tw:text-[1.2rem]! tw:text-[var(--o2-text-3)]"
-                      />
-                    </template>
-                  </q-input>
+                  />
                 </div>
 
                 <!-- Dimension List -->
-                <div
-                  class="dimension-list-container tw:flex-1 tw:overflow-y-auto tw:px-[0.325rem]"
-                >
-                  <q-list v-if="filteredDimensions.length > 0">
-                    <q-item
+                <div class="dimension-list-container flex-1 overflow-y-auto px-[0.325rem]">
+                  <ul v-if="filteredDimensions.length > 0" class="flex flex-col">
+                    <li
                       v-for="dimension in filteredDimensions"
                       :key="dimension.value"
-                      dense
-                      class="dimension-list-item tw:border-none!"
+                      class="dimension-list-item hover:bg-interactive-hover-bg flex cursor-pointer items-center gap-2 border-none! px-3 py-1"
+                      :data-test="`dimension-row-${dimension.value}`"
+                      @click="toggleDimension(dimension.value)"
                     >
-                      <q-item-section side>
-                        <q-checkbox
-                          :model-value="
-                            selectedDimensions.includes(dimension.value)
-                          "
+                      <div class="flex shrink-0 items-center">
+                        <OCheckbox
+                          :model-value="selectedDimensions.includes(dimension.value)"
                           @update:model-value="toggleDimension(dimension.value)"
-                          color="primary"
                           size="xs"
-                          dense
                           :data-test="`dimension-checkbox-${dimension.value}`"
                         />
-                      </q-item-section>
-                      <q-item-section>
-                        <q-item-label
-                          class="dimension-label tw:truncate tw:cursor-pointer tw:text-[var(--o2-text-2)]!"
+                      </div>
+                      <div class="flex min-w-0 flex-1 flex-col">
+                        <OTruncatedText
+                          class="dimension-label text-text-secondary! cursor-pointer text-sm [line-height:1.25rem]"
                         >
                           {{ dimension.label }}
-                          <q-tooltip
-                            anchor="top middle"
-                            self="bottom middle"
-                            :offset="[0, 8]"
-                            :delay="500"
-                            max-width="300px"
-                          >
-                            {{ dimension.label }}
-                          </q-tooltip>
-                        </q-item-label>
-                      </q-item-section>
-                    </q-item>
-                  </q-list>
+                        </OTruncatedText>
+                      </div>
+                      <span
+                        v-if="dimensionCounts[dimension.value] !== undefined"
+                        class="text-text-muted shrink-0 text-xs tabular-nums"
+                        :data-test="`dimension-count-${dimension.value}`"
+                      >
+                        {{ formatEventCount(dimensionCounts[dimension.value]) }}
+                      </span>
+                    </li>
+                  </ul>
 
                   <!-- No results message -->
-                  <div v-else class="tw:p-4 tw:text-center tw:text-gray-500">
+                  <div v-else class="text-text-muted p-4 text-center">
                     {{ t("search.noResult") }}
                   </div>
                 </div>
 
                 <!-- Selected Count Footer -->
-                <div
-                  class="tw:p-3 tw:border-t tw:border-solid tw:border-[var(--o2-border-color)] o2-table-footer-title tw:text-[var(--o2-text-4)]!"
-                >
+                <div class="border-card-glass-border border-t border-solid p-3 text-xs font-normal">
                   {{ selectedDimensions.length }}
                   {{ t("latencyInsights.dimensionsSelected") }}
                 </div>
@@ -253,49 +191,27 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
             </div>
           </template>
 
-          <!-- SEPARATOR: Collapse/Expand Button -->
           <template #separator>
-            <q-btn
-              data-test="dimension-selector-collapse-btn"
-              :icon="showDimensionSelector ? 'chevron_left' : 'chevron_right'"
-              :title="
-                showDimensionSelector
-                  ? 'Collapse Dimensions'
-                  : 'Expand Dimensions'
-              "
-              :class="
-                showDimensionSelector
-                  ? 'splitter-icon-expand'
-                  : 'splitter-icon-collapse'
-              "
-              color="primary"
-              size="sm"
-              dense
-              round
-              @click="toggleDimensionSelector"
-            />
+            <div
+              class="hover:bg-splitter-hover h-full w-1 bg-transparent transition-colors duration-300"
+            ></div>
           </template>
 
           <!-- RIGHT: Dashboard Charts -->
           <template #after>
-            <div class="tw:h-full">
-              <div
-                class="tw:h-full tw:w-full relative-position tw:overflow-auto"
-              >
+            <div class="h-full">
+              <div class="relative-position h-full w-full overflow-auto">
                 <!-- Loading State -->
-                <div
-                  v-if="loading"
-                  class="tw:flex tw:flex-col tw:items-center tw:justify-center tw:h-full tw:py-20"
-                >
-                  <q-spinner-hourglass
-                    color="primary"
-                    size="3.75rem"
-                    class="tw:mb-4"
+                <div v-if="loading" class="flex h-full flex-col items-center justify-center py-20">
+                  <OSpinner
+                    size="lg"
+                    class="mb-4"
+                    data-test="traces-analysis-dashboard-loading-indicator"
                   />
-                  <div class="tw:text-base">
+                  <div class="text-base">
                     {{ t("latencyInsights.analyzingDimensions") }}
                   </div>
-                  <div class="tw:text-xs tw:text-gray-500 tw:mt-2">
+                  <div class="text-text-secondary mt-2 text-xs">
                     {{
                       t("latencyInsights.computingDistributions", {
                         count: selectedDimensions.length,
@@ -307,26 +223,38 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
                 <!-- Error State -->
                 <div
                   v-else-if="error"
-                  class="tw:flex tw:flex-col tw:items-center tw:justify-center tw:h-full tw:py-20"
+                  data-test="traces-analysis-dashboard-error"
+                  class="flex h-full flex-col items-center justify-center py-20"
                 >
-                  <q-icon
-                    name="error_outline"
-                    size="3.75rem"
-                    color="negative"
-                    class="tw:mb-4"
+                  <OIcon
+                    name="error-outline"
+                    class="mb-4"
+                    style="width: 3.75rem; height: 3.75rem"
                   />
-                  <div class="tw:text-base tw:mb-2">
+                  <div class="mb-2 text-base">
                     {{ t("latencyInsights.failedToLoad") }}
                   </div>
-                  <div class="tw:text-sm tw:text-gray-500">{{ error }}</div>
-                  <q-btn
-                    outline
-                    color="primary"
-                    :label="t('latencyInsights.retryButton')"
-                    class="tw:mt-4"
+                  <div class="text-text-secondary text-sm">{{ error }}</div>
+                  <OButton
+                    variant="outline"
+                    size="sm-action"
+                    class="mt-4"
+                    data-test="traces-analysis-dashboard-retry-btn"
                     @click="loadAnalysis"
-                  />
+                  >
+                    {{ t("latencyInsights.retryButton") }}
+                  </OButton>
                 </div>
+
+                <!-- Every dimension removed (sidebar or panel X) -->
+                <OEmptyState
+                  v-else-if="selectedDimensions.length === 0"
+                  size="hero"
+                  illustration="wave-bars"
+                  :title="t('latencyInsights.noDimensionsSelected')"
+                  :description="t('latencyInsights.noDimensionsSelectedDesc')"
+                  data-test="traces-analysis-dashboard-no-dimensions"
+                />
 
                 <!-- Dashboard -->
                 <RenderDashboardCharts
@@ -338,26 +266,42 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
                   :viewOnly="false"
                   :allowAlertCreation="false"
                   :simplifiedPanelView="true"
-                  :searchType="props.streamType === 'logs' ? 'insights' : 'dashboards'"
-                  @variablesManagerReady="onVariablesManagerReady"
+                  :hideAddPanel="true"
+                  :searchType="
+                    props.embedded || props.streamType === 'logs' ? 'insights' : 'dashboards'
+                  "
                   @onDeletePanel="handlePanelDelete"
-                  class="tw:p-[0.4rem] trace-analysis-dashboards"
+                  class="trace-analysis-dashboards p-[0.4rem]"
                 />
               </div>
             </div>
           </template>
-        </q-splitter>
-      </q-card-section>
-    </q-card>
-  </q-dialog>
+        </OSplitter>
+      </div>
+    </div>
+  </component>
 </template>
 
 <script lang="ts" setup>
-import { ref, computed, watch, defineAsyncComponent, nextTick } from "vue";
+import OButton from "@/lib/core/Button/OButton.vue";
+import OIcon from "@/lib/core/Icon/OIcon.vue";
+import {
+  ref,
+  computed,
+  watch,
+  defineAsyncComponent,
+  nextTick,
+  h,
+  onBeforeUnmount,
+  type FunctionalComponent,
+} from "vue";
 import { useStore } from "vuex";
-import { useI18n } from "vue-i18n";
+import searchService from "@/services/search";
+import { quoteSqlIdentifierIfNeeded } from "@/utils/query/sqlIdentifiers";
+import { formatEventCount } from "@/utils/formatters";
+import useTheme from "@/composables/useTheme";
+import { raw, useI18nTyped } from "@/types/i18n";
 import useNotifications from "@/composables/useNotifications";
-import { formatTimeWithSuffix } from "@/utils/zincutils";
 import {
   useLatencyInsightsAnalysis,
   type LatencyInsightsConfig,
@@ -366,29 +310,19 @@ import {
   useLatencyInsightsDashboard,
   COMPARISON_COLORS,
 } from "@/composables/useLatencyInsightsDashboard";
-import {
-  selectDimensionsFromData,
-  selectTraceDimensions,
-} from "@/composables/useDimensionSelector";
-import { outlinedClose } from "@quasar/extras/material-icons-outlined";
+import { selectDimensionsFromData } from "@/composables/useDimensionSelector";
+import OSpinner from "@/lib/feedback/Spinner/OSpinner.vue";
+import OEmptyState from "@/lib/core/EmptyState/OEmptyState.vue";
+import OTruncatedText from "@/lib/core/Typography/OTruncatedText.vue";
+import OCheckbox from "@/lib/forms/Checkbox/OCheckbox.vue";
+import OSearchInput from "@/lib/forms/SearchInput/OSearchInput.vue";
+import OSplitter from "@/lib/core/Splitter/OSplitter.vue";
 
 const RenderDashboardCharts = defineAsyncComponent(
   () => import("@/views/Dashboards/RenderDashboardCharts.vue"),
 );
 
-interface DurationFilter {
-  start: number;
-  end: number;
-}
-
 interface RateFilter {
-  start: number;
-  end: number;
-  timeStart?: number;
-  timeEnd?: number;
-}
-
-interface ErrorFilter {
   start: number;
   end: number;
   timeStart?: number;
@@ -401,44 +335,70 @@ interface TimeRange {
 }
 
 interface Props {
-  durationFilter?: DurationFilter;
   rateFilter?: RateFilter;
-  errorFilter?: ErrorFilter;
   timeRange: TimeRange;
   streamName: string;
   streamType?: string; // logs or traces
   baseFilter?: string;
-  analysisType?: "duration" | "volume" | "error"; // Initial/default analysis type
-  availableAnalysisTypes?: Array<"duration" | "volume" | "error">; // Which tabs to show
+  analysisType: "duration" | "volume" | "error"; // Initial/default analysis type
   streamFields?: any[]; // Stream schema fields for smart dimension selection
   logSamples?: any[]; // Actual log data for sample-based analysis (logs only)
+  embedded?: boolean; // Render as a page in place instead of a drawer
 }
 
-const props = withDefaults(defineProps<Props>(), {
-  analysisType: "duration",
-  availableAnalysisTypes: () => ["volume"], // Default to just volume
-});
+const props = defineProps<Props>();
 
 const emit = defineEmits<{
   (e: "close"): void;
 }>();
 
+// Page shell for `embedded`: lays out the drawer's slots in place, without drawer-only attrs.
+const AnalysisPage: FunctionalComponent = (_, { slots, attrs }) =>
+  h(
+    "div",
+    { class: "flex h-full min-h-0 flex-col", "data-test": "traces-analysis-dashboard-page" },
+    [
+      h(
+        "div",
+        {
+          class: "border-card-glass-border px-page-edge flex shrink-0 items-center border-b py-1.5",
+        },
+        [
+          h(
+            "span",
+            {
+              class: "text-text-heading me-3 shrink-0 text-sm font-semibold",
+              "data-test": "traces-analysis-dashboard-page-title",
+            },
+            attrs.title as string,
+          ),
+          slots["header-left"]?.(),
+        ],
+      ),
+      slots.default?.(),
+    ],
+  );
+AnalysisPage.inheritAttrs = false;
+
 const { showErrorNotification } = useNotifications();
 const store = useStore();
-const { t } = useI18n();
+const { t } = useI18nTyped();
+const { isDark } = useTheme();
 const chipColors = computed(() =>
-  store.state.theme === "dark"
-    ? COMPARISON_COLORS.dark
-    : COMPARISON_COLORS.light,
+  isDark.value ? COMPARISON_COLORS.dark : COMPARISON_COLORS.light,
 );
-const { loading, error, analyzeAllDimensions } = useLatencyInsightsAnalysis();
-const { generateDashboard } = useLatencyInsightsDashboard();
-
-// Variables manager will be initialized by RenderDashboardCharts
-// and we'll receive a reference to it via the @variablesManagerReady event
-const variablesManager = ref(null);
+const { loading, error } = useLatencyInsightsAnalysis(t);
+const { generateDashboard } = useLatencyInsightsDashboard(t);
 
 const isOpen = ref(true);
+
+// Computed title for the drawer header based on analysis type
+const drawerTitle = computed(() => {
+  if (props.analysisType === "duration") return t("latencyInsights.title");
+  if (props.analysisType === "volume") return t("volumeInsights.title");
+  if (props.analysisType === "error") return t("errorInsights.title");
+  return "";
+});
 const dashboardData = ref<any>(null);
 const dashboardChartsRef = ref<any>(null);
 const showDimensionSelector = ref(true); // Changed to true - now controls sidebar visibility
@@ -447,70 +407,11 @@ const dimensionSearchText = ref("");
 
 // Splitter configuration for dimension selector sidebar (using percentage)
 const splitterModel = ref(25); // 25% width for dimension selector (default)
-const splitterLimits = [0, 30]; // Min 0% (allow full collapse), Max 30%
+const splitterLimits: [number, number] = [0, 30]; // Min 0% (allow full collapse), Max 30%
 const lastSplitterPosition = ref(25); // Remember last position before collapse
 
-// Percentile change tracking - use variables manager's hasUncommittedChanges
-// This matches the pattern used in ViewDashboard
-const showRefreshButton = computed(() => {
-  if (activeAnalysisType.value !== "duration") {
-    return false;
-  }
-
-  // Use variables manager to check for uncommitted changes (same as ViewDashboard)
-  const manager = variablesManager.value;
-  // Use optional chaining for safer property access
-  if (manager?.hasUncommittedChanges !== undefined) {
-    // Access the value if it's a ref, otherwise use directly
-    const hasChanges =
-      typeof manager.hasUncommittedChanges === "object" &&
-      "value" in manager.hasUncommittedChanges
-        ? manager.hasUncommittedChanges.value
-        : manager.hasUncommittedChanges;
-    return hasChanges;
-  }
-
-  return false;
-});
-
-// Detect custom SQL mode
-const isCustomSQLMode = computed(() => {
-  return props.baseFilter?.trim().toUpperCase().startsWith("SELECT") || false;
-});
-
 // Active tab management
-const activeAnalysisType = ref<"duration" | "volume" | "error">(
-  props.analysisType,
-);
-
-// Tab configuration
-const availableTabs = computed(() => {
-  return props.availableAnalysisTypes.map((type) => {
-    switch (type) {
-      case "volume":
-        return {
-          name: "volume",
-          label: t("volumeInsights.tabLabel"),
-          icon: "trending_up",
-        };
-      case "duration":
-        return {
-          name: "duration",
-          label: t("latencyInsights.tabLabel"),
-          icon: "schedule",
-        };
-      case "error":
-        return {
-          name: "error",
-          label: t("errorInsights.tabLabel"),
-          icon: "error_outline",
-        };
-    }
-  });
-});
-
-// Show tabs only if multiple analysis types available
-const showTabs = computed(() => props.availableAnalysisTypes.length > 1);
+const activeAnalysisType = ref<"duration" | "volume" | "error">(props.analysisType);
 
 /**
  * Smart dimension selection
@@ -529,16 +430,11 @@ const getInitialDimensions = () => {
 
   // For LOGS: Use sample-based analysis if we have log data
   if (
-    streamType === "logs" &&
+    (streamType === "logs" || props.embedded) &&
     props.logSamples &&
     props.logSamples.length >= 10
   ) {
     return selectDimensionsFromData(props.logSamples, schemaFields, 6);
-  }
-
-  // For TRACES: Use OTel conventions
-  if (streamType === "traces") {
-    return selectTraceDimensions(schemaFields, 6);
   }
 
   // Fallback for logs without samples
@@ -550,11 +446,16 @@ const selectedDimensions = ref<string[]>(getInitialDimensions());
 
 // Available dimensions for dropdown (all stream fields)
 const availableDimensions = computed(() => {
+  const allFieldName = store.state.zoConfig?.all_fields_name || "_all";
+  const timestampField = store.state.zoConfig?.timestamp_column || "_timestamp";
+
   return (props.streamFields || [])
+    .filter((f: any) => f?.label !== true) // field-group headers (e.g. "AWS"), not fields
     .map((f: any) => ({
       label: f.name || f,
       value: f.name || f,
     }))
+    .filter((f) => f.value !== allFieldName && f.value !== timestampField)
     .sort((a, b) => a.label.localeCompare(b.label));
 });
 
@@ -565,24 +466,71 @@ const filteredDimensions = computed(() => {
   // Filter by search text if provided
   if (dimensionSearchText.value?.trim()) {
     const searchLower = dimensionSearchText.value.toLowerCase();
-    dimensions = dimensions.filter((dim) =>
-      dim.label.toLowerCase().includes(searchLower),
-    );
+    dimensions = dimensions.filter((dim) => dim.label.toLowerCase().includes(searchLower));
   }
 
-  // Sort: selected dimensions first, then unselected
-  return dimensions.sort((a, b) => {
-    const aSelected = selectedDimensions.value.includes(a.value);
-    const bSelected = selectedDimensions.value.includes(b.value);
-
-    // If one is selected and other is not, selected comes first
-    if (aSelected && !bSelected) return -1;
-    if (!aSelected && bSelected) return 1;
-
-    // If both selected or both unselected, maintain original order (alphabetical)
+  // By count descending when counts exist, else selected first; ties are alphabetical.
+  const counts = dimensionCounts.value;
+  const hasCounts = Object.keys(counts).length > 0;
+  return [...dimensions].sort((a, b) => {
+    if (hasCounts) {
+      const countDiff = (counts[b.value] ?? -1) - (counts[a.value] ?? -1);
+      if (countDiff) return countDiff;
+    } else {
+      const aSelected = selectedDimensions.value.includes(a.value);
+      const bSelected = selectedDimensions.value.includes(b.value);
+      if (aSelected !== bSelected) return aSelected ? -1 : 1;
+    }
     return a.label.localeCompare(b.label);
   });
 });
+
+// One count(field) query scans once; _values would GROUP BY per field and return only top values.
+const dimensionCounts = ref<Record<string, number>>({});
+let dimensionCountsAbort: AbortController | null = null;
+
+const loadDimensionCounts = async () => {
+  dimensionCountsAbort?.abort();
+  dimensionCountsAbort = null;
+  dimensionCounts.value = {};
+  const fields = availableDimensions.value.map((d) => d.value);
+  if (!props.embedded || !props.streamName || fields.length === 0) return;
+
+  const columns = fields.map((f, i) => `count("${f.replace(/"/g, '""')}") AS c${i}`).join(", ");
+  // Drill down is unavailable in SQL mode, so the base filter is a WHERE clause
+  const filter = props.baseFilter?.trim();
+  const where = filter ? ` WHERE ${filter}` : "";
+
+  // A histogram brush narrows the search; count the brushed window when present
+  const range = selectedTimeRangeDisplay.value ?? baselineTimeRange.value;
+
+  const controller = new AbortController();
+  dimensionCountsAbort = controller;
+  try {
+    const res: any = await searchService.search({
+      org_identifier: store.state.selectedOrganization.identifier,
+      query: {
+        query: {
+          sql: `SELECT ${columns} FROM ${quoteSqlIdentifierIfNeeded(props.streamName)}${where}`,
+          start_time: range.startTime,
+          end_time: range.endTime,
+          size: 1,
+        },
+      },
+      page_type: props.streamType || "logs",
+      signal: controller.signal,
+    });
+    const row = res?.data?.hits?.[0] ?? {};
+    if (controller.signal.aborted) return;
+    dimensionCounts.value = Object.fromEntries(
+      fields.map((f, i) => [f, Number(row[`c${i}`] ?? 0)]),
+    );
+  } catch {
+    // Counts are a sorting aid only; the list stays alphabetical without them
+  }
+};
+
+onBeforeUnmount(() => dimensionCountsAbort?.abort());
 
 const currentOrgIdentifier = computed(() => {
   return store.state.selectedOrganization.identifier;
@@ -601,26 +549,12 @@ const currentTimeObj = computed(() => {
 const toggleDimension = (dimensionValue: string) => {
   const index = selectedDimensions.value.indexOf(dimensionValue);
   if (index > -1) {
-    // Prevent removing the last dimension - at least one must remain
-    if (selectedDimensions.value.length <= 1) {
-      return;
-    }
     // Remove dimension - create new array to trigger reactivity
-    selectedDimensions.value = selectedDimensions.value.filter(
-      (d) => d !== dimensionValue,
-    );
+    selectedDimensions.value = selectedDimensions.value.filter((d) => d !== dimensionValue);
   } else {
     // Add dimension - create new array to trigger reactivity
     selectedDimensions.value = [...selectedDimensions.value, dimensionValue];
   }
-};
-
-// Get dimension label from value
-const getDimensionLabel = (dimensionValue: string): string => {
-  const dimension = availableDimensions.value.find(
-    (d) => d.value === dimensionValue,
-  );
-  return dimension?.label || dimensionValue;
 };
 
 // Handle panel deletion - extract dimension name from panel and remove from selection
@@ -628,9 +562,7 @@ const handlePanelDelete = (panelId: string) => {
   if (!dashboardData.value?.tabs?.[0]?.panels) return;
 
   // Find the panel by ID
-  const panel = dashboardData.value.tabs[0].panels.find(
-    (p: any) => p.id === panelId,
-  );
+  const panel = dashboardData.value.tabs[0].panels.find((p: any) => p.id === panelId);
 
   if (panel?.title) {
     // Panel title is the dimension name - remove it from selectedDimensions
@@ -650,8 +582,7 @@ const toggleDimensionSelector = () => {
   } else {
     // Expanding: restore previous position, but use 25% if it was too small (< 10) or not set
     const savedPosition = lastSplitterPosition.value;
-    splitterModel.value =
-      savedPosition && savedPosition >= 10 ? savedPosition : 25;
+    splitterModel.value = savedPosition && savedPosition >= 10 ? savedPosition : 25;
     showDimensionSelector.value = true;
   }
 
@@ -684,16 +615,6 @@ const selectedTimeRangeDisplay = computed(() => {
       startTime: props.rateFilter.timeStart,
       endTime: props.rateFilter.timeEnd,
     };
-  } else if (props.durationFilter?.timeStart && props.durationFilter?.timeEnd) {
-    return {
-      startTime: props.durationFilter.timeStart,
-      endTime: props.durationFilter.timeEnd,
-    };
-  } else if (props.errorFilter?.timeStart && props.errorFilter?.timeEnd) {
-    return {
-      startTime: props.errorFilter.timeStart,
-      endTime: props.errorFilter.timeEnd,
-    };
   }
   return null;
 });
@@ -705,75 +626,20 @@ const hasSelectedTimeRange = computed(() => {
 
 // Additional filter metadata (duration, rate, or error count)
 const filterMetadata = computed(() => {
-  if (
-    props.analysisType === "duration" &&
-    props.durationFilter &&
-    !props.durationFilter.timeStart
-  ) {
-    return `${t("latencyInsights.durationLabel")} ${formatTimeWithSuffix(props.durationFilter.start)} - ${formatTimeWithSuffix(props.durationFilter.end)}`;
-  } else if (
-    props.analysisType === "volume" &&
-    props.rateFilter &&
-    !props.rateFilter.timeStart
-  ) {
-    return `${t("volumeInsights.rateLabel")} ${props.rateFilter.start} - ${props.rateFilter.end} traces/interval`;
-  } else if (
-    props.analysisType === "error" &&
-    props.errorFilter &&
-    !props.errorFilter.timeStart
-  ) {
-    return `${t("errorInsights.errorsGreaterThan")} ${props.errorFilter.start}`;
+  if (props.analysisType === "volume" && props.rateFilter && !props.rateFilter.timeStart) {
+    return `${t("volumeInsights.rateLabel")} ${props.rateFilter.start} - ${props.rateFilter.end} ${t("traces.tracesAnalysisDashboard.tracesPerInterval")}`;
   }
   return null;
 });
 
 const loadAnalysis = async () => {
   try {
-    // Determine which filter to use based on active analysis type
-    let filterConfig;
-    if (activeAnalysisType.value === "duration") {
-      filterConfig = {
-        durationFilter: props.durationFilter,
-        rateFilter: undefined,
-        errorFilter: undefined,
-      };
-    } else if (activeAnalysisType.value === "volume") {
-      filterConfig = {
-        durationFilter: undefined,
-        rateFilter: props.rateFilter,
-        errorFilter: undefined,
-      };
-    } else if (activeAnalysisType.value === "error") {
-      filterConfig = {
-        durationFilter: undefined,
-        rateFilter: undefined,
-        errorFilter: props.errorFilter,
-      };
-    }
-
-    // For volume/error analysis with filter, use the actual selected time range from the brush
-    // Otherwise, use the global time range
+    // A histogram brush narrows the selected range; otherwise it is the global time range.
     let selectedTimeRange = props.timeRange;
-
-    // Check for ANY time-based filter (from any RED metrics panel)
-    // Use whichever filter has a time range selection - applies to ALL tabs
     if (props.rateFilter?.timeStart && props.rateFilter?.timeEnd) {
       selectedTimeRange = {
         startTime: props.rateFilter.timeStart,
         endTime: props.rateFilter.timeEnd,
-      };
-    } else if (
-      props.durationFilter?.timeStart &&
-      props.durationFilter?.timeEnd
-    ) {
-      selectedTimeRange = {
-        startTime: props.durationFilter.timeStart,
-        endTime: props.durationFilter.timeEnd,
-      };
-    } else if (props.errorFilter?.timeStart && props.errorFilter?.timeEnd) {
-      selectedTimeRange = {
-        startTime: props.errorFilter.timeStart,
-        endTime: props.errorFilter.timeEnd,
       };
     }
 
@@ -783,11 +649,10 @@ const loadAnalysis = async () => {
       orgIdentifier: currentOrgIdentifier.value,
       selectedTimeRange,
       baselineTimeRange: baselineTimeRange.value,
-      ...filterConfig,
+      rateFilter: props.rateFilter,
       baseFilter: props.baseFilter,
       dimensions: selectedDimensions.value,
       analysisType: activeAnalysisType.value,
-      percentile: getCurrentPercentile() || undefined,
     };
 
     // OPTIMIZATION: Skip analyzeAllDimensions() to avoid 20 extra queries
@@ -802,11 +667,7 @@ const loadAnalysis = async () => {
     }));
 
     // Generate dashboard JSON with UNION queries
-    const dashboard = generateDashboard(
-      mockAnalyses,
-      config,
-      store.state.theme,
-    );
+    const dashboard = generateDashboard(mockAnalyses, config, store.state.theme);
 
     dashboardData.value = dashboard;
     dashboardRenderKey.value++; // Increment to force re-render on full reload
@@ -819,83 +680,12 @@ const loadAnalysis = async () => {
   }
 };
 
-// Handler for when variables manager is ready from RenderDashboardCharts
-const onVariablesManagerReady = (manager: any) => {
-  variablesManager.value = manager;
-
-  // Load analysis immediately when manager is ready to populate dashboard
-  // This ensures the dashboard shows data on initial load instead of remaining blank
-  if (activeAnalysisType.value === "duration" && !dashboardData.value) {
-    loadAnalysis();
-  }
-};
-
-// Helper to get current percentile from variables manager
-const getCurrentPercentile = (): string => {
-  const manager = variablesManager.value;
-  if (manager && manager.committedVariablesData) {
-    // committedVariablesData has structure: { global: [], tabs: {}, panels: {} }
-    // Percentile is likely a global variable
-    const percentileVar = manager.committedVariablesData.global?.find(
-      (v: any) => v.name === "percentile",
-    );
-    if (percentileVar && percentileVar.value !== undefined) {
-      return percentileVar.value;
-    }
-  }
-  return "0.95"; // Default to P95
-};
-
-const refreshAfterPercentileChange = () => {
-  // Commit all variable changes before reloading (same as ViewDashboard's refreshData)
-  if (dashboardChartsRef.value?.commitAllVariables) {
-    dashboardChartsRef.value.commitAllVariables();
-  }
-
-  // Reload the analysis with new percentile
-  loadAnalysis();
-};
-
 const onClose = () => {
   emit("close");
 };
 
-// Helper functions for formatting
-const formatTimestamp = (microseconds: number) => {
-  const date = new Date(microseconds / 1000);
-  const hours = String(date.getHours()).padStart(2, "0");
-  const minutes = String(date.getMinutes()).padStart(2, "0");
-  const seconds = String(date.getSeconds()).padStart(2, "0");
-  return `${hours}:${minutes}:${seconds}`;
-};
-
-const formatFullTimestamp = (microseconds: number) => {
-  const date = new Date(microseconds / 1000);
-  const year = date.getFullYear();
-  const month = String(date.getMonth() + 1).padStart(2, "0");
-  const day = String(date.getDate()).padStart(2, "0");
-  const hours = String(date.getHours()).padStart(2, "0");
-  const minutes = String(date.getMinutes()).padStart(2, "0");
-  const seconds = String(date.getSeconds()).padStart(2, "0");
-  return `${year}-${month}-${day} ${hours}:${minutes}:${seconds}`;
-};
-
-const formatCompactTimestamp = (microseconds: number) => {
-  const date = new Date(microseconds / 1000);
-  const month = String(date.getMonth() + 1).padStart(2, "0");
-  const day = String(date.getDate()).padStart(2, "0");
-  const hours = String(date.getHours()).padStart(2, "0");
-  const minutes = String(date.getMinutes()).padStart(2, "0");
-  const seconds = String(date.getSeconds()).padStart(2, "0");
-  // Format as MM/DD HH:MM:SS (more compact)
-  return `${month}/${day} ${hours}:${minutes}:${seconds}`;
-};
-
 // Smart timestamp formatter - shows date only once if same day
-const formatSmartTimestamp = (
-  startMicroseconds: number,
-  endMicroseconds: number,
-) => {
+const formatSmartTimestamp = (startMicroseconds: number, endMicroseconds: number) => {
   const startDate = new Date(startMicroseconds / 1000);
   const endDate = new Date(endMicroseconds / 1000);
 
@@ -929,13 +719,6 @@ const formatSmartTimestamp = (
   }
 };
 
-const formatTimeWithSuffix = (milliseconds: number) => {
-  if (milliseconds >= 1000) {
-    return `${(milliseconds / 1000).toFixed(2)}s`;
-  }
-  return `${milliseconds.toFixed(2)}ms`;
-};
-
 // Load analysis when modal opens
 watch(
   () => isOpen.value,
@@ -959,46 +742,11 @@ const addDimensionPanels = async (addedDimensions: string[]) => {
     const currentPanels = dashboardData.value.tabs[0].panels;
     const existingCount = currentPanels.length;
 
-    // Build config (reuse logic from loadAnalysis)
-    let filterConfig: any = {};
-    if (activeAnalysisType.value === "duration") {
-      filterConfig = {
-        durationFilter: props.durationFilter,
-        rateFilter: undefined,
-        errorFilter: undefined,
-      };
-    } else if (activeAnalysisType.value === "volume") {
-      filterConfig = {
-        durationFilter: undefined,
-        rateFilter: props.rateFilter,
-        errorFilter: undefined,
-      };
-    } else if (activeAnalysisType.value === "error") {
-      filterConfig = {
-        durationFilter: undefined,
-        rateFilter: undefined,
-        errorFilter: props.errorFilter,
-      };
-    }
-
     let selectedTimeRange = props.timeRange;
     if (props.rateFilter?.timeStart && props.rateFilter?.timeEnd) {
       selectedTimeRange = {
         startTime: props.rateFilter.timeStart,
         endTime: props.rateFilter.timeEnd,
-      };
-    } else if (
-      props.durationFilter?.timeStart &&
-      props.durationFilter?.timeEnd
-    ) {
-      selectedTimeRange = {
-        startTime: props.durationFilter.timeStart,
-        endTime: props.durationFilter.timeEnd,
-      };
-    } else if (props.errorFilter?.timeStart && props.errorFilter?.timeEnd) {
-      selectedTimeRange = {
-        startTime: props.errorFilter.timeStart,
-        endTime: props.errorFilter.timeEnd,
       };
     }
 
@@ -1008,7 +756,7 @@ const addDimensionPanels = async (addedDimensions: string[]) => {
       orgIdentifier: currentOrgIdentifier.value,
       selectedTimeRange,
       baselineTimeRange: baselineTimeRange.value,
-      ...filterConfig,
+      rateFilter: props.rateFilter,
       baseFilter: props.baseFilter,
       dimensions: addedDimensions,
       analysisType: activeAnalysisType.value,
@@ -1024,8 +772,7 @@ const addDimensionPanels = async (addedDimensions: string[]) => {
     }));
 
     // Generate new panels using the same logic as generateDashboard
-    const newPanels = generateDashboard(mockAnalyses, config, store.state.theme)
-      .tabs[0].panels;
+    const newPanels = generateDashboard(mockAnalyses, config, store.state.theme).tabs[0].panels;
 
     // Update layout positions for new panels to appear after existing ones
     const timestamp = Date.now();
@@ -1044,24 +791,8 @@ const addDimensionPanels = async (addedDimensions: string[]) => {
       panel.id = `${panel.id}_${timestamp}`;
     });
 
-    // Create a new dashboard object to ensure Vue detects the change
-    // We need to increment the render key to force grid re-layout, but this will cause re-queries
-    // Unfortunately, without modifying RenderDashboardCharts to cache panel data, we can't avoid this
-    const updatedDashboard = {
-      ...dashboardData.value,
-      tabs: [
-        {
-          ...dashboardData.value.tabs[0],
-          panels: [...currentPanels, ...newPanels],
-        },
-        ...dashboardData.value.tabs.slice(1),
-      ],
-    };
-
-    dashboardData.value = updatedDashboard;
-
-    // DON'T increment dashboardRenderKey - let Vue's reactivity handle it
-    // Since each panel has a unique ID (item.id + timestamp), Vue will only render the new panel
+    // Append in place: a new dashboard object would re-run every existing panel's query.
+    dashboardData.value.tabs[0].panels = [...currentPanels, ...newPanels];
 
     // Wait for DOM to update, then refresh GridStack to position new panels
     await nextTick();
@@ -1074,12 +805,24 @@ const addDimensionPanels = async (addedDimensions: string[]) => {
   }
 };
 
+// In place, so the remaining panels are neither remounted nor re-queried.
+const removeDimensionPanels = async (removedDimensions: string[]) => {
+  const tab = dashboardData.value?.tabs?.[0];
+  if (!tab?.panels) return;
+  tab.panels = tab.panels.filter((p: any) => !removedDimensions.includes(p.title));
+
+  await nextTick();
+  if (dashboardChartsRef.value?.refreshGridStack) {
+    await dashboardChartsRef.value.refreshGridStack();
+  }
+};
+
 // Reload when selected dimensions change
 watch(
   selectedDimensions,
   (newDimensions, oldDimensions) => {
     // Skip if this is the initial load (already handled by isOpen watcher)
-    if (!oldDimensions || oldDimensions.length === 0) {
+    if (!oldDimensions) {
       return;
     }
 
@@ -1092,22 +835,15 @@ watch(
       return;
     }
 
-    const addedDimensions = newDimensions.filter(
-      (d) => !oldDimensions.includes(d),
-    );
-    const removedDimensions = oldDimensions.filter(
-      (d) => !newDimensions.includes(d),
-    );
+    const addedDimensions = newDimensions.filter((d) => !oldDimensions.includes(d));
+    const removedDimensions = oldDimensions.filter((d) => !newDimensions.includes(d));
 
-    if (isOpen.value && newDimensions.length > 0) {
+    if (isOpen.value) {
       if (removedDimensions.length > 0) {
-        // If dimensions were removed, we need to regenerate to remove panels
-        dashboardData.value = null;
-        nextTick(() => {
-          loadAnalysis();
-        });
-      } else if (addedDimensions.length > 0) {
-        // If only added, append new panels without regenerating existing ones
+        removeDimensionPanels(removedDimensions);
+      }
+      if (addedDimensions.length > 0) {
+        // Append new panels without regenerating existing ones
         addDimensionPanels(addedDimensions);
       }
     }
@@ -1118,22 +854,31 @@ watch(
 // Reload when active analysis type (tab) changes
 watch(
   () => activeAnalysisType.value,
-  (newTab, oldTab) => {
+  () => {
     if (isOpen.value && !loading.value) {
       loadAnalysis();
     }
   },
 );
 
-// Watch for changes in props
 watch(
   () => [
-    props.durationFilter,
-    props.rateFilter,
-    props.timeRange,
+    props.embedded,
     props.streamName,
-    props.analysisType,
+    props.baseFilter,
+    baselineTimeRange.value.startTime,
+    baselineTimeRange.value.endTime,
+    selectedTimeRangeDisplay.value?.startTime,
+    selectedTimeRangeDisplay.value?.endTime,
+    availableDimensions.value.map((d) => d.value).join(","),
   ],
+  loadDimensionCounts,
+  { immediate: true },
+);
+
+// Watch for changes in props
+watch(
+  () => [props.rateFilter, props.timeRange, props.streamName, props.analysisType],
   () => {
     if (isOpen.value) {
       loadAnalysis();
@@ -1143,150 +888,22 @@ watch(
 );
 </script>
 
-<style lang="scss" scoped>
-.analysis-dashboard-card {
-  display: flex;
-  flex-direction: column;
-  height: 100%;
-  width: 90vw;
-  max-width: 87.5rem;
-  .analysis-header {
-    flex-shrink: 0;
-    z-index: 1;
-    margin: 8px 0px;
-  }
-
-  .traces-analysis-close-btn {
-    :deep(.q-icon) {
-      font-size: 1.2rem;
-      color: var(--o2-text-1);
-    }
-  }
-
-  .insights-dashboard-tabs {
-    :deep(.q-tabs__content .q-icon) {
-      font-size: 1.2rem;
-      display: flex;
-      align-items: center;
-    }
-
-    :deep(.q-tab__label) {
-      font-weight: bold;
-      padding-left: 0.13rem;
-    }
-  }
-
-  .trace-analysis-dashboards {
-    :deep(.render-dashboard-charts-container) {
-      padding: 0rem !important;
-    }
-
-    :deep(.global-variables-selector) {
-      margin-top: 0rem !important;
-    }
-  }
-
-  .trace-analysis-dashboards {
-    :deep(.panelHeader) {
-      padding-left: 0.325rem !important;
-    }
-  }
-
-  // Time range chips styling - matching chart colors
-  .time-range-chip {
-    font-size: 0.7rem;
-    line-height: 1.2;
-    transition: all 0.2s ease;
-
-    &.baseline-chip,
-    &.selected-chip {
-      background: color-mix(in srgb, var(--chip-color) 20%, transparent);
-      border: 1px solid color-mix(in srgb, var(--chip-color) 50%, transparent);
-      color: color-mix(in srgb, var(--chip-color) 80%, #000) !important;
-      font-weight: 500;
-    }
-  }
-
-  .analysis-content {
-    flex: 1;
-    overflow: hidden; // Changed to hidden - q-splitter handles overflow
-    min-height: 0;
-    background: #f5f5f5 !important;
-  }
-  .q-card__section--vert {
-    padding: 8px !important;
-  }
+<style scoped>
+/* keep(brand): comparison chips are tinted from the runtime --chip-color
+ * (COMPARISON_COLORS baseline/selected palette) via color-mix — a dynamic brand
+ * color Tailwind can't express; the text mix flips through --color-text-heading. */
+.time-range-chip {
+  font-size: var(--text-2xs);
+  line-height: 1.2;
+  transition: all 0.2s ease;
 }
 
-// Dimension sidebar (in splitter)
-.dimension-sidebar {
-  background: #ffffff;
-  // border-right: 1px solid var(--q-border-color, #e0e0e0);
-}
-
-.dimension-list-container {
-  // max-height removed - now handled by flex container
-
-  .dimension-list-item {
-    border-bottom: none;
-
-    &:hover {
-      background-color: var(--q-hover-color, rgba(0, 0, 0, 0.04));
-    }
-
-    .dimension-label {
-      font-size: 0.875rem;
-      line-height: 1.25rem;
-    }
-  }
-}
-
-// Splitter smooth transition
-.analysis-splitter-smooth {
-  transition: all 0.3s ease;
-}
-
-// Splitter icon positioning (at top, like logs page)
-.analysis-splitter-icon-collapse {
-  min-height: 3em !important;
-  min-width: 0.3rem !important;
-  position: absolute !important;
-  top: 26px !important;
-  left: 15px !important;
-}
-
-// Dark mode support
-body.body--dark {
-  .analysis-dashboard-card {
-    background: #1e1e1e !important;
-
-    .analysis-header {
-      background: #1e1e1e !important;
-    }
-
-    .analysis-content {
-      background: #2a2a2a !important;
-    }
-  }
-
-  .dimension-sidebar {
-    background: #202223 !important;
-  }
-
-  .dimension-list-item {
-    border-bottom-color: rgba(255, 255, 255, 0.1);
-
-    &:hover {
-      background-color: rgba(255, 255, 255, 0.05);
-    }
-  }
-
-  // Time range chips: dark mode text adjustment
-  .time-range-chip {
-    &.baseline-chip,
-    &.selected-chip {
-      color: color-mix(in srgb, var(--chip-color) 80%, #fff) !important;
-    }
-  }
+.time-range-chip.baseline-chip,
+.time-range-chip.selected-chip {
+  background: color-mix(in srgb, var(--chip-color) 20%, transparent);
+  /* eslint-disable-next-line local/no-hardcoded-px -- hairline: a 1-device-pixel chip border must not scale with text or it smears at fractional zoom */
+  border: 1px solid color-mix(in srgb, var(--chip-color) 50%, transparent);
+  color: color-mix(in srgb, var(--chip-color) 80%, var(--color-text-heading)) !important;
+  font-weight: 500;
 }
 </style>

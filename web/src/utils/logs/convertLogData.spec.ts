@@ -14,37 +14,41 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import {
-  convertLogData,
-  convertStackedLogData,
-  formatDate,
-  formatCount,
-} from "./convertLogData";
+import { convertLogData, convertStackedLogData, formatDate, formatCount } from "./convertLogData";
+import { getDefaultTheme } from "@/constants/themes";
 
 // Stub the color-palette module so tests are not coupled to palette values.
 vi.mock("@/utils/dashboard/colorPalette", () => ({
   classicColorPaletteLightTheme: ["#aaa", "#bbb", "#ccc"],
-  classicColorPaletteDarkTheme:  ["#111", "#222", "#333"],
+  classicColorPaletteDarkTheme: ["#111", "#222", "#333"],
 }));
 
+// Accent per element, so a lookup on the wrong element returns the wrong value.
+const accentByElement = new Map<Element, string>();
+const setAccents = (root: string, body: string) => {
+  accentByElement.set(document.documentElement, root);
+  accentByElement.set(document.body, body);
+};
+
 describe("convertLogData.ts", () => {
+  let computedStyleSpy: ReturnType<typeof vi.spyOn>;
+
   beforeEach(() => {
     vi.clearAllMocks();
-
-    Object.defineProperty(window, "getComputedStyle", {
-      value: () => ({
-        getPropertyValue: (prop: string) => {
-          if (prop === "--o2-theme-color") return "#7A80C2";
-          if (prop === "--o2-dark-theme-color") return "#5A60A2";
-          return "";
-        },
-      }),
-      writable: true,
-      configurable: true,
-    });
+    setAccents("#7A80C2", "#7A80C2");
+    computedStyleSpy = vi.spyOn(window, "getComputedStyle").mockImplementation(
+      (el: Element) =>
+        ({
+          getPropertyValue: (prop: string) =>
+            prop === "--color-theme-accent" ? (accentByElement.get(el) ?? "") : "",
+        }) as unknown as CSSStyleDeclaration,
+    );
   });
 
   afterEach(() => {
+    computedStyleSpy.mockRestore();
+    accentByElement.clear();
+    document.documentElement.classList.remove("dark");
     vi.clearAllTimers();
   });
 
@@ -59,7 +63,16 @@ describe("convertLogData.ts", () => {
         timezone: "UTC",
         itemStyle: null,
       });
-      for (const key of ["title", "backgroundColor", "grid", "tooltip", "xAxis", "yAxis", "toolbox", "series"]) {
+      for (const key of [
+        "title",
+        "backgroundColor",
+        "grid",
+        "tooltip",
+        "xAxis",
+        "yAxis",
+        "toolbox",
+        "series",
+      ]) {
         expect(result.options).toHaveProperty(key);
       }
     });
@@ -85,8 +98,8 @@ describe("convertLogData.ts", () => {
         containLabel: true,
         left: "20",
         right: "20",
-        top: "5",
-        bottom: "0",
+        top: "8",
+        bottom: "5",
       });
     });
 
@@ -102,6 +115,17 @@ describe("convertLogData.ts", () => {
       expect(options.tooltip.textStyle.fontSize).toBe(12);
       // formatter_test was dead code and has been removed
       expect(options.tooltip).not.toHaveProperty("formatter_test");
+    });
+
+    it("renders tooltip on body so it overflows the short histogram strip", () => {
+      const { options } = convertLogData([1640995200000], [10], {
+        title: "",
+        unparsed_x_data: [],
+        timezone: "UTC",
+        itemStyle: null,
+      });
+      expect(options.tooltip.appendToBody).toBe(true);
+      expect(options.tooltip.confine).toBe(false);
     });
 
     it("sets xAxis type to time", () => {
@@ -189,7 +213,7 @@ describe("convertLogData.ts", () => {
     });
 
     it("reads theme color from CSS custom property in light mode", () => {
-      document.body.classList.remove("body--dark");
+      document.documentElement.classList.remove("dark");
       const { options } = convertLogData([1], [10], {
         title: "",
         unparsed_x_data: [],
@@ -200,18 +224,8 @@ describe("convertLogData.ts", () => {
     });
 
     it("reads theme color from body CSS property in dark mode", () => {
-      document.body.classList.add("body--dark");
-      Object.defineProperty(window, "getComputedStyle", {
-        value: (el: Element) => ({
-          getPropertyValue: (prop: string) => {
-            if (el === document.body && prop === "--o2-dark-theme-color") return "#5A60A2";
-            if (prop === "--o2-theme-color") return "#7A80C2";
-            return "";
-          },
-        }),
-        writable: true,
-        configurable: true,
-      });
+      document.documentElement.classList.add("dark");
+      setAccents("#7A80C2", "#5A60A2");
       const { options } = convertLogData([1], [10], {
         title: "",
         unparsed_x_data: [],
@@ -219,7 +233,6 @@ describe("convertLogData.ts", () => {
         itemStyle: null,
       });
       expect(options.series[0].itemStyle.color).toBe("#5A60A2");
-      document.body.classList.remove("body--dark");
     });
 
     it("handles empty x and y arrays", () => {
@@ -306,25 +319,40 @@ describe("convertLogData.ts", () => {
     const ts1 = 1640995200000;
     const ts2 = 1640998800000;
 
-    const makeBreakdown = (entries: [string, number[]][]) =>
-      new Map<string, number[]>(entries);
+    const makeBreakdown = (entries: [string, number[]][]) => new Map<string, number[]>(entries);
 
     it("returns an options object with all required ECharts keys", () => {
       const bd = makeBreakdown([["error", [10, 20]]]);
       const { options } = convertStackedLogData([ts1, ts2], bd, baseParams, false);
-      for (const key of ["backgroundColor", "grid", "tooltip", "legend", "xAxis", "yAxis", "toolbox", "series"]) {
+      for (const key of [
+        "backgroundColor",
+        "grid",
+        "tooltip",
+        "legend",
+        "xAxis",
+        "yAxis",
+        "toolbox",
+        "series",
+      ]) {
         expect(options).toHaveProperty(key);
       }
     });
 
     it("produces one series per breakdown category", () => {
-      const bd = makeBreakdown([["error", [10]], ["warn", [5]], ["info", [20]]]);
+      const bd = makeBreakdown([
+        ["error", [10]],
+        ["warn", [5]],
+        ["info", [20]],
+      ]);
       const { options } = convertStackedLogData([ts1], bd, baseParams, false);
       expect(options.series).toHaveLength(3);
     });
 
     it("stacks all series on 'total'", () => {
-      const bd = makeBreakdown([["error", [10]], ["info", [5]]]);
+      const bd = makeBreakdown([
+        ["error", [10]],
+        ["info", [5]],
+      ]);
       const { options } = convertStackedLogData([ts1], bd, baseParams, false);
       options.series.forEach((s: any) => expect(s.stack).toBe("total"));
     });
@@ -396,10 +424,60 @@ describe("convertLogData.ts", () => {
       expect(options.series[0].itemStyle.color).toBe("#EF5350");
     });
 
-    it("maps numeric severity 0 to info blue (OTEL UNSPECIFIED)", () => {
+    it("does not read 0 on level as info: it is unrecognised there, so it keeps a hash colour", () => {
       const bd = makeBreakdown([["0", [1]]]);
       const { options } = convertStackedLogData([ts1], bd, baseParams, false);
-      expect(options.series[0].itemStyle.color).toBe("#1E88E5");
+      expect(["#aaa", "#bbb", "#ccc"]).toContain(options.series[0].itemStyle.color);
+    });
+
+    it.each([
+      ["level", "WARN2", "#FB8C00"],
+      ["severity", "ERROR3", "#EF5350"],
+      ["status", "500", "#EF5350"],
+      ["response_code", "404", "#FB8C00"],
+      ["syslog_severity", "0", "#E53935"],
+      ["level", "50", "#EF5350"],
+      ["severity", "3", "#EF5350"],
+      ["severity", "6", "#1E88E5"],
+      ["severity", "20", "#EF5350"],
+      ["severity_number", "18", "#EF5350"],
+      ["severity_number", "10", "#1E88E5"],
+    ])("colours %s=%s through that field's rules (%s)", (breakdownField, value, colour) => {
+      const bd = makeBreakdown([[value, [1]]]);
+      const { options } = convertStackedLogData(
+        [ts1],
+        bd,
+        { ...baseParams, breakdownField },
+        false,
+      );
+      expect(options.series[0].itemStyle.color).toBe(colour);
+      expect(options.series[0].name).toBe(value);
+    });
+
+    it("uses the dark semantic colour for a per-field match", () => {
+      const bd = makeBreakdown([["500", [1]]]);
+      const params = { ...baseParams, breakdownField: "status" };
+      const { options } = convertStackedLogData([ts1], bd, params, true);
+      expect(options.series[0].itemStyle.color).toBe("#D95C5C");
+    });
+
+    it.each([
+      ["level", "constructor"],
+      ["level", "__proto__"],
+      ["status", "600"],
+      ["status", "3"],
+      ["severity_number", "0"],
+      ["level", "W"],
+      ["host", "500"],
+    ])("keeps a hash colour for unrecognised %s=%s", (breakdownField, value) => {
+      const bd = makeBreakdown([[value, [1]]]);
+      const { options } = convertStackedLogData(
+        [ts1],
+        bd,
+        { ...baseParams, breakdownField },
+        false,
+      );
+      expect(["#aaa", "#bbb", "#ccc"]).toContain(options.series[0].itemStyle.color);
     });
 
     it("falls back to palette for numeric string outside 0-7 range (e.g. HTTP 200)", () => {
@@ -469,15 +547,34 @@ describe("convertLogData.ts", () => {
       expect(options.series[0].data[1][1]).toBe(0);
     });
 
-    it("shows legend at the bottom", () => {
+    it("hides legend when there is only one series", () => {
       const bd = makeBreakdown([["info", [1]]]);
+      const { options } = convertStackedLogData([ts1], bd, baseParams, false);
+      expect(options.legend.show).toBe(false);
+      expect(options.legend.bottom).toBe(0);
+    });
+
+    it("shows legend at the bottom when there are multiple series", () => {
+      const bd = makeBreakdown([
+        ["info", [1]],
+        ["error", [2]],
+      ]);
       const { options } = convertStackedLogData([ts1], bd, baseParams, false);
       expect(options.legend.show).toBe(true);
       expect(options.legend.bottom).toBe(0);
     });
 
-    it("sets grid bottom to 20 to accommodate legend", () => {
+    it("sets grid bottom to 5 for a single series (no legend)", () => {
       const bd = makeBreakdown([["info", [1]]]);
+      const { options } = convertStackedLogData([ts1], bd, baseParams, false);
+      expect(options.grid.bottom).toBe("5");
+    });
+
+    it("sets grid bottom to 20 to accommodate legend when multiple series", () => {
+      const bd = makeBreakdown([
+        ["info", [1]],
+        ["error", [2]],
+      ]);
       const { options } = convertStackedLogData([ts1], bd, baseParams, false);
       expect(options.grid.bottom).toBe("20");
     });
@@ -490,7 +587,10 @@ describe("convertLogData.ts", () => {
     // Tooltip formatter tests
     describe("tooltip formatter", () => {
       const getFormatter = (isDark = false) => {
-        const bd = makeBreakdown([["error", [10]], ["info", [5]]]);
+        const bd = makeBreakdown([
+          ["error", [10]],
+          ["info", [5]],
+        ]);
         const { options } = convertStackedLogData([ts1], bd, baseParams, isDark);
         return options.tooltip.formatter;
       };
@@ -504,7 +604,12 @@ describe("convertLogData.ts", () => {
       it("escapes HTML in axisValueLabel to prevent XSS", () => {
         const formatter = getFormatter();
         const result = formatter([
-          { axisValueLabel: "<script>alert(1)</script>", marker: "●", seriesName: "Info", value: [ts1, 5] },
+          {
+            axisValueLabel: "<script>alert(1)</script>",
+            marker: "●",
+            seriesName: "Info",
+            value: [ts1, 5],
+          },
         ]);
         expect(result).not.toContain("<script>");
         expect(result).toContain("&lt;script&gt;");
@@ -522,7 +627,12 @@ describe("convertLogData.ts", () => {
       it("escapes ampersands in series names", () => {
         const formatter = getFormatter();
         const result = formatter([
-          { axisValueLabel: "Jan 1", marker: "●", seriesName: "Errors & Warnings", value: [ts1, 10] },
+          {
+            axisValueLabel: "Jan 1",
+            marker: "●",
+            seriesName: "Errors & Warnings",
+            value: [ts1, 10],
+          },
         ]);
         expect(result).toContain("Errors &amp; Warnings");
       });
@@ -587,6 +697,192 @@ describe("convertLogData.ts", () => {
     });
   });
 
+  describe("theme accent for the flat histogram and the (empty) series", () => {
+    const ts1 = 1640995200000;
+    const ts2 = 1640998800000;
+    const params = { title: "", timezone: "UTC", breakdownField: "level" };
+    const flatParams = { title: "", unparsed_x_data: [], timezone: "UTC", itemStyle: null };
+    const lightPalette = ["#aaa", "#bbb", "#ccc"];
+
+    const flatColor = () =>
+      convertLogData([ts1], [1], flatParams).options.series[0].itemStyle.color;
+    const stackedSeries = (entries: [unknown, number[]][], isDark: boolean, xData = [ts1]) =>
+      convertStackedLogData(xData, new Map(entries as [string, number[]][]), params, isDark).options
+        .series;
+    const emptyColor = (isDark: boolean) =>
+      stackedSeries([["", [1]]], isDark).find((s: any) => s.name === "(empty)").itemStyle.color;
+
+    it("uses the root element accent in light mode for both converters", () => {
+      setAccents("rgba(107, 118, 227, 1)", "rgba(1, 1, 1, 1)");
+
+      expect(flatColor()).toBe("rgba(107, 118, 227, 1)");
+      expect(emptyColor(false)).toBe("rgba(107, 118, 227, 1)");
+      expect(computedStyleSpy).toHaveBeenCalledWith(document.documentElement);
+      expect(computedStyleSpy).not.toHaveBeenCalledWith(document.body);
+    });
+
+    it("uses the body accent in dark mode for both converters", () => {
+      document.documentElement.classList.add("dark");
+      setAccents("rgba(1, 1, 1, 1)", "rgba(139, 141, 240, 1)");
+
+      expect(flatColor()).toBe("rgba(139, 141, 240, 1)");
+      expect(emptyColor(true)).toBe("rgba(139, 141, 240, 1)");
+      expect(computedStyleSpy).toHaveBeenCalledWith(document.body);
+      expect(computedStyleSpy).not.toHaveBeenCalledWith(document.documentElement);
+    });
+
+    it("trims a custom accent identically in both converters", () => {
+      setAccents("  #5b4cf0  ", "");
+
+      expect(flatColor()).toBe("#5b4cf0");
+      expect(emptyColor(false)).toBe("#5b4cf0");
+    });
+
+    it.each([
+      ["blank", ""],
+      ["whitespace", "   "],
+    ])("falls back to the default theme color for a %s light accent", (_kind, value) => {
+      setAccents(value, "rgba(1, 1, 1, 1)");
+      const expected = getDefaultTheme().light.themeColor;
+
+      expect(flatColor()).toBe(expected);
+      expect(emptyColor(false)).toBe(expected);
+    });
+
+    it.each([
+      ["blank", ""],
+      ["whitespace", " \n "],
+    ])("falls back to the default theme color for a %s dark accent", (_kind, value) => {
+      document.documentElement.classList.add("dark");
+      setAccents("rgba(1, 1, 1, 1)", value);
+      const expected = getDefaultTheme().dark.themeColor;
+
+      expect(flatColor()).toBe(expected);
+      expect(emptyColor(true)).toBe(expected);
+    });
+
+    it("preserves an explicit flat itemStyle without reading the accent", () => {
+      const itemStyle = { color: "#123456", opacity: 0.4 };
+      const { options } = convertLogData([ts1], [1], { ...flatParams, itemStyle });
+
+      expect(options.series[0].itemStyle).toBe(itemStyle);
+      expect(computedStyleSpy).not.toHaveBeenCalled();
+    });
+
+    it("renders all-empty results as one accent series with the legend hidden", () => {
+      setAccents("#5b4cf0", "");
+      const { options } = convertStackedLogData([ts1, ts2], new Map([["", [3, 4]]]), params, false);
+
+      expect(options.series).toHaveLength(1);
+      expect(options.series[0].name).toBe("(empty)");
+      expect(options.series[0].stack).toBe("total");
+      expect(options.series[0].itemStyle.color).toBe("#5b4cf0");
+      expect(options.series[0].data.map((d: any) => d[1])).toEqual([3, 4]);
+      expect(options.legend.show).toBe(false);
+    });
+
+    it.each([
+      [false, "#EF5350", "#1E88E5", lightPalette],
+      [true, "#D95C5C", "#4D8FD4", ["#111", "#222", "#333"]],
+    ])(
+      "keeps populated colors and counts beside an accent (empty) series (dark=%s)",
+      (isDark, errorColor, infoColor, palette) => {
+        if (isDark) document.documentElement.classList.add("dark");
+        setAccents("#5b4cf0", "#8b8df0");
+        const { options } = convertStackedLogData(
+          [ts1, ts2],
+          new Map([
+            ["error", [1, 0]],
+            ["info", [2, 5]],
+            ["unknownXYZ", [0, 7]],
+            ["", [9, 1]],
+          ]),
+          params,
+          isDark,
+        );
+        const byName = Object.fromEntries(options.series.map((s: any) => [s.name, s]));
+
+        expect(byName["(empty)"].itemStyle.color).toBe(isDark ? "#8b8df0" : "#5b4cf0");
+        expect(byName.error.itemStyle.color).toBe(errorColor);
+        expect(byName.info.itemStyle.color).toBe(infoColor);
+        expect(palette).toContain(byName.unknownXYZ.itemStyle.color);
+        expect(byName["(empty)"].data.map((d: any) => d[1])).toEqual([9, 1]);
+        expect(byName.unknownXYZ.data.map((d: any) => d[1])).toEqual([0, 7]);
+        expect(options.legend.show).toBe(true);
+      },
+    );
+
+    it("does not read the accent when no empty group is present", () => {
+      const series = stackedSeries(
+        [
+          ["error", [1]],
+          ["unknownXYZ", [2]],
+        ],
+        false,
+      );
+
+      expect(series.map((s: any) => s.itemStyle.color)).toEqual([
+        "#EF5350",
+        convertStackedLogData([ts1], new Map([["unknownXYZ", [2]]]), params, false).options
+          .series[0].itemStyle.color,
+      ]);
+      expect(computedStyleSpy).not.toHaveBeenCalled();
+    });
+
+    it("treats null and undefined keys as the (empty) group", () => {
+      setAccents("#5b4cf0", "");
+      const series = stackedSeries(
+        [
+          [null, [1]],
+          [undefined, [2]],
+        ],
+        false,
+      );
+
+      series.forEach((s: any) => {
+        expect(s.name).toBe("(empty)");
+        expect(s.itemStyle.color).toBe("#5b4cf0");
+      });
+    });
+
+    it("keeps numeric 0 and boolean false as real categories, not the accent", () => {
+      setAccents("#5b4cf0", "");
+      const series = stackedSeries(
+        [
+          [0, [1]],
+          [false, [2]],
+        ],
+        false,
+      );
+
+      expect(series.map((s: any) => s.name)).toEqual(["0", "false"]);
+      series.forEach((s: any) => expect(lightPalette).toContain(s.itemStyle.color));
+    });
+
+    it("does not give a populated category literally named (empty) the accent", () => {
+      setAccents("#5b4cf0", "");
+      const [series] = stackedSeries([["(empty)", [1]]], false);
+
+      expect(lightPalette).toContain(series.itemStyle.color);
+    });
+
+    it("keeps the (empty) color when populated categories arrive in a later partition", () => {
+      setAccents("#5b4cf0", "");
+      const before = emptyColor(false);
+      const after = stackedSeries(
+        [
+          ["", [4, 0]],
+          ["error", [0, 2]],
+        ],
+        false,
+        [ts1, ts2],
+      ).find((s: any) => s.name === "(empty)").itemStyle.color;
+
+      expect(before).toBe("#5b4cf0");
+      expect(after).toBe(before);
+    });
+  });
+
   // ---------------------------------------------------------------------------
   // formatDate
   // ---------------------------------------------------------------------------
@@ -621,7 +917,7 @@ describe("convertLogData.ts", () => {
     });
 
     it("handles all months correctly", () => {
-      const months = ["01","02","03","04","05","06","07","08","09","10","11","12"];
+      const months = ["01", "02", "03", "04", "05", "06", "07", "08", "09", "10", "11", "12"];
       months.forEach((m, i) => {
         expect(formatDate(new Date(2022, i, 1, 0, 0, 0))).toContain(`2022-${m}-01`);
       });

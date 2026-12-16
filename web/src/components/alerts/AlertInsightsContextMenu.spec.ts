@@ -13,19 +13,15 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
+import { describe, expect, it, afterEach, vi } from "vitest";
 import { mount } from "@vue/test-utils";
-import { installQuasar } from "@/test/unit/helpers/install-quasar-plugin";
-import { Dialog, Notify } from "quasar";
 import i18n from "@/locales";
 import store from "@/test/unit/helpers/store";
-
-installQuasar({ plugins: [Dialog, Notify] });
 
 import AlertInsightsContextMenu from "@/components/alerts/AlertInsightsContextMenu.vue";
 
 const alertNamePanelId = "Panel_Alert_Frequency";
-const nonAlertPanelId  = "Panel_Volume_Chart";
+const nonAlertPanelId = "Panel_Volume_Chart";
 
 const defaultProps = {
   x: 100,
@@ -62,7 +58,6 @@ describe("AlertInsightsContextMenu - rendering", () => {
 
   it("shows alert-specific menu items when isAlertNameContext=true", async () => {
     const w = await mountComp({ value: "my-alert", panelId: alertNamePanelId });
-    expect(w.find('[data-test="context-menu-configure-dedup"]').exists()).toBe(true);
     expect(w.find('[data-test="context-menu-edit-alert"]').exists()).toBe(true);
     expect(w.find('[data-test="context-menu-view-history"]').exists()).toBe(true);
     expect(w.find('[data-test="context-menu-cancel"]').exists()).toBe(true);
@@ -107,14 +102,6 @@ describe("AlertInsightsContextMenu - isAlertNameContext computed", () => {
 });
 
 describe("AlertInsightsContextMenu - action clicks", () => {
-  it("clicking configure-dedup emits configure-dedup and close", async () => {
-    const w = await mountComp({ value: "my-alert", panelId: alertNamePanelId });
-    await w.find('[data-test="context-menu-configure-dedup"]').trigger("click");
-    expect(w.emitted("configure-dedup")).toBeTruthy();
-    expect(w.emitted("configure-dedup")![0]).toEqual(["my-alert"]);
-    expect(w.emitted("close")).toBeTruthy();
-  });
-
   it("clicking edit-alert emits edit-alert and close", async () => {
     const w = await mountComp({ value: "my-alert", panelId: alertNamePanelId });
     await w.find('[data-test="context-menu-edit-alert"]').trigger("click");

@@ -13,38 +13,39 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-import { mount } from "@vue/test-utils";
+import { mount, flushPromises } from "@vue/test-utils";
 import { describe, expect, it, beforeEach, vi, afterEach } from "vitest";
-import { installQuasar } from "@/test/unit/helpers/install-quasar-plugin";
 import OrganizationSettings from "./OrganizationSettings.vue";
 import i18n from "@/locales";
-import { Dialog, Notify } from "quasar";
-import { nextTick } from "vue";
+import { nextTick, reactive } from "vue";
 import store from "@/test/unit/helpers/store";
 
-installQuasar({
-  plugins: [Dialog, Notify],
-});
-
-// Mock useQuasar
-const mockNotify = vi.fn(() => vi.fn());
-vi.mock("quasar", async () => {
-  const actual = await vi.importActual("quasar");
-  return {
-    ...actual,
-    useQuasar: () => ({
-      notify: mockNotify,
-    }),
-  };
-});
-
-// Mock organizations service
-vi.mock("@/services/organizations", () => ({
-  default: {
-    post_organization_settings: vi.fn(),
-  },
+// Mock toast from @/lib/feedback/Toast/useToast
+const { mockToast } = vi.hoisted(() => ({
+  mockToast: vi.fn(),
+}));
+vi.mock("@/lib/feedback/Toast/useToast", () => ({
+  toast: mockToast,
 }));
 
+vi.mock("@/services/product_analytics", () => ({ default: { track: vi.fn() } }));
+import analytics from "@/services/product_analytics";
+
+vi.mock("@/aws-exports", () => ({
+  default: { isCloud: "false", isEnterprise: "false" },
+}));
+
+// Mock organizations service
+vi.mock("@/services/organizations", async (importOriginal) => {
+  const { overlayServiceMock } = await import("@/test/unit/helpers/mockService");
+  return overlayServiceMock(await importOriginal(), {
+    default: {
+      post_organization_settings: vi.fn(),
+    },
+  });
+});
+
+import config from "@/aws-exports";
 import organizations from "@/services/organizations";
 const mockPostOrganizationSettings = organizations.post_organization_settings as any;
 
@@ -53,8 +54,8 @@ vi.mock("vuex", () => ({
   useStore: () => mockStore,
 }));
 
-// Create enhanced mock store with proper dispatch mock
-const mockStore = {
+// Use reactive() so watchers in the component can observe state changes
+const mockStore = reactive({
   ...store,
   dispatch: vi.fn(),
   state: {
@@ -73,59 +74,32 @@ const mockStore = {
       },
     },
   },
-};
+}) as any;
 
 const createWrapper = (props = {}, options = {}) => {
   return mount(OrganizationSettings, {
-    props: {
-      ...props,
-    },
+    props: { ...props },
     global: {
       plugins: [i18n],
-      mocks: {
-        $store: mockStore,
-        $q: {
-          notify: mockNotify,
-        },
-      },
-      provide: {
-        store: mockStore,
-      },
+      provide: { store: mockStore },
+      // NOTE: OForm / OFormInput / OFormSwitch are intentionally NOT stubbed so
+      // the real schema validation runs (per the migration playbook: at least
+      // one path must mount the real <OForm>).
       stubs: {
-        QInput: {
-          template: `<input 
-            data-test-stub='q-input' 
-            :data-test='$attrs["data-test"]'
-            :value='modelValue'
-            @input='$emit("update:modelValue", $event.target.value.trim())'
-            :class='$attrs.class'
-          />`,
-          props: ["modelValue", "label", "rules", "color", "bgColor", "outlined", "filled", "dense", "stackLabel"],
-          emits: ["update:modelValue"],
-        },
-        QToggle: {
-          template: `<input 
-            type='checkbox' 
-            data-test-stub='q-toggle' 
-            :data-test='$attrs["data-test"]'
-            :checked='modelValue'
-            @change='$emit("update:modelValue", $event.target.checked)'
-          />`,
-          props: ["modelValue", "label"],
-          emits: ["update:modelValue"],
-        },
-        QBtn: {
-          template: `<button 
-            data-test-stub='q-btn' 
+        OButton: {
+          template: `<button
+            data-test-stub='o-btn'
             :data-test='$attrs["data-test"]'
             @click='$emit("click", $event)'
-            :disabled='loading'
-          >
-            {{ label }}
-            <slot></slot>
-          </button>`,
-          props: ["label", "loading", "color", "padding", "noCaps", "textColor"],
+          ><slot></slot></button>`,
+          props: ["variant", "size", "type", "loading"],
           emits: ["click"],
+        },
+        OSeparator: { template: '<hr data-test-stub="o-separator" />' },
+        CrossLinkManager: {
+          template: '<div data-test="cross-link-manager">CrossLinkManager</div>',
+          props: ["modelValue", "title", "subtitle"],
+          emits: ["update:modelValue", "change"],
         },
       },
     },
@@ -134,18 +108,19 @@ const createWrapper = (props = {}, options = {}) => {
   });
 };
 
+const getForm = (wrapper: any) => wrapper.findComponent({ name: "OForm" });
+
 describe("OrganizationSettings", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    // Reset store state
     mockStore.state.selectedOrganization = {
       identifier: "test-org-123",
-      label: "Test Organization", 
+      label: "Test Organization",
       id: 123,
     };
     mockStore.state.organizationData.organizationSettings = {
       trace_id_field_name: "trace_id",
-      span_id_field_name: "span_id", 
+      span_id_field_name: "span_id",
       toggle_ingestion_logs: false,
     };
     mockPostOrganizationSettings.mockResolvedValue({ status: 200 });
@@ -156,7 +131,7 @@ describe("OrganizationSettings", () => {
     vi.clearAllMocks();
   });
 
-  describe("Component mounting and initialization", () => {
+  describe("Component mounting and rendering", () => {
     it("should mount successfully", () => {
       const wrapper = createWrapper();
       expect(wrapper.exists()).toBe(true);
@@ -164,351 +139,207 @@ describe("OrganizationSettings", () => {
 
     it("should display the settings title", () => {
       const wrapper = createWrapper();
-      const title = wrapper.find(".text-body1.text-bold");
-      expect(title.exists()).toBe(true);
+      const title = wrapper.get("div.text-base.font-bold");
       expect(title.text()).toContain("Log Details");
     });
 
-    it("should initialize traceIdFieldName from store", () => {
+    it("should render trace and span ID field inputs (data-tests preserved)", () => {
       const wrapper = createWrapper();
-      expect(wrapper.vm.traceIdFieldName).toBe("trace_id");
+      expect(wrapper.find('[data-test="settings-org-trace-id-input"]').exists()).toBe(true);
+      expect(wrapper.find('[data-test="settings-org-span-id-input"]').exists()).toBe(true);
     });
 
-    it("should initialize spanIdFieldName from store", () => {
+    it("should render the ingestion + usage stream toggles (data-tests preserved)", () => {
       const wrapper = createWrapper();
-      expect(wrapper.vm.spanIdFieldName).toBe("span_id");
+      expect(wrapper.find('[data-test="add-toggle-ingestion"]').exists()).toBe(true);
+      expect(wrapper.find('[data-test="add-toggle-ingestion-btn"]').exists()).toBe(true);
+      expect(wrapper.find('[data-test="add-toggle-usage-stream"]').exists()).toBe(true);
+      expect(wrapper.find('[data-test="add-toggle-usage-stream-btn"]').exists()).toBe(true);
     });
 
-    it("should initialize toggleIngestionLogs from store", () => {
+    it("should render the save button and keep it enabled (R3)", () => {
       const wrapper = createWrapper();
-      expect(wrapper.vm.toggleIngestionLogs).toBe(false);
+      const saveBtn = wrapper.find('[data-test="add-alert-submit-btn"]');
+      expect(saveBtn.exists()).toBe(true);
+      expect(saveBtn.attributes("disabled")).toBeFalsy();
     });
 
-    it("should initialize isValidSpanField as true", () => {
+    it("should seed the form defaults from the store", () => {
       const wrapper = createWrapper();
-      expect(wrapper.vm.isValidSpanField).toBe(true);
+      const form = getForm(wrapper);
+      expect(form.vm.form.state.values).toMatchObject({
+        traceIdFieldName: "trace_id",
+        spanIdFieldName: "span_id",
+        toggleIngestionLogs: false,
+        usageStreamEnabled: false,
+      });
     });
+  });
 
-    it("should initialize isValidTraceField as true", () => {
-      const wrapper = createWrapper();
-      expect(wrapper.vm.isValidTraceField).toBe(true);
-    });
-
-    it("should handle missing organizationSettings gracefully", () => {
-      mockStore.state.organizationData.organizationSettings = null;
-      const wrapper = createWrapper();
-      expect(wrapper.vm.traceIdFieldName).toBeUndefined();
-      expect(wrapper.vm.spanIdFieldName).toBeUndefined();
-      expect(wrapper.vm.toggleIngestionLogs).toBe(false);
-    });
-
-    it("should use default value for toggleIngestionLogs when not in store", () => {
+  describe("Schema validation (real OForm)", () => {
+    it("blocks submit and does NOT call the service when field names are empty", async () => {
       mockStore.state.organizationData.organizationSettings = {
-        trace_id_field_name: "trace_id",
+        trace_id_field_name: "",
+        span_id_field_name: "",
+      };
+      const wrapper = createWrapper();
+      const form = getForm(wrapper);
+
+      await form.vm.form.handleSubmit();
+      await flushPromises();
+
+      expect(form.vm.form.state.isValid).toBe(false);
+      expect(mockPostOrganizationSettings).not.toHaveBeenCalled();
+    });
+
+    it("blocks submit when a field name has invalid characters (restored regex rule)", async () => {
+      mockStore.state.organizationData.organizationSettings = {
+        trace_id_field_name: "invalid trace",
+        span_id_field_name: "valid_span",
+      };
+      const wrapper = createWrapper();
+      const form = getForm(wrapper);
+
+      await form.vm.form.handleSubmit();
+      await flushPromises();
+
+      expect(form.vm.form.state.isValid).toBe(false);
+      expect(mockPostOrganizationSettings).not.toHaveBeenCalled();
+    });
+
+    it("blocks submit when a field name has trailing whitespace (regression: no schema .trim to mask it)", async () => {
+      // Before the fix, .trim() validated a trimmed copy so "trace_id " passed
+      // and was saved raw with the space. The regex must now reject it directly.
+      mockStore.state.organizationData.organizationSettings = {
+        trace_id_field_name: "trace_id ",
         span_id_field_name: "span_id",
       };
       const wrapper = createWrapper();
-      expect(wrapper.vm.toggleIngestionLogs).toBe(false);
+      const form = getForm(wrapper);
+
+      await form.vm.form.handleSubmit();
+      await flushPromises();
+
+      expect(form.vm.form.state.isValid).toBe(false);
+      expect(mockPostOrganizationSettings).not.toHaveBeenCalled();
     });
 
-    it("should initialize toggleIngestionLogs as true when set in store", () => {
-      mockStore.state.organizationData.organizationSettings.toggle_ingestion_logs = true;
+    it("submits when both field names are valid", async () => {
       const wrapper = createWrapper();
-      expect(wrapper.vm.toggleIngestionLogs).toBe(true);
-    });
-  });
+      const form = getForm(wrapper);
 
-  describe("Form inputs", () => {
-    it("should render trace ID field name input", () => {
-      const wrapper = createWrapper();
-      const traceInput = wrapper.find('.trace-id-field-name input[data-test-stub="q-input"]');
-      expect(traceInput.exists()).toBe(true);
-    });
+      await form.vm.form.handleSubmit();
+      await flushPromises();
 
-    it("should render span ID field name input", () => {
-      const wrapper = createWrapper();
-      const spanInput = wrapper.find('.span-id-field-name input[data-test-stub="q-input"]');
-      expect(spanInput.exists()).toBe(true);
-    });
-
-    it("should render toggle ingestion logs", () => {
-      const wrapper = createWrapper();
-      const toggleInput = wrapper.find('input[data-test-stub="q-toggle"]');
-      expect(toggleInput.exists()).toBe(true);
-    });
-
-    it("should update traceIdFieldName when input changes", async () => {
-      const wrapper = createWrapper();
-      const traceInput = wrapper.find('.trace-id-field-name input[data-test-stub="q-input"]');
-      
-      await traceInput.setValue("new_trace_id");
-      expect(wrapper.vm.traceIdFieldName).toBe("new_trace_id");
-    });
-
-    it("should update spanIdFieldName when input changes", async () => {
-      const wrapper = createWrapper();
-      const spanInput = wrapper.find('.span-id-field-name input[data-test-stub="q-input"]');
-      
-      await spanInput.setValue("new_span_id");
-      expect(wrapper.vm.spanIdFieldName).toBe("new_span_id");
-    });
-
-    it("should update toggleIngestionLogs when toggle changes", async () => {
-      const wrapper = createWrapper();
-      const toggle = wrapper.find('input[data-test-stub="q-toggle"]');
-      
-      await toggle.setChecked(true);
-      expect(wrapper.vm.toggleIngestionLogs).toBe(true);
-    });
-
-    it("should trim whitespace from trace ID input", async () => {
-      const wrapper = createWrapper();
-      const traceInput = wrapper.find('.trace-id-field-name input[data-test-stub="q-input"]');
-      
-      await traceInput.setValue("  trace_with_spaces  ");
-      expect(wrapper.vm.traceIdFieldName).toBe("trace_with_spaces");
-    });
-
-    it("should trim whitespace from span ID input", async () => {
-      const wrapper = createWrapper();
-      const spanInput = wrapper.find('.span-id-field-name input[data-test-stub="q-input"]');
-      
-      await spanInput.setValue("  span_with_spaces  ");
-      expect(wrapper.vm.spanIdFieldName).toBe("span_with_spaces");
-    });
-  });
-
-  describe("Validation functions", () => {
-    it("should validate field names with valid characters", () => {
-      const wrapper = createWrapper();
-      expect(wrapper.vm.validateFieldName("valid_field-name123")).toBe(true);
-      expect(wrapper.vm.validateFieldName("test+field@company.com")).toBe(true);
-      expect(wrapper.vm.validateFieldName("field.name")).toBe(true);
-      expect(wrapper.vm.validateFieldName("field,name")).toBe(true);
-      expect(wrapper.vm.validateFieldName("field=value")).toBe(true);
-    });
-
-    it("should reject field names with invalid characters", () => {
-      const wrapper = createWrapper();
-      expect(wrapper.vm.validateFieldName("field name")).toBe(false); // space
-      expect(wrapper.vm.validateFieldName("field#name")).toBe(false); // hash
-      expect(wrapper.vm.validateFieldName("field$name")).toBe(false); // dollar
-      expect(wrapper.vm.validateFieldName("field%name")).toBe(false); // percent
-      expect(wrapper.vm.validateFieldName("field&name")).toBe(false); // ampersand
-    });
-
-    it("should validate empty field names as invalid", () => {
-      const wrapper = createWrapper();
-      expect(wrapper.vm.validateFieldName("")).toBe(false);
-    });
-
-    it("should validate field names with special allowed characters", () => {
-      const wrapper = createWrapper();
-      expect(wrapper.vm.validateFieldName("field+name")).toBe(true);
-      expect(wrapper.vm.validateFieldName("field=name")).toBe(true);
-      expect(wrapper.vm.validateFieldName("field,name")).toBe(true);
-      expect(wrapper.vm.validateFieldName("field.name")).toBe(true);
-      expect(wrapper.vm.validateFieldName("field@name")).toBe(true);
-      expect(wrapper.vm.validateFieldName("field_name")).toBe(true);
-      expect(wrapper.vm.validateFieldName("field-name")).toBe(true);
-    });
-
-    it("should handle null or undefined in validateFieldName", () => {
-      const wrapper = createWrapper();
-      // The regex.test() method converts null/undefined to string, so they return true
-      // This tests the actual behavior of the original component
-      expect(wrapper.vm.validateFieldName(null)).toBe(true);
-      expect(wrapper.vm.validateFieldName(undefined)).toBe(true);
-    });
-  });
-
-  describe("isValidRoleName computed property", () => {
-    it("should return true for valid trace ID field name", async () => {
-      const wrapper = createWrapper();
-      wrapper.vm.traceIdFieldName = "valid_trace_id";
-      await nextTick();
-      expect(wrapper.vm.isValidRoleName).toBe(true);
-    });
-
-    it("should return false for invalid trace ID field name", async () => {
-      const wrapper = createWrapper();
-      wrapper.vm.traceIdFieldName = "invalid trace id";
-      await nextTick();
-      expect(wrapper.vm.isValidRoleName).toBe(false);
-    });
-
-    it("should return false for empty trace ID field name", async () => {
-      const wrapper = createWrapper();
-      wrapper.vm.traceIdFieldName = "";
-      await nextTick();
-      expect(wrapper.vm.isValidRoleName).toBe(false);
-    });
-
-    it("should react to changes in traceIdFieldName", async () => {
-      const wrapper = createWrapper();
-      wrapper.vm.traceIdFieldName = "valid_trace";
-      await nextTick();
-      expect(wrapper.vm.isValidRoleName).toBe(true);
-      
-      wrapper.vm.traceIdFieldName = "invalid trace";
-      await nextTick();
-      expect(wrapper.vm.isValidRoleName).toBe(false);
-    });
-  });
-
-  describe("updateFieldName function", () => {
-    it("should update isValidSpanField for span field", async () => {
-      const wrapper = createWrapper();
-      wrapper.vm.spanIdFieldName = "valid_span_id";
-      
-      wrapper.vm.updateFieldName("span");
-      expect(wrapper.vm.isValidSpanField).toBe(true);
-    });
-
-    it("should update isValidSpanField to false for invalid span field", async () => {
-      const wrapper = createWrapper();
-      wrapper.vm.spanIdFieldName = "invalid span id";
-      
-      wrapper.vm.updateFieldName("span");
-      expect(wrapper.vm.isValidSpanField).toBe(false);
-    });
-
-    it("should update isValidTraceField for trace field", async () => {
-      const wrapper = createWrapper();
-      wrapper.vm.traceIdFieldName = "valid_trace_id";
-      
-      wrapper.vm.updateFieldName("trace");
-      expect(wrapper.vm.isValidTraceField).toBe(true);
-    });
-
-    it("should update isValidTraceField to false for invalid trace field", async () => {
-      const wrapper = createWrapper();
-      wrapper.vm.traceIdFieldName = "invalid trace id";
-      
-      wrapper.vm.updateFieldName("trace");
-      expect(wrapper.vm.isValidTraceField).toBe(false);
-    });
-
-    it("should not update validation flags for unknown field type", () => {
-      const wrapper = createWrapper();
-      const initialSpanValid = wrapper.vm.isValidSpanField;
-      const initialTraceValid = wrapper.vm.isValidTraceField;
-      
-      wrapper.vm.updateFieldName("unknown");
-      expect(wrapper.vm.isValidSpanField).toBe(initialSpanValid);
-      expect(wrapper.vm.isValidTraceField).toBe(initialTraceValid);
-    });
-
-    it("should be called when span input changes", async () => {
-      const wrapper = createWrapper();
-      const spanInput = wrapper.find('.span-id-field-name input[data-test-stub="q-input"]');
-      
-      // Set spy on updateFieldName
-      const updateFieldNameSpy = vi.spyOn(wrapper.vm, 'updateFieldName');
-      
-      await spanInput.setValue('new_span');
-      
-      // The template calls updateFieldName('span') on @update:model-value
-      // Since we're testing the function exists and works, let's call it directly
-      wrapper.vm.updateFieldName('span');
-      expect(updateFieldNameSpy).toHaveBeenCalledWith('span');
-    });
-  });
-
-  describe("saveOrgSettings function", () => {
-    it("should save organization settings successfully", async () => {
-      const wrapper = createWrapper();
-      wrapper.vm.traceIdFieldName = "custom_trace_id";
-      wrapper.vm.spanIdFieldName = "custom_span_id";
-      wrapper.vm.toggleIngestionLogs = true;
-
-      await wrapper.vm.saveOrgSettings();
-
-      expect(mockPostOrganizationSettings).toHaveBeenCalledWith(
-        "test-org-123",
-        {
-          trace_id_field_name: "custom_trace_id",
-          span_id_field_name: "custom_span_id",
-          toggle_ingestion_logs: true,
-          cross_links: [],
-          usage_stream_enabled: false,
-        }
-      );
-    });
-
-    it("should dispatch setOrganizationSettings after successful save", async () => {
-      const wrapper = createWrapper();
-      wrapper.vm.traceIdFieldName = "new_trace";
-      wrapper.vm.spanIdFieldName = "new_span";
-      wrapper.vm.toggleIngestionLogs = false;
-
-      await wrapper.vm.saveOrgSettings();
-
-      expect(mockStore.dispatch).toHaveBeenCalledWith("setOrganizationSettings", {
-        ...mockStore.state.organizationData.organizationSettings,
-        trace_id_field_name: "new_trace",
-        span_id_field_name: "new_span",
+      expect(mockPostOrganizationSettings).toHaveBeenCalledWith("test-org-123", {
+        trace_id_field_name: "trace_id",
+        span_id_field_name: "span_id",
         toggle_ingestion_logs: false,
         cross_links: [],
         usage_stream_enabled: false,
       });
     });
 
-    it("should show success notification after successful save", async () => {
+    it("submits the toggled switch values", async () => {
       const wrapper = createWrapper();
+      const form = getForm(wrapper);
+      form.vm.form.setFieldValue("toggleIngestionLogs", true);
+      form.vm.form.setFieldValue("usageStreamEnabled", true);
 
-      await wrapper.vm.saveOrgSettings();
+      await form.vm.form.handleSubmit();
+      await flushPromises();
 
-      expect(mockNotify).toHaveBeenCalledWith({
+      expect(mockPostOrganizationSettings).toHaveBeenCalledWith(
+        "test-org-123",
+        expect.objectContaining({
+          toggle_ingestion_logs: true,
+          usage_stream_enabled: true,
+        }),
+      );
+    });
+  });
+
+  describe("saveOrgSettings handler", () => {
+    const validValue = {
+      traceIdFieldName: "custom_trace_id",
+      spanIdFieldName: "custom_span_id",
+      toggleIngestionLogs: true,
+      usageStreamEnabled: false,
+    };
+
+    it("should call post_organization_settings with the correct payload", async () => {
+      const wrapper = createWrapper();
+      await wrapper.vm.saveOrgSettings(validValue);
+
+      expect(mockPostOrganizationSettings).toHaveBeenCalledWith("test-org-123", {
+        trace_id_field_name: "custom_trace_id",
+        span_id_field_name: "custom_span_id",
+        toggle_ingestion_logs: true,
+        cross_links: [],
+        usage_stream_enabled: false,
+      });
+    });
+
+    it("should dispatch setOrganizationSettings after a successful save", async () => {
+      const wrapper = createWrapper();
+      await wrapper.vm.saveOrgSettings(validValue);
+
+      expect(mockStore.dispatch).toHaveBeenCalledWith("setOrganizationSettings", {
+        ...mockStore.state.organizationData.organizationSettings,
+        trace_id_field_name: "custom_trace_id",
+        span_id_field_name: "custom_span_id",
+        toggle_ingestion_logs: true,
+        cross_links: [],
+        usage_stream_enabled: false,
+      });
+    });
+
+    it("should show a success notification", async () => {
+      const wrapper = createWrapper();
+      await wrapper.vm.saveOrgSettings(validValue);
+
+      expect(mockToast).toHaveBeenCalledWith({
         message: "Organization settings updated successfully",
-        color: "positive",
-        position: "bottom",
-        timeout: 3000,
+        variant: "success",
       });
     });
 
-    it("should handle API error with message", async () => {
+    it("should handle an API error with a message", async () => {
       const wrapper = createWrapper();
-      const errorMessage = "Invalid field names";
-      mockPostOrganizationSettings.mockRejectedValue({
-        message: errorMessage,
-      });
+      mockPostOrganizationSettings.mockRejectedValue({ message: "Invalid field names" });
 
-      await wrapper.vm.saveOrgSettings();
+      await wrapper.vm.saveOrgSettings(validValue);
 
-      expect(mockNotify).toHaveBeenCalledWith({
-        message: errorMessage,
-        color: "negative",
-        position: "bottom",
-        timeout: 3000,
+      expect(mockToast).toHaveBeenCalledWith({
+        message: "Invalid field names",
+        variant: "error",
       });
     });
 
-    it("should handle API error without message", async () => {
+    it("should prefer the server's response message over the HTTP status text", async () => {
+      const wrapper = createWrapper();
+      mockPostOrganizationSettings.mockRejectedValue({
+        message: "Request failed with status code 400",
+        response: { data: { message: "No org with org id abc found" } },
+      });
+
+      await wrapper.vm.saveOrgSettings(validValue);
+
+      expect(mockToast).toHaveBeenCalledWith({
+        message: "No org with org id abc found",
+        variant: "error",
+      });
+    });
+
+    it("should fall back to a default message when the API error has none", async () => {
       const wrapper = createWrapper();
       mockPostOrganizationSettings.mockRejectedValue({});
 
-      await wrapper.vm.saveOrgSettings();
+      await wrapper.vm.saveOrgSettings(validValue);
 
-      expect(mockNotify).toHaveBeenCalledWith({
+      expect(mockToast).toHaveBeenCalledWith({
         message: "Error saving organization settings",
-        color: "negative",
-        position: "bottom",
-        timeout: 3000,
-      });
-    });
-
-    it("should handle API error with non-object error", async () => {
-      const wrapper = createWrapper();
-      mockPostOrganizationSettings.mockRejectedValue("Network error");
-
-      await wrapper.vm.saveOrgSettings();
-
-      expect(mockNotify).toHaveBeenCalledWith({
-        message: "Error saving organization settings",
-        color: "negative",
-        position: "bottom",
-        timeout: 3000,
+        variant: "error",
       });
     });
 
@@ -516,270 +347,278 @@ describe("OrganizationSettings", () => {
       const wrapper = createWrapper();
       mockPostOrganizationSettings.mockRejectedValue({ message: "Error" });
 
-      await wrapper.vm.saveOrgSettings();
+      await wrapper.vm.saveOrgSettings(validValue);
 
       expect(mockStore.dispatch).not.toHaveBeenCalled();
     });
   });
 
-  describe("Button interactions", () => {
-    it("should render cancel button", () => {
-      const wrapper = createWrapper();
-      const cancelBtn = wrapper.find('[data-test="add-alert-cancel-btn"]');
-      expect(cancelBtn.exists()).toBe(true);
+  describe("RED insights setting", () => {
+    afterEach(() => {
+      config.isEnterprise = "false";
+      config.isCloud = "false";
     });
 
-    it("should render save button", () => {
+    it("hides the switch outside enterprise and does not post the field", async () => {
+      config.isEnterprise = "false";
+      config.isCloud = "false";
       const wrapper = createWrapper();
-      const saveBtn = wrapper.find('[data-test="add-alert-submit-btn"]');
-      expect(saveBtn.exists()).toBe(true);
+      expect(wrapper.find('[data-test="settings-red-insights"]').exists()).toBe(false);
+
+      await getForm(wrapper).vm.form.handleSubmit();
+      await flushPromises();
+
+      expect(mockPostOrganizationSettings.mock.calls[0][1]).not.toHaveProperty(
+        "red_insights_enabled",
+      );
     });
 
-    it("should call saveOrgSettings when save button is clicked", async () => {
+    it("shows the switch in enterprise, seeded from the store, and posts the field", async () => {
+      config.isEnterprise = "true";
+      config.isCloud = "false";
+      mockStore.state.organizationData.organizationSettings = {
+        trace_id_field_name: "trace_id",
+        span_id_field_name: "span_id",
+        red_insights_enabled: true,
+      };
       const wrapper = createWrapper();
-      
-      // Mock the saveOrgSettings method
-      const saveOrgSettingsSpy = vi.spyOn(wrapper.vm, 'saveOrgSettings').mockImplementation(() => Promise.resolve());
-      
-      // Since we're using stubs, we need to manually call the method that would be called by the template
-      // In the real component, clicking the button calls saveOrgSettings
-      await wrapper.vm.saveOrgSettings();
+      expect(wrapper.find('[data-test="settings-red-insights-btn"]').exists()).toBe(true);
+      const form = getForm(wrapper);
+      expect(form.vm.form.state.values.redInsightsEnabled).toBe(true);
 
-      expect(saveOrgSettingsSpy).toHaveBeenCalled();
+      form.vm.form.setFieldValue("redInsightsEnabled", false);
+      await form.vm.form.handleSubmit();
+      await flushPromises();
+
+      expect(mockPostOrganizationSettings).toHaveBeenCalledWith(
+        "test-org-123",
+        expect.objectContaining({ red_insights_enabled: false }),
+      );
+      expect(mockStore.dispatch).toHaveBeenCalledWith(
+        "setOrganizationSettings",
+        expect.objectContaining({ red_insights_enabled: false }),
+      );
+    });
+    it("prefills the switch off when the server value is false", () => {
+      config.isEnterprise = "true";
+      mockStore.state.organizationData.organizationSettings = {
+        trace_id_field_name: "trace_id",
+        span_id_field_name: "span_id",
+        red_insights_enabled: false,
+      };
+      const wrapper = createWrapper();
+      expect(getForm(wrapper).vm.form.state.values.redInsightsEnabled).toBe(false);
     });
 
-    it("should emit cancel event when cancel button is clicked", async () => {
+    it("prefills the switch off when the settings carry no value", () => {
+      config.isEnterprise = "true";
+      mockStore.state.organizationData.organizationSettings = {
+        trace_id_field_name: "trace_id",
+        span_id_field_name: "span_id",
+      };
       const wrapper = createWrapper();
-      const cancelBtn = wrapper.find('[data-test="add-alert-cancel-btn"]');
-
-      await cancelBtn.trigger("click");
-
-      expect(wrapper.emitted('cancel:hideform')).toBeTruthy();
-    });
-  });
-
-  describe("Form validation rules", () => {
-    it("should have validation rules for trace ID field", () => {
-      const wrapper = createWrapper();
-      const traceInput = wrapper.findComponent({ name: 'QInput' });
-      
-      if (traceInput.exists()) {
-        expect(traceInput.props('rules')).toBeDefined();
-        expect(Array.isArray(traceInput.props('rules'))).toBe(true);
-      }
+      expect(getForm(wrapper).vm.form.state.values.redInsightsEnabled).toBe(false);
     });
 
-    it("should validate required trace ID field", () => {
+    it("keeps the help text in a hover tooltip on the info icon, under a Traces heading", () => {
+      config.isEnterprise = "true";
+      config.isCloud = "false";
       const wrapper = createWrapper();
-      const traceInput = wrapper.find('.trace-id-field-name');
-      
-      // Simulate the validation rule logic
-      wrapper.vm.traceIdFieldName = "";
-      wrapper.vm.isValidTraceField = false;
-      
-      // The rule should return the required message for empty value
-      expect(wrapper.vm.traceIdFieldName).toBe("");
-    });
+      const section = wrapper.find('[data-test="settings-red-insights"]');
+      const help = String(i18n.global.t("settings.redInsightsEnabledHelp"));
 
-    it("should validate trace ID field format", () => {
-      const wrapper = createWrapper();
-      wrapper.vm.traceIdFieldName = "invalid trace";
-      wrapper.vm.isValidTraceField = false;
-      
-      // Should indicate invalid format
-      expect(wrapper.vm.isValidTraceField).toBe(false);
-    });
-
-    it("should validate span ID field format", () => {
-      const wrapper = createWrapper();
-      wrapper.vm.spanIdFieldName = "invalid span";
-      wrapper.vm.isValidSpanField = false;
-      
-      // Should indicate invalid format
-      expect(wrapper.vm.isValidSpanField).toBe(false);
-    });
-
-    it("should pass validation for valid field names", () => {
-      const wrapper = createWrapper();
-      wrapper.vm.traceIdFieldName = "valid_trace_id";
-      wrapper.vm.spanIdFieldName = "valid_span_id";
-      wrapper.vm.isValidTraceField = true;
-      wrapper.vm.isValidSpanField = true;
-      
-      expect(wrapper.vm.isValidTraceField).toBe(true);
-      expect(wrapper.vm.isValidSpanField).toBe(true);
+      expect(section.find('[data-test="settings-red-insights-btn-info"]').exists()).toBe(true);
+      expect(section.text()).not.toContain(help);
+      expect(section.findComponent({ name: "OTooltip" }).props("content")).toBe(help);
+      expect(section.find('[data-test="settings-traces-heading"]').text()).toBe(
+        String(i18n.global.t("settings.tracesHeading")),
+      );
     });
   });
 
-  describe("Component layout and styling", () => {
-    it("should have correct CSS classes for trace ID input", () => {
-      const wrapper = createWrapper();
-      const traceDiv = wrapper.find('.trace-id-field-name');
-      expect(traceDiv.exists()).toBe(true);
-      expect(traceDiv.classes()).toContain('o2-input');
+  describe("RCA thread tool output setting (02 TH34)", () => {
+    afterEach(() => {
+      config.isEnterprise = "false";
+      config.isCloud = "false";
     });
 
-    it("should have correct CSS classes for span ID input", () => {
+    it("hides the switch outside enterprise and does not post the field", async () => {
+      config.isEnterprise = "false";
       const wrapper = createWrapper();
-      const spanDiv = wrapper.find('.span-id-field-name');
-      expect(spanDiv.exists()).toBe(true);
-      expect(spanDiv.classes()).toContain('o2-input');
+      expect(wrapper.find('[data-test="settings-ai-rca-thread-tool-output"]').exists()).toBe(false);
+
+      await getForm(wrapper).vm.form.handleSubmit();
+      await flushPromises();
+
+      expect(mockPostOrganizationSettings.mock.calls[0][1]).not.toHaveProperty(
+        "ai_rca_thread_tool_output",
+      );
     });
 
-    it("should apply scoped styling for field widths", () => {
+    it("renders under its own Incidents heading in enterprise, not the Traces block", () => {
+      config.isEnterprise = "true";
       const wrapper = createWrapper();
-      // The component should have scoped styles for 400px width
-      // This is tested by verifying the style section exists in the component
-      expect(wrapper.find('.trace-id-field-name').exists()).toBe(true);
-      expect(wrapper.find('.span-id-field-name').exists()).toBe(true);
+      const section = wrapper.find('[data-test="settings-ai-rca-thread-tool-output"]');
+
+      expect(section.find('[data-test="settings-incidents-heading"]').text()).toBe(
+        String(i18n.global.t("settings.incidentsHeading")),
+      );
+      const heading = section.find('[data-test="settings-incidents-heading"]').element;
+      const toggle = section.find('[data-test="settings-ai-rca-thread-tool-output-btn"]').element;
+      expect(
+        heading.compareDocumentPosition(toggle) & Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+      expect(
+        wrapper
+          .find('[data-test="settings-red-insights"]')
+          .find('[data-test="settings-ai-rca-thread-tool-output-btn"]')
+          .exists(),
+      ).toBe(false);
+      expect(section.findComponent({ name: "OTooltip" }).props("content")).toBe(
+        String(i18n.global.t("settings.aiRcaThreadToolOutputHelp")),
+      );
+    });
+
+    it("seeds the switch from the store (default off) and posts the field", async () => {
+      config.isEnterprise = "true";
+      const wrapper = createWrapper();
+      const form = getForm(wrapper);
+      expect(form.vm.form.state.values.aiRcaThreadToolOutput).toBe(false);
+
+      form.vm.form.setFieldValue("aiRcaThreadToolOutput", true);
+      await form.vm.form.handleSubmit();
+      await flushPromises();
+
+      expect(mockPostOrganizationSettings).toHaveBeenCalledWith(
+        "test-org-123",
+        expect.objectContaining({ ai_rca_thread_tool_output: true }),
+      );
+      expect(mockStore.dispatch).toHaveBeenCalledWith(
+        "setOrganizationSettings",
+        expect.objectContaining({ ai_rca_thread_tool_output: true }),
+      );
+    });
+
+    it("prefills the switch on when the server value is true", () => {
+      config.isEnterprise = "true";
+      mockStore.state.organizationData.organizationSettings = {
+        trace_id_field_name: "trace_id",
+        span_id_field_name: "span_id",
+        ai_rca_thread_tool_output: true,
+      };
+      const wrapper = createWrapper();
+      expect(getForm(wrapper).vm.form.state.values.aiRcaThreadToolOutput).toBe(true);
     });
   });
 
-  describe("Edge cases and error scenarios", () => {
-    it("should handle store with undefined selectedOrganization", async () => {
+  describe("Usage stream settings", () => {
+    it("should seed usageStreamEnabled from the store", () => {
+      mockStore.state.organizationData.organizationSettings.usage_stream_enabled = true;
       const wrapper = createWrapper();
-      mockStore.state.selectedOrganization = undefined;
+      const form = getForm(wrapper);
+      expect(form.vm.form.state.values.usageStreamEnabled).toBe(true);
+    });
+  });
 
-      // Should handle gracefully and use fallback or throw appropriate error
-      try {
-        await wrapper.vm.saveOrgSettings();
-        
-        // If it doesn't throw, verify it handles undefined gracefully
-        expect(mockPostOrganizationSettings).toHaveBeenCalledWith(
-          undefined,
-          expect.any(Object)
-        );
-      } catch (error) {
-        // If it throws an error, that's also valid behavior
-        expect(error).toBeDefined();
-      }
+  describe("Cross-linking", () => {
+    beforeEach(() => {
+      mockStore.state.zoConfig.enable_cross_linking = true;
     });
 
-    it("should handle store with null organizationSettings", () => {
-      mockStore.state.organizationData.organizationSettings = null;
-      const wrapper = createWrapper();
-      
-      expect(wrapper.vm.traceIdFieldName).toBeUndefined();
-      expect(wrapper.vm.spanIdFieldName).toBeUndefined();
-      expect(wrapper.vm.toggleIngestionLogs).toBe(false);
+    afterEach(() => {
+      mockStore.state.zoConfig.enable_cross_linking = undefined;
     });
 
-    it("should handle very long field names", async () => {
+    it("should render CrossLinkManager when cross-linking is enabled", () => {
       const wrapper = createWrapper();
-      const longFieldName = "a".repeat(1000);
-      
-      wrapper.vm.traceIdFieldName = longFieldName;
-      wrapper.vm.spanIdFieldName = longFieldName;
-      
-      await wrapper.vm.saveOrgSettings();
-      
+      expect(wrapper.find('[data-test="cross-link-manager"]').exists()).toBe(true);
+    });
+
+    it("should update crossLinks when the store watch triggers", async () => {
+      const wrapper = createWrapper();
+
+      mockStore.state.organizationData.organizationSettings = {
+        ...mockStore.state.organizationData.organizationSettings,
+        cross_links: [{ sourceField: "trace_id", targetOrg: "other-org" }],
+      };
+      await nextTick();
+
+      expect(wrapper.vm.crossLinks).toEqual([{ sourceField: "trace_id", targetOrg: "other-org" }]);
+    });
+
+    it("should include crossLinks in the submit payload", async () => {
+      mockStore.state.organizationData.organizationSettings = {
+        trace_id_field_name: "trace_id",
+        span_id_field_name: "span_id",
+        toggle_ingestion_logs: false,
+        cross_links: [{ sourceField: "trace_id", targetOrg: "other-org" }],
+      };
+      const wrapper = createWrapper();
+      const form = getForm(wrapper);
+
+      await form.vm.form.handleSubmit();
+      await flushPromises();
+
       expect(mockPostOrganizationSettings).toHaveBeenCalledWith(
         "test-org-123",
         expect.objectContaining({
-          trace_id_field_name: longFieldName,
-          span_id_field_name: longFieldName,
-        })
+          cross_links: [{ sourceField: "trace_id", targetOrg: "other-org" }],
+        }),
       );
     });
 
-    it("should handle special characters in organization identifier", async () => {
-      mockStore.state.selectedOrganization.identifier = "org-with-special@chars+123";
-      const wrapper = createWrapper();
-      
-      await wrapper.vm.saveOrgSettings();
-      
-      expect(mockPostOrganizationSettings).toHaveBeenCalledWith(
-        "org-with-special@chars+123",
-        expect.any(Object)
-      );
-    });
+    describe("cross_link_saved", () => {
+      const value = {
+        traceIdFieldName: "trace_id",
+        spanIdFieldName: "span_id",
+        toggleIngestionLogs: false,
+        usageStreamEnabled: false,
+      };
+      const link = { sourceField: "trace_id", targetOrg: "other-org" };
 
-    it("should handle network timeout error", async () => {
-      const wrapper = createWrapper();
-      mockPostOrganizationSettings.mockRejectedValue({
-        message: "Network timeout",
-        code: "TIMEOUT"
+      it("tracks once a save with changed cross-links succeeds", async () => {
+        const wrapper = createWrapper();
+        wrapper.vm.crossLinks = [link];
+
+        await wrapper.vm.saveOrgSettings(value);
+
+        expect(analytics.track).toHaveBeenCalledWith("cross_link_saved", { scope: "org" });
       });
-      
-      await wrapper.vm.saveOrgSettings();
-      
-      expect(mockNotify).toHaveBeenCalledWith({
-        message: "Network timeout",
-        color: "negative",
-        position: "bottom",
-        timeout: 3000,
+
+      it("does not track when the cross-links are unchanged", async () => {
+        mockStore.state.organizationData.organizationSettings = {
+          ...mockStore.state.organizationData.organizationSettings,
+          cross_links: [link],
+        };
+        const wrapper = createWrapper();
+
+        await wrapper.vm.saveOrgSettings(value);
+
+        expect(mockPostOrganizationSettings).toHaveBeenCalled();
+        expect(analytics.track).not.toHaveBeenCalled();
+      });
+
+      it("does not track when the save fails", async () => {
+        mockPostOrganizationSettings.mockRejectedValue({ message: "Error" });
+        const wrapper = createWrapper();
+        wrapper.vm.crossLinks = [link];
+
+        await wrapper.vm.saveOrgSettings(value);
+
+        expect(analytics.track).not.toHaveBeenCalled();
       });
     });
   });
 
-  describe("Integration tests", () => {
-    it("should perform complete form submission flow", async () => {
+  describe("Layout and styling", () => {
+    it("should keep the trace/span field width wrappers", () => {
       const wrapper = createWrapper();
-      
-      // Update form fields
-      wrapper.vm.traceIdFieldName = "integration_trace_id";
-      wrapper.vm.spanIdFieldName = "integration_span_id";  
-      wrapper.vm.toggleIngestionLogs = true;
-      
-      await nextTick();
-      
-      // Validate fields
-      wrapper.vm.updateFieldName("span");
-      wrapper.vm.updateFieldName("trace");
-      
-      expect(wrapper.vm.isValidSpanField).toBe(true);
-      expect(wrapper.vm.isValidTraceField).toBe(true);
-      
-      // Submit form
-      await wrapper.vm.saveOrgSettings();
-      
-      // Verify all expected calls
-      expect(mockPostOrganizationSettings).toHaveBeenCalledWith(
-        "test-org-123",
-        {
-          trace_id_field_name: "integration_trace_id",
-          span_id_field_name: "integration_span_id",
-          toggle_ingestion_logs: true,
-          cross_links: [],
-          usage_stream_enabled: false,
-        }
-      );
-
-      expect(mockStore.dispatch).toHaveBeenCalledWith("setOrganizationSettings", {
-        ...mockStore.state.organizationData.organizationSettings,
-        trace_id_field_name: "integration_trace_id",
-        span_id_field_name: "integration_span_id",
-        toggle_ingestion_logs: true,
-        cross_links: [],
-        usage_stream_enabled: false,
-      });
-      
-      expect(mockNotify).toHaveBeenCalledWith({
-        message: "Organization settings updated successfully",
-        color: "positive",
-        position: "bottom",
-        timeout: 3000,
-      });
-    });
-
-    it("should handle form submission with validation errors", async () => {
-      const wrapper = createWrapper();
-      
-      // Set invalid field names
-      wrapper.vm.traceIdFieldName = "invalid trace";
-      wrapper.vm.spanIdFieldName = "invalid span";
-      
-      wrapper.vm.updateFieldName("trace");
-      wrapper.vm.updateFieldName("span");
-      
-      expect(wrapper.vm.isValidTraceField).toBe(false);
-      expect(wrapper.vm.isValidSpanField).toBe(false);
-      
-      // Even with validation errors, saveOrgSettings should still attempt to save
-      // as validation is primarily for UI feedback
-      await wrapper.vm.saveOrgSettings();
-      
-      expect(mockPostOrganizationSettings).toHaveBeenCalled();
+      const traceDiv = wrapper.find(".trace-id-field-name");
+      const spanDiv = wrapper.find(".span-id-field-name");
+      expect(traceDiv.exists()).toBe(true);
+      expect(traceDiv.classes()).toContain("o2-input");
+      expect(spanDiv.exists()).toBe(true);
+      expect(spanDiv.classes()).toContain("o2-input");
     });
   });
 });

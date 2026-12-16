@@ -13,8 +13,10 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
+use std::str::FromStr;
+
 use async_nats::{error::Error as NatsError, jetstream};
-use config::utils::json;
+use config::{meta::feature::Feature, utils::json};
 use thiserror::Error as ThisError;
 pub mod grpc;
 
@@ -91,15 +93,58 @@ pub enum Error {
     ResourceError(String),
     #[error("Error# {0}")]
     IngestionError(String),
+    #[error("PayloadTooLarge# {0}")]
+    PayloadTooLarge(String),
+    /// Carried inside an `anyhow::Error`, whose `OtherError` wrapper adds the `Error# ` prefix.
+    #[error("{0}")]
+    ColumnsLimitExceeded(String),
     #[error("Error# {0}")]
     WalFileError(String),
     #[error("Error# {0}")]
     OtherError(#[from] anyhow::Error),
     #[error("Expired Trial Period")]
     TrialPeriodExpired,
+    #[error("QueueError# {0}")]
+    QueueError(#[from] QueueError),
+    #[error("{0}")]
+    Ingestion(#[from] IngestionError),
 }
 
 unsafe impl Send for Error {}
+
+#[derive(ThisError, Debug)]
+pub enum QueueError {
+    #[error("queue topic {0} not found, create it first")]
+    TopicNotFound(String),
+    #[error("queue topic {0} already exists with a different configuration")]
+    TopicConfigConflict(String),
+    #[error("queue topic {0} already has an active consumer")]
+    ConsumerAlreadyActive(String),
+    #[error(
+        "queue message too large: requested {requested_bytes} bytes exceeds the total queue capacity {limit_bytes} bytes"
+    )]
+    MessageTooLarge {
+        requested_bytes: u64,
+        limit_bytes: u64,
+    },
+    #[error(
+        "queue full: requested {requested_bytes} bytes, used {used_bytes} of {limit_bytes} bytes"
+    )]
+    QueueFull {
+        requested_bytes: u64,
+        used_bytes: u64,
+        limit_bytes: u64,
+    },
+    #[error("queue is closed")]
+    QueueClosed,
+}
+
+/// Admission refusals that callers map to a status of their own instead of a generic 4xx/5xx.
+#[derive(ThisError, Debug)]
+pub enum IngestionError {
+    #[error("Organization [{0}] is deleted")]
+    OrgBlocked(String),
+}
 
 #[derive(ThisError, Debug)]
 #[error("cannot parse \"{value}\" as {ty}")]
@@ -135,6 +180,8 @@ pub enum DbError {
     TemplateError(#[from] TemplateError),
     #[error("PutAlert# {0}")]
     PutAlert(#[from] PutAlertError),
+    #[error("PutAnomalyConfig# {0}")]
+    PutAnomalyConfig(#[from] PutAnomalyConfigError),
 }
 
 #[derive(ThisError, Debug)]
@@ -155,6 +202,12 @@ pub enum PutDashboardError {
     MissingOwner,
     #[error("error putting dashboard with missing inner data for version {0}")]
     MissingInnerData(i32),
+}
+
+#[derive(ThisError, Debug)]
+pub enum PutAnomalyConfigError {
+    #[error("error creating anomaly config with folder that does not exist")]
+    FolderDoesNotExist,
 }
 
 #[derive(ThisError, Debug)]
@@ -203,6 +256,14 @@ pub enum ErrorCodes {
     InvalidParams(String),
     RatelimitExceeded(String),
     SearchHistogramNotAvailable(String),
+    /// The o2-ai replica holding a conversation is unreachable; carries the
+    /// session id. Recoverable — the UI restores it into a fresh session.
+    AiSessionOwnerUnavailable(String),
+    /// Another turn is already running in this AI chat session; carries the
+    /// session id. Retry once it finishes.
+    AiChatSessionBusy(String),
+    /// The installed license does not entitle these features; carries the comma-joined keys.
+    LicenseFeatureNotEntitled(String),
 }
 
 impl From<sea_orm::DbErr> for Error {
@@ -241,7 +302,63 @@ impl std::fmt::Display for ErrorCodes {
     }
 }
 
+impl Error {
+    /// True when a batch was rejected for exceeding `ZO_COLS_PER_RECORD_LIMIT`.
+    pub fn is_columns_limit_exceeded(&self) -> bool {
+        match self {
+            Error::ColumnsLimitExceeded(_) => true,
+            Error::OtherError(e) => e
+                .downcast_ref::<Error>()
+                .is_some_and(Error::is_columns_limit_exceeded),
+            _ => false,
+        }
+    }
+
+    /// True for a PostgreSQL data exception (SQLSTATE class 22), which a retry cannot fix.
+    pub fn is_data_exception(&self) -> bool {
+        match self {
+            Error::SqlxError(sqlx::Error::Database(e)) => e
+                .code()
+                .is_some_and(|code| code.len() == 5 && code.starts_with("22")),
+            _ => false,
+        }
+    }
+
+    /// The HTTP status code this error maps to. This is the single source of
+    /// truth shared by the HTTP response mapping and audit logging.
+    pub fn http_status(&self) -> u16 {
+        match self {
+            Error::ErrorCode(code) => code.http_status(),
+            Error::ResourceError(_) => 503,
+            Error::Ingestion(IngestionError::OrgBlocked(_)) => 403,
+            // A JSON deserialization failure means the client sent a malformed
+            // request body, so surface it as 400 rather than a 500 server error.
+            _ => 400,
+        }
+    }
+}
+
 impl ErrorCodes {
+    /// The HTTP status code this error code maps to.
+    pub fn http_status(&self) -> u16 {
+        match self {
+            ErrorCodes::SearchCancelQuery(_) | ErrorCodes::RatelimitExceeded(_) => 429,
+            ErrorCodes::SearchTimeout(_) => 408,
+            ErrorCodes::AiSessionOwnerUnavailable(_) | ErrorCodes::AiChatSessionBusy(_) => 409,
+            ErrorCodes::LicenseFeatureNotEntitled(_) => 403,
+            ErrorCodes::ServerInternalError(_) | ErrorCodes::SearchParquetFileNotFound => 500,
+            ErrorCodes::InvalidParams(_)
+            | ErrorCodes::SearchSQLExecuteError(_)
+            | ErrorCodes::SearchFieldHasNoCompatibleDataType(_)
+            | ErrorCodes::SearchFunctionNotDefined(_)
+            | ErrorCodes::FullTextSearchFieldNotFound
+            | ErrorCodes::SearchFieldNotFound(_)
+            | ErrorCodes::SearchSQLNotValid(_)
+            | ErrorCodes::SearchStreamNotFound(_)
+            | ErrorCodes::SearchHistogramNotAvailable(_) => 400,
+        }
+    }
+
     pub fn get_code(&self) -> u16 {
         match self {
             ErrorCodes::ServerInternalError(_) => 10001,
@@ -258,6 +375,9 @@ impl ErrorCodes {
             ErrorCodes::InvalidParams(_) => 20011,
             ErrorCodes::RatelimitExceeded(_) => 20012,
             ErrorCodes::SearchHistogramNotAvailable(_) => 20013,
+            ErrorCodes::AiSessionOwnerUnavailable(_) => 30001,
+            ErrorCodes::AiChatSessionBusy(_) => 30002,
+            ErrorCodes::LicenseFeatureNotEntitled(_) => 40001,
         }
     }
 
@@ -287,6 +407,22 @@ impl ErrorCodes {
             ErrorCodes::SearchHistogramNotAvailable(_) => {
                 "Search histogram not available".to_string()
             }
+            ErrorCodes::AiSessionOwnerUnavailable(_) => {
+                "The replica serving this conversation is unavailable".to_string()
+            }
+            ErrorCodes::AiChatSessionBusy(_) => {
+                "Another turn is already running in this conversation".to_string()
+            }
+            ErrorCodes::LicenseFeatureNotEntitled(features) => {
+                let names: Vec<&str> = features
+                    .split(", ")
+                    .map(|key| Feature::from_str(key).map_or(key, |f| f.display_name()))
+                    .collect();
+                format!(
+                    "Features not included in your license: {}",
+                    names.join(", ")
+                )
+            }
         }
     }
 
@@ -306,6 +442,9 @@ impl ErrorCodes {
             ErrorCodes::InvalidParams(msg) => msg.to_owned(),
             ErrorCodes::RatelimitExceeded(msg) => msg.to_owned(),
             ErrorCodes::SearchHistogramNotAvailable(msg) => msg.to_owned(),
+            ErrorCodes::AiSessionOwnerUnavailable(session_id) => session_id.to_owned(),
+            ErrorCodes::AiChatSessionBusy(session_id) => session_id.to_owned(),
+            ErrorCodes::LicenseFeatureNotEntitled(features) => features.to_owned(),
         }
     }
 
@@ -325,6 +464,9 @@ impl ErrorCodes {
             ErrorCodes::InvalidParams(msg) => msg.to_owned(),
             ErrorCodes::RatelimitExceeded(msg) => msg.to_owned(),
             ErrorCodes::SearchHistogramNotAvailable(msg) => msg.to_owned(),
+            ErrorCodes::AiSessionOwnerUnavailable(session_id) => session_id.to_owned(),
+            ErrorCodes::AiChatSessionBusy(session_id) => session_id.to_owned(),
+            ErrorCodes::LicenseFeatureNotEntitled(features) => features.to_owned(),
         }
     }
 
@@ -374,6 +516,12 @@ impl ErrorCodes {
             20008 => Ok(ErrorCodes::SearchSQLExecuteError(message)),
             20009 => Ok(ErrorCodes::SearchCancelQuery(message)),
             20010 => Ok(ErrorCodes::SearchTimeout(message)),
+            20011 => Ok(ErrorCodes::InvalidParams(message)),
+            20012 => Ok(ErrorCodes::RatelimitExceeded(message)),
+            20013 => Ok(ErrorCodes::SearchHistogramNotAvailable(message)),
+            30001 => Ok(ErrorCodes::AiSessionOwnerUnavailable(message)),
+            30002 => Ok(ErrorCodes::AiChatSessionBusy(message)),
+            40001 => Ok(ErrorCodes::LicenseFeatureNotEntitled(message)),
             _ => Ok(ErrorCodes::ServerInternalError(json.to_string())),
         }
     }
@@ -442,6 +590,32 @@ mod tests {
             ErrorCodes::SearchHistogramNotAvailable("x".into()).get_code(),
             20013
         );
+    }
+
+    #[test]
+    fn test_license_feature_not_entitled() {
+        let err = ErrorCodes::LicenseFeatureNotEntitled("oncall, workflows".into());
+        assert_eq!(err.get_code(), 40001);
+        assert_eq!(err.http_status(), 403);
+        assert_eq!(err.get_error_detail(), "oncall, workflows");
+        assert_eq!(
+            err.get_message(),
+            "Features not included in your license: On-Call, Workflows"
+        );
+        match ErrorCodes::from_json(&err.to_json()).unwrap() {
+            ErrorCodes::LicenseFeatureNotEntitled(keys) => assert_eq!(keys, "oncall, workflows"),
+            other => panic!("round trip lost the variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_license_feature_not_entitled_keeps_an_unknown_key() {
+        let err = ErrorCodes::LicenseFeatureNotEntitled("rum, not_a_feature".into());
+        assert_eq!(
+            err.get_message(),
+            "Features not included in your license: Real User Monitoring, not_a_feature"
+        );
+        assert_eq!(err.get_error_detail(), "rum, not_a_feature");
     }
 
     #[test]
@@ -544,20 +718,24 @@ mod tests {
     }
 
     #[test]
-    fn test_error_codes_from_json_codes_above_20010_fall_to_server_internal() {
-        // from_json only handles codes up to 20010; 20011-20013 fall through
-        for (code, inner) in [
-            (20011, "invalid_params"),
-            (20012, "rate_exceeded"),
-            (20013, "histogram_unavail"),
+    fn test_error_codes_from_json_round_trips_20011_to_20013() {
+        for (code, expected) in [
+            (
+                20011,
+                ErrorCodes::InvalidParams("invalid_params".to_string()),
+            ),
+            (
+                20012,
+                ErrorCodes::RatelimitExceeded("rate_exceeded".to_string()),
+            ),
+            (
+                20013,
+                ErrorCodes::SearchHistogramNotAvailable("histogram_unavail".to_string()),
+            ),
         ] {
-            let json = format!(r#"{{"code":{code},"message":"x","inner":"{inner}"}}"#);
-            let result = ErrorCodes::from_json(&json).unwrap();
-            // The fallback wraps the entire input JSON string, not the inner value
-            match result {
-                ErrorCodes::ServerInternalError(_) => {}
-                other => panic!("expected ServerInternalError for code {code}, got {other:?}"),
-            }
+            let result = ErrorCodes::from_json(&expected.to_json()).unwrap();
+            assert_eq!(result.get_code(), code);
+            assert_eq!(result.get_inner_message(), expected.get_inner_message());
         }
     }
 
@@ -614,6 +792,72 @@ mod tests {
         assert_eq!(
             ErrorCodes::SearchHistogramNotAvailable("msg".into()).get_message(),
             "Search histogram not available"
+        );
+    }
+
+    #[test]
+    fn test_org_blocked_is_forbidden() {
+        let e = Error::from(IngestionError::OrgBlocked("t1".into()));
+        assert_eq!(e.http_status(), 403);
+        assert_eq!(e.to_string(), "Organization [t1] is deleted");
+    }
+
+    #[derive(Debug)]
+    struct CodedDbError(&'static str);
+
+    impl std::fmt::Display for CodedDbError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(self.0)
+        }
+    }
+
+    impl std::error::Error for CodedDbError {}
+
+    impl sqlx::error::DatabaseError for CodedDbError {
+        fn message(&self) -> &str {
+            self.0
+        }
+
+        fn code(&self) -> Option<std::borrow::Cow<'_, str>> {
+            Some(self.0.into())
+        }
+
+        fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+
+        fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+
+        fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+            self
+        }
+
+        fn kind(&self) -> sqlx::error::ErrorKind {
+            sqlx::error::ErrorKind::Other
+        }
+    }
+
+    fn db_error(code: &'static str) -> Error {
+        Error::SqlxError(sqlx::Error::Database(Box::new(CodedDbError(code))))
+    }
+
+    #[test]
+    fn test_is_data_exception() {
+        // 22001: string_data_right_truncation, e.g. a stream key longer than VARCHAR(256)
+        assert!(db_error("22001").is_data_exception());
+        assert!(db_error("22P02").is_data_exception());
+        // 40001 serialization_failure is transient; "22" alone is SQLite's SQLITE_NOLFS
+        assert!(!db_error("40001").is_data_exception());
+        assert!(!db_error("22").is_data_exception());
+        assert!(!Error::Message("22001".to_string()).is_data_exception());
+        // callers that return anyhow, such as the stats job, downcast to reach it
+        let wrapped = anyhow::Error::from(db_error("22001"));
+        assert!(
+            wrapped
+                .downcast_ref::<Error>()
+                .is_some_and(Error::is_data_exception)
         );
     }
 }

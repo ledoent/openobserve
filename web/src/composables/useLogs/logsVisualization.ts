@@ -72,9 +72,14 @@ export const getBuildConfig = (dashboardPanelData: any) => {
       x: currentQuery.fields?.x || [],
       y: currentQuery.fields?.y || [],
       breakdown: currentQuery.fields?.breakdown || [],
-      filter: currentQuery.fields?.filter || { filterType: "group", logicalOperator: "AND", conditions: [] },
+      filter: currentQuery.fields?.filter || {
+        filterType: "group",
+        logicalOperator: "AND",
+        conditions: [],
+      },
     },
     joins: currentQuery.joins || [],
+    limit: currentQuery.config?.limit || 0,
     customQuery: currentQuery.customQuery || false,
     query: currentQuery.query || "",
   };

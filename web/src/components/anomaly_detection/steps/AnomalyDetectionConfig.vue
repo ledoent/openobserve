@@ -15,765 +15,1197 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 -->
 
 <template>
-  <div
-    class="step-anomaly-config"
-    :class="store.state.theme === 'dark' ? 'dark-mode' : 'light-mode'"
-  >
-    <div class="step-content tw:px-3 tw:py-4">
-      <q-form ref="formRef" @submit.prevent>
+  <div class="step-anomaly-config h-full">
+    <div
+      class="step-content rounded-default bg-surface-overlay border-border-default h-full overflow-x-hidden overflow-y-auto border px-3 py-4"
+    >
+      <OForm :form="form">
+        <p
+          v-if="storedIntervals"
+          class="text-text-secondary mb-3 text-xs"
+          data-test="anomaly-retrain-note"
+        >
+          {{ t("alerts.anomaly.retrainOnEditNote") }}
+        </p>
         <!-- Query Mode Tabs -->
-        <div class="tw:mb-4">
-          <div class="query-mode-tabs" data-test="anomaly-query-tabs">
-            <button
+        <div class="mb-4">
+          <OFormToggleGroup name="query_mode" data-test="anomaly-query-tabs">
+            <OToggleGroupItem
               v-for="tab in queryTabOptions"
               :key="tab.value"
-              type="button"
-              class="query-mode-tab"
-              :class="{ active: (config.query_mode === 'custom_sql' ? 'custom_sql' : 'filters') === tab.value }"
-              @click="config.query_mode = tab.value"
+              :value="tab.value"
+              size="sm"
+              :data-test="`anomaly-query-tab-${tab.value}`"
             >
               {{ tab.label }}
-            </button>
-          </div>
+            </OToggleGroupItem>
+          </OFormToggleGroup>
         </div>
 
         <!-- Filters mode -->
-        <div
-          v-if="config.query_mode === 'filters'"
-          class="flex items-start alert-settings-row"
-        >
-          <div
-            class="tw:font-semibold flex items-center"
-            style="width: 178px; min-height: 36px;"
-          >
-            {{ t('alerts.anomaly.filters') }}
+        <div v-if="queryMode === 'filters'" class="mb-4! flex flex-wrap items-start gap-2 pb-0!">
+          <div class="min-h-8 w-42.5 min-w-42.5 text-[length:inherit] leading-[1.4] font-semibold">
+            {{ t("alerts.anomaly.filters") }}
           </div>
-          <div style="width: calc(100% - 190px)">
+          <div class="min-w-0 flex-1 basis-60">
+            <!-- :key must be the array INDEX — the fields bind by index-based
+                 name and do not re-bind, so a stable-id key would leave inputs
+                 shifted on a mid-list delete. -->
             <div
-              v-for="(filter, idx) in config.filters"
+              v-for="(filter, idx) in filterRows"
               :key="idx"
-              class="tw:flex tw:items-center tw:gap-2 tw:mb-2"
+              class="mb-2 flex flex-wrap items-center gap-2"
+              data-test="anomaly-filter-row"
             >
-              <q-select
-                v-model="filter.field"
+              <OFormSelect
+                :name="`filters[${idx}].field`"
+                :aria-label="t('common.field')"
+                :data-test="`anomaly-filter-field-${idx}`"
                 :options="filteredStreamFields"
-                dense
-                borderless
-                use-input
-                fill-input
-                hide-selected
-                input-debounce="200"
-                :placeholder="filter.field ? '' : t('alerts.anomaly.fieldPlaceholder')"
-                class="alert-v3-select filter-field-select"
-                style="width: 200px"
+                :placeholder="filter.field ? raw('') : t('alerts.anomaly.fieldPlaceholder')"
+                class="alert-v3-select filter-field-select max-w-50 min-w-50"
                 :loading="loadingFields"
-                @filter="filterFieldOptions"
               >
-                <template #no-option>
-                  <q-item>
-                    <q-item-section class="text-grey">
-                      {{
-                        config.stream_name
-                          ? t('alerts.anomaly.noFieldsFound')
-                          : t('alerts.anomaly.selectStreamFirst')
-                      }}
-                    </q-item-section>
-                  </q-item>
+                <template #empty>
+                  <div class="text-muted-foreground px-3 py-2">
+                    {{
+                      config.stream_name
+                        ? t("alerts.anomaly.noFieldsFound")
+                        : t("alerts.anomaly.selectStreamFirst")
+                    }}
+                  </div>
                 </template>
-              </q-select>
-              <q-select
-                v-model="filter.operator"
+              </OFormSelect>
+              <OFormSelect
+                :name="`filters[${idx}].operator`"
+                :aria-label="t('common.operator')"
+                :data-test="`anomaly-filter-operator-${idx}`"
                 :options="filterOperators"
-                dense
-                borderless
-                class="alert-v3-select"
-                style="width: 110px"
+                class="alert-v3-select max-w-27.5 min-w-27.5"
               />
-              <q-input
+              <OFormInput
                 v-if="operatorNeedsValue(filter.operator)"
-                v-model="filter.value"
-                dense
-                borderless
+                :name="`filters[${idx}].value`"
+                :aria-label="t('common.value')"
+                :data-test="`anomaly-filter-value-${idx}`"
                 :placeholder="t('alerts.placeholders.value')"
-                class="alert-v3-input"
-                style=" max-width: 160px"
+                class="alert-v3-input max-w-40"
               />
-              <q-btn
-                flat
-                round
-                dense
-                size="sm"
-                icon="close"
+              <OButton
+                :aria-label="t('common.remove')"
+                variant="ghost"
+                size="icon-sm"
+                data-test="anomaly-filter-row-remove"
                 @click="removeFilter(idx)"
+                icon-left="close"
               />
             </div>
-            <q-btn
-              flat
-              no-caps
-              dense
-              :label="t('alerts.anomaly.addFilter')"
-              class="o2-secondary-button q-mt-sm"
-              size="sm"
-              style="width: 110px;"
+            <OButton
+              variant="outline"
+              size="sm-action"
+              class="mt-2"
+              data-test="anomaly-filter-add"
               @click="addFilter"
-            />
+            >
+              {{ t("alerts.anomaly.addFilter") }}
+            </OButton>
           </div>
         </div>
 
         <!-- Custom SQL mode -->
-        <div
-          v-if="config.query_mode === 'custom_sql'"
-          class="flex items-start alert-settings-row"
-        >
-          <div
-            class="tw:font-semibold flex items-center"
-            style="width: 190px; height: 36px"
-          >
-            SQL <span class="text-negative tw:ml-1">*</span>
+        <div v-if="queryMode === 'custom_sql'" class="mb-4! flex flex-wrap items-start gap-2 pb-0!">
+          <div class="min-h-8 w-42.5 min-w-42.5 text-[length:inherit] leading-[1.4] font-semibold">
+            {{ t("alerts.alertDetails.sql") }} <span class="text-status-error-text ms-1">*</span>
           </div>
-          <div style="width: calc(100% - 190px)">
+          <div class="min-w-0 flex-1 basis-60">
             <div
-              class="custom-sql-editor-wrapper"
-              :class="
-                store.state.theme === 'dark' ? 'dark-editor' : 'light-editor'
-              "
+              class="custom-sql-editor-wrapper rounded-default h-35 overflow-hidden border"
+              :class="hasSqlError ? 'border-input-border-error' : 'border-border-default'"
             >
+              <!-- Bare Monaco: value bridged into the form from the editor's
+                   own change handler so the schema covers it. -->
               <QueryEditor
                 data-test-prefix="anomaly-custom-sql"
-                :query="config.custom_sql || ''"
-                :keywords="allStreamFields"
+                :query="customSql || ''"
+                :keywords="effectiveKeywords"
+                :suggestions="effectiveSuggestions"
+                :field-value-resolver="resolveFieldValues"
                 :show-auto-complete="true"
                 :disable-ai="!config.stream_name"
                 :disable-ai-reason="
-                  !config.stream_name ? t('alerts.anomaly.selectStreamFirst') : ''
+                  !config.stream_name ? t('alerts.anomaly.selectStreamFirst') : raw('')
                 "
                 editor-height="100%"
                 data-test="anomaly-custom-sql"
-                @update:query="config.custom_sql = $event"
+                @update:query="onCustomSqlChange"
               />
             </div>
+            <!-- `custom_sql` is a bare editor bridged in via setFieldValue with
+                 no name= binding, so the schema's issue has no field to route to
+                 and THIS div is the only surface. It must mirror the schema's
+                 condition exactly — the schema rejects on `!custom_sql.trim()`,
+                 so a whitespace-only query must light this up too. -->
             <div
-              v-if="!config.custom_sql"
-              class="text-red-8 q-pt-xs"
-              style="font-size: 11px; line-height: 12px"
+              v-if="showSqlErrors && !customSql?.trim()"
+              class="text-input-error-text pt-1 text-xs"
+              data-test="anomaly-custom-sql-required-error"
             >
-              {{ t('alerts.anomaly.sqlRequired') }}
+              {{ t("alerts.anomaly.sqlRequired") }}
             </div>
             <div
-              v-if="hasTimestampAlias"
-              class="text-red-8 q-pt-xs"
+              v-if="showSqlErrors && hasTimestampAlias"
+              class="text-input-error-text pt-1 text-xs"
               data-test="anomaly-custom-sql-timestamp-alias-error"
-              style="font-size: 11px; line-height: 12px"
             >
-              <code>{{
-                store.state.zoConfig.timestamp_column || "_timestamp"
-              }}</code>
-              cannot be used as a column alias. Use
-              <code>time_bucket</code> instead.
+              <!-- Can't reuse alerts.validation.timestampAliasBanned (which
+                   bakes `time_bucket` into its text): the slotted variant needs
+                   both the column AND time_bucket as params. -->
+              <i18n-t keypath="alerts.anomaly.timestampAliasBanned" tag="span">
+                <template #column>
+                  <code>{{ store.state.zoConfig.timestamp_column || raw("_timestamp") }}</code>
+                </template>
+                <template #timeBucket
+                  ><code>{{ raw("time_bucket") }}</code></template
+                >
+              </i18n-t>
             </div>
             <div
-              class="text-caption tw:mt-1"
-              :class="
-                store.state.theme === 'dark' ? 'text-grey-5' : 'text-grey-7'
-              "
+              v-if="showSqlErrors && missingValueColumn"
+              class="text-input-error-text pt-1 text-xs"
+              data-test="anomaly-custom-sql-value-column-error"
             >
-              Query must return two columns: <code>time_bucket</code> and
-              <code>value</code>.
+              <i18n-t keypath="alerts.anomaly.valueColumnMissing" tag="span">
+                <template #column>
+                  <code>{{ raw(missingValueColumn) }}</code>
+                </template>
+              </i18n-t>
+            </div>
+            <div class="mt-1 text-xs" :class="'text-text-secondary'">
+              <i18n-t keypath="alerts.anomaly.sqlColumnsHint" tag="span">
+                <template #timeBucket
+                  ><code>{{ raw("time_bucket") }}</code></template
+                >
+                <template #valueColumn
+                  ><code>{{ raw("value") }}</code></template
+                >
+              </i18n-t>
             </div>
           </div>
         </div>
 
         <!-- Row: Detection Function + Detection Resolution (filters mode) -->
         <div
-          v-if="config.query_mode === 'filters'"
-          class="alert-settings-row paired-row"
+          v-if="queryMode === 'filters'"
+          class="mb-4! grid grid-cols-2 items-start gap-3 pb-0! @max-2xl/page:grid-cols-1"
         >
           <!-- Detection Function -->
-          <div class="paired-col">
-            <div class="paired-col-label tw:font-semibold">
+          <div class="flex flex-row flex-wrap items-start gap-2">
+            <div
+              class="min-h-8 w-42.5 min-w-42.5 text-[length:inherit] leading-[1.4] font-semibold"
+            >
               {{ t("alerts.detectionFunction") }}
-              <span class="text-negative tw:ml-1">*</span>
+              <span class="text-status-error-text ms-1">*</span>
+              <OIcon name="info" size="sm" class="text-icon-color ms-1 cursor-pointer">
+                <OTooltip
+                  side="right"
+                  align="center"
+                  max-width="18.75rem"
+                  :content="t('alerts.anomaly.detectionFunctionTooltip')"
+                />
+              </OIcon>
             </div>
-            <div class="tw:flex tw:items-center tw:gap-2">
-              <q-select
-                v-model="config.detection_function"
+            <!-- items-start, not items-center: the field select renders its
+                 validation message inside its own column (OSelect's root is
+                 flex-col), so on error that column grows and centering would
+                 shove the function select down out of line with it. -->
+            <div class="flex min-w-0 flex-1 basis-48 flex-wrap items-start gap-2">
+              <OFormSelect
+                name="detection_function"
                 :options="detectionFunctions"
-                dense
-                borderless
-                hide-bottom-space
-                :rules="[(v) => !!v || 'Detection function is required']"
+                :aria-label="t('alerts.detectionFunction')"
                 data-test="anomaly-detection-function"
-                class="alert-v3-select"
-                style="width: 110px"
+                class="alert-v3-select max-w-27.5 min-w-27.5"
                 @update:model-value="onDetectionFunctionChange"
               />
-              <q-select
-                v-if="
-                  config.detection_function &&
-                  config.detection_function !== 'count'
-                "
-                v-model="config.detection_function_field"
+              <OFormSelect
+                v-if="detectionFunction && detectionFunction !== 'count'"
+                name="detection_function_field"
                 :options="filteredDetectionFields"
-                dense
-                borderless
-                use-input
-                input-debounce="200"
-                :placeholder="config.detection_function_field ? '' : t('alerts.anomaly.fieldPlaceholder')"
+                :placeholder="
+                  detectionFunctionField ? raw('') : t('alerts.anomaly.fieldPlaceholder')
+                "
                 :loading="loadingFields"
-                :rules="[(v) => !!v || 'Field is required']"
-                hide-bottom-space
+                :aria-label="t('alerts.anomaly.detectionFunctionField')"
                 data-test="anomaly-detection-function-field"
-                class="alert-v3-select"
-                style="width: 140px"
-                @filter="filterDetectionFieldOptions"
+                class="alert-v3-select max-w-35 min-w-24 flex-1"
               >
-                <template #no-option>
-                  <q-item>
-                    <q-item-section class="text-grey">
-                      {{
-                        config.stream_name
-                          ? t('alerts.anomaly.noFieldsFound')
-                          : t('alerts.anomaly.selectStreamFirst')
-                      }}
-                    </q-item-section>
-                  </q-item>
+                <template #empty>
+                  <div class="text-muted-foreground px-3 py-2">
+                    {{
+                      config.stream_name
+                        ? t("alerts.anomaly.noFieldsFound")
+                        : t("alerts.anomaly.selectStreamFirst")
+                    }}
+                  </div>
                 </template>
-              </q-select>
+              </OFormSelect>
             </div>
           </div>
           <!-- Detection Resolution -->
-          <div class="paired-col">
-            <div class="paired-col-label tw:font-semibold">
-              {{ t('alerts.anomaly.detectionResolution') }} <span class="text-negative tw:ml-1">*</span>
-              <q-icon
-                name="info"
-                size="17px"
-                class="q-ml-xs cursor-pointer"
-                :class="
-                  store.state.theme === 'dark' ? 'text-grey-5' : 'text-grey-7'
-                "
-              >
-                <q-tooltip anchor="center right" self="center left" max-width="300px">
-                  <span style="font-size: 14px">{{ t('alerts.anomaly.detectionResolutionTooltip') }}</span>
-                </q-tooltip>
-              </q-icon>
-            </div>
-            <div>
-              <div class="tw:flex tw:items-center tw:gap-0">
-                <q-input
-                  v-model.number="config.histogram_interval_value"
-                  type="number"
-                  dense
-                  borderless
-                  min="1"
-                  class="alert-v3-input"
-                  style="width: 87px"
-                  data-test="anomaly-histogram-interval-value"
+          <div class="flex flex-row flex-wrap items-start gap-2">
+            <div
+              class="min-h-8 w-42.5 min-w-42.5 text-[length:inherit] leading-[1.4] font-semibold"
+            >
+              {{ t("alerts.anomaly.detectionResolution") }}
+              <span class="text-status-error-text ms-1">*</span>
+              <OIcon name="info" size="sm" class="text-icon-color ms-1 cursor-pointer">
+                <OTooltip
+                  side="right"
+                  align="center"
+                  max-width="18.75rem"
+                  :content="t('alerts.anomaly.detectionResolutionTooltip')"
                 />
-                <q-select
-                  v-model="config.histogram_interval_unit"
+              </OIcon>
+            </div>
+            <div class="min-w-0 flex-1 basis-48">
+              <div class="flex items-center gap-0">
+                <OFormInput
+                  name="histogram_interval_value"
+                  type="number"
+                  min="1"
+                  class="alert-v3-input max-w-21.75 min-w-21.75"
+                  :aria-label="t('alerts.anomaly.detectionResolution')"
+                  data-test="anomaly-histogram-interval-value"
+                >
+                  <!-- Message rendered below at pair width — see histogramIntervalError. -->
+                  <template #error />
+                </OFormInput>
+                <OFormSelect
+                  name="histogram_interval_unit"
                   :options="intervalUnits"
-                  option-label="label"
-                  option-value="value"
-                  emit-value
-                  map-options
-                  dense
-                  borderless
-                  class="alert-v3-select"
-                  style="min-width: 100px"
+                  label-key="label"
+                  value-key="value"
+                  class="alert-v3-select max-w-25 min-w-25"
+                  :aria-label="
+                    t('common.unitFor', { label: t('alerts.anomaly.detectionResolution') })
+                  "
                   data-test="anomaly-histogram-interval-unit"
                 />
               </div>
               <div
-                v-if="
-                  !config.histogram_interval_value ||
-                  config.histogram_interval_value < 1
-                "
-                class="text-red-8 q-pt-xs"
-                style="font-size: 11px; line-height: 12px"
+                v-if="histogramIntervalError"
+                class="text-input-error-text pt-1 text-xs"
+                data-test="anomaly-histogram-interval-error"
+                role="alert"
               >
-                Field is required!
+                {{ histogramIntervalError }}
               </div>
             </div>
           </div>
         </div>
 
         <!-- Detection Resolution alone (custom_sql mode) -->
-        <div
-          v-else
-          class="flex items-start alert-settings-row"
-        >
-          <div
-            class="tw:font-semibold flex items-center"
-            style="width: 190px; height: 36px"
-          >
-            Detection Resolution <span class="text-negative tw:ml-1">*</span>
-            <q-icon
-              name="info"
-              size="17px"
-              class="q-ml-xs cursor-pointer"
-              :class="
-                store.state.theme === 'dark' ? 'text-grey-5' : 'text-grey-7'
-              "
-            >
-              <q-tooltip anchor="center right" self="center left" max-width="300px">
-                <span style="font-size: 14px">{{ t('alerts.anomaly.detectionResolutionTooltip') }}</span>
-              </q-tooltip>
-            </q-icon>
-          </div>
-          <div>
-            <div class="tw:flex tw:items-center tw:gap-0">
-              <q-input
-                v-model.number="config.histogram_interval_value"
-                type="number"
-                dense
-                borderless
-                min="1"
-                class="alert-v3-input"
-                style="width: 87px"
-                data-test="anomaly-histogram-interval-value"
+        <div v-else class="mb-4! flex flex-wrap items-start gap-2 pb-0!">
+          <div class="min-h-8 w-42.5 min-w-42.5 text-[length:inherit] leading-[1.4] font-semibold">
+            {{ t("alerts.anomaly.detectionResolution") }}
+            <span class="text-status-error-text ms-1">*</span>
+            <OIcon name="info" size="sm" class="text-icon-color ms-1 cursor-pointer">
+              <OTooltip
+                side="right"
+                align="center"
+                max-width="18.75rem"
+                :content="t('alerts.anomaly.detectionResolutionTooltip')"
               />
-              <q-select
-                v-model="config.histogram_interval_unit"
+            </OIcon>
+          </div>
+          <div class="min-w-0 flex-1 basis-48">
+            <div class="flex items-center gap-0">
+              <OFormInput
+                name="histogram_interval_value"
+                type="number"
+                min="1"
+                class="alert-v3-input max-w-21.75 min-w-21.75"
+                :aria-label="t('alerts.anomaly.detectionResolution')"
+                data-test="anomaly-histogram-interval-value"
+              >
+                <!-- Message rendered below at pair width — see histogramIntervalError. -->
+                <template #error />
+              </OFormInput>
+              <OFormSelect
+                name="histogram_interval_unit"
                 :options="intervalUnits"
-                option-label="label"
-                option-value="value"
-                emit-value
-                map-options
-                dense
-                borderless
-                class="alert-v3-select"
-                style="min-width: 100px"
+                label-key="label"
+                value-key="value"
+                class="alert-v3-select max-w-25 min-w-25"
+                :aria-label="
+                  t('common.unitFor', { label: t('alerts.anomaly.detectionResolution') })
+                "
                 data-test="anomaly-histogram-interval-unit"
               />
             </div>
             <div
-              v-if="
-                !config.histogram_interval_value ||
-                config.histogram_interval_value < 1
-              "
-              class="text-red-8 q-pt-xs"
-              style="font-size: 11px; line-height: 12px"
+              v-if="histogramIntervalError"
+              class="text-input-error-text pt-1 text-xs"
+              data-test="anomaly-histogram-interval-error"
+              role="alert"
             >
-              Field is required!
+              {{ histogramIntervalError }}
             </div>
           </div>
         </div>
 
         <!-- Row: Check Every + Look Back Window -->
-        <div class="alert-settings-row paired-row">
+        <div class="mb-4! grid grid-cols-2 items-start gap-3 pb-0! @max-2xl/page:grid-cols-1">
           <!-- Check Every -->
-          <div class="paired-col">
-            <div class="paired-col-label tw:font-semibold">
-              {{ t('alerts.anomaly.checkEvery') }} <span class="text-negative tw:ml-1">*</span>
-              <q-icon
-                name="info"
-                size="17px"
-                class="q-ml-xs cursor-pointer"
-                :class="
-                  store.state.theme === 'dark' ? 'text-grey-5' : 'text-grey-7'
-                "
-              >
-                <q-tooltip anchor="center right" self="center left" max-width="300px">
-                  <span style="font-size: 14px">{{ t('alerts.anomaly.checkEveryTooltip') }}</span>
-                </q-tooltip>
-              </q-icon>
-            </div>
-            <div>
-              <div class="tw:flex tw:items-center tw:gap-0">
-                <q-input
-                  v-model.number="config.schedule_interval_value"
-                  type="number"
-                  dense
-                  borderless
-                  min="1"
-                  class="alert-v3-input"
-                  style="width: 87px"
-                  data-test="anomaly-schedule-interval-value"
+          <div class="flex flex-row flex-wrap items-start gap-2">
+            <div
+              class="min-h-8 w-42.5 min-w-42.5 text-[length:inherit] leading-[1.4] font-semibold"
+            >
+              {{ t("alerts.anomaly.checkEvery") }}
+              <span class="text-status-error-text ms-1">*</span>
+              <OIcon name="info" size="sm" class="text-icon-color ms-1 cursor-pointer">
+                <OTooltip
+                  side="right"
+                  align="center"
+                  max-width="18.75rem"
+                  :content="t('alerts.anomaly.checkEveryTooltip')"
                 />
-                <q-select
-                  v-model="config.schedule_interval_unit"
+              </OIcon>
+            </div>
+            <div class="min-w-0 flex-1 basis-48">
+              <div class="flex items-center gap-0">
+                <OFormInput
+                  name="schedule_interval_value"
+                  type="number"
+                  min="1"
+                  class="alert-v3-input max-w-21.75 min-w-21.75"
+                  :aria-label="t('alerts.anomaly.checkEvery')"
+                  data-test="anomaly-schedule-interval-value"
+                >
+                  <!-- Message rendered below at pair width — see scheduleIntervalError. -->
+                  <template #error />
+                </OFormInput>
+                <OFormSelect
+                  name="schedule_interval_unit"
                   :options="intervalUnits"
-                  option-label="label"
-                  option-value="value"
-                  emit-value
-                  map-options
-                  dense
-                  borderless
-                  class="alert-v3-select"
-                  style="min-width: 100px"
+                  label-key="label"
+                  value-key="value"
+                  class="alert-v3-select max-w-25 min-w-25"
+                  :aria-label="t('common.unitFor', { label: t('alerts.anomaly.checkEvery') })"
                   data-test="anomaly-schedule-interval-unit"
                 />
               </div>
               <div
-                v-if="
-                  !config.schedule_interval_value ||
-                  config.schedule_interval_value < 1
-                "
-                class="text-red-8 q-pt-xs"
-                style="font-size: 11px; line-height: 12px"
+                v-if="scheduleIntervalError"
+                class="text-input-error-text pt-1 text-xs"
+                data-test="anomaly-schedule-interval-error"
+                role="alert"
               >
-                Field is required!
+                {{ scheduleIntervalError }}
               </div>
             </div>
           </div>
           <!-- Look Back Window -->
-          <div class="paired-col">
-            <div class="paired-col-label tw:font-semibold">
-              {{ t('alerts.anomaly.lookBackWindow') }} <span class="text-negative tw:ml-1">*</span>
-              <q-icon
-                name="info"
-                size="17px"
-                class="q-ml-xs cursor-pointer"
-                :class="
-                  store.state.theme === 'dark' ? 'text-grey-5' : 'text-grey-7'
-                "
-              >
-                <q-tooltip anchor="center right" self="center left" max-width="300px">
-                  <span style="font-size: 14px">{{ t('alerts.anomaly.lookBackWindowTooltip') }}</span>
-                </q-tooltip>
-              </q-icon>
-            </div>
-            <div>
-              <div class="tw:flex tw:items-center tw:gap-0">
-                <q-input
-                  v-model.number="config.detection_window_value"
-                  type="number"
-                  dense
-                  borderless
-                  min="1"
-                  class="alert-v3-input"
-                  style="width: 87px"
-                  data-test="anomaly-detection-window-value"
+          <div class="flex flex-row flex-wrap items-start gap-2">
+            <div
+              class="min-h-8 w-42.5 min-w-42.5 text-[length:inherit] leading-[1.4] font-semibold"
+            >
+              {{ t("alerts.anomaly.lookBackWindow") }}
+              <span class="text-status-error-text ms-1">*</span>
+              <OIcon name="info" size="sm" class="text-icon-color ms-1 cursor-pointer">
+                <OTooltip
+                  side="right"
+                  align="center"
+                  max-width="18.75rem"
+                  :content="t('alerts.anomaly.lookBackWindowTooltip')"
                 />
-                <q-select
-                  v-model="config.detection_window_unit"
+              </OIcon>
+            </div>
+            <div class="min-w-0 flex-1 basis-48">
+              <div class="flex items-center gap-0">
+                <OFormInput
+                  name="detection_window_value"
+                  type="number"
+                  min="1"
+                  class="alert-v3-input max-w-21.75 min-w-21.75"
+                  :aria-label="t('alerts.anomaly.lookBackWindow')"
+                  data-test="anomaly-detection-window-value"
+                >
+                  <!-- Message rendered below at pair width — see detectionWindowError. -->
+                  <template #error />
+                </OFormInput>
+                <OFormSelect
+                  name="detection_window_unit"
                   :options="intervalUnits"
-                  option-label="label"
-                  option-value="value"
-                  emit-value
-                  map-options
-                  dense
-                  borderless
-                  class="alert-v3-select"
-                  style="min-width: 100px"
+                  label-key="label"
+                  value-key="value"
+                  class="alert-v3-select max-w-25 min-w-25"
+                  :aria-label="t('common.unitFor', { label: t('alerts.anomaly.lookBackWindow') })"
                   data-test="anomaly-detection-window-unit"
                 />
               </div>
+              <!-- This is the single error message for this field. -->
               <div
-                v-if="
-                  !config.detection_window_value ||
-                  config.detection_window_value < 1
-                "
-                class="text-red-8 q-pt-xs"
-                style="font-size: 11px; line-height: 12px"
+                v-if="detectionWindowError"
+                class="text-input-error-text pt-1 text-xs"
                 data-test="anomaly-detection-window-error"
+                role="alert"
               >
-                Field is required!
+                {{ detectionWindowError }}
               </div>
+              <span
+                v-if="lookBackWindowHint"
+                class="text-text-secondary pt-1 text-xs"
+                data-test="anomaly-detection-window-hint"
+              >
+                {{ lookBackWindowHint }}
+              </span>
+              <span
+                v-if="legacyWindowWarning"
+                class="text-status-warning-text pt-1 text-xs"
+                data-test="anomaly-detection-window-legacy-warning"
+              >
+                {{ legacyWindowWarning }}
+              </span>
             </div>
           </div>
         </div>
 
         <!-- Row: Training Window + Retrain Every -->
-        <div class="alert-settings-row paired-row">
+        <div class="mb-4! grid grid-cols-2 items-start gap-3 pb-0! @max-2xl/page:grid-cols-1">
           <!-- Training Window -->
-          <div class="paired-col">
-            <div class="paired-col-label tw:font-semibold">
+          <div class="flex flex-row flex-wrap items-start gap-2">
+            <div
+              class="min-h-8 w-42.5 min-w-42.5 text-[length:inherit] leading-[1.4] font-semibold"
+            >
               {{ t("alerts.trainingWindow") }}
-              <span class="text-negative tw:ml-1">*</span>
-              <q-icon
-                name="info"
-                size="17px"
-                class="q-ml-xs cursor-pointer"
-                :class="
-                  store.state.theme === 'dark' ? 'text-grey-5' : 'text-grey-7'
-                "
-              >
-                <q-tooltip anchor="center right" self="center left" max-width="300px">
-                  <span style="font-size: 14px">
-                    How many days of historical data to use for training. Min 1
-                    day. Seasonality is auto-detected: &lt;7 days → hour-of-day;
-                    ≥7 days → hour-of-day + day-of-week.
-                  </span>
-                </q-tooltip>
-              </q-icon>
+              <span class="text-status-error-text ms-1">*</span>
+              <OIcon name="info" size="sm" class="text-icon-color ms-1 cursor-pointer">
+                <OTooltip side="right" align="center" max-width="18.75rem">
+                  <!-- Uses a #content slot (not :content) so the font-size
+                       span survives. -->
+                  <template #content
+                    ><span class="text-sm">{{
+                      t("alerts.anomaly.trainingWindowTooltip")
+                    }}</span></template
+                  >
+                </OTooltip>
+              </OIcon>
             </div>
-            <div class="tw:flex tw:flex-col">
-              <q-input
-                v-model.number="config.training_window_days"
+            <div class="flex min-w-0 flex-1 basis-48 flex-col">
+              <OFormInput
+                name="training_window_days"
                 type="number"
-                dense
-                borderless
-                hide-bottom-space
                 :min="1"
-                :rules="[(v) => v >= 1 || 'Minimum 1 day']"
+                :suffix="t('alerts.anomaly.daysUnit')"
+                :aria-label="t('alerts.trainingWindow')"
                 data-test="anomaly-training-window"
-                class="alert-v3-input"
-                style="width: 87px"
+                class="alert-v3-input max-w-30 min-w-30"
               />
               <span
-                class="static-text text-caption"
-                :class="
-                  store.state.theme === 'dark' ? 'text-grey-5' : 'text-grey-7'
-                "
+                class="text-text-secondary pt-1 text-xs"
+                data-test="anomaly-training-window-floor-hint"
               >
-                days (seasonality:
-                {{
-                  config.training_window_days >= 7
-                    ? t('alerts.anomaly.seasonalityWeekly')
-                    : t('alerts.anomaly.seasonalityDaily')
-                }})
+                {{ t("alerts.anomaly.trainingWindowFloorHint", { days: minTrainingDays }) }}
               </span>
             </div>
           </div>
           <!-- Retrain Every -->
-          <div class="paired-col">
-            <div class="paired-col-label tw:font-semibold">
-              {{ t('alerts.anomaly.retrainEvery') }}
-              <q-icon
-                name="info"
-                size="17px"
-                class="q-ml-xs cursor-pointer"
-                :class="
-                  store.state.theme === 'dark' ? 'text-grey-5' : 'text-grey-7'
-                "
-              >
-                <q-tooltip anchor="center right" self="center left" max-width="300px">
-                  <span style="font-size: 14px">{{ t('alerts.anomaly.retrainEveryTooltip') }}</span>
-                </q-tooltip>
-              </q-icon>
+          <div class="flex flex-row flex-wrap items-start gap-2">
+            <div
+              class="min-h-8 w-42.5 min-w-42.5 text-[length:inherit] leading-[1.4] font-semibold"
+            >
+              {{ t("alerts.anomaly.retrainEvery") }}
+              <OIcon name="info" size="sm" class="text-icon-color ms-1 cursor-pointer">
+                <OTooltip
+                  side="right"
+                  align="center"
+                  max-width="18.75rem"
+                  :content="t('alerts.anomaly.retrainEveryTooltip')"
+                />
+              </OIcon>
             </div>
-            <q-select
-              v-model="config.retrain_interval_days"
-              :options="retrainIntervalOptions"
-              option-label="label"
-              option-value="value"
-              emit-value
-              map-options
-              dense
-              borderless
-              data-test="anomaly-retrain-interval"
-              class="alert-v3-select"
-              style="max-width: 200px"
+            <div class="min-w-0 flex-1 basis-48">
+              <OFormSelect
+                name="retrain_interval_days"
+                :options="retrainIntervalOptions"
+                label-key="label"
+                value-key="value"
+                :aria-label="t('alerts.anomaly.retrainEvery')"
+                data-test="anomaly-retrain-interval"
+                class="alert-v3-select max-w-50"
+              />
+            </div>
+          </div>
+        </div>
+
+        <!-- Sensitivity -->
+        <div class="mb-4! flex flex-row flex-wrap items-start gap-2 pb-0!">
+          <div
+            class="min-h-8 w-42.5 min-w-42.5 text-[length:inherit] leading-[1.4] font-semibold"
+            :class="{ 'flex items-center': !budgetMode }"
+          >
+            {{ t("alerts.sensitivity") }}
+            <span class="text-status-error-text ms-1">*</span>
+            <OIcon name="info" size="sm" class="text-icon-color ms-1 cursor-pointer">
+              <OTooltip
+                side="right"
+                align="center"
+                max-width="18.75rem"
+                :content="sensitivityTooltip"
+              />
+            </OIcon>
+          </div>
+          <div
+            class="flex min-w-0 flex-1 basis-60 flex-col"
+            :class="budgetMode ? 'gap-1' : 'gap-2'"
+          >
+            <!-- In budget mode the budget IS the contract, so the control is the delivered-alert cap. -->
+            <div v-if="budgetMode" class="flex flex-wrap items-start gap-3">
+              <OToggleGroup
+                :model-value="budgetTier"
+                :aria-label="t('alerts.sensitivity')"
+                mobile-dropdown
+                data-test="anomaly-budget-tiers"
+                @update:model-value="onBudgetTier"
+              >
+                <OToggleGroupItem
+                  v-for="tier in budgetTiers"
+                  :key="tier.value"
+                  :value="tier.value"
+                  size="sm"
+                  :data-test="`anomaly-budget-tier-${tier.value}`"
+                >
+                  {{ tier.label }}
+                </OToggleGroupItem>
+              </OToggleGroup>
+              <div class="flex items-center gap-0">
+                <OFormInput
+                  name="budget_count"
+                  type="number"
+                  min="1"
+                  :model-modifiers="{ number: true }"
+                  :aria-label="t('alerts.anomaly.budgetLabel')"
+                  class="alert-v3-input max-w-21.75 min-w-21.75"
+                  data-test="anomaly-budget-count"
+                >
+                  <template #error />
+                </OFormInput>
+                <OFormSelect
+                  name="budget_period"
+                  :options="budgetPeriods"
+                  label-key="label"
+                  value-key="value"
+                  class="alert-v3-select min-w-25"
+                  :aria-label="t('alerts.anomaly.budgetPeriod')"
+                  data-test="anomaly-budget-period"
+                />
+              </div>
+            </div>
+            <div v-else class="flex flex-col items-start gap-2">
+              <OToggleGroup
+                :model-value="bandTier"
+                :aria-label="t('alerts.sensitivity')"
+                mobile-dropdown
+                data-test="anomaly-sensitivity-tier"
+                @update:model-value="onBandTier"
+              >
+                <OToggleGroupItem
+                  v-for="tier in sensitivityTiers"
+                  :key="tier.value"
+                  :value="tier.value"
+                  size="sm"
+                  :data-test="`anomaly-sensitivity-tier-${tier.value}`"
+                >
+                  {{ tier.label }}
+                </OToggleGroupItem>
+              </OToggleGroup>
+              <div
+                v-if="autoSensitivity"
+                class="flex min-h-8.5 flex-wrap items-center gap-x-2 gap-y-1"
+                role="status"
+                aria-live="polite"
+                data-test="anomaly-sensitivity-auto-level"
+              >
+                <span class="text-input-label-text text-xs font-medium">{{ autoLevelLabel }}</span>
+                <output class="text-sm font-medium tabular-nums">{{ autoLevelValue }}</output>
+              </div>
+              <div
+                v-else
+                class="grid w-full grid-cols-[auto_minmax(0,1fr)] items-start gap-x-2 gap-y-1"
+              >
+                <label
+                  for="anomaly-manual-level"
+                  class="text-input-label-text flex min-h-8.5 items-center text-xs font-medium"
+                >
+                  {{ t("alerts.anomaly.level") }}
+                </label>
+                <div class="flex min-w-0 flex-wrap items-start gap-x-2 gap-y-1">
+                  <OFormInput
+                    id="anomaly-manual-level"
+                    name="band_width"
+                    type="number"
+                    suffix="σ"
+                    :model-modifiers="{ number: true }"
+                    :aria-label="t('alerts.anomaly.level')"
+                    :aria-describedby="sensitivityError ? 'anomaly-manual-level-error' : undefined"
+                    class="max-w-21.75 min-w-21.75"
+                    data-test="anomaly-sensitivity-level"
+                  >
+                    <template #error />
+                  </OFormInput>
+                  <span
+                    v-if="customSensitivity"
+                    class="text-text-secondary flex min-h-8.5 items-center text-xs"
+                    data-test="anomaly-sensitivity-custom"
+                    >{{ t("alerts.anomaly.customSensitivity") }}</span
+                  >
+                </div>
+                <div
+                  v-if="sensitivityError"
+                  id="anomaly-manual-level-error"
+                  class="text-input-error-text col-start-2 text-xs"
+                  data-test="anomaly-sensitivity-error"
+                  role="alert"
+                >
+                  {{ sensitivityError }}
+                </div>
+              </div>
+            </div>
+            <div
+              v-if="budgetMode && sensitivityError"
+              class="text-input-error-text pt-1 text-xs"
+              data-test="anomaly-sensitivity-error"
+              role="alert"
+            >
+              {{ sensitivityError }}
+            </div>
+            <span
+              v-if="sensitivityHint"
+              class="text-text-secondary text-xs"
+              data-test="anomaly-sensitivity-hint"
+              role="status"
+              aria-live="polite"
+            >
+              {{ sensitivityHint }}
+            </span>
+          </div>
+        </div>
+
+        <!-- SQL preview — in custom_sql mode the user's own editor is already on this form -->
+        <div
+          v-if="queryMode !== 'custom_sql'"
+          class="mb-4! flex flex-row flex-wrap items-start gap-2 pb-0!"
+        >
+          <div class="min-h-8 w-42.5 min-w-42.5 text-[length:inherit] leading-[1.4] font-semibold">
+            {{ t("alerts.sqlPreview") }}
+          </div>
+          <div
+            class="border-border-default rounded-default h-45 min-w-0 flex-1 basis-60 overflow-hidden border"
+          >
+            <QueryEditor
+              data-test-prefix="anomaly-sql-preview"
+              :read-only="true"
+              :show-auto-complete="false"
+              :hide-nl-toggle="true"
+              :query="previewSql"
+              editor-height="100%"
+              data-test="anomaly-sql-preview"
             />
           </div>
         </div>
-
-        <!-- Threshold / Sensitivity -->
-        <div class="flex items-start alert-settings-row">
-          <div
-            class="tw:font-semibold flex items-center"
-            style="width: 190px; padding-top: 4px"
-          >
-            {{ t('alerts.sensitivity') }}
-            <q-icon
-              name="info"
-              size="17px"
-              class="q-ml-xs cursor-pointer"
-              :class="
-                store.state.theme === 'dark' ? 'text-grey-5' : 'text-grey-7'
-              "
-            >
-              <q-tooltip
-                anchor="center right"
-                self="center left"
-                max-width="300px"
-              >
-                <span style="font-size: 14px">{{ t('alerts.anomaly.sensitivityTooltip') }}</span>
-              </q-tooltip>
-            </q-icon>
-          </div>
-          <div style="width: calc(100% - 190px)">
-            <!-- Chart + Slider container -->
-            <div class="sensitivity-chart-container">
-              <!-- Header row: range labels + load button -->
-              <div class="tw:flex tw:items-center tw:justify-between tw:mb-2">
-                <div class="tw:flex tw:items-center tw:gap-2">
-                  <span class="text-caption text-grey-6">{{ t('alerts.anomaly.anomalyScoreRange') }}</span>
-                  <span
-                    class="tw:font-semibold text-caption"
-                    data-test="anomaly-threshold-range-label"
-                    >{{ config.threshold_min ?? 0 }} –
-                    {{ config.threshold }}</span
-                  >
-                </div>
-                <q-btn
-                  no-caps
-                  dense
-                  :disable="
-                    !config.stream_name ||
-                    (config.query_mode === 'custom_sql' && !config.custom_sql)
-                  "
-                  class="o2-secondary-button"
-                  :class="store.state.theme === 'dark' ? 'o2-secondary-button-dark' : 'o2-secondary-button-light'"
-                  :label="t('alerts.anomaly.loadData')"
-                  size="sm"
-                  data-test="anomaly-sensitivity-load-btn"
-                  @click="loadPreview"
-                >
-                  <q-tooltip v-if="!config.stream_name">{{ t('alerts.anomaly.selectStreamFirstTooltip') }}</q-tooltip>
-                  <q-tooltip v-else-if="config.query_mode === 'custom_sql' && !config.custom_sql">{{ t('alerts.anomaly.enterSqlFirst') }}</q-tooltip>
-                </q-btn>
-              </div>
-
-              <!-- Chart + Vertical Slider row -->
-              <div class="tw:flex tw:gap-3">
-                <!-- Time series chart -->
-                <div class="sensitivity-chart-wrapper tw:flex-1">
-                  <div
-                    v-if="!previewActive"
-                    class="sensitivity-empty-state"
-                    :class="
-                      store.state.theme === 'dark'
-                        ? 'text-grey-5'
-                        : 'text-grey-6'
-                    "
-                    data-test="anomaly-sensitivity-empty"
-                  >
-                    <q-icon
-                      name="bar_chart"
-                      size="2rem"
-                      class="tw:mb-2 tw:opacity-40"
-                    />
-                    <span class="text-caption">{{
-                      !config.stream_name
-                        ? t('alerts.anomaly.selectStreamFirst')
-                        : t('alerts.anomaly.clickLoadDataHint')
-                    }}</span>
-                  </div>
-                  <PanelSchemaRenderer
-                    v-else
-                    :key="previewKey"
-                    :panelSchema="previewPanelSchema"
-                    :selectedTimeObj="previewTimeObj"
-                    :variablesData="{}"
-                    :forceLoad="true"
-                    searchType="ui"
-                    style="height: 180px; width: 100%"
-                    data-test="anomaly-sensitivity-chart"
-                    @series-data-update="onSeriesDataUpdate"
-                  />
-                </div>
-
-                <!-- Vertical dual-handle range slider -->
-                <div
-                  class="sensitivity-slider-col tw:flex tw:flex-col tw:items-center"
-                >
-                  <q-range
-                    ref="sliderRef"
-                    v-model="thresholdRange"
-                    :min="0"
-                    :max="100"
-                    :step="1"
-                    vertical
-                    reverse
-                    color="primary"
-                    label-always
-                    markers
-                    :marker-labels="[{ value: 0, label: '0' }, { value: 25, label: '25' }, { value: 50, label: '50' }, { value: 75, label: '75' }, { value: 100, label: '100' }]"
-                    class="sensitivity-range-slider"
-                    data-test="anomaly-threshold-range"
-                    @update:model-value="onThresholdRangeChange"
-                  />
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
-      </q-form>
+      </OForm>
     </div>
   </div>
 </template>
 
 <script lang="ts">
-import { computed, defineComponent, nextTick, ref, watch, type PropType } from "vue";
-import { useI18n } from "vue-i18n";
+import useSqlSuggestions from "@/composables/useSuggestions";
+import { computed, defineComponent, ref, watch, type PropType } from "vue";
+import { raw, useI18nTyped } from "@/types/i18n";
 import { useStore } from "vuex";
-import streamService from "@/services/stream";
+import { streamSchemaQuery } from "@/services/stream.queries";
+import { queryClient } from "@/composables/query/queryClient";
 import {
   ANOMALY_FILTER_OPERATORS,
-  buildAnomalyFilterExpression,
   operatorNeedsValue,
 } from "@/utils/alerts/anomalyFilterOperators";
 import QueryEditor from "@/components/QueryEditor.vue";
-import PanelSchemaRenderer from "@/components/dashboards/PanelSchemaRenderer.vue";
+import OButton from "@/lib/core/Button/OButton.vue";
+import OIcon from "@/lib/core/Icon/OIcon.vue";
+import OToggleGroup from "@/lib/core/ToggleGroup/OToggleGroup.vue";
+import OToggleGroupItem from "@/lib/core/ToggleGroup/OToggleGroupItem.vue";
+import OFormToggleGroup from "@/lib/core/ToggleGroup/OFormToggleGroup.vue";
+import OTooltip from "@/lib/overlay/Tooltip/OTooltip.vue";
+import OForm from "@/lib/forms/Form/OForm.vue";
+import OFormInput from "@/lib/forms/Input/OFormInput.vue";
+import OFormSelect from "@/lib/forms/Select/OFormSelect.vue";
+import { useOForm } from "@/lib/forms/Form/useOForm";
+import { firstFieldError } from "@/lib/forms/Form/fieldError";
+import {
+  ANOMALY_BALANCED_BAND_WIDTH,
+  ANOMALY_MIN_TRAINING_DAYS,
+  createAnomalyDetectionConfigSchema,
+  anomalyDetectionConfigDefaults,
+  anomalyIntervalSeconds,
+  anomalySensitivityModel,
+  anomalyModelQuery,
+  formatAnomalySeconds,
+  anomalyMissingValueColumn,
+  hasTimestampAliasInSql,
+  lookBackWindowFloorSeconds,
+  makeAnomalyFilterRow,
+  type AnomalyDetectionConfigForm,
+  type AnomalyFilterRow,
+  type AnomalyStoredIntervals,
+  type AnomalyStoredSqlFunction,
+} from "./AnomalyDetectionConfig.schema";
 
 export default defineComponent({
   name: "AnomalyDetectionConfig",
 
-  components: { QueryEditor, PanelSchemaRenderer },
+  components: {
+    QueryEditor,
+    OButton,
+    OToggleGroup,
+    OToggleGroupItem,
+    OFormToggleGroup,
+    OIcon,
+    OTooltip,
+    OForm,
+    OFormInput,
+    OFormSelect,
+  },
 
   props: {
     config: {
       type: Object as PropType<any>,
       required: true,
     },
+    previewSql: {
+      type: String,
+      default: "",
+    },
+    // From the edit fetch (useAlertForm.anomalyStoredIntervals), never derived from `config` (D4).
+    storedIntervals: {
+      type: Object as PropType<AnomalyStoredIntervals | null>,
+      default: null,
+    },
+    // Same source and rule as storedIntervals: the function of a stored custom_sql row.
+    storedSqlFunction: {
+      type: Object as PropType<AnomalyStoredSqlFunction | null>,
+      default: null,
+    },
   },
 
   setup(props) {
-    const { t } = useI18n();
+    const { t } = useI18nTyped();
     const store = useStore();
-    const formRef = ref<any>(null);
 
-    const queryTabOptions = [
-      { label: "Builder", value: "filters" },
-      { label: "SQL", value: "custom_sql" },
-    ];
+    // Option labels go through t() inside a computed so they re-resolve on a
+    // locale change (a plain const would freeze them at mount locale).
+    // "SQL" stays a literal — a proper noun, not translatable copy.
+    const queryTabOptions = computed(() => [
+      { label: t("alerts.queryBuilder"), value: "filters" },
+      { label: raw("SQL"), value: "custom_sql" },
+    ]);
 
-    const filterOperators = ANOMALY_FILTER_OPERATORS;
-    const detectionFunctions = [
-      "count",
-      "avg",
-      "sum",
-      "min",
-      "max",
-      "p50",
-      "p95",
-      "p99",
-    ];
-    const intervalUnits = [
-      { label: "Minutes", value: "m" },
-      { label: "Hours", value: "h" },
-    ];
-    const retrainIntervalOptions = [
-      { label: "Never", value: 0 },
-      { label: "1 day", value: 1 },
-      { label: "7 days", value: 7 },
-      { label: "14 days", value: 14 },
-    ];
+    // The array itself stays English: each entry IS the persisted operator and
+    // is matched by identity (operatorNeedsValue, the SQL builders).
+    // Split label from value so the dropdown reads in the user's language, the
+    // same way AddCondition.vue does — the keys are already shared.
+    const OPERATOR_LABEL_KEYS: Record<string, string> = {
+      Contains: "dashboard.filterOperators.contains",
+      "Starts With": "dashboard.filterOperators.startsWith",
+      "Ends With": "dashboard.filterOperators.endsWith",
+      "Not Contains": "dashboard.filterOperators.notContains",
+      "Is Null": "dashboard.filterOperators.isNull",
+      "Is Not Null": "dashboard.filterOperators.isNotNull",
+    };
+    const filterOperators = computed(() =>
+      ANOMALY_FILTER_OPERATORS.map((op) => {
+        const key = OPERATOR_LABEL_KEYS[op as string];
+        // SQL/PromQL tokens (=, IN, str_match, …) are syntax, not copy.
+        return { label: key ? t(key as any) : raw(op as string), value: op as string };
+      }),
+    );
+    const detectionFunctions = ["count", "avg", "sum", "min", "max", "p50", "p95", "p99"];
+    // One s/m/h/d grammar shared with the server's parse_interval (§4.5) — "90s" and "1d" must render.
+    const intervalUnits = computed(() => [
+      { label: t("common.seconds"), value: "s" },
+      { label: t("common.minutes"), value: "m" },
+      { label: t("common.hours"), value: "h" },
+      { label: t("common.days"), value: "d" },
+    ]);
+    // Fixed enum labels, not dynamic counts — plain keys, no pluralization.
+    const retrainIntervalOptions = computed(() => [
+      { label: t("alerts.anomaly.retrainNever"), value: 0 },
+      { label: t("alerts.anomaly.retrainOneDay"), value: 1 },
+      { label: t("alerts.anomaly.retrainSevenDays"), value: 7 },
+      { label: t("alerts.anomaly.retrainFourteenDays"), value: 14 },
+    ]);
+    const modelQuery = ref(anomalyModelQuery(props.config));
+    const modelState = computed(() => anomalySensitivityModel(props.config));
+    const sensitivityTiers = computed(() => [
+      { value: "auto" as const, label: t("alerts.anomaly.sensitivityAuto") },
+      { value: 4, label: t("alerts.anomaly.sensitivityConservative") },
+      { value: ANOMALY_BALANCED_BAND_WIDTH, label: t("alerts.anomaly.sensitivityBalanced") },
+      { value: 2.5, label: t("alerts.anomaly.sensitivityAggressive") },
+    ]);
+    // 1/week is the burden gate's median target, 4/day the org-wide on-call ceiling.
+    const budgetTiers = computed(() => [
+      {
+        value: "1_week",
+        count: 1,
+        period: "week",
+        label: t("alerts.anomaly.sensitivityConservative"),
+      },
+      { value: "1_day", count: 1, period: "day", label: t("alerts.anomaly.sensitivityBalanced") },
+      { value: "4_day", count: 4, period: "day", label: t("alerts.anomaly.sensitivityAggressive") },
+    ]);
+    const budgetPeriods = computed(() => [
+      { label: t("alerts.anomaly.budgetPerDay"), value: "day" },
+      { label: t("alerts.anomaly.budgetPerWeek"), value: "week" },
+    ]);
+
+    const getTimestampColumn = () => store.state.zoConfig.timestamp_column || "_timestamp";
+
+    // The parent (useAlertForm.saveAnomalyDetection) owns the save + payload;
+    // this step's submit exists purely to run the schema (the exposed
+    // validate() drives form.handleSubmit()), so onSubmit is a no-op.
+    const anomalyDetectionConfigSchema = createAnomalyDetectionConfigSchema(
+      t,
+      getTimestampColumn,
+      () => props.storedIntervals,
+      () => props.storedSqlFunction,
+    );
+
+    const form = useOForm<AnomalyDetectionConfigForm>({
+      defaultValues: anomalyDetectionConfigDefaults(props.config),
+      schema: anomalyDetectionConfigSchema,
+      onSubmit: () => {},
+    });
+
+    // Reactive reads via form.useStore.
+    const queryMode = form.useStore((s: any) => s.values.query_mode);
+    const customSql = form.useStore((s: any) => s.values.custom_sql);
+    const filterRows = form.useStore((s: any): AnomalyFilterRow[] => s.values.filters ?? []);
+    const detectionFunction = form.useStore((s: any) => s.values.detection_function);
+    const detectionFunctionField = form.useStore((s: any) => s.values.detection_function_field);
+    const histogramIntervalValue = form.useStore((s: any) => s.values.histogram_interval_value);
+    const histogramIntervalUnit = form.useStore((s: any) => s.values.histogram_interval_unit);
+    const scheduleIntervalValue = form.useStore((s: any) => s.values.schedule_interval_value);
+    const scheduleIntervalUnit = form.useStore((s: any) => s.values.schedule_interval_unit);
+    const detectionWindowValue = form.useStore((s: any) => s.values.detection_window_value);
+    const detectionWindowUnit = form.useStore((s: any) => s.values.detection_window_unit);
+    const trainingWindowDays = form.useStore((s: any) => s.values.training_window_days);
+    const bandWidth = form.useStore((s: any) => s.values.band_width);
+    const sensitivityMode = form.useStore((s: any) => s.values.sensitivity_mode);
+    const budgetCount = form.useStore((s: any) => s.values.budget_count);
+    const budgetPeriod = form.useStore((s: any) => s.values.budget_period);
+    // Bare-widget errors (Monaco custom_sql + the data-test div) render only
+    // after the first submit attempt, same timing as the wrappers.
+    const showSqlErrors = form.useStore((s: any) => s.submissionAttempts > 0);
+
+    // The interval controls are composite "number + unit" fields: a ~5.5rem
+    // OFormInput glued to a unit OFormSelect. OFormInput renders its message
+    // INSIDE the number field's own width, which wraps it into a ragged column
+    // and grows the field, pushing the unit select out of line. An empty #error
+    // slot suppresses the built-in message and we render it in a full-width
+    // sibling below the pair, reading the same field errors OFormInput surfaces.
+    const fieldError = (path: string) =>
+      form.useStore((s: any) => firstFieldError(s.fieldMeta?.[path]?.errors ?? []));
+    const histogramIntervalError = fieldError("histogram_interval_value");
+    const scheduleIntervalError = fieldError("schedule_interval_value");
+    const detectionWindowError = fieldError("detection_window_value");
+    const budgetCountError = fieldError("budget_count");
+    const bandWidthError = fieldError("band_width");
+
+    const budgetMode = computed(() => sensitivityMode.value === "budget");
+
+    const sensitivityError = computed(() =>
+      budgetMode.value ? budgetCountError.value : bandWidthError.value,
+    );
+
+    const sensitivityTooltip = computed(() =>
+      budgetMode.value
+        ? t("alerts.anomaly.sensitivityBudgetTooltip")
+        : t("alerts.anomaly.sensitivityTooltip"),
+    );
+
+    // A plain toggle, not a form field: one preset value fans out into two form fields.
+    const budgetTier = computed(() => {
+      const match = budgetTiers.value.find(
+        (tier) => tier.count === Number(budgetCount.value) && tier.period === budgetPeriod.value,
+      );
+      return match?.value ?? "";
+    });
+
+    const onBudgetTier = (value: unknown) => {
+      const tier = budgetTiers.value.find((entry) => entry.value === value);
+      if (!tier) return;
+      form.setFieldValue("budget_count", tier.count);
+      form.setFieldValue("budget_period", tier.period as "day" | "week");
+    };
+
+    const bandTier = computed(() => {
+      const value = bandWidth.value;
+      if (value === null || value === undefined) return "auto";
+      return sensitivityTiers.value.find((tier) => tier.value === Number(value))?.value ?? "";
+    });
+
+    const onBandTier = (value: unknown) => {
+      const tier = sensitivityTiers.value.find((entry) => entry.value === value);
+      if (!tier) return;
+      form.setFieldValue("band_width", tier.value === "auto" ? null : tier.value);
+    };
+
+    const autoSensitivity = computed(() => bandWidth.value == null);
+    const customSensitivity = computed(
+      () =>
+        !autoSensitivity.value &&
+        bandTier.value === "" &&
+        String(bandWidth.value).trim() !== "" &&
+        Number.isFinite(Number(bandWidth.value)) &&
+        Number(bandWidth.value) >= 1 &&
+        Number(bandWidth.value) <= 10,
+    );
+    const autoLevelLabel = computed(() =>
+      modelState.value.level === null
+        ? t("alerts.anomaly.autoLevel")
+        : modelState.value.current
+          ? t("alerts.anomaly.currentLevel")
+          : t("alerts.anomaly.lastTrainedLevel"),
+    );
+    const autoLevelValue = computed(() =>
+      modelState.value.level === null
+        ? t(
+            modelState.value.state === "training"
+              ? "alerts.anomaly.autoLearning"
+              : modelState.value.state === "failed"
+                ? "alerts.anomaly.autoUnavailable"
+                : "alerts.anomaly.autoAfterTraining",
+          )
+        : raw(`${modelState.value.level}σ`),
+    );
+    const modelHelpKeys = {
+      trained: "alerts.anomaly.autoLearnedHelp",
+      untrained: "alerts.anomaly.autoUntrainedHelp",
+      training: "alerts.anomaly.autoTrainingHelp",
+      failed: "alerts.anomaly.autoFailedHelp",
+      waitingForData: "alerts.anomaly.autoWaitingForDataHelp",
+      notApplicable: "alerts.anomaly.autoNotApplicableHelp",
+      retraining: "alerts.anomaly.autoRetrainingHelp",
+      retrainFailed: "alerts.anomaly.autoRetrainFailedHelp",
+      unconfirmed: "alerts.anomaly.autoUnconfirmedHelp",
+    } as const;
+
+    // Suppressed on bad input: the error is the feedback.
+    const sensitivityHint = computed(() => {
+      if (budgetMode.value) {
+        const count = Number(budgetCount.value);
+        if (!Number.isFinite(count) || count <= 0) return raw("");
+        return budgetPeriod.value === "week"
+          ? t("alerts.anomaly.budgetHintPerWeek", { count })
+          : t("alerts.anomaly.budgetHintPerDay", { count });
+      }
+      if (autoSensitivity.value) return t(modelHelpKeys[modelState.value.state]);
+      if (sensitivityError.value) return raw("");
+      // The range error only renders after save, so an invalid draft must not show the model note.
+      const k = Number(bandWidth.value);
+      if (bandWidth.value === "" || !Number.isFinite(k) || k < 1 || k > 10) return raw("");
+      if (!modelState.value.current) return t("alerts.anomaly.manualModelRequired");
+      return t("alerts.anomaly.manualSensitivityHelp");
+    });
+
+    // §4.6: the floor is computed locally from the form's own values — no server dependency.
+    const currentWindowFloor = computed(() =>
+      lookBackWindowFloorSeconds(
+        Number(scheduleIntervalValue.value),
+        String(scheduleIntervalUnit.value),
+        Number(histogramIntervalValue.value),
+        String(histogramIntervalUnit.value),
+      ),
+    );
+
+    // Suppressed while the field is in error, so the floor is stated once, not twice.
+    const lookBackWindowHint = computed(() => {
+      if (detectionWindowError.value) return raw("");
+      const floor = currentWindowFloor.value;
+      if (floor === null) return raw("");
+      return t("alerts.anomaly.lookBackWindowMinimum", {
+        min: formatAnomalySeconds(floor),
+        // Twice the floor plus the 10-minute absence allowance; absence detection is on by default.
+        recommended: formatAnomalySeconds(2 * floor + 600),
+      });
+    });
+
+    const storedTripleUntouched = computed(() => {
+      const stored = props.storedIntervals;
+      return (
+        stored !== null &&
+        Number(histogramIntervalValue.value) === stored.histogram.value &&
+        String(histogramIntervalUnit.value) === stored.histogram.unit &&
+        Number(scheduleIntervalValue.value) === stored.schedule.value &&
+        String(scheduleIntervalUnit.value) === stored.schedule.unit &&
+        Number(detectionWindowValue.value) === stored.window.value &&
+        String(detectionWindowUnit.value) === stored.window.unit
+      );
+    });
+
+    // §4.5: a grandfathered below-floor row saves verbatim but is warned; unparsable stored values stay warning-free.
+    const legacyWindowWarning = computed(() => {
+      const stored = props.storedIntervals;
+      if (!stored || !stored.schedule.parsed || !stored.histogram.parsed) return raw("");
+      if (!storedTripleUntouched.value) return raw("");
+      const floor = lookBackWindowFloorSeconds(
+        stored.schedule.value,
+        stored.schedule.unit,
+        stored.histogram.value,
+        stored.histogram.unit,
+      );
+      const windowSecs =
+        typeof stored.window.raw === "number"
+          ? stored.window.raw
+          : anomalyIntervalSeconds(stored.window.value, stored.window.unit);
+      if (floor === null || windowSecs === null || windowSecs >= floor) return raw("");
+      return t("alerts.anomaly.lookBackWindowLegacy", { min: formatAnomalySeconds(floor) });
+    });
+
+    // The save payload, the SQL preview and the chart all read props.config, so the form writes back into it
+    const toModelNumber = (v: unknown) => {
+      if (v === "" || v === null || v === undefined) return v;
+      const n = Number(v);
+      return Number.isNaN(n) ? v : n;
+    };
+
+    const formValues = form.useStore((s: any) => s.values);
+    watch(
+      formValues,
+      (v: any) => {
+        const cfg = props.config;
+        if (!cfg || !v) return;
+        cfg.query_mode = v.query_mode;
+        // Replace the array only when its contents changed, so the preview's
+        // deep refresh watcher doesn't refire on unrelated field edits.
+        if (JSON.stringify(cfg.filters ?? []) !== JSON.stringify(v.filters ?? [])) {
+          cfg.filters = (v.filters ?? []).map((f: any) => ({ ...f }));
+        }
+        cfg.custom_sql = v.custom_sql;
+        cfg.detection_function = v.detection_function;
+        cfg.detection_function_field = v.detection_function_field;
+        cfg.histogram_interval_value = toModelNumber(v.histogram_interval_value);
+        cfg.histogram_interval_unit = v.histogram_interval_unit;
+        cfg.schedule_interval_value = toModelNumber(v.schedule_interval_value);
+        cfg.schedule_interval_unit = v.schedule_interval_unit;
+        cfg.detection_window_value = toModelNumber(v.detection_window_value);
+        cfg.detection_window_unit = v.detection_window_unit;
+        cfg.training_window_days = toModelNumber(v.training_window_days);
+        cfg.retrain_interval_days = toModelNumber(v.retrain_interval_days);
+        if (v.sensitivity_mode === "budget") {
+          // threshold is controller-derived here; an invalid count writes nothing, or the config would flip back to band mode.
+          const count = Number(v.budget_count);
+          if (Number.isFinite(count) && count > 0) {
+            cfg.alert_budget_per_day = v.budget_period === "week" ? count / 7 : count;
+          }
+        } else {
+          // Switching to band mode must clear a previously stored budget, or the
+          // save payload keeps sending the stale value.
+          cfg.alert_budget_per_day = undefined;
+          cfg.band_width = v.band_width == null ? null : toModelNumber(v.band_width);
+        }
+      },
+      { deep: true },
+    );
+
+    // Async edit-prefill replaces the whole config object → re-seed via
+    // form.reset(record).
+    watch(
+      () => props.config,
+      (cfg) => {
+        modelQuery.value = anomalyModelQuery(cfg);
+        form.reset(anomalyDetectionConfigDefaults(cfg));
+      },
+    );
+
+    watch(
+      () => anomalyModelQuery(props.config),
+      (query) => {
+        const cfg = props.config;
+        cfg.sensitivity_model_stale = query !== modelQuery.value;
+      },
+    );
 
     // Check if the custom SQL uses the timestamp column name as an alias
-    const hasTimestampAlias = computed(() => {
-      const sql = props.config.custom_sql;
-      if (!sql || props.config.query_mode !== "custom_sql") return false;
-      const tsCol = store.state.zoConfig.timestamp_column || "_timestamp";
-      const escaped = tsCol.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      return new RegExp(
-        `\\bAS\\s+["'\`]?${escaped}["'\`]?\\s*(?:,|\\s|$)`,
-        "i",
-      ).test(sql);
-    });
+    // (display gating for the bare-editor error div; the schema enforces it).
+    const hasTimestampAlias = computed(
+      () =>
+        queryMode.value === "custom_sql" &&
+        hasTimestampAliasInSql(customSql.value || "", getTimestampColumn()),
+    );
+
+    // Mirrors the schema's third custom_sql rule, which runs only when the first two pass.
+    const missingValueColumn = computed(() =>
+      customSql.value?.trim() && !hasTimestampAlias.value
+        ? anomalyMissingValueColumn(
+            { query_mode: queryMode.value, custom_sql: customSql.value },
+            props.storedSqlFunction,
+          )
+        : null,
+    );
+
+    // Bare Monaco has no field binding, so it never gets the red border the
+    // OForm* wrappers paint from field state. This drives that border, post-
+    // submit only, over the same conditions the two error divs render on.
+    const hasSqlError = computed(
+      () =>
+        showSqlErrors.value &&
+        (!customSql.value?.trim() || hasTimestampAlias.value || !!missingValueColumn.value),
+    );
+
+    // Bridge the bare Monaco editor's value into the form so the schema
+    // covers it.
+    const onCustomSqlChange = (sql: string) => {
+      form.setFieldValue("custom_sql", sql);
+    };
 
     // Build default SQL template for a given stream name and histogram interval
     const buildDefaultSql = (
       streamName: string,
-      intervalValue: number,
+      intervalValue: number | string,
       intervalUnit: string,
     ) =>
       `SELECT histogram(_timestamp, '${intervalValue}${intervalUnit}') AS time_bucket, count(*) AS value\nFROM "${streamName}"\nGROUP BY time_bucket\nORDER BY time_bucket`;
 
     // Stream fields for filter field selector and detection function field
     const allStreamFields = ref<string[]>([]);
+    // Same completion machinery every other SQL editor in the app uses, so this
+    // one also gets SQL keywords, the O2 functions and the server function
+    // catalog rather than bare field names.
+    const {
+      autoCompleteData,
+      effectiveKeywords,
+      effectiveSuggestions,
+      updateFieldKeywords,
+      resolveFieldValues,
+    } = useSqlSuggestions();
     const numericStreamFields = ref<string[]>([]); // only numeric types for avg/sum/min/max/pXX
     const filteredStreamFields = ref<string[]>([]);
     const filteredDetectionFields = ref<string[]>([]);
     const loadingFields = ref(false);
 
     const NUMERIC_FIELD_TYPES = new Set([
-      "Int8", "Int16", "Int32", "Int64",
-      "UInt8", "UInt16", "UInt32", "UInt64",
-      "Float16", "Float32", "Float64",
+      "Int8",
+      "Int16",
+      "Int32",
+      "Int64",
+      "UInt8",
+      "UInt16",
+      "UInt32",
+      "UInt64",
+      "Float16",
+      "Float32",
+      "Float64",
     ]);
 
     const requiresNumericField = (fn: string) =>
@@ -782,8 +1214,16 @@ export default defineComponent({
     const loadStreamFields = async () => {
       const streamName = props.config.stream_name;
       const streamType = props.config.stream_type;
+
+      // Field VALUES are looked up under "org|streamType|streamName|field", so
+      // the resolver returns nothing at all until this is set.
+      autoCompleteData.value.org = store.state.selectedOrganization?.identifier ?? "";
+      autoCompleteData.value.streamType = String(streamType ?? "");
+      autoCompleteData.value.streamName = String(streamName ?? "");
+
       if (!streamName || !streamType) {
         allStreamFields.value = [];
+        updateFieldKeywords([]);
         numericStreamFields.value = [];
         filteredStreamFields.value = [];
         filteredDetectionFields.value = [];
@@ -791,17 +1231,18 @@ export default defineComponent({
       }
       loadingFields.value = true;
       try {
-        const res = await streamService.schema(
-          store.state.selectedOrganization.identifier,
-          streamName,
-          streamType,
+        const schema = await queryClient.fetchQuery(
+          streamSchemaQuery(store.state.selectedOrganization.identifier, streamName, streamType),
         );
-        const schema = res.data;
         const fieldsArray =
           schema.uds_schema && schema.uds_schema.length > 0
             ? schema.uds_schema
             : schema.schema || schema.fields || [];
         allStreamFields.value = fieldsArray.map((f: any) => f.name).sort();
+        // The two failure branches below already cleared the keywords; without
+        // this the success branch never set them, so the SQL editor offered
+        // functions and keywords but not one field of the selected stream.
+        updateFieldKeywords(fieldsArray);
         numericStreamFields.value = fieldsArray
           .filter((f: any) => {
             const t: string = f.field_type || f.data_type || f.type || "";
@@ -810,13 +1251,12 @@ export default defineComponent({
           .map((f: any) => f.name)
           .sort();
         filteredStreamFields.value = allStreamFields.value;
-        filteredDetectionFields.value = requiresNumericField(
-          props.config.detection_function,
-        )
+        filteredDetectionFields.value = requiresNumericField(detectionFunction.value as string)
           ? numericStreamFields.value
           : allStreamFields.value;
       } catch {
         allStreamFields.value = [];
+        updateFieldKeywords([]);
         numericStreamFields.value = [];
         filteredStreamFields.value = [];
         filteredDetectionFields.value = [];
@@ -825,45 +1265,20 @@ export default defineComponent({
       }
     };
 
-    const filterFieldOptions = (val: string, update: any) => {
-      update(() => {
-        const needle = val.toLowerCase();
-        filteredStreamFields.value = needle
-          ? allStreamFields.value.filter((f) =>
-              f.toLowerCase().includes(needle),
-            )
-          : allStreamFields.value;
-      });
-    };
-
-    const filterDetectionFieldOptions = (val: string, update: any) => {
-      update(() => {
-        const needle = val.toLowerCase();
-        const base = requiresNumericField(props.config.detection_function)
-          ? numericStreamFields.value
-          : allStreamFields.value;
-        filteredDetectionFields.value = needle
-          ? base.filter((f) => f.toLowerCase().includes(needle))
-          : base;
-      });
-    };
-
     const onDetectionFunctionChange = (fn: string) => {
       if (fn === "count") {
-        props.config.detection_function_field = "";
+        form.setFieldValue("detection_function_field", "");
       }
       // Refresh available fields based on whether the new function needs numeric fields.
-      const base = requiresNumericField(fn)
-        ? numericStreamFields.value
-        : allStreamFields.value;
+      const base = requiresNumericField(fn) ? numericStreamFields.value : allStreamFields.value;
       filteredDetectionFields.value = base;
       // Clear the selected field if it's no longer valid for the new function.
       if (
         requiresNumericField(fn) &&
-        props.config.detection_function_field &&
-        !numericStreamFields.value.includes(props.config.detection_function_field)
+        form.state.values.detection_function_field &&
+        !numericStreamFields.value.includes(form.state.values.detection_function_field as string)
       ) {
-        props.config.detection_function_field = "";
+        form.setFieldValue("detection_function_field", "");
       }
     };
 
@@ -873,14 +1288,17 @@ export default defineComponent({
         loadStreamFields();
         // Pre-fill default SQL when switching to custom_sql mode with a selected stream
         if (
-          props.config.query_mode === "custom_sql" &&
+          form.state.values.query_mode === "custom_sql" &&
           streamName &&
-          !props.config.custom_sql
+          !form.state.values.custom_sql
         ) {
-          props.config.custom_sql = buildDefaultSql(
-            streamName as string,
-            props.config.histogram_interval_value ?? 5,
-            props.config.histogram_interval_unit ?? "m",
+          form.setFieldValue(
+            "custom_sql",
+            buildDefaultSql(
+              streamName as string,
+              (form.state.values.histogram_interval_value as any) ?? 5,
+              (form.state.values.histogram_interval_unit as string) ?? "m",
+            ),
           );
         }
       },
@@ -888,346 +1306,54 @@ export default defineComponent({
     );
 
     // When switching to custom_sql mode, seed a default query if one isn't set
-    watch(
-      () => props.config.query_mode,
-      (mode) => {
-        if (
-          mode === "custom_sql" &&
-          props.config.stream_name &&
-          !props.config.custom_sql
-        ) {
-          props.config.custom_sql = buildDefaultSql(
+    watch(queryMode, (mode) => {
+      if (mode === "custom_sql" && props.config.stream_name && !form.state.values.custom_sql) {
+        form.setFieldValue(
+          "custom_sql",
+          buildDefaultSql(
             props.config.stream_name,
-            props.config.histogram_interval_value ?? 5,
-            props.config.histogram_interval_unit ?? "m",
-          );
-        }
-      },
-    );
+            (form.state.values.histogram_interval_value as any) ?? 5,
+            (form.state.values.histogram_interval_unit as string) ?? "m",
+          ),
+        );
+      }
+    });
 
     // Sync histogram interval changes into the custom SQL histogram() call
-    watch(
-      () => [
-        props.config.histogram_interval_value,
-        props.config.histogram_interval_unit,
-      ],
-      ([newValue, newUnit]) => {
-        if (props.config.query_mode !== "custom_sql" || !props.config.custom_sql) return;
-        props.config.custom_sql = props.config.custom_sql.replace(
+    watch([histogramIntervalValue, histogramIntervalUnit], ([newValue, newUnit]) => {
+      if (form.state.values.query_mode !== "custom_sql" || !form.state.values.custom_sql) return;
+      form.setFieldValue(
+        "custom_sql",
+        (form.state.values.custom_sql as string).replace(
           /histogram\(\s*_timestamp\s*,\s*'[^']+'\s*\)/gi,
           `histogram(_timestamp, '${newValue}${newUnit}')`,
-        );
-      },
-    );
+        ),
+      );
+    });
 
+    // Structural mutations go through the form.
     const addFilter = () => {
-      props.config.filters.push({ field: "", operator: "=", value: "" });
+      form.pushFieldValue("filters", makeAnomalyFilterRow());
     };
 
     const removeFilter = (idx: number) => {
-      props.config.filters.splice(idx, 1);
+      form.removeFieldValue("filters", idx);
     };
 
+    // The parent (AddAlert wizard via useAlertForm) still calls
+    // anomalyStep2Ref.validate() to gate Next/Save — drive it through
+    // form.handleSubmit() so it runs the schema and flips submissionAttempts
+    // so the post-submit errors render.
     const validate = async (): Promise<boolean> => {
-      const formValid = formRef.value ? await formRef.value.validate() : true;
-      if (
-        props.config.query_mode === "custom_sql" &&
-        !props.config.custom_sql
-      ) {
-        return false;
-      }
-      if (hasTimestampAlias.value) {
-        return false;
-      }
-      if (
-        !props.config.histogram_interval_value ||
-        props.config.histogram_interval_value < 1
-      ) {
-        return false;
-      }
-      if (
-        !props.config.schedule_interval_value ||
-        props.config.schedule_interval_value < 1
-      ) {
-        return false;
-      }
-      if (
-        !props.config.detection_window_value ||
-        props.config.detection_window_value < 1
-      ) {
-        return false;
-      }
-      if (
-        props.config.query_mode === "filters" &&
-        props.config.detection_function &&
-        props.config.detection_function !== "count" &&
-        !props.config.detection_function_field
-      ) {
-        return false;
-      }
-      return formValid;
+      await form.handleSubmit();
+      return form.state.isValid;
     };
-
-    // ── Data Preview chart ──────────────────────────────────────────────────
-    const previewActive = ref(false);
-    const previewKey = ref(0);
-    const previewPanelSchema = ref<any>(null);
-    const previewTimeObj = ref<any>(null);
-
-    const buildPreviewSql = () => {
-      let sql: string;
-      if (props.config.query_mode === "custom_sql") {
-        sql = props.config.custom_sql || "";
-      } else {
-        const streamName = props.config.stream_name;
-        if (!streamName) {
-          sql = "";
-        } else {
-          const intervalValue = props.config.histogram_interval_value ?? 5;
-          const intervalUnit = props.config.histogram_interval_unit ?? "m";
-          const interval = `${intervalValue}${intervalUnit}`;
-          const fn =
-            props.config.detection_function === "count" ||
-            !props.config.detection_function
-              ? "count(*)"
-              : `${props.config.detection_function}(${props.config.detection_function_field || "*"})`;
-          const filterLines = (props.config.filters || [])
-            .filter(
-              (f: any) =>
-                f.field &&
-                (operatorNeedsValue(f.operator) ? f.value : true),
-            )
-            .map(
-              (f: any) =>
-                `  AND ${buildAnomalyFilterExpression(f.field, f.operator, f.value)}`,
-            );
-          const where = filterLines.length
-            ? [
-                "WHERE",
-                ...filterLines.map((l: string, i: number) =>
-                  i === 0 ? l.replace(/^\s+AND /, "  ") : l,
-                ),
-              ].join("\n")
-            : "";
-          sql = [
-            `SELECT histogram(_timestamp, '${interval}') AS time_bucket,`,
-            `       ${fn} AS value`,
-            `FROM "${streamName}"`,
-            where,
-            `GROUP BY time_bucket`,
-            `ORDER BY time_bucket`,
-          ]
-            .filter(Boolean)
-            .join("\n");
-        }
-      }
-      // Normalize multiline SQL to a single line — the dashboard panel
-      // query executor can truncate at newlines in some code paths
-      return sql.replace(/\s+/g, " ").trim();
-    };
-
-    const loadPreview = () => {
-      const sql = buildPreviewSql();
-      if (!sql || !props.config.stream_name) return;
-
-      const windowValue = props.config.detection_window_value ?? 30;
-      const windowUnit = props.config.detection_window_unit ?? "m";
-      const windowMs =
-        windowValue * (windowUnit === "h" ? 3600000 : 60000);
-      // The dashboard DateTime picker returns microseconds (ms * 1000).
-      // viewDashboard wraps those with new Date(microseconds), so the Date
-      // object's internal value IS the microsecond number.
-      // usePanelDataLoader then calls .getTime() which returns the microsecond
-      // value unchanged. We must replicate that convention here.
-      const endMicros = new Date().getTime() * 1000;
-      const startMicros = endMicros - windowMs * 1000;
-
-      previewTimeObj.value = {
-        start_time: new Date(startMicros),
-        end_time: new Date(endMicros),
-      };
-      // PanelSchemaRenderer expects the inner data object directly (not wrapped)
-      previewPanelSchema.value = {
-        version: 2,
-        id: "anomaly-preview",
-        type: "line",
-        title: "",
-        description: "",
-        config: {
-          show_legends: false,
-          legends_position: "bottom",
-          unit: "short",
-          unit_custom: "",
-          promql_legend: "",
-          axis_border_show: false,
-          connect_nulls: true,
-          no_value_replacement: "",
-          wrap_table_cells: false,
-          table_transpose: false,
-          table_dynamic_columns: false,
-          base_map: { type: "osm" },
-          map_view: { zoom: 1, lat: 0, lng: 0 },
-          custom_chart_options: {
-            tooltip: { appendToBody: true, confine: false },
-          },
-          mark_line: [
-            { name: "max threshold", type: "yAxis", value: String(thresholdRange.value.max) },
-            { name: "min threshold", type: "yAxis", value: String(thresholdRange.value.min) },
-          ],
-        },
-        queryType: "sql",
-        queries: [
-          {
-            query: sql,
-            customQuery: true,
-            vrlFunctionQuery: null,
-            query_fn: null,
-            fields: {
-              stream: props.config.stream_name,
-              stream_type: props.config.stream_type || "logs",
-              x: [
-                {
-                  alias: "time_bucket",
-                  column: "time_bucket",
-                  label: "",
-                  color: null,
-                },
-              ],
-              y: [
-                {
-                  alias: "value",
-                  column: "value",
-                  label: "",
-                  color: "#5960b2",
-                },
-              ],
-              z: [],
-              breakdown: [],
-              filter: {
-                filterType: "group",
-                logicalOperator: "AND",
-                conditions: [],
-              },
-              latitude: null,
-              longitude: null,
-              weight: null,
-            },
-            config: {
-              promql_legend: "",
-              layer_type: "scatter",
-              weight_fixed: 1,
-              limit: 0,
-              min: 0,
-              max: 100,
-              time_shift: [],
-            },
-          },
-        ],
-      };
-      previewKey.value++;
-      previewActive.value = true;
-      previewHasData.value = false; // reset until new data arrives
-      seriesDataMax.value = null;
-    };
-
-    // Auto-refresh when Look Back Window, Detection Resolution, filters, or
-    // detection function changes
-    let previewRefreshTimer: ReturnType<typeof setTimeout> | null = null;
-    watch(
-      () => [
-        props.config.detection_window_value,
-        props.config.detection_window_unit,
-        props.config.histogram_interval_value,
-        props.config.histogram_interval_unit,
-        props.config.query_mode,
-        props.config.custom_sql,
-        props.config.detection_function,
-        props.config.detection_function_field,
-        props.config.filters,
-      ],
-      () => {
-        if (!previewActive.value) return;
-        if (previewRefreshTimer) clearTimeout(previewRefreshTimer);
-        previewRefreshTimer = setTimeout(() => {
-          loadPreview();
-        }, 600);
-      },
-      { deep: true },
-    );
-
-    // ── Sensitivity slider ──────────────────────────────────────────────────
-    const thresholdRange = ref<{ min: number; max: number }>({
-      min: props.config.threshold_min ?? 0,
-      max: props.config.threshold ?? 100,
-    });
-
-    const onThresholdRangeChange = (val: { min: number; max: number }) => {
-      props.config.threshold_min = val.min;
-      props.config.threshold = val.max;
-    };
-
-    // sync range when config changes externally
-    watch(
-      () => [props.config.threshold, props.config.threshold_min],
-      ([max, min]) => {
-        thresholdRange.value = {
-          min: (min as number) ?? 0,
-          max: (max as number) ?? 100,
-        };
-      },
-    );
-
-    const previewHasData = ref(false);
-    const seriesDataMax = ref<number | null>(null);
-
-    const onSeriesDataUpdate = (data: any) => {
-      const series = data?.options?.series ?? data?.series ?? [];
-      previewHasData.value = series.some(
-        (s: any) => Array.isArray(s.data) && s.data.length > 0,
-      );
-
-      // Find the max y value across all series so we can convert the 0-100
-      // slider percentages into actual y-axis values for the mark lines.
-      let max = -Infinity;
-      for (const s of series) {
-        if (!Array.isArray(s.data)) continue;
-        for (const point of s.data) {
-          // Points can be [x, y], plain number, or { value: [x, y] / y }
-          let raw: any = point;
-          if (raw !== null && typeof raw === "object" && !Array.isArray(raw)) raw = raw.value;
-          const v: any = Array.isArray(raw) ? raw[1] : raw;
-          if (typeof v === "number" && isFinite(v) && v > max) max = v;
-        }
-      }
-      if (isFinite(max) && max !== seriesDataMax.value) {
-        seriesDataMax.value = max;
-      }
-    };
-
-    const updateMarkLines = (maxPct: number, minPct: number) => {
-      if (!previewPanelSchema.value) return;
-      const yMax = seriesDataMax.value;
-      // If data is loaded, map 0-100% → actual y values; otherwise fall back to raw %
-      const toValue = (pct: number) => yMax !== null ? (pct / 100) * yMax : pct;
-      previewPanelSchema.value.config.mark_line = [
-        { name: "", type: "yAxis", value: String(toValue(maxPct)) },
-        { name: "", type: "yAxis", value: String(toValue(minPct)) },
-      ];
-    };
-
-    // Keep mark_line in sync with slider — update the schema config in-place
-    // so PanelSchemaRenderer re-renders the lines without a full chart reload.
-    watch(thresholdRange, ({ max, min }) => updateMarkLines(max, min), { deep: true });
-
-    // Re-apply mark lines once data max is known after chart loads.
-    watch(seriesDataMax, () => {
-      updateMarkLines(thresholdRange.value.max, thresholdRange.value.min);
-    });
 
     return {
+      raw,
       t,
       store,
-      formRef,
+      form,
       queryTabOptions,
       filterOperators,
       operatorNeedsValue,
@@ -1235,237 +1361,50 @@ export default defineComponent({
       intervalUnits,
       retrainIntervalOptions,
       allStreamFields,
+      effectiveKeywords,
+      resolveFieldValues,
+      effectiveSuggestions,
       filteredStreamFields,
       filteredDetectionFields,
       loadingFields,
-      filterFieldOptions,
-      filterDetectionFieldOptions,
       onDetectionFunctionChange,
       addFilter,
       removeFilter,
       validate,
       hasTimestampAlias,
-      thresholdRange,
-      onThresholdRangeChange,
-      previewActive,
-      previewKey,
-      previewPanelSchema,
-      previewTimeObj,
-      loadPreview,
-      previewHasData,
-      onSeriesDataUpdate,
+      missingValueColumn,
+      hasSqlError,
+      queryMode,
+      customSql,
+      filterRows,
+      detectionFunction,
+      detectionFunctionField,
+      detectionWindowValue,
+      trainingWindowDays,
+      showSqlErrors,
+      histogramIntervalError,
+      scheduleIntervalError,
+      detectionWindowError,
+      lookBackWindowHint,
+      legacyWindowWarning,
+      sensitivityTiers,
+      autoSensitivity,
+      customSensitivity,
+      autoLevelLabel,
+      autoLevelValue,
+      bandTier,
+      onBandTier,
+      sensitivityHint,
+      budgetMode,
+      budgetTiers,
+      budgetPeriods,
+      budgetTier,
+      onBudgetTier,
+      sensitivityError,
+      sensitivityTooltip,
+      minTrainingDays: ANOMALY_MIN_TRAINING_DAYS,
+      onCustomSqlChange,
     };
   },
 });
 </script>
-
-<style lang="scss" scoped>
-.step-anomaly-config {
-  height: 100%;
-
-  .step-content {
-    border-radius: 8px;
-    height: 100%;
-    overflow-y: auto;
-    overflow-x: hidden;
-  }
-
-  &.dark-mode {
-    .step-content {
-      background-color: #212121;
-      border: 1px solid #343434;
-    }
-  }
-
-  &.light-mode {
-    .step-content {
-      background-color: #ffffff;
-      border: 1px solid #e6e6e6;
-    }
-  }
-}
-
-.alert-settings-row {
-  margin-bottom: 16px !important;
-  padding-bottom: 0 !important;
-}
-
-.filter-field-select {
-  :deep(.q-field__native span) {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  :deep(.q-field__input) {
-    text-overflow: ellipsis;
-  }
-}
-
-.paired-row {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 12px;
-  align-items: start;
-}
-
-.paired-col {
-  display: flex;
-  flex-direction: row;
-  align-items: flex-start;
-  gap: 8px;
-}
-
-.paired-col-label {
-  width: 170px;
-  min-width: 170px;
-  min-height: 32px;
-  line-height: 1.4;
-  font-size: inherit;
-}
-
-
-// Monaco SQL editor wrapper
-.custom-sql-editor-wrapper {
-  height: 140px;
-  border-radius: 0.25rem;
-  overflow: hidden;
-
-  &.light-editor {
-    border: 1px solid rgba(0, 0, 0, 0.12);
-  }
-
-  &.dark-editor {
-    border: 1px solid rgba(255, 255, 255, 0.18);
-  }
-}
-
-// Sensitivity chart
-.sensitivity-chart-container {
-  width: 100%;
-}
-
-.sensitivity-chart-wrapper {
-  min-height: 180px;
-  position: relative;
-}
-
-
-.sensitivity-empty-state {
-  width: 100%;
-  height: 180px;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  border-radius: 0.25rem;
-  border: 1px dashed var(--o2-border);
-}
-
-.sensitivity-slider-col {
-  width: 60px;
-  flex-shrink: 0;
-}
-
-.sensitivity-range-slider {
-  // Chart is 180px. With containLabel:true and top/bottom 3% margins (~5px
-  // each), the y-axis label at top takes ~15px and the x-axis time labels at
-  // bottom take ~25px, leaving the data area at ~top:20px, height:130px.
-  margin-top: 14px;
-  height: 145px !important;
-
-  --slider-accent: color-mix(
-    in srgb,
-    var(--q-primary) 55%,
-    var(--o2-primary-background)
-  );
-
-  // Selection track
-  :deep(.q-slider__selection) {
-    background: var(--slider-accent) !important;
-  }
-
-  // Thumbs
-  :deep(.q-slider__thumb) {
-    color: var(--slider-accent) !important;
-
-    circle {
-      stroke: var(--slider-accent) !important;
-      fill: var(--slider-accent) !important;
-    }
-  }
-
-  // Value labels (number plates)
-  :deep(.q-slider__pin-value-marker-bg) {
-    background: var(--slider-accent) !important;
-  }
-
-  :deep(.q-slider__pin-value-marker) {
-    color: white !important;
-    font-size: 10px !important;
-  }
-
-  // Ruler tick marks — light grey
-  :deep(.q-slider__markers) {
-    color: var(--o2-border) !important;
-    opacity: 0.8;
-  }
-
-  // Marker labels (scale numbers)
-  :deep(.q-slider__marker-labels-container) {
-    color: var(--o2-text-secondary);
-    font-size: 9px;
-  }
-}
-
-// Reuse alerts wizard frequency toggle button styles
-.frequency-toggle-group {
-  display: flex;
-  width: fit-content;
-}
-
-.frequency-toggle-btn {
-  border: 1px solid !important;
-  border-radius: 0 !important;
-  transition: all 0.2s ease;
-  margin: 0 !important;
-
-  &.active {
-    border-color: var(--q-primary) !important;
-    background-color: var(--q-primary) !important;
-    color: white !important;
-    z-index: 1;
-  }
-
-  &.inactive {
-    border-color: #d0d0d0 !important;
-    background-color: transparent !important;
-  }
-}
-
-.frequency-toggle-left {
-  border-radius: 4px 0 0 4px !important;
-}
-
-.frequency-toggle-right {
-  border-left: none !important;
-  border-radius: 0 4px 4px 0 !important;
-}
-
-.dark-mode {
-  .frequency-toggle-btn {
-    &.inactive {
-      border-color: #404040 !important;
-      color: #bdbdbd !important;
-    }
-  }
-}
-
-.light-mode {
-  .frequency-toggle-btn {
-    &.inactive {
-      color: #5c5c5c !important;
-    }
-  }
-}
-
-</style>

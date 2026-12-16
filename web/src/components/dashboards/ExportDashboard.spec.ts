@@ -16,12 +16,12 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { mount, flushPromises } from "@vue/test-utils";
 import ExportDashboard from "./ExportDashboard.vue";
-import { installQuasar } from "@/test/unit/helpers/install-quasar-plugin";
 import i18n from "@/locales";
 import { createStore } from "vuex";
 import { createRouter, createWebHistory } from "vue-router";
+import analytics from "@/services/product_analytics";
 
-installQuasar();
+vi.mock("@/services/product_analytics", () => ({ default: { track: vi.fn() } }));
 
 // Mock getDashboard utility
 vi.mock("@/utils/commons", () => ({
@@ -100,8 +100,10 @@ describe("ExportDashboard", () => {
       },
     });
 
-    const exportButton = wrapper.findComponent({ name: "QBtn" });
-    expect(exportButton.props("icon")).toBe("download");
+    const exportButton = wrapper.find('[data-test="export-dashboard"]');
+    expect(exportButton.exists()).toBe(true);
+    // The download icon is rendered via OButton's icon-left prop using OIcon
+    expect(wrapper.findComponent({ name: "OIcon" }).exists()).toBe(true);
   });
 
   it("should call downloadDashboard when button is clicked", async () => {
@@ -116,9 +118,9 @@ describe("ExportDashboard", () => {
 
     const downloadSpy = vi.spyOn(wrapper.vm, "downloadDashboard");
     const exportButton = wrapper.find('[data-test="export-dashboard"]');
-    
+
     await exportButton.trigger("click");
-    
+
     expect(downloadSpy).toHaveBeenCalled();
   });
 
@@ -129,12 +131,14 @@ describe("ExportDashboard", () => {
       click: vi.fn(),
     };
     const originalCreateElement = document.createElement.bind(document);
-    const createElementSpy = vi.spyOn(document, "createElement").mockImplementation((tagName: string) => {
-      if (tagName === "a") {
-        return mockAnchor as any;
-      }
-      return originalCreateElement(tagName);
-    });
+    const createElementSpy = vi
+      .spyOn(document, "createElement")
+      .mockImplementation((tagName: string) => {
+        if (tagName === "a") {
+          return mockAnchor as any;
+        }
+        return originalCreateElement(tagName);
+      });
 
     const wrapper = mount(ExportDashboard, {
       props: {
@@ -149,8 +153,14 @@ describe("ExportDashboard", () => {
     await flushPromises();
 
     expect(createElementSpy).toHaveBeenCalledWith("a");
-    expect(mockAnchor.setAttribute).toHaveBeenCalledWith("href", expect.stringContaining("data:text/json"));
-    expect(mockAnchor.setAttribute).toHaveBeenCalledWith("download", expect.stringContaining(".dashboard.json"));
+    expect(mockAnchor.setAttribute).toHaveBeenCalledWith(
+      "href",
+      expect.stringContaining("data:text/json"),
+    );
+    expect(mockAnchor.setAttribute).toHaveBeenCalledWith(
+      "download",
+      expect.stringContaining(".dashboard.json"),
+    );
     expect(mockAnchor.click).toHaveBeenCalled();
 
     createElementSpy.mockRestore();
@@ -162,12 +172,14 @@ describe("ExportDashboard", () => {
       click: vi.fn(),
     };
     const originalCreateElement = document.createElement.bind(document);
-    const createElementSpy = vi.spyOn(document, "createElement").mockImplementation((tagName: string) => {
-      if (tagName === "a") {
-        return mockAnchor as any;
-      }
-      return originalCreateElement(tagName);
-    });
+    const createElementSpy = vi
+      .spyOn(document, "createElement")
+      .mockImplementation((tagName: string) => {
+        if (tagName === "a") {
+          return mockAnchor as any;
+        }
+        return originalCreateElement(tagName);
+      });
 
     const wrapper = mount(ExportDashboard, {
       props: {
@@ -183,7 +195,7 @@ describe("ExportDashboard", () => {
 
     expect(mockAnchor.setAttribute).toHaveBeenCalledWith(
       "download",
-      "Test Dashboard.dashboard.json"
+      "Test Dashboard.dashboard.json",
     );
 
     createElementSpy.mockRestore();
@@ -197,12 +209,14 @@ describe("ExportDashboard", () => {
       click: vi.fn(),
     };
     const originalCreateElement = document.createElement.bind(document);
-    const createElementSpy = vi.spyOn(document, "createElement").mockImplementation((tagName: string) => {
-      if (tagName === "a") {
-        return mockAnchor as any;
-      }
-      return originalCreateElement(tagName);
-    });
+    const createElementSpy = vi
+      .spyOn(document, "createElement")
+      .mockImplementation((tagName: string) => {
+        if (tagName === "a") {
+          return mockAnchor as any;
+        }
+        return originalCreateElement(tagName);
+      });
 
     const wrapper = mount(ExportDashboard, {
       props: {
@@ -216,11 +230,7 @@ describe("ExportDashboard", () => {
     await wrapper.vm.downloadDashboard();
     await flushPromises();
 
-    expect(getDashboard).toHaveBeenCalledWith(
-      store,
-      "dash123",
-      "default"
-    );
+    expect(getDashboard).toHaveBeenCalledWith(store, "dash123", "default");
 
     createElementSpy.mockRestore();
   });
@@ -249,6 +259,40 @@ describe("ExportDashboard", () => {
     });
 
     const exportButton = wrapper.find('[data-test="export-dashboard"]');
-    expect(exportButton.classes()).toContain("dashboard-icons");
+    // OButton renders with Tailwind classes instead of a dashboard-icons class
+    expect(exportButton.exists()).toBe(true);
+  });
+
+  it("tracks dashboard_exported once the JSON download is triggered", async () => {
+    const mockAnchor = { setAttribute: vi.fn(), click: vi.fn() };
+    const originalCreateElement = document.createElement.bind(document);
+    const createElementSpy = vi
+      .spyOn(document, "createElement")
+      .mockImplementation((tagName: string) =>
+        tagName === "a" ? (mockAnchor as any) : originalCreateElement(tagName),
+      );
+    const wrapper = mount(ExportDashboard, {
+      props: { dashboardId: "dash123" },
+      global: { plugins: [i18n, store, router] },
+    });
+
+    await wrapper.vm.downloadDashboard();
+
+    expect(analytics.track).toHaveBeenCalledTimes(1);
+    expect(analytics.track).toHaveBeenCalledWith("dashboard_exported", { format: "json" });
+    createElementSpy.mockRestore();
+  });
+
+  it("does not track dashboard_exported when loading the dashboard fails", async () => {
+    const { getDashboard } = await import("@/utils/commons");
+    vi.mocked(getDashboard).mockRejectedValueOnce(new Error("boom"));
+    const wrapper = mount(ExportDashboard, {
+      props: { dashboardId: "dash123" },
+      global: { plugins: [i18n, store, router] },
+    });
+
+    await expect(wrapper.vm.downloadDashboard()).rejects.toThrow("boom");
+
+    expect(analytics.track).not.toHaveBeenCalled();
   });
 });

@@ -14,12 +14,12 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 import { describe, it, expect, afterEach, vi, beforeEach } from "vitest";
-import { mount, VueWrapper } from "@vue/test-utils";
-import { installQuasar } from "@/test/unit/helpers/install-quasar-plugin";
+import { mount, flushPromises, VueWrapper } from "@vue/test-utils";
+import { nextTick } from "vue";
 import i18n from "@/locales";
 import store from "@/test/unit/helpers/store";
 
-// ─── Quasar mock — intercept copyToClipboard ────────────────────────────────
+// ─── Clipboard mock — intercept copyToClipboard ────────────────────────────────
 // vi.mock is hoisted by Vitest, so the factory runs before any const declarations.
 // Use vi.hoisted() to create the spy in the hoisted scope so it's available
 // both inside the factory and in test assertions.
@@ -32,23 +32,30 @@ const { mockQCopyToClipboard, cellActionsColumnRef } = vi.hoisted(() => ({
   mockQCopyToClipboard: vi.fn().mockResolvedValue(undefined),
   cellActionsColumnRef: {
     id: undefined as string | undefined,
-    columnDef: { meta: { disableCellAction: false } },
+    // #cell-hover-actions passes the OTableColumnDef directly, so `meta` lives
+    // at the top level.
+    meta: { disableCellAction: false },
   },
 }));
-vi.mock("quasar", async (importOriginal) => {
-  const actual = (await importOriginal()) as any;
-  return {
-    ...actual,
-    copyToClipboard: mockQCopyToClipboard,
-    useQuasar: () => ({ notify: vi.fn(), dialog: vi.fn() }),
-  };
-});
-
+vi.mock("@/utils/clipboard", () => ({
+  copyToClipboard: mockQCopyToClipboard,
+}));
 // ─── Shared searchObj reference — lets tests read addToFilter after mutation ─
 const sharedSearchObj = {
+  meta: {
+    refreshInterval: 0,
+    resultGrid: {
+      navigation: {
+        currentRowIndex: 0 as number | null,
+        selectionActive: false,
+        pendingPageSelection: null as any,
+        lastOpenedId: null as string | null,
+      },
+    },
+  },
   data: {
     stream: { selectedStreamFields: [] as string[], addToFilter: "" },
-    resultGrid: { columns: [] as any[] },
+    resultGrid: { columns: [] as any[], pageRequest: null as any, pageLoad: null as any },
   },
 };
 
@@ -58,19 +65,13 @@ vi.mock("@/composables/useTraces", () => ({
     updatedLocalLogFilterField: vi.fn(),
   }),
   DEFAULT_TRACE_COLUMNS: {
-    traces: [
-      "service_name",
-      "operation_name",
-      "duration",
-      "spans",
-      "status",
-      "service_latency",
-    ],
+    traces: ["service_name", "operation_name", "duration", "spans", "status", "service_latency"],
     spans: ["service_name", "operation_name", "duration", "span_status"],
   },
 }));
 
-vi.mock("@/plugins/traces/composables/useTracesTableColumns", () => ({
+vi.mock("@/plugins/traces/composables/useTracesTableColumns", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/plugins/traces/composables/useTracesTableColumns")>()),
   useTracesTableColumns: () => ({
     buildColumns: vi.fn(() => []),
   }),
@@ -84,63 +85,58 @@ vi.mock("@/plugins/traces/composables/useTracesTableColumns", () => ({
 vi.mock("@/plugins/logs/data-table/CellActions.vue", () => ({
   default: {
     name: "CellActions",
-    props: [
-      "column",
-      "row",
-      "selectedStreamFields",
-      "hideSearchTermActions",
-      "hideAi",
-    ],
+    props: ["column", "row", "selectedStreamFields", "hideSearchTermActions", "hideAi"],
     emits: ["copy", "add-search-term", "send-to-ai-chat"],
     template: `<div data-test="stub-cell-actions" />`,
   },
 }));
 
-// ─── TenstackTable stub — renders loading/empty/cell slots ──────────────────
-// Also renders cell-actions slot so CellActions can be exercised in tests.
+// ─── OTable stub — renders loading/empty/cell slots ─────────
+// Also renders the cell-hover-actions slot so CellActions can be exercised.
 // setup() exposes cellActionsColumnRef so each test can control column.id — the
 // component's @copy handler uses column.id + row[column.id] from the slot scope,
 // not the event args emitted by CellActions.
-vi.mock("@/components/TenstackTable.vue", () => ({
+vi.mock("@/lib/core/Table/OTable.vue", () => ({
   default: {
-    name: "TenstackTable",
+    name: "OTable",
     props: [
       "columns",
-      "rows",
+      "data",
       "rowClass",
+      "getRowStatusColor",
       "loading",
       "sortBy",
       "sortOrder",
       "sortFieldMap",
+      "sorting",
       "rowHeight",
+      "virtualScroll",
+      "fillHeight",
+      "scrollEl",
+      "scrollMargin",
       "enableColumnReorder",
-      "enableRowExpand",
-      "enableTextHighlight",
-      "enableCellActions",
-      "enableStatusBar",
       "defaultColumns",
+      "showGlobalFilter",
       "selectedStreamFields",
+      "wrap",
     ],
-    emits: [
-      "click:data-row",
-      "sort-change",
-      "closeColumn",
-      "update:columnOrder",
-    ],
+    emits: ["row-click", "row-auxclick", "sort-change", "close-column", "column-order-change"],
     setup() {
       return { cellActionsColumn: cellActionsColumnRef };
     },
-    // Mirror the real slot behaviour used by TracesSearchResultList.
-    // Also render cell slots for the first row so slot-split tests can assert on rendered output.
+    // Mirror the loading skeleton + cell slots so slot-split tests can assert on
+    // rendered output.
     template: `
       <div data-test="stub-traces-table">
-        <slot v-if="loading && (!rows || rows.length === 0)" name="loading" />
-        <slot v-else name="empty" />
-        <template v-if="rows && rows.length">
-          <div data-test="stub-cell-span_status"><slot name="cell-span_status" :item="rows[0]" /></div>
-          <div data-test="stub-cell-status"><slot name="cell-status" :item="rows[0]" /></div>
+        <div v-if="loading && (!$slots.loading)" data-test="tenstack-table-skeleton-body">Skeleton loading...</div>
+        <slot v-if="loading && (!data || data.length === 0) && $slots.loading" name="loading" />
+        <slot v-else-if="!loading" name="empty" />
+        <template v-if="data && data.length">
+          <div data-test="stub-cell-operation_name"><slot name="cell-operation_name" :row="data[0]" /></div>
+          <div data-test="stub-cell-span_status"><slot name="cell-span_status" :row="data[0]" /></div>
+          <div data-test="stub-cell-status"><slot name="cell-status" :row="data[0]" /></div>
           <div data-test="stub-cell-actions-wrapper">
-            <slot name="cell-actions" :row="rows[0]" :column="cellActionsColumn" :active="true" />
+            <slot name="cell-hover-actions" :row="data[0]" :column="cellActionsColumn" :active="true" />
           </div>
         </template>
       </div>
@@ -175,9 +171,13 @@ vi.mock("./SpanStatusCodeBadge.vue", () => ({
   },
 }));
 
-import TracesSearchResultList from "./TracesSearchResultList.vue";
+// Reka UI portals menu content into <body>; render it inline so tests can query it.
+vi.mock("reka-ui", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("reka-ui")>();
+  return { ...actual, ContextMenuPortal: actual.ContextMenuContent };
+});
 
-installQuasar();
+import TracesSearchResultList from "./TracesSearchResultList.vue";
 
 const makeHit = (id: string, errors = 0) => ({
   trace_id: id,
@@ -204,21 +204,72 @@ describe("TracesSearchResultList", () => {
     cellActionsColumnRef.id = undefined;
   });
 
-  const mount_ = (
-    props: { hits: any[]; loading: boolean } & Record<string, any>,
-  ) =>
+  const mount_ = (props: { hits: any[]; loading: boolean } & Record<string, any>) =>
     mount(TracesSearchResultList, {
       props: props as any,
       global: { plugins: [i18n, store] },
     });
 
+  // ─── Wrap toggle ──────────────────────────────────────────────────────────
+  //
+  // Long operation names are the reason this exists: a trace or span name is
+  // often the widest thing on the row, and clipping it hides the part that
+  // distinguishes one entry from the next. Same affordance the logs table has.
+  describe("wrap", () => {
+    const row = {
+      trace_id: "t1",
+      operation_name: "GET /api/v2/organizations/default/very/long/operation/name/that/overflows",
+      service_name: "svc",
+      duration: 1234,
+      spans: 3,
+      errors: 0,
+      start_time: 1,
+    };
+
+    // Columns come from the shared searchObj, not props — without them the
+    // table renders no cells and the assertions below would pass vacuously.
+    beforeEach(() => {
+      sharedSearchObj.data.resultGrid.columns = [
+        { id: "operation_name" },
+        { id: "service_name" },
+        { id: "duration" },
+      ];
+      sharedSearchObj.data.stream.selectedFields = ["operation_name", "service_name", "duration"];
+    });
+
+    it("does not wrap by default", () => {
+      wrapper = mount_({ hits: [row], loading: false });
+      const table = wrapper.findComponent({ name: "OTable" });
+      expect(table.props("wrap")).toBeFalsy();
+    });
+
+    it("passes the wrap flag down to the table", () => {
+      wrapper = mount_({ hits: [row], loading: false, wrap: true });
+      const table = wrapper.findComponent({ name: "OTable" });
+      expect(table.props("wrap")).toBe(true);
+    });
+
+    // The operation-name cell clips with `truncate` of its own, which would
+    // survive the table-level wrap and keep the name cut off.
+    it("stops truncating the operation name when wrapping", () => {
+      wrapper = mount_({ hits: [row], loading: false, wrap: true });
+      const cell = wrapper.find('[data-test="trace-row-operation-name"]');
+      expect(cell.exists()).toBe(true);
+      expect(cell.classes()).not.toContain("truncate");
+    });
+
+    it("still truncates the operation name when not wrapping", () => {
+      wrapper = mount_({ hits: [row], loading: false, wrap: false });
+      const cell = wrapper.find('[data-test="trace-row-operation-name"]');
+      expect(cell.classes()).toContain("truncate");
+    });
+  });
+
   // ─── Loading state ────────────────────────────────────────────────────────
   describe("loading state", () => {
-    it("shows a spinner while loading", () => {
+    it("shows skeleton while loading", () => {
       wrapper = mount_({ hits: [], loading: true });
-      expect(
-        wrapper.findComponent({ name: "QSpinnerHourglass" }).exists(),
-      ).toBe(true);
+      expect(wrapper.find('[data-test="tenstack-table-skeleton-body"]').exists()).toBe(true);
     });
 
     // The component uses v-show="hasResults || loading" on the table wrapper, so
@@ -226,9 +277,7 @@ describe("TracesSearchResultList", () => {
     // It is only absent from the DOM when noResults is true (searchPerformed && !loading && empty).
     it.skip("hides the table wrapper while loading", () => {
       wrapper = mount_({ hits: [], loading: true });
-      expect(wrapper.find('[data-test="traces-table-wrapper"]').exists()).toBe(
-        false,
-      );
+      expect(wrapper.find('[data-test="traces-table-wrapper"]').exists()).toBe(false);
     });
 
     it("hides the empty state while loading", () => {
@@ -246,16 +295,14 @@ describe("TracesSearchResultList", () => {
 
     it("does not show spinner in empty state", () => {
       wrapper = mount_({ hits: [], loading: false, searchPerformed: true });
-      expect(
-        wrapper.findComponent({ name: "QSpinnerHourglass" }).exists(),
-      ).toBe(false);
+      expect(wrapper.find('[data-test="traces-search-result-loading-indicator"]').exists()).toBe(
+        false,
+      );
     });
 
     it("does not show the table in empty state", () => {
       wrapper = mount_({ hits: [], loading: false, searchPerformed: true });
-      expect(wrapper.find('[data-test="traces-table-wrapper"]').exists()).toBe(
-        false,
-      );
+      expect(wrapper.find('[data-test="traces-table-wrapper"]').exists()).toBe(false);
     });
 
     it("does not show no-results message when searchPerformed is false", () => {
@@ -270,16 +317,14 @@ describe("TracesSearchResultList", () => {
 
     it("shows the table wrapper when hits exist", () => {
       wrapper = mount_({ hits, loading: false, searchPerformed: true });
-      expect(wrapper.find('[data-test="traces-table-wrapper"]').exists()).toBe(
-        true,
-      );
+      expect(wrapper.find('[data-test="traces-table-wrapper"]').exists()).toBe(true);
     });
 
     it("does not show spinner when hits exist", () => {
       wrapper = mount_({ hits, loading: false, searchPerformed: true });
-      expect(
-        wrapper.findComponent({ name: "QSpinnerHourglass" }).exists(),
-      ).toBe(false);
+      expect(wrapper.find('[data-test="traces-search-result-loading-indicator"]').exists()).toBe(
+        false,
+      );
     });
 
     it("does not show the no-results message when hits exist", () => {
@@ -288,13 +333,132 @@ describe("TracesSearchResultList", () => {
     });
   });
 
+  // ─── Open in a new tab ────────────────────────────────────────────────────
+  describe("open in new tab", () => {
+    const hit = makeHit("t-new-tab");
+    const href = (row: any) => `/web/traces/trace?trace_id=${row.trace_id}`;
+
+    beforeEach(() => {
+      sharedSearchObj.data.resultGrid.columns = [{ id: "operation_name" }];
+    });
+
+    it("renders the operation name as a real link to the trace", () => {
+      wrapper = mount_({ hits: [hit], loading: false, rowHref: href });
+      const link = wrapper.find('[data-test="trace-row-link"]');
+      expect(link.exists()).toBe(true);
+      expect(link.element.tagName).toBe("A");
+      expect(link.attributes("href")).toBe("/web/traces/trace?trace_id=t-new-tab");
+    });
+
+    it("keeps the link out of the tab order because the row is already focusable", () => {
+      wrapper = mount_({ hits: [hit], loading: false, rowHref: href });
+      expect(wrapper.find('[data-test="trace-row-link"]').attributes("tabindex")).toBe("-1");
+    });
+
+    it("keeps the in-app open on a plain click and blocks the full page load", async () => {
+      wrapper = mount_({ hits: [hit], loading: false, rowHref: href });
+      const event = new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 });
+      wrapper.find('[data-test="trace-row-link"]').element.dispatchEvent(event);
+      expect(event.defaultPrevented).toBe(true);
+      expect(wrapper.emitted("row-click")![0]).toEqual([hit]);
+      expect(wrapper.emitted("open-in-new-tab")).toBeFalsy();
+    });
+
+    it("leaves a ctrl/cmd click on the link to the browser", () => {
+      wrapper = mount_({ hits: [hit], loading: false, rowHref: href });
+      const event = new MouseEvent("click", {
+        bubbles: true,
+        cancelable: true,
+        button: 0,
+        ctrlKey: true,
+      });
+      wrapper.find('[data-test="trace-row-link"]').element.dispatchEvent(event);
+      expect(event.defaultPrevented).toBe(false);
+      expect(wrapper.emitted("row-click")).toBeFalsy();
+    });
+
+    it("opens a new tab on ctrl/cmd click anywhere on the row", async () => {
+      wrapper = mount_({ hits: [hit], loading: false, rowHref: href });
+      const table = wrapper.findComponent({ name: "OTable" });
+      await table.vm.$emit("row-click", hit, { ctrlKey: true });
+      await table.vm.$emit("row-click", hit, { metaKey: true });
+      expect(wrapper.emitted("open-in-new-tab")).toEqual([[hit], [hit]]);
+      expect(wrapper.emitted("row-click")).toBeFalsy();
+    });
+
+    it("renders no link and keeps ctrl click as a row click when the parent gives no href", async () => {
+      wrapper = mount_({ hits: [hit], loading: false });
+      expect(wrapper.find('a[data-test="trace-row-link"]').exists()).toBe(false);
+      const table = wrapper.findComponent({ name: "OTable" });
+      await table.vm.$emit("row-click", hit, { ctrlKey: true });
+      expect(wrapper.emitted("row-click")![0]).toEqual([hit]);
+      expect(wrapper.emitted("open-in-new-tab")).toBeFalsy();
+    });
+
+    it("opens a new tab on a middle click on the row", async () => {
+      wrapper = mount_({ hits: [hit], loading: false, rowHref: href });
+      const table = wrapper.findComponent({ name: "OTable" });
+      await table.vm.$emit("row-auxclick", hit, { button: 1 });
+      expect(wrapper.emitted("open-in-new-tab")![0]).toEqual([hit]);
+    });
+
+    it("ignores a middle click on the row when the parent gives no href", async () => {
+      wrapper = mount_({ hits: [hit], loading: false });
+      const table = wrapper.findComponent({ name: "OTable" });
+      await table.vm.$emit("row-auxclick", hit, { button: 1 });
+      expect(wrapper.emitted("open-in-new-tab")).toBeFalsy();
+    });
+
+    describe("context menu", () => {
+      const openMenu = async (props: Record<string, any>) => {
+        wrapper = mount(TracesSearchResultList, {
+          props: { hits: [hit], loading: false, ...props } as any,
+          global: { plugins: [i18n, store] },
+          attachTo: document.body,
+        });
+        const cell = document.createElement("td");
+        cell.setAttribute("data-test", "o2-table-cell-operation_name");
+        wrapper.find(".contents").element.appendChild(cell);
+        cell.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+        // The table records the right-clicked cell after the capture-phase reset, as in the app.
+        const table = wrapper.findComponent({ name: "OTable" });
+        await table.vm.$emit("cell-contextmenu", {
+          columnId: "operation_name",
+          row: hit,
+          value: "x",
+        });
+        await nextTick();
+        await nextTick();
+        await flushPromises();
+      };
+      const item = () =>
+        wrapper.element.querySelector('[data-test="trace-context-menu-open-new-tab"]');
+
+      it("offers open in new tab with an href and emits the right-clicked row", async () => {
+        await openMenu({ rowHref: href });
+        expect(item()).not.toBeNull();
+        item()!.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+        await flushPromises();
+        expect(wrapper.emitted("open-in-new-tab")![0]).toEqual([hit]);
+      });
+
+      it("omits open in new tab when the parent gives no href", async () => {
+        await openMenu({});
+        expect(
+          wrapper.element.querySelector('[data-test="trace-context-menu-field"]'),
+        ).not.toBeNull();
+        expect(item()).toBeNull();
+      });
+    });
+  });
+
   // ─── Events ───────────────────────────────────────────────────────────────
   describe("events", () => {
     it("re-emits row-click from TracesTable", async () => {
       const hits = [makeHit("t1")];
       wrapper = mount_({ hits, loading: false });
-      const table = wrapper.findComponent({ name: "TenstackTable" });
-      await table.vm.$emit("click:data-row", hits[0]);
+      const table = wrapper.findComponent({ name: "OTable" });
+      await table.vm.$emit("row-click", hits[0]);
       expect(wrapper.emitted("row-click")).toBeTruthy();
       expect(wrapper.emitted("row-click")![0]).toEqual([hits[0]]);
     });
@@ -304,37 +468,42 @@ describe("TracesSearchResultList", () => {
     it.skip("re-emits load-more from TracesTable", async () => {
       const hits = [makeHit("t1")];
       wrapper = mount_({ hits, loading: false });
-      const table = wrapper.findComponent({ name: "TenstackTable" });
+      const table = wrapper.findComponent({ name: "OTable" });
       await table.vm.$emit("load-more");
       expect(wrapper.emitted("load-more")).toBeTruthy();
     });
   });
 
-  // ─── Row error class ──────────────────────────────────────────────────────
-  describe("row error class", () => {
-    it("passes a rowClass function to TracesTable", () => {
-      wrapper = mount_({ hits: [makeHit("t1")], loading: false });
-      const table = wrapper.findComponent({ name: "TenstackTable" });
-      const rowClassFn = table.props("rowClass") as (row: any) => string;
-      expect(typeof rowClassFn).toBe("function");
-    });
+  // ─── Row error status bar ─────────────────────────────────────────────────
+  describe("row error status bar", () => {
+    const ERROR_BAR = "var(--color-log-severity-error-indicator)";
+    const statusColorFn = (w: any) =>
+      w.findComponent({ name: "OTable" }).props("getRowStatusColor") as (
+        row: any,
+      ) => string | undefined;
 
-    it("returns 'oz-table__row--error' for rows with errors", () => {
+    it("does not mark rows through a row class", () => {
       wrapper = mount_({ hits: [makeHit("t1", 2)], loading: false });
-      const table = wrapper.findComponent({ name: "TenstackTable" });
-      const rowClassFn = table.props("rowClass") as (row: any) => string;
-      expect(rowClassFn(makeHit("t1", 2))).toBe("oz-table__row--error");
+      expect(wrapper.findComponent({ name: "OTable" }).props("rowClass")).toBeUndefined();
     });
 
-    it("returns empty string for rows without errors", () => {
+    it("gives rows with errors the Logs error status colour", () => {
+      wrapper = mount_({ hits: [makeHit("t1", 2)], loading: false });
+      expect(statusColorFn(wrapper)(makeHit("t1", 2))).toBe(ERROR_BAR);
+    });
+
+    it("gives rows without errors no status colour", () => {
       wrapper = mount_({ hits: [makeHit("t1", 0)], loading: false });
-      const table = wrapper.findComponent({ name: "TenstackTable" });
-      const rowClassFn = table.props("rowClass") as (row: any) => string;
-      expect(rowClassFn(makeHit("t1", 0))).toBe("");
+      expect(statusColorFn(wrapper)(makeHit("t1", 0))).toBeUndefined();
     });
   });
 
-  describe("row error class — spans mode", () => {
+  describe("row error status bar — spans mode", () => {
+    const ERROR_BAR = "var(--color-log-severity-error-indicator)";
+    const statusColorFn = (w: any) =>
+      w.findComponent({ name: "OTable" }).props("getRowStatusColor") as (
+        row: any,
+      ) => string | undefined;
     const makeSpanHit = (id: string, span_status = "OK") => ({
       trace_id: id,
       service_name: "frontend",
@@ -346,42 +515,19 @@ describe("TracesSearchResultList", () => {
       start_time: Date.now() * 1_000_000,
     });
 
-    it("uses span_status='ERROR' for error class in spans mode", () => {
-      wrapper = mount_({
-        hits: [makeSpanHit("s1")],
-        loading: false,
-        searchMode: "spans",
-      });
-      const table = wrapper.findComponent({ name: "TenstackTable" });
-      const rowClassFn = table.props("rowClass") as (row: any) => string;
-      expect(rowClassFn(makeSpanHit("s1", "ERROR"))).toBe(
-        "oz-table__row--error",
-      );
+    it("uses span_status='ERROR' for the error bar in spans mode", () => {
+      wrapper = mount_({ hits: [makeSpanHit("s1")], loading: false, searchMode: "spans" });
+      expect(statusColorFn(wrapper)(makeSpanHit("s1", "ERROR"))).toBe(ERROR_BAR);
     });
 
-    it("returns empty string for non-error span_status in spans mode", () => {
-      wrapper = mount_({
-        hits: [makeSpanHit("s1")],
-        loading: false,
-        searchMode: "spans",
-      });
-      const table = wrapper.findComponent({ name: "TenstackTable" });
-      const rowClassFn = table.props("rowClass") as (row: any) => string;
-      expect(rowClassFn(makeSpanHit("s1", "OK"))).toBe("");
+    it("gives non-error spans no status colour in spans mode", () => {
+      wrapper = mount_({ hits: [makeSpanHit("s1")], loading: false, searchMode: "spans" });
+      expect(statusColorFn(wrapper)(makeSpanHit("s1", "OK"))).toBeUndefined();
     });
 
-    it("uses errors count (not span_status) for error class in traces mode", () => {
-      wrapper = mount_({
-        hits: [makeHit("t1", 0)],
-        loading: false,
-        searchMode: "traces",
-      });
-      const table = wrapper.findComponent({ name: "TenstackTable" });
-      const rowClassFn = table.props("rowClass") as (row: any) => string;
-      // traces mode: errors > 0 triggers error class
-      expect(rowClassFn({ ...makeHit("t1", 2), span_status: "OK" })).toBe(
-        "oz-table__row--error",
-      );
+    it("uses errors count (not span_status) for the error bar in traces mode", () => {
+      wrapper = mount_({ hits: [makeHit("t1", 0)], loading: false, searchMode: "traces" });
+      expect(statusColorFn(wrapper)({ ...makeHit("t1", 2), span_status: "OK" })).toBe(ERROR_BAR);
     });
   });
 
@@ -405,11 +551,7 @@ describe("TracesSearchResultList", () => {
         { id: "duration" },
         { id: "span_status" },
       ];
-      sharedSearchObj.data.stream.selectedFields = [
-        "service_name",
-        "duration",
-        "span_status",
-      ];
+      sharedSearchObj.data.stream.selectedFields = ["service_name", "duration", "span_status"];
     });
 
     afterEach(() => {
@@ -425,14 +567,11 @@ describe("TracesSearchResultList", () => {
         sortOrder: "asc",
         searchMode: "spans" as any,
       });
-      const table = wrapper.findComponent({ name: "TenstackTable" });
-      await table.vm.$emit("closeColumn", { id: "span_status" });
+      const table = wrapper.findComponent({ name: "OTable" });
+      await table.vm.$emit("close-column", { id: "span_status" });
 
       expect(wrapper.emitted("sort-change")).toBeTruthy();
-      expect(wrapper.emitted("sort-change")![0]).toEqual([
-        "start_time",
-        "desc",
-      ]);
+      expect(wrapper.emitted("sort-change")![0]).toEqual(["start_time", "desc"]);
     });
 
     it("should NOT emit sort-change when the closed column is NOT the active sort column", async () => {
@@ -443,8 +582,8 @@ describe("TracesSearchResultList", () => {
         sortOrder: "desc",
         searchMode: "spans" as any,
       });
-      const table = wrapper.findComponent({ name: "TenstackTable" });
-      await table.vm.$emit("closeColumn", { id: "span_status" });
+      const table = wrapper.findComponent({ name: "OTable" });
+      await table.vm.$emit("close-column", { id: "span_status" });
 
       expect(wrapper.emitted("sort-change")).toBeFalsy();
     });
@@ -457,17 +596,82 @@ describe("TracesSearchResultList", () => {
         sortOrder: "desc",
         searchMode: "spans" as any,
       });
-      const table = wrapper.findComponent({ name: "TenstackTable" });
-      await table.vm.$emit("closeColumn", { id: "span_status" });
+      const table = wrapper.findComponent({ name: "OTable" });
+      await table.vm.$emit("close-column", { id: "span_status" });
 
-      expect(sharedSearchObj.data.stream.selectedFields).not.toContain(
-        "span_status",
+      expect(sharedSearchObj.data.stream.selectedFields).not.toContain("span_status");
+      expect(sharedSearchObj.data.resultGrid.columns.some((c: any) => c.id === "span_status")).toBe(
+        false,
       );
-      expect(
-        sharedSearchObj.data.resultGrid.columns.some(
-          (c: any) => c.id === "span_status",
-        ),
-      ).toBe(false);
+    });
+  });
+
+  describe("onCloseColumn — fill column", () => {
+    afterEach(() => {
+      sharedSearchObj.data.resultGrid.columns = [];
+      sharedSearchObj.data.stream.selectedFields = [];
+    });
+
+    it("hands the remaining width to the new last column when the last one is closed", async () => {
+      sharedSearchObj.data.resultGrid.columns = [
+        { id: "service_name", size: 160, meta: {} },
+        { id: "duration", size: 120, meta: {} },
+        { id: "method", size: 160, minSize: 160, meta: { autoWidth: true, fillRemaining: true } },
+      ];
+      sharedSearchObj.data.stream.selectedFields = ["service_name", "duration", "method"];
+      wrapper = mount_({ hits: [makeHit("t1")], loading: false, searchMode: "spans" as any });
+      await wrapper.findComponent({ name: "OTable" }).vm.$emit("close-column", { id: "method" });
+
+      const last = sharedSearchObj.data.resultGrid.columns.at(-1);
+      expect(last.id).toBe("duration");
+      expect(last.meta.fillRemaining).toBe(true);
+      expect(last.minSize).toBe(120);
+    });
+  });
+
+  describe("onColumnReorder — fill column", () => {
+    afterEach(() => {
+      sharedSearchObj.data.resultGrid.columns = [];
+      sharedSearchObj.data.stream.selectedFields = [];
+    });
+
+    const fillIds = () =>
+      sharedSearchObj.data.resultGrid.columns
+        .filter((c: any) => c.meta?.fillRemaining)
+        .map((c: any) => c.id);
+
+    const reorder = async (order: string[], searchMode = "spans") => {
+      sharedSearchObj.data.resultGrid.columns = [
+        { id: "service_name", size: 160, meta: {} },
+        { id: "span_status", size: 120, meta: {} },
+        { id: "_span_error", size: 240, meta: {} },
+        { id: "duration", size: 120, meta: {} },
+        { id: "method", size: 160, minSize: 160, meta: { autoWidth: true, fillRemaining: true } },
+      ];
+      sharedSearchObj.data.stream.selectedFields = [
+        "service_name",
+        "span_status",
+        "duration",
+        "method",
+      ];
+      wrapper = mount_({ hits: [makeHit("t1")], loading: false, searchMode: searchMode as any });
+      await wrapper.findComponent({ name: "OTable" }).vm.$emit("column-order-change", order);
+    };
+
+    it("moves the fill to the column dragged last and off the old filler", async () => {
+      await reorder(["service_name", "method", "span_status", "_span_error", "duration"]);
+
+      expect(fillIds()).toEqual(["duration"]);
+      const method = sharedSearchObj.data.resultGrid.columns.find((c: any) => c.id === "method");
+      expect(method.minSize).toBeUndefined();
+      expect(method.meta.autoWidth).toBeUndefined();
+    });
+
+    it("fills a Spans-view error column that is dragged last", async () => {
+      await reorder(["service_name", "span_status", "duration", "method", "_span_error"]);
+
+      expect(fillIds()).toEqual(["_span_error"]);
+      expect(sharedSearchObj.data.resultGrid.columns.at(-1).id).toBe("_span_error");
     });
   });
 
@@ -489,9 +693,7 @@ describe("TracesSearchResultList", () => {
       wrapper = mount_({ hits: [makeSpanHit("s1")], loading: false } as any);
       const cell = wrapper.find('[data-test="stub-cell-span_status"]');
       expect(cell.exists()).toBe(true);
-      expect(cell.findComponent({ name: "SpanStatusPill" }).exists()).toBe(
-        true,
-      );
+      expect(cell.findComponent({ name: "SpanStatusPill" }).exists()).toBe(true);
     });
 
     it("passes item.span_status to SpanStatusPill in #cell-span_status slot", () => {
@@ -507,33 +709,25 @@ describe("TracesSearchResultList", () => {
       wrapper = mount_({ hits: [makeSpanHit("s1")], loading: false } as any);
       const cell = wrapper.find('[data-test="stub-cell-status"]');
       expect(cell.exists()).toBe(true);
-      expect(cell.findComponent({ name: "TraceStatusCell" }).exists()).toBe(
-        true,
-      );
+      expect(cell.findComponent({ name: "TraceStatusCell" }).exists()).toBe(true);
     });
 
     it("does NOT render SpanStatusPill inside #cell-status slot", () => {
       wrapper = mount_({ hits: [makeSpanHit("s1")], loading: false } as any);
       const statusCell = wrapper.find('[data-test="stub-cell-status"]');
-      expect(
-        statusCell.findComponent({ name: "SpanStatusPill" }).exists(),
-      ).toBe(false);
+      expect(statusCell.findComponent({ name: "SpanStatusPill" }).exists()).toBe(false);
     });
 
     it("does NOT render TraceStatusCell inside #cell-span_status slot", () => {
       wrapper = mount_({ hits: [makeSpanHit("s1")], loading: false } as any);
-      const spanStatusCell = wrapper.find(
-        '[data-test="stub-cell-span_status"]',
-      );
-      expect(
-        spanStatusCell.findComponent({ name: "TraceStatusCell" }).exists(),
-      ).toBe(false);
+      const spanStatusCell = wrapper.find('[data-test="stub-cell-span_status"]');
+      expect(spanStatusCell.findComponent({ name: "TraceStatusCell" }).exists()).toBe(false);
     });
   });
 
   // ─── copyToClipboard — span_kind translation ──────────────────────────────
   // The component's @copy handler is an inline expression:
-  //   @copy="copyToClipboard(column.id, row[column.id])"
+  //   @copy="copyToClipboard(column.id, t, row[column.id])"
   // It uses column.id and row[column.id] from the slot scope — it does NOT
   // forward the args emitted by CellActions.  Each test therefore:
   //   1. Sets cellActionsColumnRef.id to the target field before mounting
@@ -550,7 +744,7 @@ describe("TracesSearchResultList", () => {
       const cellActions = wrapper.findComponent({ name: "CellActions" });
       expect(cellActions.exists()).toBe(true);
       await cellActions.vm.$emit("copy");
-      expect(mockQCopyToClipboard).toHaveBeenCalledWith("Server");
+      expect(mockQCopyToClipboard).toHaveBeenCalledWith("Server", expect.any(Function));
     });
 
     it("should copy the raw value when field is span_kind and value is not in the map", async () => {
@@ -563,7 +757,7 @@ describe("TracesSearchResultList", () => {
       const cellActions = wrapper.findComponent({ name: "CellActions" });
       expect(cellActions.exists()).toBe(true);
       await cellActions.vm.$emit("copy");
-      expect(mockQCopyToClipboard).toHaveBeenCalledWith("99");
+      expect(mockQCopyToClipboard).toHaveBeenCalledWith("99", expect.any(Function));
     });
 
     it("should copy the raw value without translation when field is not span_kind", async () => {
@@ -576,7 +770,7 @@ describe("TracesSearchResultList", () => {
       const cellActions = wrapper.findComponent({ name: "CellActions" });
       expect(cellActions.exists()).toBe(true);
       await cellActions.vm.$emit("copy");
-      expect(mockQCopyToClipboard).toHaveBeenCalledWith("2");
+      expect(mockQCopyToClipboard).toHaveBeenCalledWith("2", expect.any(Function));
     });
   });
 
@@ -592,15 +786,8 @@ describe("TracesSearchResultList", () => {
       const cellActions = wrapper.findComponent({ name: "CellActions" });
       expect(cellActions.exists()).toBe(true);
       // value "2" maps to "Server"
-      await cellActions.vm.$emit(
-        "add-search-term",
-        "span_kind",
-        "2",
-        "include",
-      );
-      expect(sharedSearchObj.data.stream.addToFilter).toContain(
-        "span_kind = 'Server'",
-      );
+      await cellActions.vm.$emit("add-search-term", "span_kind", "2", "include");
+      expect(sharedSearchObj.data.stream.addToFilter).toContain("span_kind = 'Server'");
     });
 
     it("should include raw value in filter when field is span_kind and value is not in the map", async () => {
@@ -608,15 +795,8 @@ describe("TracesSearchResultList", () => {
       const cellActions = wrapper.findComponent({ name: "CellActions" });
       expect(cellActions.exists()).toBe(true);
       // value "99" has no mapping — raw string used in filter
-      await cellActions.vm.$emit(
-        "add-search-term",
-        "span_kind",
-        "99",
-        "include",
-      );
-      expect(sharedSearchObj.data.stream.addToFilter).toContain(
-        "span_kind = '99'",
-      );
+      await cellActions.vm.$emit("add-search-term", "span_kind", "99", "include");
+      expect(sharedSearchObj.data.stream.addToFilter).toContain("span_kind = '99'");
     });
 
     it("should include raw value without translation when field is not span_kind", async () => {
@@ -624,89 +804,62 @@ describe("TracesSearchResultList", () => {
       const cellActions = wrapper.findComponent({ name: "CellActions" });
       expect(cellActions.exists()).toBe(true);
       // non-span_kind field — no translation
-      await cellActions.vm.$emit(
-        "add-search-term",
-        "service_name",
-        "my-svc",
-        "include",
-      );
-      expect(sharedSearchObj.data.stream.addToFilter).toContain(
-        "service_name = 'my-svc'",
-      );
+      await cellActions.vm.$emit("add-search-term", "service_name", "my-svc", "include");
+      expect(sharedSearchObj.data.stream.addToFilter).toContain("service_name = 'my-svc'");
     });
 
     it("should use != operator for exclude action", async () => {
       wrapper = mount_({ hits: [hit], loading: false });
       const cellActions = wrapper.findComponent({ name: "CellActions" });
       expect(cellActions.exists()).toBe(true);
-      await cellActions.vm.$emit(
-        "add-search-term",
-        "span_kind",
-        "2",
-        "exclude",
-      );
-      expect(sharedSearchObj.data.stream.addToFilter).toContain(
-        "span_kind != 'Server'",
-      );
+      await cellActions.vm.$emit("add-search-term", "span_kind", "2", "exclude");
+      expect(sharedSearchObj.data.stream.addToFilter).toContain("span_kind != 'Server'");
     });
 
     it("should use fieldValue directly for start_time without needing a row shadow field", async () => {
       wrapper = mount_({ hits: [hit], loading: false });
       const cellActions = wrapper.findComponent({ name: "CellActions" });
       expect(cellActions.exists()).toBe(true);
-      await cellActions.vm.$emit(
-        "add-search-term",
-        "start_time",
-        "1700000000123456789",
-        "include",
-      );
-      expect(sharedSearchObj.data.stream.addToFilter).toBe(
-        "start_time = '1700000000123456789'",
-      );
+      await cellActions.vm.$emit("add-search-term", "start_time", "1700000000123456789", "include");
+      expect(sharedSearchObj.data.stream.addToFilter).toBe("start_time = '1700000000123456789'");
     });
 
     it("should use fieldValue directly for end_time without needing a row shadow field", async () => {
       wrapper = mount_({ hits: [hit], loading: false });
       const cellActions = wrapper.findComponent({ name: "CellActions" });
       expect(cellActions.exists()).toBe(true);
-      await cellActions.vm.$emit(
-        "add-search-term",
-        "end_time",
-        "1700000000987654321",
-        "include",
-      );
-      expect(sharedSearchObj.data.stream.addToFilter).toBe(
-        "end_time = '1700000000987654321'",
-      );
+      await cellActions.vm.$emit("add-search-term", "end_time", "1700000000987654321", "include");
+      expect(sharedSearchObj.data.stream.addToFilter).toBe("end_time = '1700000000987654321'");
     });
 
     it("should set is null filter when fieldValue is null for start_time", async () => {
       wrapper = mount_({ hits: [hit], loading: false });
       const cellActions = wrapper.findComponent({ name: "CellActions" });
       expect(cellActions.exists()).toBe(true);
-      await cellActions.vm.$emit(
-        "add-search-term",
-        "start_time",
-        "null",
-        "include",
-      );
-      expect(sharedSearchObj.data.stream.addToFilter).toBe(
-        "start_time is null",
-      );
+      await cellActions.vm.$emit("add-search-term", "start_time", "null", "include");
+      expect(sharedSearchObj.data.stream.addToFilter).toBe("start_time is null");
     });
 
     it("should set is null filter when fieldValue is null for a generic field", async () => {
       wrapper = mount_({ hits: [hit], loading: false });
       const cellActions = wrapper.findComponent({ name: "CellActions" });
       expect(cellActions.exists()).toBe(true);
+      await cellActions.vm.$emit("add-search-term", "service_name", "null", "include");
+      expect(sharedSearchObj.data.stream.addToFilter).toBe("service_name is null");
+    });
+
+    it("should double an embedded single quote instead of backslash-escaping it", async () => {
+      wrapper = mount_({ hits: [hit], loading: false });
+      const cellActions = wrapper.findComponent({ name: "CellActions" });
+      expect(cellActions.exists()).toBe(true);
       await cellActions.vm.$emit(
         "add-search-term",
         "service_name",
-        "null",
+        "notificationHandling's",
         "include",
       );
       expect(sharedSearchObj.data.stream.addToFilter).toBe(
-        "service_name is null",
+        "service_name = 'notificationHandling''s'",
       );
     });
   });

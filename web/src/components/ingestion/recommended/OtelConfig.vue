@@ -1,25 +1,40 @@
 <template>
-  <div>
-    <div class="q-pa-sm">
-      <div class="text-subtitle1 text-bold">OTLP HTTP</div>
-      <ContentCopy class="q-mt-sm" :content="getOtelHttpConfig" />
+  <div ref="root">
+    <div class="p-2 pt-1">
+      <div class="text-base font-bold font-medium">{{ t("ingestion.otlpHttp") }}</div>
+      <CredentialCodeBlock slug="otel-http" class="mt-2" :content="getOtelHttpConfig" />
     </div>
-    <div class="q-pa-md" v-if="config.isCloud == 'false'">
-      <div class="text-subtitle1 text-bold">OTLP gRPC</div>
-      <ContentCopy :content="getOtelGrpcConfig" />
+    <div class="p-3" v-if="showOtlpGrpc">
+      <div class="text-base font-bold font-medium">{{ t("ingestion.otlpGrpc") }}</div>
+      <CredentialCodeBlock slug="otel-grpc" :content="getOtelGrpcConfig" />
     </div>
+    <FirstEventStatus
+      v-if="org"
+      ref="bar"
+      :key="org"
+      class="p-3"
+      :org="org"
+      signal="traces"
+      snippet-kind="config"
+      config-tool="OpenTelemetry Collector"
+      @copy-command="copyHttpConfig"
+    />
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, ref, type Ref } from "vue";
-import type { Endpoint } from "@/ts/interfaces";
-import ContentCopy from "@/components/CopyContent.vue";
+import { computed, ref } from "vue";
 import { useStore } from "vuex";
-import { b64EncodeStandard, getEndPoint, getIngestionURL } from "../../../utils/zincutils";
-import config from "@/aws-exports";
+import CredentialCodeBlock from "@/components/ingestion/CredentialCodeBlock.vue";
+import FirstEventStatus from "@/components/ingestion/FirstEventStatus.vue";
+import { provideSnippetCopied } from "@/composables/firstEvent/firstEventCopied";
+import { getEndPoint, getIngestionURL } from "../../../utils/zincutils";
+import { useI18nTyped } from "@/types/i18n";
+import useOtlpGrpcVisibility from "@/composables/useOtlpGrpcVisibility";
+import { getOtelCollectorGrpcYaml } from "@/utils/otelCollectorConfig";
 
-const store = useStore();
+const { t } = useI18nTyped();
+const { isPrimaryCloud, showOtlpGrpc } = useOtlpGrpcVisibility();
 
 const props = defineProps({
   currOrgIdentifier: {
@@ -41,28 +56,13 @@ const endpoint: any = ref({
 const ingestionURL = getIngestionURL();
 endpoint.value = getEndPoint(ingestionURL);
 
-const accessKey = computed(() => {
-  return b64EncodeStandard(
-    `${props.currUserEmail}:${store.state.organizationData.organizationPasscode}`
-  );
-});
-
-const getOtelGrpcConfig = computed(() => {
-  return `exporters:
-  otlp/openobserve:
-      endpoint: ${endpoint.value.host}:5081
-      headers:
-        Authorization: "Basic [BASIC_PASSCODE]"
-        organization: ${props.currOrgIdentifier}
-        stream-name: default
-      tls:
-        insecure: true
-
-service:
-  telemetry:
-    logs:
-      level: warn`;
-});
+const getOtelGrpcConfig = computed(() =>
+  getOtelCollectorGrpcYaml({
+    orgIdentifier: props.currOrgIdentifier,
+    selfHostedHost: endpoint.value.host,
+    isPrimaryCloud: isPrimaryCloud.value,
+  }),
+);
 
 const getOtelHttpConfig = computed(() => {
   return `exporters:
@@ -77,6 +77,15 @@ service:
     logs:
       level: warn`;
 });
-</script>
 
-<style scoped></style>
+const store = useStore();
+const org = computed<string>(() => store.state.selectedOrganization?.identifier ?? "");
+const root = ref<HTMLElement | null>(null);
+const bar = ref<InstanceType<typeof FirstEventStatus> | null>(null);
+provideSnippetCopied(bar);
+// Re-copies through the HTTP block, so the clipboard, the toast and snippet_copied match a click on it.
+const copyHttpConfig = () =>
+  root.value
+    ?.querySelector<HTMLElement>('[data-test="ingestion-otel-http-code-block-copy-btn"]')
+    ?.click();
+</script>

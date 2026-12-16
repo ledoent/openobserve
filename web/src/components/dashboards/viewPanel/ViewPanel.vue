@@ -10,117 +10,169 @@
  distributed under the License is distributed on an "AS IS" BASIS,
  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
  See the License for the specific language governing permissions and
- limitations under the License. 
+ limitations under the License.
 -->
 
 <!-- eslint-disable vue/no-unused-components -->
 <template>
-  <div style="height: calc(100vh - 57px)" data-test="view-panel-screen">
-    <div class="flex justify-between items-center q-pa-md">
-      <div class="flex items-center q-table__title q-mr-md">
-        <span data-test="dashboard-viewpanel-title">
-          {{ dashboardPanelData.data.title }}
-        </span>
+  <div class="flex h-full flex-col overflow-hidden" data-test="view-panel-screen">
+    <div class="flex items-center justify-between p-3 max-md:flex-wrap max-md:gap-y-2">
+      <div
+        class="me-3 flex min-w-0 items-center text-xl tracking-[0.005em] max-md:me-0 max-md:flex-1 max-md:basis-full"
+      >
+        <OTruncatedText data-test="dashboard-viewpanel-title">
+          {{ panelTitle }}
+        </OTruncatedText>
+        <ExemplarToggle
+          v-if="viewExemplarsEligible"
+          class="ms-2 shrink-0"
+          :on="viewExemplarsOn"
+          :loading="panelSchemaRendererRef?.exemplarsStatus === 'loading'"
+          :count="panelSchemaRendererRef?.exemplarsCount ?? 0"
+          data-test="dashboard-viewpanel-exemplars-toggle"
+          @toggle="setViewExemplarOverride(!viewExemplarsOn)"
+        />
       </div>
-      <div class="flex items-center" style="gap: 0.5rem">
+      <div class="flex shrink-0 items-center gap-2 max-md:ms-auto">
         <!-- histogram interval for sql queries -->
         <HistogramIntervalDropDown
           v-if="!promqlMode && histogramFields.length"
           v-model="histogramInterval"
-          @update:modelValue="
-            (newValue: any) => {
-              histogramInterval = newValue.value;
-            }
-          "
-          class="viewpanel-icons"
-          style="width: 150px"
+          class="hover:bg-interactive-hover-bg h-7.5 w-37.5 transition-all duration-200"
           data-test="dashboard-viewpanel-histogram-interval-dropdown"
         />
 
         <DateTimePickerDashboard
-          v-model="selectedDate"
+          :model-value="pickedDate ?? selectedDate"
+          :auto-apply-dashboard="true"
           ref="dateTimePickerRef"
-          class="viewpanel-icons"
+          class="hover:bg-interactive-hover-bg h-7.5 min-h-7.5 transition-all duration-200"
           data-test="dashboard-viewpanel-date-time-picker"
           :disable="disable"
-          @hide="setTimeForVariables()"
+          calendar-presets
+          @update:model-value="timeGate.onPick"
+          @show="timeGate.onShow"
+          @hide="onTimePickerHide"
+          @timezone-change="timeGate.flush"
         />
         <AutoRefreshInterval
           v-model="refreshInterval"
           trigger
-          :min-refresh-interval="
-            store.state?.zoConfig?.min_auto_refresh_interval || 5
-          "
-          style="padding-left: 0px; padding-right: 0px"
+          :min-refresh-interval="store.state?.zoConfig?.min_auto_refresh_interval || 5"
           @trigger="refreshData"
-          class="viewpanel-icons"
+          class="hover:bg-interactive-hover-bg h-7.5 transition-all duration-200"
           data-test="dashboard-viewpanel-refresh-interval"
         />
-        <q-btn
-          v-if="
-            config.isEnterprise == 'true' &&
-            searchRequestTraceIds.length &&
-            disable
-          "
-          class="viewpanel-icons el-border"
-          outline
-          padding="xs"
-          no-caps
-          icon="cancel"
-          @click="cancelViewPanelQuery"
-          data-test="dashboard-viewpanel-cancel-btn"
-          color="negative"
-        >
-          <q-tooltip>
-            {{ t("panel.cancel") }}
-          </q-tooltip>
-        </q-btn>
-        <q-btn
-          v-else
-          class="viewpanel-icons el-border"
-          :outline="isVariablesChanged ? true : false"
-          padding="xs"
-          no-caps
-          icon="refresh"
-          @click="refreshData"
-          data-test="dashboard-viewpanel-refresh-data-btn"
-          :disable="disable"
-          :color="isVariablesChanged ? '' : 'warning'"
-          :text-color="store.state.theme == 'dark' ? 'white' : 'black'"
-        >
-          <q-tooltip>
-            {{
-              isVariablesChanged
-                ? "Refresh"
-                : "Refresh to apply latest variable changes"
-            }}
-          </q-tooltip>
-        </q-btn>
-        <q-btn
-          no-caps
+        <OButtonGroup class="shrink-0">
+          <OTooltip v-if="isCancelShown" :content="t('panel.cancel')" :disabled="!isMobile">
+            <OButton
+              variant="cancel-query"
+              :size="isMobile ? 'icon-toolbar' : 'sm-toolbar'"
+              @click="cancelViewPanelQuery"
+              :aria-label="t('panel.cancel')"
+              data-test="dashboard-viewpanel-cancel-btn"
+              :icon-left="isMobile ? 'cancel' : undefined"
+            >
+              <!-- Both labels share one grid cell: Cancel keeps the Refresh width and still fits a longer translation. -->
+              <span v-if="!isMobile" class="grid items-center justify-items-center">
+                <span
+                  class="invisible col-start-1 row-start-1 flex items-center gap-1.5"
+                  aria-hidden="true"
+                >
+                  <OIcon name="refresh" size="sm" />{{ t("dashboard.viewDashboard.refresh") }}
+                </span>
+                <span class="col-start-1 row-start-1">{{ t("panel.cancel") }}</span>
+              </span>
+            </OButton>
+          </OTooltip>
+          <!-- Wrapper mode: a child-mode tooltip would hover-bind only the icon, not the labelled button. -->
+          <OTooltip
+            v-else
+            :content="refreshTooltip"
+            :disabled="!isMobile && !isAutoRunOn && !showApplyHint"
+          >
+            <OButton
+              :variant="refreshVariant"
+              :size="isMobile ? 'icon-toolbar' : 'sm-toolbar'"
+              @click="refreshData"
+              :disabled="disable"
+              :aria-label="t('dashboard.viewDashboard.refresh')"
+              data-test="dashboard-viewpanel-refresh-data-btn"
+              :icon-left="isAutoRunOn ? 'autorenew' : 'refresh'"
+            >
+              <template v-if="!isMobile">{{ t("dashboard.viewDashboard.refresh") }}</template>
+            </OButton>
+          </OTooltip>
+          <ODropdown v-if="isAutoRunAvailable" align="end" side="bottom">
+            <template #trigger>
+              <OButton
+                :variant="refreshOptionsVariant"
+                size="icon-toolbar"
+                class="w-5!"
+                :disabled="disable"
+                :aria-label="t('dashboard.viewDashboard.moreRefreshOptions')"
+                data-test="dashboard-viewpanel-refresh-options-btn"
+                icon-left="arrow-drop-down"
+              />
+            </template>
+            <ODropdownItem
+              data-test="dashboard-viewpanel-refresh-item"
+              icon-left="refresh"
+              :disabled="disable"
+              @select="refreshData"
+            >
+              {{ t("common.refresh") }}
+            </ODropdownItem>
+            <ODropdownSeparator />
+            <ODropdownItem
+              data-test="dashboard-viewpanel-auto-run-toggle-btn"
+              @select="toggleAutoRun"
+            >
+              <template #icon-left>
+                <OIcon
+                  :name="isAutoRunOn ? 'autorenew' : 'sync-disabled'"
+                  size="sm"
+                  :class="isAutoRunOn ? 'text-accent' : ''"
+                />
+              </template>
+              <span>
+                <div class="font-medium">
+                  {{ isAutoRunOn ? t("search.turnOffLiveMode") : t("search.turnOnLiveMode") }}
+                </div>
+                <div class="text-text-secondary text-xs">
+                  {{ t("dashboard.viewDashboard.autoRunDescription") }}
+                </div>
+                <div
+                  class="text-text-secondary text-xs"
+                  data-test="dashboard-viewpanel-auto-run-scope"
+                >
+                  {{ t("dashboard.viewDashboard.autoRunScope") }}
+                </div>
+              </span>
+            </ODropdownItem>
+          </ODropdown>
+        </OButtonGroup>
+        <OButton
+          :aria-label="t('common.close')"
+          variant="outline"
+          size="icon-toolbar"
           @click="goBack"
-          padding="xs"
-          class="viewpanel-icons el-border"
-          flat
-          icon="close"
           data-test="dashboard-viewpanel-close-btn"
-        />
+          icon-left="close"
+        >
+        </OButton>
       </div>
     </div>
-    <q-separator></q-separator>
-    <div class="row" style="height: calc(100vh - 130px); overflow: hidden">
-      <div class="col" style="width: 100%; height: 100%">
-        <div class="row" style="height: 100%">
-          <div class="col" style="height: 100%">
-            <div class="layout-panel-container col" style="height: 100%">
+    <OSeparator />
+    <div class="flex flex-1 overflow-hidden">
+      <div class="flex h-full w-full flex-col">
+        <div class="flex h-full w-full">
+          <div class="flex h-full w-full flex-col">
+            <div class="flex h-full flex-col">
               <VariablesValueSelector
                 :variablesConfig="currentDashboardData.data?.variables"
-                :showDynamicFilters="
-                  currentDashboardData.data?.variables?.showDynamicFilters
-                "
-                :selectedTimeDate="
-                  dateTimeForVariables || dashboardPanelData.meta.dateTime
-                "
+                :showDynamicFilters="currentDashboardData.data?.variables?.showDynamicFilters"
+                :selectedTimeDate="dateTimeForVariables || dashboardPanelData.meta.dateTime"
                 :initialVariableValues="getInitialVariablesData()"
                 @variablesData="variablesDataUpdated"
                 data-test="dashboard-viewpanel-variables-value-selector"
@@ -128,59 +180,84 @@
                 :tabId="currentTabId"
                 :panelId="currentPanelId"
               />
-              <div style="flex: 1; overflow: hidden">
+              <div class="flex min-h-0 flex-1 flex-col overflow-hidden">
                 <div
-                  class="tw:flex tw:justify-end tw:mr-2 tw:items-center"
+                  class="me-2 flex shrink-0 items-center justify-end"
                   data-test="view-panel-last-refreshed-at"
                 >
+                  <PanelViewToggle
+                    v-if="showDataViewToggle"
+                    v-model="previewView"
+                    class="my-2 ms-2 me-auto"
+                    data-test-prefix="dashboard-viewpanel"
+                  />
                   <!-- Error/Warning tooltips -->
                   <PanelErrorButtons
                     :error="errorMessage"
                     :maxQueryRangeWarning="maxQueryRangeWarning"
-                    :limitNumberOfSeriesWarningMessage="
-                      limitNumberOfSeriesWarningMessage
-                    "
-                    :isCachedDataDifferWithCurrentTimeRange="
-                      isCachedDataDifferWithCurrentTimeRange
-                    "
+                    :limitNumberOfSeriesWarningMessage="limitNumberOfSeriesWarningMessage"
+                    v-bind="noticeProps"
+                    :canEdit="canEditFromNotice"
+                    :canRefresh="true"
+                    @refresh-panel="refreshData"
+                    @edit-panel="onNoticeEditPanel"
+                    :sparklineWarning="sparklineWarning"
+                    :isCachedDataDifferWithCurrentTimeRange="isCachedDataDifferWithCurrentTimeRange"
                     :isPartialData="isPartialData"
                     :isPanelLoading="isPanelLoading"
                     :lastTriggeredAt="lastTriggeredAt"
                     :viewOnly="false"
                   />
                 </div>
-                <PanelSchemaRenderer
-                  v-if="chartData"
-                  :key="dashboardPanelData.data.type"
-                  :panelSchema="chartData"
-                  :dashboard-id="dashboardId"
-                  :folder-id="folderId"
-                  :selectedTimeObj="dashboardPanelData.meta.dateTime"
-                  :variablesData="currentVariablesDataRef"
-                  :currentVariablesData="liveVariablesData"
-                  :tabId="currentTabId"
-                  :panelId="currentPanelId"
-                  :width="6"
-                  :searchType="searchType"
-                  :showLegendsButton="true"
-                  @error="handleChartApiError"
-                  @updated:data-zoom="onDataZoom"
-                  @update:initialVariableValues="onUpdateInitialVariableValues"
-                  @last-triggered-at-update="handleLastTriggeredAtUpdate"
-                  @result-metadata-update="handleResultMetadataUpdate"
-                  @limit-number-of-series-warning-message-update="
-                    handleLimitNumberOfSeriesWarningMessage
-                  "
-                  @is-partial-data-update="handleIsPartialDataUpdate"
-                  @loading-state-change="handleLoadingStateChange"
-                  @is-cached-data-differ-with-current-time-range-update="
-                    handleIsCachedDataDifferWithCurrentTimeRangeUpdate
-                  "
-                  @show-legends="showLegendsDialog = true"
-                  data-test="dashboard-viewpanel-panel-schema-renderer"
-                  style="height: calc(100% - 21px)"
-                  ref="panelSchemaRendererRef"
-                />
+                <div class="relative flex min-h-0 flex-1 flex-col">
+                  <PanelSchemaRenderer
+                    class="min-h-0 flex-1"
+                    v-if="chartData"
+                    :key="dashboardPanelData.data.type"
+                    :panelSchema="chartData"
+                    :dashboard-id="dashboardId"
+                    :folder-id="folderId"
+                    :selectedTimeObj="dashboardPanelData.meta.dateTime"
+                    :variablesData="currentVariablesDataRef"
+                    :currentVariablesData="liveVariablesData"
+                    :tabId="currentTabId"
+                    :panelId="currentPanelId"
+                    :width="6"
+                    :searchType="searchType"
+                    :showLegendsButton="true"
+                    :exemplars-override="viewExemplarOverride"
+                    @error="handleChartApiError"
+                    @updated:data-zoom="onDataZoom"
+                    @update:initialVariableValues="onUpdateInitialVariableValues"
+                    @last-triggered-at-update="handleLastTriggeredAtUpdate"
+                    @result-metadata-update="handleResultMetadataUpdate"
+                    @panel-diagnostics-update="handlePanelDiagnosticsUpdate"
+                    @series-limit-update="handleSeriesLimitUpdate"
+                    @region-join-update="handleRegionJoinUpdate"
+                    @sankey-notice-update="handleSankeyNoticeUpdate"
+                    @treemap-notice-update="handleTreemapNoticeUpdate"
+                    @limit-number-of-series-warning-message-update="
+                      handleLimitNumberOfSeriesWarningMessage
+                    "
+                    @sparkline-warning-update="handleSparklineWarningUpdate"
+                    @is-partial-data-update="handleIsPartialDataUpdate"
+                    @loading-state-change="handleLoadingStateChange"
+                    @is-cached-data-differ-with-current-time-range-update="
+                      handleIsCachedDataDifferWithCurrentTimeRangeUpdate
+                    "
+                    @show-legends="showLegendsDialog = true"
+                    data-test="dashboard-viewpanel-panel-schema-renderer"
+                    ref="panelSchemaRendererRef"
+                  />
+                  <PanelDataView
+                    v-if="showDataOverlay && chartData"
+                    class="absolute inset-0 z-10"
+                    :data="previewRawData"
+                    :query-type="dashboardPanelData.data.queryType"
+                    :loading="isPanelLoading"
+                    data-test-prefix="dashboard-viewpanel"
+                  />
+                </div>
               </div>
               <DashboardErrorsComponent
                 :errors="errorData"
@@ -191,12 +268,7 @@
         </div>
       </div>
     </div>
-    <q-dialog v-model="showLegendsDialog">
-      <ShowLegendsPopup
-        :panelData="currentPanelData"
-        @close="showLegendsDialog = false"
-      />
-    </q-dialog>
+    <ShowLegendsPopup v-model:open="showLegendsDialog" :panelData="currentPanelData" />
   </div>
 </template>
 
@@ -211,14 +283,16 @@ import {
   onUnmounted,
   onMounted,
   onBeforeMount,
+  onActivated,
+  inject,
+  provide,
+  computed,
+  defineAsyncComponent,
 } from "vue";
 
-import { useI18n } from "vue-i18n";
-import {
-  getDashboard,
-  getPanel,
-  checkIfVariablesAreLoaded,
-} from "../../../utils/commons";
+import { useI18nTyped } from "@/types/i18n";
+import { usePanelTitle } from "@/composables/dashboard/usePanelTitle";
+import { getDashboard, getPanel, checkIfVariablesAreLoaded } from "../../../utils/commons";
 import { useRoute, useRouter } from "vue-router";
 import { useStore } from "vuex";
 import useDashboardPanelData from "../../../composables/dashboard/useDashboardPanel";
@@ -226,23 +300,48 @@ import DateTimePickerDashboard from "../../../components/DateTimePickerDashboard
 import DashboardErrorsComponent from "../../../components/dashboards/addPanel/DashboardErrors.vue";
 import VariablesValueSelector from "../../../components/dashboards/VariablesValueSelector.vue";
 import PanelSchemaRenderer from "../../../components/dashboards/PanelSchemaRenderer.vue";
-import RelativeTime from "@/components/common/RelativeTime.vue";
+import PanelDataView from "@/components/dashboards/addPanel/PanelDataView.vue";
+import PanelViewToggle from "@/components/dashboards/PanelViewToggle.vue";
+import { usePanelDataView } from "@/composables/dashboard/usePanelDataView";
 // import _ from "lodash-es";
 import AutoRefreshInterval from "@/components/AutoRefreshInterval.vue";
-import { onActivated } from "vue";
 import { parseDuration } from "@/utils/date";
 import HistogramIntervalDropDown from "@/components/dashboards/addPanel/HistogramIntervalDropDown.vue";
-import { inject, provide, computed } from "vue";
 import { replaceHistogramInterval } from "@/utils/dashboard/histogramIntervalReplacer";
 import useCancelQuery from "@/composables/dashboard/useCancelQuery";
 import config from "@/aws-exports";
 import { isEqual } from "lodash-es";
-import { processQueryMetadataErrors } from "@/utils/zincutils";
-import { outlinedWarning } from "@quasar/extras/material-icons-outlined";
-import { symOutlinedDataInfoAlert } from "@quasar/extras/material-symbols-outlined";
+import { usePanelNotices } from "@/composables/dashboard/usePanelNotices";
+import {
+  PANEL_EDITOR_FOCUS_PARAM,
+  type PanelEditorFocusTarget,
+} from "@/composables/dashboard/usePanelEditorFocus";
+import type { PanelNoticeActionId } from "@/utils/dashboard/panelNotices";
 import { useVariablesManager } from "@/composables/dashboard/useVariablesManager";
-import { panelIdToBeRefreshed } from "@/utils/dashboard/convertCustomChartData";
-import { defineAsyncComponent } from "vue";
+import { useAutoRunToggle } from "@/composables/dashboard/useAutoRunToggle";
+import { useDashboardTimeGate } from "@/composables/dashboard/useDashboardTimeGate";
+import useBreakpoint from "@/composables/useBreakpoint";
+import {
+  DASHBOARD_FRESH_PANEL_TIME,
+  freshTimeFromAppliedRange,
+} from "@/composables/dashboard/dashboardFreshPanelTime";
+import { panelRefreshTargets } from "@/utils/dashboard/convertCustomChartData";
+import { pickerValueToTimeObj, toPickerSavedDate } from "@/utils/dashboard/panelTimeUtils";
+import OButton from "@/lib/core/Button/OButton.vue";
+import OButtonGroup from "@/lib/core/Button/OButtonGroup.vue";
+import ODropdown from "@/lib/overlay/Dropdown/ODropdown.vue";
+import ODropdownItem from "@/lib/overlay/Dropdown/ODropdownItem.vue";
+import ODropdownSeparator from "@/lib/overlay/Dropdown/ODropdownSeparator.vue";
+import OIcon from "@/lib/core/Icon/OIcon.vue";
+import OTooltip from "@/lib/overlay/Tooltip/OTooltip.vue";
+import OSeparator from "@/lib/core/Separator/OSeparator.vue";
+import ExemplarToggle from "@/components/dashboards/exemplars/ExemplarToggle.vue";
+import {
+  exemplarOverrideKey,
+  useExemplarOverride,
+} from "@/composables/dashboard/useExemplarOverride";
+import { isExemplarEligible } from "@/utils/dashboard/exemplars/exemplarEligibility";
+import OTruncatedText from "@/lib/core/Typography/OTruncatedText.vue";
 
 const ShowLegendsPopup = defineAsyncComponent(() => {
   return import("@/components/dashboards/addPanel/ShowLegendsPopup.vue");
@@ -254,15 +353,26 @@ const PanelErrorButtons = defineAsyncComponent(() => {
 export default defineComponent({
   name: "ViewPanel",
   components: {
+    OSeparator,
     DateTimePickerDashboard,
     DashboardErrorsComponent,
     VariablesValueSelector,
     PanelSchemaRenderer,
+    PanelDataView,
+    PanelViewToggle,
     AutoRefreshInterval,
     HistogramIntervalDropDown,
-    RelativeTime,
     ShowLegendsPopup,
     PanelErrorButtons,
+    OButton,
+    OButtonGroup,
+    ODropdown,
+    ODropdownItem,
+    ODropdownSeparator,
+    OIcon,
+    OTooltip,
+    ExemplarToggle,
+    OTruncatedText,
   },
   props: {
     panelId: {
@@ -287,6 +397,11 @@ export default defineComponent({
       default: null,
       type: String || null,
     },
+    /** Read-only embedding: hides the notices' editor actions (Use Top N, Edit function). */
+    viewOnly: {
+      type: Boolean,
+      default: false,
+    },
   },
   emits: ["closePanel", "update:initialVariableValues"],
   setup(props, { emit }) {
@@ -295,15 +410,14 @@ export default defineComponent({
     const chartData = ref();
     const showLegendsDialog = ref(false);
     const panelSchemaRendererRef: any = ref(null);
-    const { t } = useI18n();
-    const router = useRouter();
+    const { t } = useI18nTyped();
     const route = useRoute();
     const store = useStore();
 
     // IMPORTANT: Always create a NEW isolated instance for ViewPanel
     // ViewPanel should NEVER share the variables manager with the parent dashboard
     // This ensures that variable changes in ViewPanel don't affect the parent dashboard
-    const variablesManager = useVariablesManager();
+    const variablesManager = useVariablesManager(t);
 
     // Provide to child components (ViewPanel's own isolated instance)
     provide("variablesManager", variablesManager);
@@ -311,21 +425,29 @@ export default defineComponent({
     const currentVariablesDataRef: any = reactive({});
 
     let parser: any;
-    const dashboardPanelDataPageKey = inject(
-      "dashboardPanelDataPageKey",
-      "dashboard",
+    const dashboardPanelDataPageKey = inject("dashboardPanelDataPageKey", "dashboard");
+    const { dashboardPanelData, promqlMode, resetDashboardPanelData } = useDashboardPanelData(
+      dashboardPanelDataPageKey,
+      t,
     );
-    const { dashboardPanelData, promqlMode, resetDashboardPanelData } =
-      useDashboardPanelData(dashboardPanelDataPageKey);
-    // default selected date will be absolute time
+    const {
+      previewView,
+      showDataViewToggle,
+      showDataOverlay,
+      rawData: previewRawData,
+    } = usePanelDataView({
+      panelType: () => dashboardPanelData.data.type,
+      renderer: panelSchemaRendererRef,
+    });
+    // The applied range the chart loads with; the picker's own value is `timeGate.picked`.
     const selectedDate: any = ref(props.selectedDateForViewPanel);
     const dateTimePickerRef: any = ref(null);
     const errorData: any = reactive({
       errors: [],
     });
     let variablesData: any = reactive({});
-    const initialVariableValues = ref<any>({}); // Store the initial variable values
-    const isVariablesChanged = ref(true); // Flag to track if variables have changed
+    // True while the selector holds values the chart has not applied yet.
+    const isVariablesChanged = ref(false);
     let needsVariablesAutoUpdate = true;
 
     const variablesDataUpdated = (data: any) => {
@@ -343,7 +465,9 @@ export default defineComponent({
         }
 
         return;
-      } catch (error) {}
+      } catch (error) {
+        /* ignore: best-effort */
+      }
 
       // resize the chart when variables data is updated
       // because if variable requires some more space then need to resize chart
@@ -370,8 +494,19 @@ export default defineComponent({
     };
 
     // Warning messages
-    const maxQueryRangeWarning = ref("");
+    // Function errors and partial reasons have their own header chips; the range warning keeps the rest.
+    const {
+      maxQueryRangeWarning,
+      noticeProps,
+      handleResultMetadataUpdate,
+      handlePanelDiagnosticsUpdate,
+      handleSeriesLimitUpdate,
+      handleRegionJoinUpdate,
+      handleSankeyNoticeUpdate,
+      handleTreemapNoticeUpdate,
+    } = usePanelNotices(() => store.state.timezone);
     const limitNumberOfSeriesWarningMessage = ref("");
+    const sparklineWarning = ref("");
     const errorMessage = ref("");
     const isPartialData = ref(false);
     const isPanelLoading = ref(false);
@@ -385,9 +520,7 @@ export default defineComponent({
       isPanelLoading.value = data;
     };
 
-    const handleIsCachedDataDifferWithCurrentTimeRangeUpdate = (
-      data: boolean,
-    ) => {
+    const handleIsCachedDataDifferWithCurrentTimeRangeUpdate = (data: boolean) => {
       isCachedDataDifferWithCurrentTimeRange.value = data;
     };
 
@@ -407,6 +540,9 @@ export default defineComponent({
     watch(
       () => histogramInterval.value,
       async () => {
+        // Capture the flag BEFORE any await — it may change while we're paused
+        const wasInitialSetup = isInitialHistogramSetup;
+
         // import sql parser if not imported
         if (!parser) {
           await importSqlParser();
@@ -414,10 +550,7 @@ export default defineComponent({
         // replace the histogram interval in the query by finding histogram aggregation
         dashboardPanelData?.data?.queries?.forEach((query: any) => {
           const originalQuery = query.query;
-          const updatedQuery = replaceHistogramInterval(
-            originalQuery,
-            histogramInterval.value,
-          );
+          const updatedQuery = replaceHistogramInterval(originalQuery, histogramInterval.value);
 
           // Only update if the query actually changed
           if (updatedQuery !== originalQuery) {
@@ -426,9 +559,8 @@ export default defineComponent({
         });
 
         // Mark as changed to signal refresh needed (unless this is initial setup)
-        // Note: false means changes need to be applied (flag logic is inverted)
-        if (!isInitialHistogramSetup) {
-          isVariablesChanged.value = false;
+        if (!wasInitialSetup) {
+          isVariablesChanged.value = true;
         }
       },
     );
@@ -470,10 +602,7 @@ export default defineComponent({
           route.query.folder,
           route.query.tab ?? dashboardPanelData.data.panels?.[0]?.tabId,
         );
-        Object.assign(
-          dashboardPanelData.data,
-          JSON.parse(JSON.stringify(panelData)),
-        );
+        Object.assign(dashboardPanelData.data, JSON.parse(JSON.stringify(panelData)));
         await nextTick();
         chartData.value = JSON.parse(JSON.stringify(dashboardPanelData.data));
       }
@@ -494,19 +623,13 @@ export default defineComponent({
       // then set the default histogram interval
       if (histogramFields.value.length > 0) {
         for (let i = 0; i < histogramFields.value.length; i++) {
-          if (
-            histogramFields.value[i]?.args &&
-            histogramFields.value[i]?.args.length > 0
-          ) {
+          if (histogramFields.value[i]?.args && histogramFields.value[i]?.args.length > 0) {
             // Histogram function signature: histogram(field, interval)
             // args[0] = timestamp field (object)
             // args[1] = interval (string like '5m', '1h', etc.)
 
             // Check if there's a second argument (the interval)
-            if (
-              histogramFields.value[i].args.length > 1 &&
-              histogramFields.value[i].args[1]
-            ) {
+            if (histogramFields.value[i].args.length > 1 && histogramFields.value[i].args[1]) {
               const intervalArg = histogramFields.value[i].args[1];
 
               // Extract interval value with explicit type checking
@@ -515,15 +638,9 @@ export default defineComponent({
               if (typeof intervalArg === "string") {
                 // Direct string value
                 intervalValue = intervalArg;
-              } else if (
-                typeof intervalArg === "object" &&
-                intervalArg !== null
-              ) {
+              } else if (typeof intervalArg === "object" && intervalArg !== null) {
                 // Object with value property
-                if (
-                  "value" in intervalArg &&
-                  typeof intervalArg.value === "string"
-                ) {
+                if ("value" in intervalArg && typeof intervalArg.value === "string") {
                   intervalValue = intervalArg.value;
                 }
               }
@@ -561,46 +678,91 @@ export default defineComponent({
     });
     watch(
       () => variablesData,
-      (newVal) => {
-        const isValueChanged =
-          currentVariablesDataRef?.values?.length > 0 &&
-          variablesData.values.every((variable: any, index: number) => {
+      () => {
+        const hasApplied = currentVariablesDataRef?.values?.length > 0;
+        const isInSync =
+          hasApplied &&
+          variablesData.values?.every((variable: any, index: number) => {
             const prevValue = currentVariablesDataRef.values[index]?.value;
             const newValue = variable.value;
             // Compare current and previous values; handle both string and array cases
-            return Array.isArray(newValue)
-              ? isEqual(prevValue, newValue)
-              : prevValue === newValue;
+            return Array.isArray(newValue) ? isEqual(prevValue, newValue) : prevValue === newValue;
           });
-        // Set the `isChanged` flag if values are different
-        isVariablesChanged.value = isValueChanged;
+        isVariablesChanged.value = hasApplied && !isInSync;
       },
       { deep: true },
     );
     const refreshData = () => {
       if (!disable.value) {
-        // Apply any pending histogram interval changes
+        // Apply histogram interval to ALL queries before copying to chartData
+        dashboardPanelData.data.queries?.forEach((query: any) => {
+          const originalQuery = query.query;
+          const updatedQuery = replaceHistogramInterval(originalQuery, histogramInterval.value);
+          if (updatedQuery !== originalQuery) {
+            query.query = updatedQuery;
+          }
+        });
+
         chartData.value = JSON.parse(JSON.stringify(dashboardPanelData.data));
-        dateTimePickerRef.value.refresh();
-        Object.assign(
-          currentVariablesDataRef,
-          JSON.parse(JSON.stringify(variablesData)),
-        );
-        // Set to true to indicate everything is now in sync (flag logic is inverted)
-        isVariablesChanged.value = true;
+        timeGate.refresh();
+        Object.assign(currentVariablesDataRef, JSON.parse(JSON.stringify(variablesData)));
+        isVariablesChanged.value = false;
       }
     };
+
+    const { isAutoRunAvailable, isAutoRunOn, toggleAutoRun } = useAutoRunToggle();
+
+    const timeGate = useDashboardTimeGate({
+      applied: selectedDate,
+      isAutoRunOn: () => isAutoRunOn.value,
+      showInPicker: (value) =>
+        dateTimePickerRef.value?.setSavedDate(toPickerSavedDate(value, store.state.timezone)),
+    });
+
+    const showApplyHint = computed(
+      () => (isVariablesChanged.value && !isAutoRunOn.value) || timeGate.needsRefresh.value,
+    );
+
+    const { isMobile } = useBreakpoint();
+    const refreshVariant = computed(() => (showApplyHint.value ? "pending" : "primary"));
+
+    const refreshTooltip = computed(() => {
+      if (isAutoRunOn.value) return t("dashboard.viewDashboard.autoRunDescription");
+      if (timeGate.needsRefresh.value) {
+        return isVariablesChanged.value
+          ? t("dashboard.refreshToApplyTimeRangeAndVariables")
+          : t("dashboard.refreshToApplyTimeRange");
+      }
+      return isVariablesChanged.value
+        ? t("dashboard.refreshToApplyVariables")
+        : t("common.refresh");
+    });
+
+    watch(isAutoRunOn, (on) => variablesManager.setLiveMode(on), { immediate: true });
+
+    // Resolved from this view's own range, which the dashboard's resolver knows nothing about.
+    provide(
+      DASHBOARD_FRESH_PANEL_TIME,
+      freshTimeFromAppliedRange(
+        () => isAutoRunOn.value,
+        () => selectedDate.value,
+      ),
+    );
+
+    // The chart reads the selector snapshot, not the manager's committed state, so apply it here.
+    const stopAutoCommit = variablesManager.onAutoCommit(async () => {
+      await nextTick();
+      Object.assign(currentVariablesDataRef, JSON.parse(JSON.stringify(variablesData)));
+      isVariablesChanged.value = false;
+    });
+    onUnmounted(stopAutoCommit);
 
     const currentDashboard = toRaw(store.state.currentSelectedDashboard);
 
     const loadDashboard = async () => {
       let data = JSON.parse(
         JSON.stringify(
-          await getDashboard(
-            store,
-            route.query.dashboard,
-            route.query.folder ?? "default",
-          ),
+          await getDashboard(store, route.query.dashboard, route.query.folder ?? "default"),
         ),
       );
       currentDashboardData.data = data;
@@ -608,9 +770,7 @@ export default defineComponent({
       // Initialize variables manager with dashboard variables
       try {
         // Get current tab and panel IDs for initialization
-        const tabId =
-          (route.query.tab as string) ??
-          currentDashboardData.data?.tabs?.[0]?.tabId;
+        const tabId = (route.query.tab as string) ?? currentDashboardData.data?.tabs?.[0]?.tabId;
 
         // Initialize with panel-to-tab mapping (3rd parameter is critical for panel variables!)
         await variablesManager.initialize(
@@ -636,20 +796,7 @@ export default defineComponent({
           props.initialVariableValues.values &&
           props.initialVariableValues.values.length > 0
         ) {
-          // Update variablesManager with passed values
-          props.initialVariableValues.values.forEach((passedVar: any) => {
-            // Find and update the variable in the manager (global scope)
-            const globalVar = variablesManager.variablesData.global.find(
-              (v: any) => v.name === passedVar.name,
-            );
-            if (globalVar) {
-              globalVar.value = passedVar.value;
-              globalVar.isVariablePartialLoaded = true;
-              globalVar.isLoading = false;
-              // KEY FIX: Set pending to false to prevent API call
-              globalVar.isVariableLoadingPending = false;
-            }
-          });
+          variablesManager.adoptLoadedValues(props.initialVariableValues.values);
 
           // Also populate currentVariablesDataRef with passed values
           Object.assign(currentVariablesDataRef, props.initialVariableValues);
@@ -666,74 +813,66 @@ export default defineComponent({
 
         // Commit the values immediately so they're used by the chart
         variablesManager.commitAll();
-      } catch (error) {}
+      } catch (error) {
+        /* ignore: best-effort */
+      }
 
       // if variables data is null, set it to empty list
-      if (
-        !(
-          currentDashboardData.data?.variables &&
-          currentDashboardData.data?.variables?.list.length
-        )
-      ) {
+      if (!(
+        currentDashboardData.data?.variables && currentDashboardData.data?.variables?.list.length
+      )) {
         variablesData.isVariablesLoading = false;
         variablesData.values = [];
       }
     };
 
     watch(selectedDate, () => {
-      updateDateTime(selectedDate.value);
+      updateDateTime();
 
-      // CRITICAL FIX: When date time changes (user clicked Apply), also commit any pending variable changes
+      // CRITICAL: When the applied date time changes, also commit any pending variable changes
       // This ensures that if user changed both variables and date time,
-      // both changes are applied to the chart when Apply is clicked
-      Object.assign(
-        currentVariablesDataRef,
-        JSON.parse(JSON.stringify(variablesData)),
-      );
+      // both changes are applied to the chart together
+      Object.assign(currentVariablesDataRef, JSON.parse(JSON.stringify(variablesData)));
 
-      // Mark variables as in sync (flag logic is inverted)
-      isVariablesChanged.value = true;
+      isVariablesChanged.value = false;
     });
 
-    const dateTimeForVariables = ref(null);
+    const dateTimeForVariables = ref<{
+      start_time: Date;
+      end_time: Date;
+    } | null>(null);
 
+    // Variables load with the applied range; a range still waiting must not reach them.
     const setTimeForVariables = () => {
-      const date = dateTimePickerRef.value?.getConsumableDateTime();
-      const startTime = new Date(date.startTime);
-      const endTime = new Date(date.endTime);
-
-      // Update the variables time object for query_values variables
-      // This allows variables to load with the new time range
-      // NOTE: This does NOT commit variables to the chart - only refreshData() does that
-      dateTimeForVariables.value = {
-        start_time: startTime,
-        end_time: endTime,
-      };
+      const appliedTime = pickerValueToTimeObj(selectedDate.value);
+      if (appliedTime) dateTimeForVariables.value = appliedTime;
     };
 
-    const updateDateTime = (value: object) => {
-      // CRITICAL: Clear panelIdToBeRefreshed to ensure panel refreshes
-      // In view panel mode, when time changes, this panel should always refresh
-      panelIdToBeRefreshed.value = null;
+    const onTimePickerHide = () => {
+      timeGate.onHide();
+      setTimeForVariables();
+    };
 
-      dashboardPanelData.meta.dateTime = {
-        start_time: new Date(selectedDate.value.startTime),
-        end_time: new Date(selectedDate.value.endTime),
-      };
+    const updateDateTime = () => {
+      const appliedTime = pickerValueToTimeObj(selectedDate.value);
+      if (!appliedTime) return;
+
+      // CRITICAL: Clear panelRefreshTargets to ensure panel refreshes
+      // In view panel mode, when time changes, this panel should always refresh
+      panelRefreshTargets.clear();
+
+      dashboardPanelData.meta.dateTime = appliedTime;
 
       dateTimeForVariables.value = {
-        start_time: new Date(selectedDate.value.startTime),
-        end_time: new Date(selectedDate.value.endTime),
+        start_time: new Date(appliedTime.start_time),
+        end_time: new Date(appliedTime.end_time),
       };
     };
     const goBack = () => {
       emit("closePanel");
     };
 
-    const handleChartApiError = (errorMsg: {
-      message: string;
-      code: string;
-    }) => {
+    const handleChartApiError = (errorMsg: { message: string; code: string }) => {
       if (errorMsg?.message) {
         errorMessage.value = errorMsg.message;
         const errorList = errorData.errors ?? [];
@@ -746,12 +885,27 @@ export default defineComponent({
     const handleLimitNumberOfSeriesWarningMessage = (message: string) => {
       limitNumberOfSeriesWarningMessage.value = message;
     };
+    const handleSparklineWarningUpdate = (message: string) => {
+      sparklineWarning.value = message;
+    };
 
-    const handleResultMetadataUpdate = (metadata: any) => {
-      maxQueryRangeWarning.value = processQueryMetadataErrors(
-        metadata,
-        store.state.timezone,
-      );
+    const router = useRouter();
+    // The fix lives in the editor: close this view and land there on the setting that resolves the notice.
+    const canEditFromNotice = computed(() => !props.viewOnly && !!route.query.dashboard);
+    const onNoticeEditPanel = (action: PanelNoticeActionId) => {
+      const focus: PanelEditorFocusTarget = action === "edit-function" ? "vrl" : "top-n";
+      emit("closePanel");
+      router.push({
+        path: "/dashboards/add_panel",
+        query: {
+          ...route.query,
+          dashboard: String(route.query.dashboard),
+          panelId: props.panelId,
+          folder: route.query.folder ?? "default",
+          tab: route.query.tab ?? currentTabId.value,
+          [PANEL_EDITOR_FOCUS_PARAM]: focus,
+        },
+      });
     };
 
     const getInitialVariablesData = () => {
@@ -766,9 +920,7 @@ export default defineComponent({
             operator: item.operator,
             value: item.value,
           }));
-          variableObj[`${variable.name}`] = encodeURIComponent(
-            JSON.stringify(encodedFilters),
-          );
+          variableObj[`${variable.name}`] = encodeURIComponent(JSON.stringify(encodedFilters));
         } else {
           variableObj[`${variable.name}`] = variable.value;
         }
@@ -791,10 +943,7 @@ export default defineComponent({
     });
 
     // provide variablesAndPanelsDataLoadingState to share data between components
-    provide(
-      "variablesAndPanelsDataLoadingState",
-      variablesAndPanelsDataLoadingState,
-    );
+    provide("variablesAndPanelsDataLoadingState", variablesAndPanelsDataLoadingState);
 
     const searchRequestTraceIds = computed(() => {
       const searchIds = Object.values(
@@ -803,7 +952,7 @@ export default defineComponent({
       return searchIds.flat() as string[];
     });
 
-    const { traceIdRef, cancelQuery } = useCancelQuery();
+    const { traceIdRef, cancelQuery } = useCancelQuery(t);
 
     const cancelViewPanelQuery = () => {
       traceIdRef.value = searchRequestTraceIds.value;
@@ -811,11 +960,16 @@ export default defineComponent({
     };
 
     const disable = ref(false);
+    const isCancelShown = computed(
+      () =>
+        config.isEnterprise == "true" && searchRequestTraceIds.value.length > 0 && disable.value,
+    );
+    const refreshOptionsVariant = computed(() =>
+      isCancelShown.value ? "cancel-query" : refreshVariant.value,
+    );
 
     watch(variablesAndPanelsDataLoadingState, () => {
-      const panelsValues = Object.values(
-        variablesAndPanelsDataLoadingState.panels,
-      );
+      const panelsValues = Object.values(variablesAndPanelsDataLoadingState.panels);
       disable.value = panelsValues.some((item: any) => item === true);
     });
 
@@ -823,15 +977,35 @@ export default defineComponent({
 
     // Computed properties for current tab and panel IDs
     const currentTabId = computed(() => {
-      return (
-        (route.query.tab as string) ??
-        currentDashboardData.data?.tabs?.[0]?.tabId
-      );
+      return (route.query.tab as string) ?? currentDashboardData.data?.tabs?.[0]?.tabId;
     });
 
     const currentPanelId = computed(() => {
       return props.panelId;
     });
+
+    const panelTitle = usePanelTitle({
+      title: () => dashboardPanelData.data.title,
+      variablesData: () => currentVariablesDataRef,
+      context: () => ({ tabId: currentTabId.value, panelId: currentPanelId.value }),
+    });
+
+    // Same session key as the dashboard header, so the full-screen choice carries back to the grid.
+    const viewExemplarsEligible = computed(() => isExemplarEligible(chartData.value));
+    const {
+      override: viewExemplarOverride,
+      effective: viewExemplarsOn,
+      set: setViewExemplarOverride,
+    } = useExemplarOverride(
+      computed(() =>
+        exemplarOverrideKey(
+          store.state.selectedOrganization?.identifier ?? "",
+          props.dashboardId ?? "",
+          String(props.panelId ?? ""),
+        ),
+      ),
+      computed(() => chartData.value?.config?.show_exemplars),
+    );
 
     // Computed property for LIVE merged variables (for HTML/Markdown panels and drilldown)
     // This includes global + tab + panel scoped variables with proper precedence
@@ -862,18 +1036,24 @@ export default defineComponent({
 
     return {
       t,
+      isMobile,
+      isCancelShown,
+      refreshVariant,
+      refreshOptionsVariant,
       setTimeForVariables,
       dateTimeForVariables,
       updateDateTime,
       goBack,
       currentDashboard,
       dashboardPanelData,
+      panelTitle,
       chartData,
       selectedDate,
       errorData,
       handleChartApiError,
       handleResultMetadataUpdate,
       handleLimitNumberOfSeriesWarningMessage,
+      handleSparklineWarningUpdate,
       variablesDataUpdated,
       currentDashboardData,
       variablesData,
@@ -895,17 +1075,41 @@ export default defineComponent({
       config,
       currentVariablesDataRef,
       isVariablesChanged,
+      showApplyHint,
+      refreshTooltip,
+      timeGate,
+      pickedDate: timeGate.picked,
+      onTimePickerHide,
+      isAutoRunAvailable,
+      isAutoRunOn,
+      toggleAutoRun,
       store,
       maxQueryRangeWarning,
+      noticeProps,
+      handlePanelDiagnosticsUpdate,
+      handleSeriesLimitUpdate,
+      handleRegionJoinUpdate,
+      handleSankeyNoticeUpdate,
+      handleTreemapNoticeUpdate,
+      canEditFromNotice,
+      onNoticeEditPanel,
       limitNumberOfSeriesWarningMessage,
+      sparklineWarning,
       errorMessage,
-      outlinedWarning,
-      symOutlinedDataInfoAlert,
+      warning: "warning",
       currentTabId,
       currentPanelId,
+      viewExemplarsEligible,
+      viewExemplarOverride,
+      viewExemplarsOn,
+      setViewExemplarOverride,
       showLegendsDialog,
       currentPanelData,
       panelSchemaRendererRef,
+      previewView,
+      showDataViewToggle,
+      showDataOverlay,
+      previewRawData,
       isPartialData,
       isPanelLoading,
       isCachedDataDifferWithCurrentTimeRange,
@@ -916,47 +1120,3 @@ export default defineComponent({
   },
 });
 </script>
-
-<style lang="scss" scoped>
-.layout-panel-container {
-  display: flex;
-  flex-direction: column;
-}
-
-.warning {
-  color: var(--q-warning);
-}
-
-.viewpanel-icons {
-  height: 30px;
-  transition: all 0.2s ease;
-
-  &:hover {
-    background-color: var(--o2-hover-accent);
-  }
-
-  :deep(.date-time-button) {
-    height: 30px;
-    min-height: 30px;
-  }
-
-  :deep(.q-btn-dropdown) {
-    height: 30px;
-    min-height: 30px;
-    padding: 0 8px;
-
-    .q-btn__content {
-      line-height: normal;
-      align-items: center;
-    }
-  }
-}
-
-.el-border {
-  transition: background-color 0.2s ease;
-
-  &:hover {
-    background-color: var(--o2-hover-accent) !important;
-  }
-}
-</style>

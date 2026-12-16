@@ -15,896 +15,876 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 -->
 
 <template>
-  <div
-    :class="store.state.theme === 'dark' ? 'dark-theme' : ''"
-    class="logs-search-bar-component"
-    id="searchBarComponent"
-  >
-    <div class="row tw:m-0! tw:p-[0.375rem]! tw:items-start!">
-      <div class="float-right col flex tw:flex-wrap tw:items-center tw:gap-y-1">
-        <div class="button-group logs-visualize-toggle element-box-shadow">
-          <div class="row">
-            <div>
-              <q-btn
-                data-test="logs-logs-toggle"
-                :class="
-                  searchObj.meta.logsVisualizeToggle === 'logs'
-                    ? 'selected'
-                    : ''
-                "
-                @click="onLogsVisualizeToggleUpdate('logs')"
-                no-caps
-                size="sm"
-                icon="search"
-                class="button button-left tw:flex tw:justify-center tw:items-center no-border no-outline tw:rounded-r-none! q-px-sm btn-height-32"
-              >
-                <q-tooltip>
-                  {{ t("common.search") }}
-                </q-tooltip>
-              </q-btn>
-            </div>
-            <div>
-              <q-btn
-                data-test="logs-visualize-toggle"
-                :class="[
-                  searchObj.meta.logsVisualizeToggle === 'visualize'
-                    ? 'selected'
-                    : '',
-                  'button button-center tw:rounded-none',
-                  'tw:flex tw:justify-center tw:items-center no-border no-outline q-px-sm btn-height-32',
-                ]"
-                @click="onLogsVisualizeToggleUpdate('visualize')"
-                :disable="isVisualizeDisabled"
-                no-caps
-                size="sm"
-                :icon="outlinedShowChart"
-              >
-                <q-tooltip v-if="isVisualizeDisabled">
-                  {{ t("search.enableSqlModeOrSelectSingleStream") }}
-                </q-tooltip>
-                <q-tooltip v-else>
-                  {{ t("search.visualize") }}
-                </q-tooltip>
-              </q-btn>
-            </div>
-            <div>
-              <!-- DEBUG: Build button should render here -->
-              <q-btn
-                data-test="logs-build-toggle"
-                :class="[
-                  searchObj.meta.logsVisualizeToggle === 'build'
-                    ? 'selected'
-                    : '',
-                  config.isEnterprise == 'true'
-                    ? 'button button-center tw:rounded-none'
-                    : 'button button-right tw:rounded-l-none!',
-                  'tw:flex tw:justify-center tw:items-center no-border no-outline q-px-sm btn-height-32',
-                ]"
-                @click="onLogsVisualizeToggleUpdate('build')"
-                no-caps
-                size="sm"
-                icon="construction"
-              >
-                <q-tooltip>
-                  {{ t("search.buildQuery") }}
-                </q-tooltip>
-              </q-btn>
-            </div>
-            <div v-if="config.isEnterprise == 'true'">
-              <q-btn
-                data-test="logs-patterns-toggle"
-                :class="
-                  searchObj.meta.logsVisualizeToggle === 'patterns'
-                    ? 'selected'
-                    : ''
-                "
-                class="button button-right tw:flex tw:justify-center tw:items-center no-border no-outline tw:rounded-l-none! q-px-sm btn-height-32"
-                @click="onLogsVisualizeToggleUpdate('patterns')"
-                no-caps
-                size="sm"
-                icon="pattern"
-              >
-                <q-tooltip>
-                  {{ t("search.showPatternsLabel") }}
-                </q-tooltip>
-              </q-btn>
-            </div>
-          </div>
-        </div>
+  <div class="logs-search-bar-component" id="searchBarComponent">
+    <div
+      class="solid border-b-card-glass-border m-0! flex w-full items-center! overflow-hidden border-b p-1.5! max-md:flex-wrap max-md:gap-y-1 max-md:overflow-visible"
+    >
+      <div
+        ref="toolbarLeftRef"
+        class="flex min-w-0 flex-1 flex-nowrap items-center gap-1 max-md:w-full max-md:flex-none"
+      >
+        <!-- Collapsible region — clips its overflow so the More button (a
+             shrink-0 sibling below) always stays visible. Pinned items hide via
+             the pinBudget computation before they would clip. `flex-initial`
+             (not `flex-1`) keeps this sized to its content so the More button
+             sits right after the pinned items instead of being pushed to the
+             far right; it still shrinks + clips when content overflows. -->
         <div
-          v-if="!shouldMoveSqlToggleToMenu"
-          class="toolbar-toggle-container element-box-shadow"
+          class="-my-1 flex min-w-0 flex-initial flex-nowrap items-center gap-1 overflow-hidden py-1"
         >
-          <q-toggle
-            data-test="logs-search-bar-show-histogram-toggle-btn"
-            v-model="searchObj.meta.showHistogram"
-            class="o2-toggle-button-xs"
-            size="xs"
-            flat
-            :class="
-              store.state.theme === 'dark'
-                ? 'o2-toggle-button-xs-dark'
-                : 'o2-toggle-button-xs-light'
-            "
-          >
-            <q-icon name="bar_chart" size="14px" />
-            <q-tooltip>{{ t("search.showHistogramLabel") }}</q-tooltip>
-          </q-toggle>
-        </div>
-        <div
-          v-if="!shouldMoveSqlToggleToMenu"
-          class="toolbar-toggle-container element-box-shadow"
-        >
-          <q-toggle
-            data-test="logs-search-bar-sql-mode-toggle-btn"
-            v-model="searchObj.meta.sqlMode"
-            :disable="isSqlModeDisabled"
-            class="o2-toggle-button-xs"
-            size="xs"
-            flat
-            :class="
-              store.state.theme === 'dark'
-                ? 'o2-toggle-button-xs-dark'
-                : 'o2-toggle-button-xs-light'
-            "
-          >
-            <img :src="sqlIcon" alt="SQL Mode" class="toolbar-icon" />
-            <q-tooltip v-if="isSqlModeDisabled">
-              {{ t("search.sqlModeDisabledForVisualization") }}
-            </q-tooltip>
-            <q-tooltip v-else>
-              {{ t("search.sqlModeLabel") }}
-            </q-tooltip>
-          </q-toggle>
-        </div>
-        <q-btn-group
-          v-if="!shouldMoveSavedViewToMenu"
-          class="q-ml-xs q-pa-none element-box-shadow el-border"
-        >
-          <q-btn-dropdown
-            data-test="logs-search-saved-views-btn"
-            v-model="savedViewDropdownModel"
-            @click="fnSavedView"
-            @show="loadSavedView"
-            split
-            icon="save"
-            icon-right="saved_search"
-            class="saved-views-dropdown no-border"
-            content-class="saved-views-dropdown-menu"
-          >
-            <q-list
-              :style="
-                localSavedViews.length > 0 ? 'width: 500px' : 'width: 250px'
-              "
-              data-test="logs-search-saved-view-list"
+          <!-- View Mode: Dropdown when very narrow, Toggle Group otherwise -->
+          <ODropdown v-if="toolbarToggleAsDropdown" side="bottom" align="start">
+            <template #trigger>
+              <OButton
+                data-test="logs-view-mode-dropdown-btn"
+                size="xs"
+                class="h-[2.125rem]!"
+                variant="outline"
+                icon-right="arrow-drop-down"
+              >
+                <OIcon :name="currentToggleOption.icon" size="sm" class="shrink-0" />
+                {{ currentToggleOption.label }}
+              </OButton>
+            </template>
+            <ODropdownItem
+              v-for="opt in toggleViewOptions"
+              :key="opt.value"
+              :data-test="`logs-view-mode-${opt.value}-item`"
+              :disabled="opt.disabled"
+              @select="onLogsVisualizeToggleUpdate(opt.value)"
             >
-              <q-item style="padding: 0px 0px 0px 0px">
-                <q-item-section
-                  class="column"
-                  no-hover
-                  style="width: 60%; border-right: 1px solid lightgray"
-                >
-                  <q-table
-                    data-test="log-search-saved-view-list-fields-table"
-                    :visible-columns="['view_name']"
-                    :rows="searchObj.data.savedViews"
-                    :row-key="(row) => 'saved_view_' + row.view_id"
-                    :filter="searchObj.data.savedViewFilterFields"
-                    :filter-method="filterSavedViewFn"
-                    :pagination="{ rowsPerPage }"
-                    hide-header
-                    :wrap-cells="searchObj.meta.resultGrid.wrapCells"
-                    class="saved-view-table full-height"
-                    no-hover
-                    id="savedViewList"
-                    :rows-per-page-options="[]"
-                    :hide-bottom="
-                      searchObj.data.savedViews.length <= rowsPerPage ||
-                      searchObj.data.savedViews.length == 0
-                    "
-                  >
-                    <template #top-right>
-                      <div class="full-width">
-                        <q-input
-                          data-test="log-search-saved-view-field-search-input"
-                          v-model="searchObj.data.savedViewFilterFields"
-                          data-cy="index-field-search-input"
-                          borderless
-                          dense
-                          clearable
-                          debounce="1"
-                          class="tw:mx-2 tw:my-2"
-                          :placeholder="t('search.searchSavedView')"
-                        >
-                          <template #prepend>
-                            <q-icon name="search" />
-                          </template>
-                        </q-input>
-                      </div>
-                      <div
-                        v-if="searchObj.loadingSavedView == true"
-                        class="full-width float-left"
-                      >
-                        <div class="text-subtitle2 text-weight-bold float-left">
-                          <q-spinner-hourglass size="20px" />
-                          {{ t("confirmDialog.loading") }}
-                        </div>
-                      </div>
-                      <q-tr>
-                        <q-td
-                          v-if="
-                            searchObj.data.savedViews.length == 0 &&
-                            searchObj.loadingSavedView == false
-                          "
-                        >
-                          <q-item-label class="q-pl-sm q-pt-sm">{{
-                            t("search.savedViewsNotFound")
-                          }}</q-item-label>
-                        </q-td>
-                      </q-tr>
-                    </template>
-                    <template v-slot:body-cell-view_name="props">
-                      <q-td :props="props" class="field_list" no-hover>
-                        <q-item
-                          class="q-pa-xs saved-view-item"
-                          clickable
-                          v-close-popup
-                        >
-                          <q-item-section
-                            @click.stop="applySavedView(props.row)"
-                            v-close-popup
-                            :title="props.row.view_name"
-                          >
-                            <q-item-label
-                              class="ellipsis"
-                              style="max-width: 140px"
-                              >{{ props.row.view_name }}</q-item-label
-                            >
-                          </q-item-section>
-                          <q-item-section
-                            :data-test="`logs-search-bar-favorite-${props.row.view_name}-saved-view-btn`"
-                            side
-                            @click.stop="
-                              handleFavoriteSavedView(
-                                props.row,
-                                favoriteViews.includes(props.row.view_id),
-                              )
-                            "
-                          >
-                            <q-btn
-                              :icon="
-                                favoriteViews.includes(props.row.view_id)
-                                  ? 'favorite'
-                                  : 'favorite_border'
-                              "
-                              :title="t('common.favourite')"
-                              class="logs-saved-view-icon"
-                              padding="xs"
-                              unelevated
-                              size="xs"
-                              round
-                              flat
-                            ></q-btn>
-                          </q-item-section>
-                          <q-item-section
-                            :data-test="`logs-search-bar-update-${props.row.view_name}-saved-view-btn`"
-                            side
-                            @click.stop="handleUpdateSavedView(props.row)"
-                          >
-                            <q-btn
-                              icon="edit"
-                              :title="t('common.edit')"
-                              class="logs-saved-view-icon"
-                              padding="xs"
-                              unelevated
-                              size="xs"
-                              round
-                              flat
-                            ></q-btn>
-                          </q-item-section>
-                          <q-item-section
-                            :data-test="`logs-search-bar-delete-${props.row.view_name}-saved-view-btn`"
-                            side
-                            @click.stop="handleDeleteSavedView(props.row)"
-                          >
-                            <q-btn
-                              icon="delete"
-                              :title="t('common.delete')"
-                              class="logs-saved-view-icon"
-                              padding="xs"
-                              unelevated
-                              size="xs"
-                              round
-                              flat
-                            ></q-btn>
-                          </q-item-section>
-                        </q-item>
-                      </q-td>
-                    </template>
-                  </q-table>
-                </q-item-section>
+              <template #icon-left><OIcon :name="opt.icon" size="sm" /></template>
+              {{ opt.label }}
+            </ODropdownItem>
+          </ODropdown>
 
-                <q-item-section
-                  class="column"
-                  style="width: 40%; margin-left: 0px"
-                  v-if="localSavedViews.length > 0"
+          <OToggleGroup
+            v-else
+            :model-value="searchObj.meta.logsVisualizeToggle"
+            @update:model-value="onLogsVisualizeToggleUpdate($event)"
+          >
+            <OToggleGroupItem
+              data-test="logs-logs-toggle"
+              value="logs"
+              size="sm"
+              :tooltip="toolbarToggleIconOnly ? t('common.search') : undefined"
+            >
+              <template #icon-left>
+                <OIcon name="search" size="sm" class="shrink-0" />
+              </template>
+              <span v-if="!toolbarToggleIconOnly">{{ t("common.search") }}</span>
+            </OToggleGroupItem>
+
+            <OToggleGroupItem
+              v-if="store.state.zoConfig.timechart_enabled"
+              data-test="logs-visualize-toggle"
+              :aria-label="t('search.visualize')"
+              focusable-unavailable
+              :disabled="isVisualizeDisabled || !!visualizeReason"
+              :tooltip="
+                isVisualizeDisabled
+                  ? t('search.enableSqlModeOrSelectSingleStream')
+                  : visualizeReason
+                    ? visualizeReason
+                    : toolbarToggleIconOnly
+                      ? t('search.visualize')
+                      : undefined
+              "
+              value="visualize"
+              size="sm"
+            >
+              <template #icon-left>
+                <OIcon name="timeline" size="sm" class="shrink-0" />
+              </template>
+              <span v-if="!toolbarToggleIconOnly">{{ t("search.visualize") }}</span>
+            </OToggleGroupItem>
+
+            <OToggleGroupItem
+              data-test="logs-build-toggle"
+              value="build"
+              size="sm"
+              :tooltip="toolbarToggleIconOnly ? t('search.buildQuery') : undefined"
+            >
+              <template #icon-left>
+                <OIcon name="build" size="sm" class="shrink-0" />
+              </template>
+              <span v-if="!toolbarToggleIconOnly">{{ t("search.buildQuery") }}</span>
+            </OToggleGroupItem>
+
+            <OToggleGroupItem
+              data-test="logs-drilldown-toggle"
+              :disabled="searchObj.meta.sqlMode"
+              :tooltip="
+                searchObj.meta.sqlMode
+                  ? t('search.drillDownUnavailableInSqlMode')
+                  : toolbarToggleIconOnly
+                    ? t('search.drillDown')
+                    : undefined
+              "
+              value="drilldown"
+              size="sm"
+            >
+              <template #icon-left>
+                <OIcon name="query-stats" size="sm" class="shrink-0" />
+              </template>
+              <span v-if="!toolbarToggleIconOnly">{{ t("search.drillDown") }}</span>
+            </OToggleGroupItem>
+
+            <OToggleGroupItem
+              data-test="logs-patterns-toggle"
+              value="patterns"
+              size="sm"
+              :disabled="patternsUnavailableForStreamType"
+              :tooltip="
+                patternsUnavailableForStreamType
+                  ? t('search.patternsLogsOnly')
+                  : patternsAccess.allowed && toolbarToggleIconOnly
+                    ? t('search.showPatternsLabel')
+                    : undefined
+              "
+            >
+              <template #icon-left>
+                <OIcon name="layers" size="sm" class="shrink-0" />
+              </template>
+              <span v-if="!toolbarToggleIconOnly">{{ t("search.showPatternsLabel") }}</span>
+              <template v-if="!patternsAccess.allowed" #icon-right>
+                <OIcon name="lock" size="xs" class="lock-chip shrink-0" />
+              </template>
+            </OToggleGroupItem>
+          </OToggleGroup>
+          <!-- reset filters button — moves into More menu at very narrow widths -->
+          <OButton
+            v-if="!toolbarMoveResetToMenu"
+            data-test="logs-search-bar-reset-filters-btn"
+            size="xs"
+            class="h-[2.125rem]!"
+            variant="outline"
+            @click="resetFilters"
+          >
+            <OIcon name="restart-alt" size="sm" />
+            <span v-if="!shouldHideToolbarButtonText">{{ t("common.reset") }}</span>
+            <OTooltip :content="t('search.resetFilters')" />
+          </OButton>
+
+          <!-- ── Pinned toolbar controls ──────────────────────────────────
+             Items pinned out of the More menu render here in fixed order.
+             They collapse back into the menu on narrow widths (see
+             showPinned*/pin* computeds). -->
+
+          <!-- Histogram (pinned by default — see useToolbarPins) -->
+          <OButton
+            v-if="showPinnedHistogram"
+            as="div"
+            data-test="logs-search-bar-histogram-btn"
+            size="xs"
+            variant="outline"
+            class="h-[2.125rem]! gap-1.5"
+            @click="searchObj.meta.showHistogram = !searchObj.meta.showHistogram"
+          >
+            <OSwitch
+              v-model="searchObj.meta.showHistogram"
+              :aria-label="t('search.showHistogramLabel')"
+              :size="toolbarToggleIconOnly ? 'sm' : 'md'"
+              @click.stop
+            />
+            <OIcon name="bar-chart" :size="toolbarToggleIconOnly ? 'xs' : 'sm'" class="shrink-0" />
+            <OTooltip
+              :content="
+                searchObj.meta.showHistogram
+                  ? t('search.hideHistogram')
+                  : t('search.showHistogramLabel')
+              "
+              shortcut-id="logsToggleHistogram"
+            />
+          </OButton>
+
+          <!-- SQL Mode (pinned) -->
+          <OButton
+            v-if="showPinnedSqlMode"
+            as="div"
+            data-test="logs-search-bar-sql-mode-pinned-btn"
+            size="xs"
+            variant="outline"
+            class="h-[2.125rem]! gap-1.5"
+            @click="!isSqlModeDisabled && (searchObj.meta.sqlMode = !searchObj.meta.sqlMode)"
+          >
+            <OSwitch
+              :model-value="searchObj.meta.sqlMode"
+              :aria-label="t('search.sqlModeLabel')"
+              :disabled="isSqlModeDisabled"
+              :size="toolbarToggleIconOnly ? 'sm' : 'md'"
+              @click.stop="!isSqlModeDisabled && (searchObj.meta.sqlMode = !searchObj.meta.sqlMode)"
+            />
+            <OIcon name="code" :size="toolbarToggleIconOnly ? 'xs' : 'sm'" class="shrink-0" />
+            <OTooltip :content="t('search.sqlModeLabel')" />
+          </OButton>
+
+          <!-- Quick Mode (pinned) -->
+          <OButton
+            v-if="showPinnedQuickMode"
+            as="div"
+            data-test="logs-search-bar-quick-mode-pinned-btn"
+            size="xs"
+            variant="outline"
+            class="h-[2.125rem]! gap-1.5"
+            @click="handleQuickMode"
+          >
+            <OSwitch
+              :model-value="searchObj.meta.quickMode"
+              :aria-label="t('search.quickModeLabel')"
+              :size="toolbarToggleIconOnly ? 'sm' : 'md'"
+              @click.stop="handleQuickMode"
+            />
+            <!-- child-mode OTooltip attaches to its previous sibling, so this one
+               gives the switch its own tooltip (the button-level tooltip below
+               only covers the bolt icon). -->
+            <OTooltip :content="t('search.quickModeLabel')" :side-offset="2" />
+            <OIcon name="bolt" :size="toolbarToggleIconOnly ? 'xs' : 'sm'" class="shrink-0" />
+            <OTooltip :content="t('search.quickModeLabel')" />
+          </OButton>
+
+          <!-- Saved Views (pinned) — button group styled to match the function
+             selector for visual consistency: open-list dropdown trigger + create. -->
+          <OButtonGroup
+            v-if="showPinnedSavedViews"
+            data-test="logs-search-bar-saved-views-pinned"
+            class="border-button-outline-border border p-0"
+          >
+            <!-- A real dropdown, not a modal: one click to open, one click to
+               apply. The heavyweight list dialog stays reachable via Manage. -->
+            <ODropdown
+              :open="savedViewsDropdownOpen"
+              side="bottom"
+              align="start"
+              @update:open="onSavedViewsDropdownOpenChange"
+            >
+              <template #trigger>
+                <OButton
+                  data-test="logs-search-bar-saved-views-pinned-list-btn"
+                  variant="ghost"
+                  size="xs-grouped"
+                  class="h-8!"
                 >
-                  <q-table
-                    data-test="log-search-saved-view-favorite-list-fields-table"
-                    :visible-columns="['view_name']"
-                    :rows="localSavedViews"
-                    :row-key="(row) => 'favorite_saved_view_' + row.view_name"
-                    hide-header
-                    hide-bottom
-                    :wrap-cells="searchObj.meta.resultGrid.wrapCells"
-                    class="saved-view-table full-height"
-                    id="savedViewFavoriteList"
-                    :rows-per-page-options="[0]"
-                  >
-                    <template #top-right>
-                      <q-item style="padding: 0px">
-                        <q-item-label
-                          header
-                          class="q-pa-sm text-bold favorite-label"
-                          >{{ t("search.favoriteViews") }}</q-item-label
-                        >
-                      </q-item>
-                      <q-separator horizontal inset></q-separator>
-                    </template>
-                    <template v-slot:body-cell-view_name="props">
-                      <q-td :props="props" class="field_list q-pa-xs">
-                        <q-item
-                          class="q-pa-xs saved-view-item"
-                          clickable
-                          v-close-popup
-                        >
-                          <q-item-section
-                            @click.stop="applySavedView(props.row)"
-                            v-close-popup
-                          >
-                            <q-item-label
-                              class="ellipsis"
-                              style="max-width: 90px"
-                              >{{ props.row.view_name }}</q-item-label
-                            >
-                          </q-item-section>
-                          <q-item-section
-                            :data-test="`logs-search-bar-favorite-${props.row.view_name}-saved-view-btn`"
-                            side
-                            @click.stop="
-                              handleFavoriteSavedView(
-                                props.row,
-                                favoriteViews.includes(props.row.view_id),
-                              )
-                            "
-                          >
-                            <q-icon
-                              :name="
-                                favoriteViews.includes(props.row.view_id)
-                                  ? 'favorite'
-                                  : 'favorite_border'
-                              "
-                              color="grey"
-                              size="xs"
-                            />
-                          </q-item-section>
-                          <q-item-section
-                            :data-test="`logs-search-bar-update-${props.row.view_name}-favorite-saved-view-btn`"
-                            side
-                            @click.stop="handleUpdateSavedView(props.row)"
-                          >
-                            <q-btn
-                              icon="edit"
-                              :title="t('common.edit')"
-                              class="logs-saved-view-icon"
-                              padding="xs"
-                              unelevated
-                              size="xs"
-                              round
-                              flat
-                            ></q-btn>
-                          </q-item-section>
-                          <q-item-section
-                            :data-test="`logs-search-bar-delete-${props.row.view_name}-favorite-saved-view-btn`"
-                            side
-                            @click.stop="handleDeleteSavedView(props.row)"
-                          >
-                            <q-btn
-                              icon="delete"
-                              :title="t('common.delete')"
-                              class="logs-saved-view-icon"
-                              padding="xs"
-                              unelevated
-                              size="xs"
-                              round
-                              flat
-                            ></q-btn>
-                          </q-item-section>
-                        </q-item>
-                      </q-td>
-                    </template>
-                  </q-table>
-                </q-item-section>
-              </q-item>
-            </q-list>
-          </q-btn-dropdown>
-          <q-tooltip>
-            {{ t("search.savedViewsLabel") }}
-          </q-tooltip>
-        </q-btn-group>
-        <!-- reset filters button - directly on toolbar (hidden when moved to menu) -->
-        <q-btn
-          v-if="!shouldMoveSavedViewToMenu"
-          data-test="logs-search-bar-reset-filters-btn"
-          class="group-menu-btn element-box-shadow q-ml-xs"
-          no-caps
-          flat
-          icon="restart_alt"
-          @click="resetFilters"
-        >
-          <q-tooltip>{{ t("search.resetFilters") }}</q-tooltip>
-        </q-btn>
+                  <OIcon name="saved-search" size="sm" />
+                  <OIcon name="arrow-drop-down" size="sm" />
+                  <OTooltip :content="t('search.listSavedViews')" :side-offset="2" />
+                </OButton>
+              </template>
+              <SavedViewsMenu
+                :views="searchObj.data.savedViews"
+                :favorite-ids="favoriteViews"
+                :applied-view-id="appliedSavedViewId"
+                :loading="!!searchObj.loadingSavedView"
+                :save-reason="saveViewReason"
+                :save-note="saveViewNote"
+                create-shortcut-id="logsSaveView"
+                data-test-prefix="logs-search-bar-saved-views-menu"
+                @apply="applySavedView"
+                @update="requestUpdateSavedView"
+                @toggle-favorite="handleFavoriteSavedView"
+                @create="fnSavedView"
+                @delete="handleDeleteSavedView"
+              />
+            </ODropdown>
+            <OSeparator vertical />
+            <OButton
+              data-test="logs-search-bar-saved-views-pinned-create-btn"
+              :aria-label="t('search.createSavedView')"
+              variant="ghost"
+              size="icon-panel"
+              class="size-8!"
+              :disabled="!!saveViewReason"
+              focusable-unavailable
+              @click="fnSavedView"
+            >
+              <OIcon name="save" size="sm" />
+              <OTooltip :content="saveViewReason || t('search.createSavedView')" :side-offset="6" />
+              <template #unavailable-reason>{{ saveViewReason }}</template>
+            </OButton>
+          </OButtonGroup>
+
+          <!-- Syntax Guide (pinned) — icon+label, becomes icon-only at narrow widths -->
+          <SyntaxGuide
+            v-if="showPinnedSyntaxGuide"
+            :sqlmode="searchObj.meta.sqlMode"
+            :toolbar="true"
+            :label="pinSyntaxGuideIconOnly ? '' : t('search.syntaxGuideLabel')"
+            data-test="logs-search-bar-syntax-guide-pinned-btn"
+          />
+        </div>
         <!-- this is the button group responsible for showing all the utilities -->
-        <q-btn
-          data-test="logs-search-bar-utilities-menu-btn"
-          class="group-menu-btn element-box-shadow"
-          no-caps
-          menu-anchor="bottom left"
-          menu-self="top left"
-          icon="menu"
-          flat
+        <ODropdown
+          class="flex-shrink-0"
+          side="bottom"
+          align="start"
+          :open="utilitiesMenuOpen"
+          @update:open="onUtilitiesMenuOpenChange"
         >
-          <q-menu>
-            <q-list>
-              <!-- Histogram Toggle -->
-              <q-item
-                v-if="shouldMoveSqlToggleToMenu"
-                clickable
-                @click="
-                  searchObj.meta.showHistogram = !searchObj.meta.showHistogram
+          <template #trigger>
+            <OButton
+              data-test="logs-search-bar-utilities-menu-btn"
+              class="rounded-default hover:bg-button-outline-hover-bg h-[2.125rem]! p-1! text-xs font-medium [border:0.0625rem_solid_var(--color-button-outline-border)]! [transition:all_0.2s_ease] max-md:ms-auto"
+              icon-left="more-horiz"
+              variant="outline"
+              size="xs"
+            >
+              {{ t("search.menuMore") }}
+            </OButton>
+          </template>
+
+          <!-- SET ONCE — view controls that persist across sessions -->
+          <ODropdownGroup :label="t('search.menuGroupSetOnce')">
+            <!-- SQL Mode — toggles the same flag used for SQL auto-detection -->
+            <ODropdownItem
+              data-test="logs-search-bar-menu-sql-mode-toggle-btn"
+              @select.prevent="
+                !isSqlModeDisabled && (searchObj.meta.sqlMode = !searchObj.meta.sqlMode)
+              "
+            >
+              <template #icon-left>
+                <span
+                  class="rounded-default bg-section-header-bg text-text-secondary inline-flex h-7 w-7 shrink-0 items-center justify-center"
+                >
+                  <OIcon name="code" size="sm" />
+                </span>
+              </template>
+              {{ t("search.sqlModeLabel") }}
+              <template #icon-right>
+                <span class="ms-auto flex items-center gap-1">
+                  <OSwitch
+                    :model-value="searchObj.meta.sqlMode"
+                    :disabled="isSqlModeDisabled"
+                    size="md"
+                    data-test="logs-search-bar-sql-mode-toggle"
+                    @click.stop="
+                      !isSqlModeDisabled && (searchObj.meta.sqlMode = !searchObj.meta.sqlMode)
+                    "
+                  />
+                  <OButton
+                    data-test="logs-search-bar-menu-pin-sql-mode-btn"
+                    variant="ghost-neutral"
+                    size="icon-sm"
+                    :title="
+                      isPinned('sqlMode') ? t('search.unpinFromToolbar') : t('search.pinToToolbar')
+                    "
+                    @click.stop="togglePin('sqlMode')"
+                  >
+                    <OIcon :name="isPinned('sqlMode') ? 'keep' : 'keep-outline'" size="sm" />
+                  </OButton>
+                </span>
+              </template>
+            </ODropdownItem>
+
+            <!-- Reset filters (shown here only when toolbar is too narrow for inline button) -->
+            <ODropdownItem
+              v-if="toolbarMoveResetToMenu"
+              data-test="logs-search-bar-menu-reset-btn"
+              @select="resetFilters"
+            >
+              <template #icon-left>
+                <span
+                  class="rounded-default bg-section-header-bg text-text-secondary inline-flex h-7 w-7 shrink-0 items-center justify-center"
+                >
+                  <OIcon name="restart-alt" size="sm" />
+                </span>
+              </template>
+              {{ t("search.resetFilters") }}
+            </ODropdownItem>
+
+            <!-- Histogram — pinned copy renders on the toolbar -->
+            <ODropdownItem
+              data-test="logs-search-bar-menu-histogram-btn"
+              @select.prevent="searchObj.meta.showHistogram = !searchObj.meta.showHistogram"
+            >
+              <template #icon-left>
+                <span
+                  class="rounded-default bg-section-header-bg text-text-secondary inline-flex h-7 w-7 shrink-0 items-center justify-center"
+                >
+                  <OIcon name="bar-chart" size="sm" />
+                </span>
+              </template>
+              {{ t("search.showHistogramLabel") }}
+              <template #icon-right>
+                <span class="ms-auto flex items-center gap-1">
+                  <OSwitch
+                    v-model="searchObj.meta.showHistogram"
+                    size="md"
+                    data-test="logs-search-bar-show-histogram-toggle-btn"
+                    @click.stop
+                  />
+                  <OButton
+                    data-test="logs-search-bar-menu-pin-histogram-btn"
+                    variant="ghost-neutral"
+                    size="icon-sm"
+                    :title="
+                      isPinned('histogram')
+                        ? t('search.unpinFromToolbar')
+                        : t('search.pinToToolbar')
+                    "
+                    @click.stop="togglePin('histogram')"
+                  >
+                    <OIcon :name="isPinned('histogram') ? 'keep' : 'keep-outline'" size="sm" />
+                  </OButton>
+                </span>
+              </template>
+            </ODropdownItem>
+
+            <!-- Quick Mode — always in the More menu -->
+            <ODropdownItem
+              data-test="logs-search-bar-menu-quick-mode-toggle-btn"
+              @select.prevent="handleQuickMode"
+            >
+              <template #icon-left>
+                <span
+                  class="rounded-default bg-section-header-bg text-text-secondary inline-flex h-7 w-7 shrink-0 items-center justify-center"
+                >
+                  <OIcon name="bolt" size="sm" />
+                </span>
+              </template>
+              {{ t("search.quickModeLabel") }}
+              <template #icon-right>
+                <span class="ms-auto flex items-center gap-1">
+                  <OSwitch
+                    :model-value="searchObj.meta.quickMode"
+                    size="md"
+                    data-test="logs-search-bar-quick-mode-switch"
+                    @click.stop="handleQuickMode"
+                  />
+                  <OButton
+                    data-test="logs-search-bar-menu-pin-quick-mode-btn"
+                    variant="ghost-neutral"
+                    size="icon-sm"
+                    :title="
+                      isPinned('quickMode')
+                        ? t('search.unpinFromToolbar')
+                        : t('search.pinToToolbar')
+                    "
+                    @click.stop="togglePin('quickMode')"
+                  >
+                    <OIcon :name="isPinned('quickMode') ? 'keep' : 'keep-outline'" size="sm" />
+                  </OButton>
+                </span>
+              </template>
+            </ODropdownItem>
+
+            <!-- Function Editor -->
+            <ODropdownItem
+              data-test="logs-search-bar-menu-transform-editor-toggle-btn"
+              @select.prevent="
+                searchObj.meta.showTransformEditor = !searchObj.meta.showTransformEditor
+              "
+            >
+              <template #icon-left>
+                <span
+                  class="rounded-default bg-section-header-bg text-text-secondary text-compact text-accent inline-flex h-7 w-7 shrink-0 items-center justify-center font-mono font-bold italic"
+                  >fx</span
+                >
+              </template>
+              {{ t("search.functionEditorLabel") }}
+              <template #icon-right>
+                <span class="ms-auto flex items-center gap-1">
+                  <OSwitch
+                    data-test="logs-search-bar-show-query-toggle-btn"
+                    v-model="searchObj.meta.showTransformEditor"
+                    size="md"
+                    @click.stop
+                  />
+                  <OButton
+                    data-test="logs-search-bar-menu-pin-function-editor-btn"
+                    variant="ghost-neutral"
+                    size="icon-sm"
+                    :title="
+                      isPinned('functionEditor')
+                        ? t('search.unpinFromToolbar')
+                        : t('search.pinToToolbar')
+                    "
+                    @click.stop="togglePin('functionEditor')"
+                  >
+                    <OIcon :name="isPinned('functionEditor') ? 'keep' : 'keep-outline'" size="sm" />
+                  </OButton>
+                </span>
+              </template>
+            </ODropdownItem>
+          </ODropdownGroup>
+
+          <ODropdownSeparator />
+
+          <!-- SAVED VIEWS -->
+          <SavedViewsSubmenu
+            :views="searchObj.data.savedViews"
+            :favorite-ids="favoriteViews"
+            :applied-view-id="appliedSavedViewId"
+            :loading="!!searchObj.loadingSavedView"
+            :save-reason="saveViewReason"
+            :save-note="saveViewNote"
+            create-shortcut-id="logsSaveView"
+            data-test-prefix="logs-search-bar-menu-saved-views"
+            trigger-test-id="logs-search-bar-menu-list-saved-views-btn"
+            create-test-id="logs-search-bar-menu-create-saved-view-btn"
+            @apply="applySavedView"
+            @update="requestUpdateSavedView"
+            @toggle-favorite="handleFavoriteSavedView"
+            @create="fnSavedView"
+            @delete="handleDeleteSavedView"
+          >
+            <template #actions>
+              <OButton
+                data-test="logs-search-bar-menu-pin-saved-views-btn"
+                variant="ghost-neutral"
+                size="icon-sm"
+                :title="
+                  isPinned('savedViews') ? t('search.unpinFromToolbar') : t('search.pinToToolbar')
                 "
-                data-test="logs-search-bar-menu-histogram-btn"
-                class="q-pa-sm saved-view-item"
+                @click.stop="togglePin('savedViews')"
               >
-                <q-item-section>
-                  <q-item-label class="tw:flex tw:items-center">
-                    <div
-                      style="
-                        width: 28px;
-                        display: flex;
-                        align-items: center;
-                        margin-right: 12px;
-                      "
-                    >
-                      <q-toggle
-                        v-model="searchObj.meta.showHistogram"
-                        size="xs"
-                        flat
-                        class="o2-toggle-button-xs"
-                        :class="
-                          store.state.theme === 'dark'
-                            ? 'o2-toggle-button-xs-dark'
-                            : 'o2-toggle-button-xs-light'
-                        "
-                        @click.stop
-                      />
-                    </div>
-                    {{ t("search.showHistogramLabel") }}
-                  </q-item-label>
-                </q-item-section>
-              </q-item>
+                <OIcon :name="isPinned('savedViews') ? 'keep' : 'keep-outline'" size="sm" />
+              </OButton>
+            </template>
+          </SavedViewsSubmenu>
 
-              <!-- SQL Mode Toggle (moved from toolbar at <= 1300px) -->
-              <q-item
-                v-if="shouldMoveSqlToggleToMenu"
-                clickable
-                @click="
-                  !isSqlModeDisabled &&
-                    (searchObj.meta.sqlMode = !searchObj.meta.sqlMode)
-                "
-                data-test="logs-search-bar-menu-sql-mode-btn"
-                class="q-pa-sm saved-view-item"
-              >
-                <q-item-section>
-                  <q-item-label class="tw:flex tw:items-center">
-                    <div
-                      style="
-                        width: 28px;
-                        display: flex;
-                        align-items: center;
-                        margin-right: 12px;
-                      "
-                    >
-                      <q-toggle
-                        v-model="searchObj.meta.sqlMode"
-                        :disable="isSqlModeDisabled"
-                        size="xs"
-                        flat
-                        class="o2-toggle-button-xs"
-                        :class="
-                          store.state.theme === 'dark'
-                            ? 'o2-toggle-button-xs-dark'
-                            : 'o2-toggle-button-xs-light'
-                        "
-                        @click.stop
-                      />
-                    </div>
-                    {{ t("search.sqlModeLabel") }}
-                  </q-item-label>
-                </q-item-section>
-              </q-item>
-
-              <!-- Quick Mode Toggle (always in menu) -->
-              <q-item
-                clickable
-                @click="handleQuickMode"
-                data-test="logs-search-bar-quick-mode-toggle-btn"
-                class="q-pa-sm saved-view-item"
-              >
-                <q-item-section>
-                  <q-item-label class="tw:flex tw:items-center">
-                    <div
-                      style="
-                        width: 28px;
-                        display: flex;
-                        align-items: center;
-                        margin-right: 12px;
-                      "
-                    >
-                      <q-toggle
-                        :model-value="searchObj.meta.quickMode"
-                        size="xs"
-                        flat
-                        class="o2-toggle-button-xs"
-                        :class="
-                          store.state.theme === 'dark'
-                            ? 'o2-toggle-button-xs-dark'
-                            : 'o2-toggle-button-xs-light'
-                        "
-                        @click.stop="handleQuickMode"
-                      />
-                    </div>
-                    {{ t("search.quickModeLabel") }}
-                  </q-item-label>
-                </q-item-section>
-              </q-item>
-
-              <q-separator />
-
-              <!-- === SAVED VIEWS GROUP (moved from toolbar at <= 1500px) === -->
-
-              <!-- List Saved Views -->
-              <q-item
-                v-if="shouldMoveSavedViewToMenu"
-                clickable
-                v-close-popup
-                @click="openSavedViewsList"
-                data-test="logs-search-bar-menu-list-saved-views-btn"
-                class="q-pa-sm saved-view-item"
-              >
-                <q-item-section>
-                  <q-item-label class="tw:flex tw:items-center tw:gap-2">
-                    <q-icon name="saved_search" size="xs" />
-                    {{ t("search.listSavedViews") }}
-                  </q-item-label>
-                </q-item-section>
-              </q-item>
-
-              <!-- Create Saved View -->
-              <q-item
-                v-if="shouldMoveSavedViewToMenu"
-                clickable
-                v-close-popup
-                @click="fnSavedView"
-                data-test="logs-search-bar-menu-create-saved-view-btn"
-                class="q-pa-sm saved-view-item"
-              >
-                <q-item-section>
-                  <q-item-label class="tw:flex tw:items-center tw:gap-2">
-                    <q-icon name="add_circle_outline" size="xs" />
-                    {{ t("search.createSavedView") }}
-                  </q-item-label>
-                </q-item-section>
-              </q-item>
-
-              <q-separator v-if="shouldMoveSavedViewToMenu" />
-
-              <!-- === ACTIONS GROUP === -->
-
-              <!-- Reset Filters (moved from toolbar at <= 1500px) -->
-              <q-item
-                v-if="shouldMoveSavedViewToMenu"
-                clickable
-                v-close-popup
-                @click="resetFilters"
-                data-test="logs-search-bar-menu-reset-filters-btn"
-                class="q-pa-sm saved-view-item"
-              >
-                <q-item-section>
-                  <q-item-label class="tw:flex tw:items-center tw:gap-2">
-                    <q-icon name="restart_alt" size="xs" />
-                    {{ t("search.resetFilters") }}
-                  </q-item-label>
-                </q-item-section>
-              </q-item>
-
-              <q-separator v-if="shouldMoveSavedViewToMenu" />
-
-              <!-- Syntax Guide -->
-              <q-item class="q-pa-sm saved-view-item syntax-guide-menu-item">
-                <q-item-section>
-                  <q-item-label class="tw:flex tw:items-center tw:gap-2">
-                    <syntax-guide
-                      data-test="logs-search-bar-sql-mode-toggle-btn"
-                      :sqlmode="searchObj.meta.sqlMode"
-                      no-border
-                      :label="t('search.syntaxGuideLabel')"
-                    />
-                  </q-item-label>
-                </q-item-section>
-              </q-item>
-            </q-list>
-          </q-menu>
-        </q-btn>
+          <!-- SYNTAX GUIDE -->
+          <div class="flex w-full items-center pe-2">
+            <SyntaxGuide
+              :sqlmode="searchObj.meta.sqlMode"
+              :menuItem="true"
+              ref="syntaxGuideRef"
+              class="min-w-0"
+              data-test="logs-search-bar-syntax-guide-btn"
+            />
+            <OButton
+              data-test="logs-search-bar-menu-pin-syntax-guide-btn"
+              variant="ghost-neutral"
+              size="icon-sm"
+              class="ms-auto"
+              :title="
+                isPinned('syntaxGuide') ? t('search.unpinFromToolbar') : t('search.pinToToolbar')
+              "
+              @click.stop="togglePin('syntaxGuide')"
+            >
+              <OIcon :name="isPinned('syntaxGuide') ? 'keep' : 'keep-outline'" size="sm" />
+            </OButton>
+          </div>
+        </ODropdown>
       </div>
 
-      <div class="float-right col-auto">
-        <transform-selector
-          v-if="isActionsEnabled && !shouldMoveShareToMenu"
-          :function-options="functionOptions"
-          @select:function="populateFunctionImplementation"
-          @save:function="fnSavedFunctionDialog"
-        />
-        <function-selector
-          v-else-if="!isActionsEnabled && !shouldMoveShareToMenu"
-          :function-options="functionOptions"
-          @select:function="populateFunctionImplementation"
-          @save:function="fnSavedFunctionDialog"
-        />
-        <share-button
+      <div
+        ref="toolbarRightRef"
+        class="flex flex-shrink-0 items-center gap-1 max-md:w-full max-md:justify-end"
+      >
+        <OPageHeaderStatus />
+        <template v-if="searchObj.meta.showTransformEditor && !shouldMoveShareToMenu">
+          <FunctionSelector
+            :function-options="functionOptions"
+            :hide-toggle="true"
+            @select:function="populateFunctionImplementation"
+            @save:function="fnSavedFunctionDialog"
+          />
+        </template>
+        <ODropdown
+          side="bottom"
+          align="start"
+          @update:open="
+            (open) => {
+              if (!open) showDownloadSubmenu = false;
+            }
+          "
+        >
+          <template #trigger>
+            <OButton
+              data-test="logs-search-bar-more-options-btn"
+              class="download-logs-btn hover:bg-interactive-hover-bg! order-4 size-[2.125rem]!"
+              variant="outline"
+              size="icon-toolbar"
+            >
+              <OIcon name="menu" size="sm" />
+              <OTooltip max-width="7rem" :content="t('search.moreActions')" />
+            </OButton>
+          </template>
+
+          <!-- Share Link -->
+          <div
+            v-if="shouldMoveShareToMenu"
+            class="p-2"
+            data-test="logs-search-bar-menu-share-link-btn"
+          >
+            <ShareButton
+              :url="shareURL"
+              variant="outline"
+              size="sm-action"
+              :show-label="true"
+              :disabled="!!shareReason"
+              :tooltip="shareReason || undefined"
+              class="w-full"
+            />
+          </div>
+
+          <ODropdownSeparator v-if="shouldMoveShareToMenu" />
+
+          <!-- HISTORY -->
+          <ODropdownGroup :label="t('search.menuGroupHistory')">
+            <ODropdownItem
+              data-test="search-history-item-btn"
+              shortcut-id="logsSearchHistory"
+              @select="showSearchHistoryfn"
+            >
+              <template #icon-left>
+                <span
+                  class="rounded-default bg-section-header-bg text-text-secondary inline-flex h-7 w-7 shrink-0 items-center justify-center"
+                >
+                  <OIcon name="history" size="sm" />
+                </span>
+              </template>
+              {{ t("search.usageCostHistory") }}
+            </ODropdownItem>
+          </ODropdownGroup>
+
+          <ODropdownSeparator />
+
+          <!-- DOWNLOADS -->
+          <ODropdownGroup :label="t('search.menuGroupDownloads')">
+            <!-- Download results — nested sub-dropdown (hover to open) -->
+            <ODropdownSub
+              v-if="!isDownloadDisabled"
+              v-model:open="showDownloadSubmenu"
+              data-test="search-download-submenu-trigger"
+              :text-value="t('search.downloadTable')"
+              :description="downloadNote"
+            >
+              <template #icon-left>
+                <span
+                  class="rounded-default bg-section-header-bg text-text-secondary inline-flex h-7 w-7 shrink-0 items-center justify-center"
+                >
+                  <OIcon size="sm" name="download" />
+                </span>
+              </template>
+              <template #trigger>{{ t("search.downloadTable") }}</template>
+              <template #icon-right><OIcon size="sm" name="chevron-right" /></template>
+              <ODropdownItem
+                data-test="search-download-csv-btn"
+                icon-left="grid-on"
+                :disabled="isDownloadDisabled"
+                @select="downloadLogs(searchObj.data.queryResults.hits, 'csv')"
+                >{{ t("search.downloadCSV") }}</ODropdownItem
+              >
+              <ODropdownItem
+                data-test="search-download-json-btn"
+                icon-left="data-object"
+                :disabled="isDownloadDisabled"
+                @select="downloadLogs(searchObj.data.queryResults.hits, 'json')"
+                >{{ t("search.downloadJSON") }}</ODropdownItem
+              >
+            </ODropdownSub>
+
+            <ODropdownItem
+              v-else
+              data-test="search-download-submenu-trigger"
+              disabled
+              focusable-unavailable
+              :description="downloadReason"
+              :text-value="t('search.downloadTable')"
+            >
+              <template #icon-left>
+                <span
+                  class="rounded-default bg-section-header-bg text-text-secondary inline-flex h-7 w-7 shrink-0 items-center justify-center"
+                >
+                  <OIcon size="sm" name="download" />
+                </span>
+              </template>
+              {{ t("search.downloadTable") }}
+              <template #icon-right
+                ><OIcon size="sm" name="chevron-right" class="text-text-secondary"
+              /></template>
+            </ODropdownItem>
+
+            <ODropdownItem
+              data-test="logs-search-bar-download-custom-range-btn"
+              :disabled="isDownloadDisabled || !!customRangeReason"
+              focusable-unavailable
+              :description="customRangeReason || downloadReason || customRangeNote"
+              @select="toggleCustomDownloadDialog"
+            >
+              <template #icon-left>
+                <span
+                  class="rounded-default bg-section-header-bg text-text-secondary inline-flex h-7 w-7 shrink-0 items-center justify-center"
+                >
+                  <img
+                    :src="customRangeIcon"
+                    :alt="t('logs.searchBar.customRangeAlt')"
+                    class="h-4 w-4"
+                  />
+                </span>
+              </template>
+              {{ t("search.customRange") }}
+            </ODropdownItem>
+          </ODropdownGroup>
+
+          <ODropdownSeparator />
+
+          <ODropdownGroup :label="t('search.menuGroupSchedule')">
+            <template v-if="!scheduledSearchAccess.allowed" #label-action>
+              <OIcon
+                name="lock"
+                size="xs"
+                class="lock-chip"
+                data-test="search-scheduler-locked-icon"
+              />
+            </template>
+
+            <ODropdownItem
+              data-test="search-scheduler-create-new-btn"
+              :disabled="scheduledSearchAccess.allowed && !!scheduleJobReason"
+              focusable-unavailable
+              :description="
+                scheduledSearchAccess.allowed ? scheduleJobReason || scheduleJobNote : undefined
+              "
+              @select="scheduledSearchAccess.allowed ? createScheduleJob() : openUpgradeDialog()"
+            >
+              <template #icon-left>
+                <span
+                  class="rounded-default bg-section-header-bg text-text-secondary inline-flex h-7 w-7 shrink-0 items-center justify-center"
+                >
+                  <img
+                    :src="createScheduledSearchIcon"
+                    :alt="t('logs.searchBar.createScheduledSearchAlt')"
+                    class="h-4 w-4"
+                  />
+                </span>
+              </template>
+              <span data-test="search-scheduler-create-new-label">
+                {{ t("search.createScheduledSearch") }}
+              </span>
+            </ODropdownItem>
+
+            <ODropdownItem
+              data-test="search-scheduler-list-btn"
+              @select="
+                scheduledSearchAccess.allowed ? routeToSearchSchedule() : openUpgradeDialog()
+              "
+            >
+              <template #icon-left>
+                <span
+                  class="rounded-default bg-section-header-bg text-text-secondary inline-flex h-7 w-7 shrink-0 items-center justify-center"
+                >
+                  <img
+                    :src="listScheduledSearchIcon"
+                    :alt="t('logs.searchBar.listScheduledSearchAlt')"
+                    class="h-4 w-4"
+                  />
+                </span>
+              </template>
+              <span data-test="search-scheduler-list-label">
+                {{ t("search.listScheduledSearch") }}
+              </span>
+            </ODropdownItem>
+          </ODropdownGroup>
+
+          <ODropdownSeparator />
+
+          <!-- Alert creation is shared platform machinery: this page contributes
+               its search state through a pure adapter and CreateAlertAction owns
+               the label, confirm dialog, and hand-off. Not enterprise-gated —
+               alerts exist in OSS, unlike scheduled search above. -->
+          <ODropdownGroup :label="t('search.menuGroupAlerts')">
+            <CreateAlertAction
+              variant="menu-item"
+              :source="createAlertSource"
+              :build="buildAlertPrefill"
+              :disabled-reason="createAlertDisabledReason"
+              :note="createAlertNote"
+              data-test="logs-create-alert-btn"
+            >
+              <!-- Same icon badge every other item in this menu uses, so the
+                   label column lines up. -->
+              <template #icon-left="{ icon }">
+                <span
+                  class="rounded-default bg-section-header-bg text-text-secondary inline-flex h-7 w-7 shrink-0 items-center justify-center"
+                >
+                  <OIcon :name="icon" size="sm" />
+                </span>
+              </template>
+            </CreateAlertAction>
+          </ODropdownGroup>
+
+          <ODropdownSeparator />
+
+          <ODropdownGroup
+            v-if="
+              config.isEnterprise == 'true' &&
+              config.isCloud == 'false' &&
+              store.state.zoConfig.search_inspector_enabled
+            "
+            :label="t('search.menuGroupInspect')"
+          >
+            <ODropdownItem data-test="search-inspect-btn" @select="openSearchInspectDialog">
+              <template #icon-left>
+                <span
+                  class="rounded-default bg-section-header-bg text-text-secondary inline-flex h-7 w-7 shrink-0 items-center justify-center"
+                >
+                  <OIcon name="troubleshoot" size="sm" />
+                </span>
+              </template>
+              <span data-test="search-inspect-label">{{ t("search.searchInspect") }}</span>
+            </ODropdownItem>
+          </ODropdownGroup>
+
+          <ODropdownSeparator />
+
+          <ODropdownGroup v-if="searchObj.meta.sqlMode" :label="t('search.menuGroupExplain')">
+            <ODropdownItem
+              data-test="logs-search-bar-explain-query-menu-btn"
+              :disabled="
+                !searchObj.data.query ||
+                searchObj.data.query.trim() === '' ||
+                isExplainQuery(searchObj.data.query)
+              "
+              @select="openExplainDialog"
+            >
+              <template #icon-left>
+                <span
+                  class="rounded-default bg-section-header-bg text-text-secondary inline-flex h-7 w-7 shrink-0 items-center justify-center"
+                >
+                  <OIcon name="lightbulb" size="sm" />
+                </span>
+              </template>
+              {{ t("search.explainQuery") }}
+            </ODropdownItem>
+          </ODropdownGroup>
+        </ODropdown>
+        <ShareButton
           v-if="!shouldMoveShareToMenu"
           data-test="logs-search-bar-share-link-btn"
           :url="shareURL"
-          button-class="q-mr-xs download-logs-btn q-px-sm element-box-shadow el-border"
-          button-size="xs"
+          variant="outline"
+          size="icon-toolbar"
+          :disabled="!!shareReason"
+          :tooltip="shareReason || undefined"
+          class="order-3 size-[2.125rem]!"
         />
-
-        <q-btn
-          data-test="logs-search-bar-more-options-btn"
-          class="download-logs-btn q-px-sm element-box-shadow el-border"
-          style="padding: 0.25rem 0.25rem !important"
-          icon="menu"
+        <!-- Function Editor (pinned) — sits to the left of the date picker -->
+        <OButton
+          v-if="showPinnedFunctionEditor"
+          as="div"
+          data-test="logs-search-bar-function-editor-pinned-btn"
+          size="xs"
+          variant="outline"
+          class="order-1 me-1 h-[2.125rem]! gap-1.5"
+          @click="searchObj.meta.showTransformEditor = !searchObj.meta.showTransformEditor"
         >
-          <q-menu>
-            <q-list>
-              <!-- Share Link (moved from toolbar at <= 1100px) -->
-              <q-item
-                v-if="shouldMoveShareToMenu"
-                clickable
-                v-close-popup
-                data-test="logs-search-bar-menu-share-link-btn"
-                class="q-pa-sm saved-view-item"
-              >
-                <q-item-section>
-                  <share-button
-                    :url="shareURL"
-                    button-class="tw:w-full"
-                    button-size="xs"
-                    :flat="true"
-                  />
-                </q-item-section>
-              </q-item>
+          <OSwitch
+            v-model="searchObj.meta.showTransformEditor"
+            :aria-label="t('search.functionEditorLabel')"
+            :size="toolbarToggleIconOnly ? 'sm' : 'md'"
+            @click.stop
+          />
+          <span class="text-accent shrink-0 font-mono text-sm font-bold italic">fx</span>
+          <OTooltip :content="t('search.functionEditorLabel')" />
+        </OButton>
 
-              <q-separator v-if="shouldMoveShareToMenu" />
-
-              <q-item
-                data-test="search-history-item-btn"
-                class="q-pa-sm saved-view-item"
-                clickable
-                v-close-popup
-              >
-                <q-item-section @click.stop="showSearchHistoryfn">
-                  <q-item-label class="tw:flex tw:items-center tw:gap-2">
-                    <img
-                      :src="searchHistoryIcon"
-                      alt="Search History"
-                      style="width: 20px; height: 20px"
-                    />
-                    {{ t("search.searchHistory") }}</q-item-label
-                  >
-                </q-item-section>
-              </q-item>
-              <q-separator />
-              <q-item
-                style="min-width: 150px"
-                class="q-pa-sm saved-view-item download-menu-parent"
-                clickable
-                v-close-popup
-                @mouseenter="showDownloadMenu = true"
-              >
-                <q-item-section class="cursor-pointer">
-                  <q-item-label class="tw:flex tw:items-center tw:gap-2">
-                    <img
-                      :src="downloadTableIcon"
-                      alt="Download Table"
-                      style="width: 20px; height: 20px"
-                    />
-                    {{ t("search.downloadTable") }}</q-item-label
-                  >
-                </q-item-section>
-                <q-item-section side>
-                  <q-icon name="keyboard_arrow_right" />
-                </q-item-section>
-                <q-menu
-                  v-model="showDownloadMenu"
-                  anchor="top end"
-                  self="top start"
-                  :offset="[0, 0]"
-                  @mouseenter="showDownloadMenu = true"
-                  @mouseleave="showDownloadMenu = false"
-                >
-                  <q-list>
-                    <q-item
-                      data-test="search-download-csv-btn"
-                      class="q-pa-sm saved-view-item"
-                      clickable
-                      v-close-popup
-                      @click="
-                        downloadLogs(searchObj.data.queryResults.hits, 'csv')
-                      "
-                    >
-                      <q-icon
-                        name="grid_on"
-                        size="14px"
-                        class="q-pr-sm q-pt-xs"
-                      />
-                      <q-item-section>
-                        <q-item-label
-                          class="tw:flex tw:items-center tw:gap-2 q-mr-md"
-                        >
-                          {{ t("search.downloadCSV") }}
-                        </q-item-label>
-                      </q-item-section>
-                    </q-item>
-                    <q-item
-                      data-test="search-download-json-btn"
-                      class="q-pa-sm saved-view-item"
-                      clickable
-                      v-close-popup
-                      @click="
-                        downloadLogs(searchObj.data.queryResults.hits, 'json')
-                      "
-                    >
-                      <q-icon
-                        name="data_object"
-                        size="14px"
-                        class="q-pr-sm q-pt-xs"
-                      />
-                      <q-item-section>
-                        <q-item-label
-                          class="tw:flex tw:items-center tw:gap-2 q-mr-md"
-                        >
-                          {{ t("search.downloadJSON") }}
-                        </q-item-label>
-                      </q-item-section>
-                    </q-item>
-                  </q-list>
-                </q-menu>
-              </q-item>
-              <q-item
-                class="q-pa-sm saved-view-item"
-                style="min-width: 150px"
-                clickable
-                v-close-popup
-              >
-                <q-item-section
-                  @click.stop="toggleCustomDownloadDialog"
-                  v-close-popup
-                >
-                  <q-item-label class="tw:flex tw:items-center tw:gap-2">
-                    <img
-                      :src="customRangeIcon"
-                      alt="Custom Range"
-                      style="width: 20px; height: 20px"
-                    />
-
-                    {{ t("search.customRange") }}</q-item-label
-                  >
-                </q-item-section>
-              </q-item>
-              <q-separator />
-              <q-item
-                v-if="searchObj.meta.sqlMode"
-                data-test="logs-search-bar-explain-query-menu-btn"
-                class="q-pa-sm saved-view-item"
-                clickable
-                v-close-popup
-                :disable="
-                  !searchObj.data.query || searchObj.data.query.trim() === ''
-                "
-                @click="openExplainDialog"
-              >
-                <q-item-section v-close-popup>
-                  <q-item-label class="tw:flex tw:items-center tw:gap-2">
-                    <q-icon name="lightbulb" size="20px" />
-                    {{ t("search.explainQuery") }}</q-item-label
-                  >
-                </q-item-section>
-              </q-item>
-              <q-separator v-if="searchObj.meta.sqlMode" />
-              <q-item
-                v-if="config.isEnterprise == 'true'"
-                data-test="search-scheduler-create-new-btn"
-                class="q-pa-sm saved-view-item"
-                clickable
-                v-close-popup
-                @click="createScheduleJob"
-              >
-                <q-item-section v-close-popup>
-                  <q-item-label
-                    class="tw:flex tw:items-center tw:gap-2"
-                    data-test="search-scheduler-create-new-label"
-                  >
-                    <img
-                      :src="createScheduledSearchIcon"
-                      alt="Create Scheduled Search"
-                      style="width: 20px; height: 20px"
-                    />
-                    {{ t("search.createScheduledSearch") }}</q-item-label
-                  >
-                </q-item-section>
-              </q-item>
-              <q-item
-                v-if="config.isEnterprise == 'true'"
-                data-test="search-scheduler-list-btn"
-                class="q-pa-sm saved-view-item"
-                clickable
-                v-close-popup
-                @click="routeToSearchSchedule"
-              >
-                <q-item-section v-close-popup>
-                  <q-item-label
-                    class="tw:flex tw:items-center tw:gap-2"
-                    data-test="search-scheduler-list-label"
-                  >
-                    <img
-                      :src="listScheduledSearchIcon"
-                      alt="List Scheduled Search"
-                      style="width: 20px; height: 20px"
-                    />
-                    {{ t("search.listScheduledSearch") }}</q-item-label
-                  >
-                </q-item-section>
-              </q-item>
-              <q-separator v-if="config.isEnterprise == 'true'" />
-              <q-item
-                v-if="config.isEnterprise == 'true' && config.isCloud == 'false' && store.state.zoConfig.search_inspector_enabled"
-                data-test="search-inspect-btn"
-                class="q-pa-sm saved-view-item"
-                clickable
-                v-close-popup
-                @click="openSearchInspectDialog"
-              >
-                <q-item-section v-close-popup>
-                  <q-item-label
-                    class="tw:flex tw:items-center tw:gap-2"
-                    data-test="search-inspect-label"
-                  >
-                    <q-icon name="troubleshoot" size="20px" />
-                    Search Inspect
-                  </q-item-label>
-                </q-item-section>
-              </q-item>
-            </q-list>
-          </q-menu>
-          <q-tooltip style="width: 110px">
-            {{ t("search.moreActions") }}
-          </q-tooltip>
-        </q-btn>
-        <div class="float-left tw:mr-[4px]">
-          <date-time
+        <div class="order-1 me-1 max-md:me-auto">
+          <DateTime
             ref="dateTimeRef"
             auto-apply
+            menu-align="end"
             :default-type="searchObj.data.datetime.type"
             :default-absolute-time="{
               startTime: searchObj.data.datetime.startTime,
@@ -912,501 +892,388 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
             }"
             :default-relative-time="searchObj.data.datetime.relativeTimePeriod"
             data-test="logs-search-bar-date-time-dropdown"
-            :queryRangeRestrictionMsg="
-              searchObj.data.datetime.queryRangeRestrictionMsg
-            "
-            :queryRangeRestrictionInHour="
-              searchObj.data.datetime.queryRangeRestrictionInHour
-            "
+            calendar-presets
+            :queryRangeRestrictionMsg="searchObj.data.datetime.queryRangeRestrictionMsg"
+            :queryRangeRestrictionInHour="searchObj.data.datetime.queryRangeRestrictionInHour"
             @on:date-change="updateDateTime"
             @on:timezone-change="updateTimezone"
             :disable="disable"
-            class="element-box-shadow"
+            class="h-[2.125rem]!"
           />
         </div>
-        <div class="search-time float-left q-mr-xs">
+
+        <div class="search-time order-2">
           <div class="flex">
-            <q-btn-group
-              class="q-pa-none q-mr-xs element-box-shadow el-border"
+            <OTooltip
               v-if="
+                config.isEnterprise == 'true' &&
+                store.state.zoConfig.super_cluster_enabled &&
+                superClusterLocked
+              "
+              :content="superClusterLockedReason"
+            >
+              <span class="me-1 inline-flex">
+                <OButton
+                  variant="outline"
+                  size="sm"
+                  class="region-dropdown-btn px-1"
+                  disabled
+                  data-test="logs-search-bar-region-btn"
+                >
+                  <template #icon-left>
+                    <OIcon
+                      name="lock"
+                      class="lock-chip"
+                      size="sm"
+                      data-test="logs-search-bar-region-lock"
+                    />
+                  </template>
+                  {{ t("search.region") }}
+                </OButton>
+              </span>
+            </OTooltip>
+            <OButtonGroup
+              class="border-card-glass-border me-1 border p-0"
+              v-else-if="
                 config.isEnterprise == 'true' &&
                 Object.keys(store.state.regionInfo).length > 0 &&
                 store.state.zoConfig.super_cluster_enabled
               "
             >
-              <q-btn-dropdown
-                data-test="logs-search-bar-region-btn"
-                class="region-dropdown-btn q-px-xs"
-                :title="t('search.regionTitle')"
-                :label="t('search.region')"
-              >
-                <q-input
-                  ref="reginFilterRef"
-                  borderless
-                  dense
-                  clearable
-                  class="tw:mb-[0.375rem]! indexlist-search-input q-mx-sm q-mt-sm"
-                  v-model="regionFilter"
-                  :label="t('search.regionFilterMsg')"
-                >
-                </q-input>
-                <q-tree
-                  class="col-12 col-sm-6 q-mx-sm q-mb-sm"
-                  :nodes="store.state.regionInfo"
-                  node-key="label"
-                  :filter="regionFilter"
-                  :filter-method="regionFilterMethod"
-                  tick-strategy="leaf"
-                  v-model:ticked="searchObj.meta.clusters"
-                />
-              </q-btn-dropdown>
-            </q-btn-group>
+              <ODropdown side="bottom" align="start" data-test="logs-search-bar-region-btn">
+                <template #trigger>
+                  <OButton
+                    variant="outline"
+                    size="sm"
+                    class="region-dropdown-btn px-1"
+                    :title="t('search.regionTitle')"
+                  >
+                    {{ t("search.region") }}
+                    <OIcon name="arrow-drop-down" size="sm" class="ms-1" />
+                  </OButton>
+                </template>
+                <div class="min-w-60 p-2" data-test="logs-search-bar-region-menu">
+                  <OInput
+                    clearable
+                    class="indexlist-search-input mx-2 mt-2 mb-1.5!"
+                    v-model="regionFilter"
+                    :label="t('search.regionFilterMsg')"
+                  />
+                  <OTree
+                    class="col-sm-6 mx-2 mb-2 w-full"
+                    :nodes="store.state.regionInfo"
+                    node-key="label"
+                    :filter="regionFilter"
+                    :filter-method="regionFilterMethod"
+                    tick-strategy="leaf"
+                    v-model:ticked="searchObj.meta.clusters"
+                  />
+                </div>
+              </ODropdown>
+            </OButtonGroup>
+            <RecentSearchesButton
+              class="me-1 size-[2.125rem]!"
+              data-test="logs-search-bar-recent-searches-btn"
+              @view-all="openRecentSearches"
+            />
             <div
               v-if="
                 searchObj.meta.logsVisualizeToggle === 'visualize' ||
                 searchObj.meta.logsVisualizeToggle === 'build'
               "
             >
-              <div v-if="config.isEnterprise == 'true'" class="tw:flex">
-                <q-btn
+              <div
+                v-if="config.isEnterprise == 'true'"
+                class="flex items-center [&_button:focus-visible]:z-1"
+              >
+                <OButton
                   v-if="visualizeSearchRequestTraceIds.length > 0"
                   data-test="logs-search-bar-visualize-cancel-btn"
-                  dense
-                  flat
                   :title="t('search.cancel')"
-                  class="q-pa-none o2-run-query-button o2-color-cancel element-box-shadow search-button-enterprise-border-radius"
+                  variant="ghost"
+                  size="sm-toolbar"
+                  class="bg-cancel-query-bg! text-button-primary-foreground! rounded-s-default! h-[2.125rem]! w-[5.875rem]! rounded-e-none! p-0 px-1! text-center leading-4! font-medium! break-words whitespace-normal [transition:box-shadow_0.3s_ease,opacity_0.2s_ease]"
                   @click="cancelVisualizeQueries"
-                  >{{ t("search.cancel") }}</q-btn
+                  >{{ t("search.cancel") }}</OButton
                 >
-                <!-- Main action button: "Ask AI" when NL detected + AI bar not open, otherwise "Run Query" -->
-                <q-btn
+                <OButton
                   v-else
                   data-test="logs-search-bar-visualize-refresh-btn"
-                  dense
-                  flat
-                  :title="
-                    isNaturalLanguageDetected && !searchObj.meta.nlpMode
-                      ? t('search.generateQueryTooltip')
-                      : t('search.runQuery')
+                  :data-run-pending="panelRunPending ? 'true' : undefined"
+                  :aria-label="panelRunPending ? t('search.runQueryPendingLabel') : undefined"
+                  :variant="panelRunPending ? 'pending' : 'ghost'"
+                  :title="t('search.runQuery')"
+                  :disabled="buildRunBlocked"
+                  size="sm-toolbar"
+                  class="rounded-s-default! h-[2.125rem]! w-[5.875rem]! rounded-e-none! p-0 px-1! text-center leading-4! font-medium! break-words whitespace-normal [transition:box-shadow_0.3s_ease,opacity_0.2s_ease]"
+                  :class="
+                    panelRunPending
+                      ? 'border-e-button-pending-hover-bg!'
+                      : [
+                          runButtonTone,
+                          'hover:shadow-button-primary/70 hover:opacity-90 hover:shadow-md',
+                        ]
                   "
-                  :disable="
-                    isGeneratingSQL ||
-                    (isNaturalLanguageDetected &&
-                      !searchObj.meta.nlpMode &&
-                      !searchObj.data.stream.selectedStream.length)
-                  "
-                  class="q-pa-none tw:h-[30px] element-box-shadow"
-                  :class="[
-                    isNaturalLanguageDetected && !searchObj.meta.nlpMode
-                      ? 'o2-ai-generate-button'
-                      : 'o2-run-query-button o2-color-primary',
-                    config.isEnterprise == 'true'
-                      ? 'search-button-enterprise-border-radius'
-                      : 'search-button-normal-border-radius',
-                  ]"
-                  :color="
-                    isNaturalLanguageDetected && !searchObj.meta.nlpMode
-                      ? 'primary'
-                      : undefined
-                  "
-                  no-caps
-                  @click="
-                    isNaturalLanguageDetected && !searchObj.meta.nlpMode
-                      ? handleGenerateSQLQuery()
-                      : handleRunQueryFn()
-                  "
+                  @click="handleRunQueryFn()"
                 >
-                  {{
-                    isNaturalLanguageDetected && !searchObj.meta.nlpMode
-                      ? t("search.generateQuery")
-                      : t("search.runQuery")
-                  }}
-                </q-btn>
-                <q-separator class="tw:h-[29px] tw:w-[1px]" />
-                <q-btn-dropdown
-                  flat
-                  class="tw:h-[29px] search-button-dropdown"
-                  :class="[
-                    isNaturalLanguageDetected && !searchObj.meta.nlpMode
-                      ? 'o2-ai-dropdown-button'
-                      : '',
-                    !(isNaturalLanguageDetected && !searchObj.meta.nlpMode) &&
-                    config.isEnterprise == 'true' &&
-                    visualizeSearchRequestTraceIds.length
-                      ? 'o2-color-cancel'
-                      : !(isNaturalLanguageDetected && !searchObj.meta.nlpMode)
-                        ? 'o2-color-primary'
-                        : '',
-                    config.isEnterprise == 'true'
-                      ? 'search-button-dropdown-enterprise-border-radius'
-                      : 'search-button-normal-border-radius',
-                  ]"
-                  unelevated
-                  dense
-                >
-                  <!-- Normal mode or AI bar open: Refresh option -->
-                  <template
-                    v-if="
-                      !(isNaturalLanguageDetected && !searchObj.meta.nlpMode)
+                  {{ t("search.runQuery") }}
+                </OButton>
+                <OSeparator v-if="!visualizeRunPending" class="h-[2.125rem]! w-px" vertical />
+                <ODropdown align="end" side="bottom">
+                  <template #trigger>
+                    <OButton
+                      :variant="visualizeRunPending ? 'pending' : 'ghost'"
+                      size="icon-xs"
+                      class="h-[2.125rem]!"
+                      :aria-label="t('search.refreshCacheAndRunQuery')"
+                      data-test="logs-search-bar-refresh-cache-dropdown-trigger"
+                      :class="[
+                        config.isEnterprise == 'true' && visualizeSearchRequestTraceIds.length
+                          ? 'bg-cancel-query-bg! text-button-primary-foreground!'
+                          : visualizeRunPending
+                            ? 'border-s-0'
+                            : [
+                                runButtonTone,
+                                'hover:shadow-button-primary/70 hover:opacity-90 hover:shadow-md',
+                              ],
+                        'rounded-e-default! rounded-s-none!',
+                      ]"
+                    >
+                      <OIcon name="arrow-drop-down" size="sm" />
+                    </OButton>
+                  </template>
+                  <ODropdownItem
+                    data-test="logs-search-bar-refresh-btn"
+                    data-cy="search-bar-visuzlie-hard-refresh-button"
+                    :disabled="
+                      buildRunBlocked ||
+                      (config.isEnterprise === 'true' && !!visualizeSearchRequestTraceIds.length)
                     "
+                    @select="handleRunQueryFn(true)"
                   >
-                    <q-list class="tw:min-w-[200px] tw:py-1">
-                      <q-item
-                        data-test="logs-search-bar-refresh-btn"
-                        data-cy="search-bar-visuzlie-hard-refresh-button"
-                        clickable
-                        v-close-popup
-                        @click="handleRunQueryFn(true)"
-                        :disable="
-                          config.isEnterprise == 'true' &&
-                          !!visualizeSearchRequestTraceIds.length
-                        "
-                        class="tw:text-[12px] tw:rounded-md tw:mx-1"
-                      >
-                        <q-item-section avatar class="tw:min-w-0 tw:pr-2">
-                          <q-icon name="refresh" size="16px" />
-                        </q-item-section>
-                        <q-item-section>
-                          {{ t("search.refreshCacheAndRunQuery") }}
-                        </q-item-section>
-                      </q-item>
-                    </q-list>
-                  </template>
-
-                  <!-- NLP Mode: No additional options -->
-                  <template v-else>
-                    <q-list class="tw:min-w-[140px] tw:p-2">
-                      <q-item-label
-                        class="tw:text-xs tw:text-gray-500 tw:text-center"
-                      >
-                        {{ t("nlMode.noAdditionalOptions") }}
-                      </q-item-label>
-                    </q-list>
-                  </template>
-                </q-btn-dropdown>
+                    <template #icon-left><OIcon name="refresh" size="sm" /></template>
+                    {{ t("search.refreshCacheAndRunQuery") }}
+                  </ODropdownItem>
+                </ODropdown>
               </div>
-              <div v-else class="tw:flex">
+              <div v-else class="flex items-center [&_button:focus-visible]:z-1">
                 <!-- Cancel button when query is running -->
-                <q-btn
-                  v-if="visualizeSearchRequestTraceIds.length > 0"
+                <OButton
+                  v-if="visualizeSearchRequestTraceIds.length > 0 && config.isEnterprise == 'true'"
                   data-test="logs-search-bar-visualize-cancel-btn"
-                  dense
-                  flat
+                  variant="ghost"
                   :title="t('search.cancel')"
-                  class="q-pa-none o2-run-query-button o2-color-cancel element-box-shadow search-button-enterprise-border-radius"
+                  size="sm-toolbar"
+                  class="bg-cancel-query-bg! text-button-primary-foreground! rounded-s-default! h-[2.125rem]! w-[5.875rem]! rounded-e-none! p-0 px-1! text-center leading-4! font-medium! break-words whitespace-normal [transition:box-shadow_0.3s_ease,opacity_0.2s_ease]"
                   @click="cancelVisualizeQueries"
-                  >{{ t("search.cancel") }}</q-btn
+                  >{{ t("search.cancel") }}</OButton
                 >
                 <!-- Main action button -->
-                <q-btn
+                <OButton
                   v-else
                   data-test="logs-search-bar-visualize-refresh-btn"
-                  dense
-                  flat
-                  :title="
-                    isNaturalLanguageDetected && !searchObj.meta.nlpMode
-                      ? t('search.generateQueryTooltip')
-                      : t('search.runQuery')
+                  :data-run-pending="panelRunPending ? 'true' : undefined"
+                  :aria-label="panelRunPending ? t('search.runQueryPendingLabel') : undefined"
+                  :variant="panelRunPending ? 'pending' : 'ghost'"
+                  :title="t('search.runQuery')"
+                  :disabled="buildRunBlocked || disable"
+                  size="sm-toolbar"
+                  class="rounded-s-default! h-[2.125rem]! w-[5.875rem]! rounded-e-none! p-0 px-1! text-center leading-4! font-medium! break-words whitespace-normal [transition:box-shadow_0.3s_ease,opacity_0.2s_ease]"
+                  :class="
+                    panelRunPending
+                      ? 'border-e-button-pending-hover-bg!'
+                      : [
+                          runButtonTone,
+                          'hover:shadow-button-primary/70 hover:opacity-90 hover:shadow-md',
+                        ]
                   "
-                  :disable="
-                    disable ||
-                    isGeneratingSQL ||
-                    (isNaturalLanguageDetected &&
-                      !searchObj.meta.nlpMode &&
-                      !searchObj.data.stream.selectedStream.length)
-                  "
-                  class="q-pa-none tw:h-[30px] element-box-shadow"
-                  :class="[
-                    isNaturalLanguageDetected && !searchObj.meta.nlpMode
-                      ? 'o2-ai-generate-button'
-                      : 'o2-run-query-button o2-color-primary',
-                    config.isEnterprise == 'true'
-                      ? 'search-button-enterprise-border-radius'
-                      : 'search-button-normal-border-radius',
-                  ]"
-                  :color="
-                    isNaturalLanguageDetected && !searchObj.meta.nlpMode
-                      ? 'primary'
-                      : undefined
-                  "
-                  no-caps
-                  @click="
-                    isNaturalLanguageDetected && !searchObj.meta.nlpMode
-                      ? handleGenerateSQLQuery()
-                      : handleRunQueryFn()
-                  "
+                  @click="handleRunQueryFn()"
                 >
-                  {{
-                    isNaturalLanguageDetected && !searchObj.meta.nlpMode
-                      ? t("search.generateQuery")
-                      : t("search.runQuery")
-                  }}
-                </q-btn>
-                <q-separator class="tw:h-[29px] tw:w-[1px]" />
-                <q-btn-dropdown
-                  flat
-                  class="tw:h-[29px] search-button-dropdown"
-                  :class="[
-                    isNaturalLanguageDetected && !searchObj.meta.nlpMode
-                      ? 'o2-ai-dropdown-button'
-                      : '',
-                    !(isNaturalLanguageDetected && !searchObj.meta.nlpMode) &&
-                    config.isEnterprise == 'true' &&
-                    visualizeSearchRequestTraceIds.length
-                      ? 'o2-color-cancel'
-                      : !(isNaturalLanguageDetected && !searchObj.meta.nlpMode)
-                        ? 'o2-color-primary'
-                        : '',
-                    config.isEnterprise == 'true'
-                      ? 'search-button-dropdown-enterprise-border-radius'
-                      : 'search-button-normal-border-radius',
-                  ]"
-                  unelevated
-                  dense
-                >
-                  <!-- Normal mode or AI bar open: Refresh option -->
-                  <template
-                    v-if="
-                      !(isNaturalLanguageDetected && !searchObj.meta.nlpMode)
+                  {{ t("search.runQuery") }}
+                </OButton>
+                <OSeparator v-if="!visualizeRunPending" class="h-[2.125rem]! w-px" vertical />
+                <ODropdown align="end" side="bottom">
+                  <template #trigger>
+                    <OButton
+                      :variant="visualizeRunPending ? 'pending' : 'ghost'"
+                      size="icon-xs"
+                      class="h-[2.125rem]!"
+                      :aria-label="t('search.refreshCacheAndRunQuery')"
+                      data-test="logs-search-bar-refresh-cache-dropdown-trigger"
+                      :class="[
+                        config.isEnterprise == 'true' && visualizeSearchRequestTraceIds.length
+                          ? 'bg-cancel-query-bg! text-button-primary-foreground!'
+                          : visualizeRunPending
+                            ? 'border-s-0'
+                            : [
+                                runButtonTone,
+                                'hover:shadow-button-primary/70 hover:opacity-90 hover:shadow-md',
+                              ],
+                        'rounded-e-default! rounded-s-none!',
+                      ]"
+                    >
+                      <OIcon name="arrow-drop-down" size="sm" />
+                    </OButton>
+                  </template>
+                  <ODropdownItem
+                    data-test="logs-search-bar-refresh-btn"
+                    data-cy="search-bar-visuzlie-hard-refresh-button"
+                    :disabled="
+                      buildRunBlocked ||
+                      (config.isEnterprise === 'true' && !!visualizeSearchRequestTraceIds.length)
                     "
+                    @select="handleRunQueryFn(true)"
                   >
-                    <q-list class="tw:min-w-[200px] tw:py-1">
-                      <q-item
-                        data-test="logs-search-bar-refresh-btn"
-                        data-cy="search-bar-visuzlie-hard-refresh-button"
-                        clickable
-                        v-close-popup
-                        @click="handleRunQueryFn(true)"
-                        :disable="
-                          config.isEnterprise == 'true' &&
-                          !!visualizeSearchRequestTraceIds.length
-                        "
-                        class="tw:text-[12px] tw:rounded-md tw:mx-1"
-                      >
-                        <q-item-section avatar class="tw:min-w-0 tw:pr-2">
-                          <q-icon name="refresh" size="16px" />
-                        </q-item-section>
-                        <q-item-section>
-                          {{ t("search.refreshCacheAndRunQuery") }}
-                        </q-item-section>
-                      </q-item>
-                    </q-list>
-                  </template>
-
-                  <!-- NL detected, AI bar not open: No additional options -->
-                  <template v-else>
-                    <q-list class="tw:min-w-[140px] tw:p-2">
-                      <q-item-label
-                        class="tw:text-xs tw:text-gray-500 tw:text-center"
-                      >
-                        {{ t("nlMode.noAdditionalOptions") }}
-                      </q-item-label>
-                    </q-list>
-                  </template>
-                </q-btn-dropdown>
+                    <template #icon-left><OIcon name="refresh" size="sm" /></template>
+                    {{ t("search.refreshCacheAndRunQuery") }}
+                  </ODropdownItem>
+                </ODropdown>
               </div>
             </div>
-            <div v-else class="tw:flex">
-              <q-btn
-                v-if="
-                  config.isEnterprise == 'true' &&
-                  (!!searchObj.data.searchRequestTraceIds.length ||
-                    !!searchObj.data.searchWebSocketTraceIds.length) &&
-                  (searchObj.loading == true ||
-                    searchObj.loadingHistogram == true)
-                "
+            <div v-else class="flex items-center [&_button:focus-visible]:z-1">
+              <!-- Lift the focused half so its offset outline paints over the joined twin. -->
+              <!-- Cancel button for patterns tab -->
+              <OButton
+                v-if="searchObj.meta.logsVisualizeToggle === 'patterns' && patternsState.loading"
+                data-test="logs-search-bar-patterns-cancel-btn"
+                variant="ghost"
+                :title="t('search.cancel')"
+                size="sm-toolbar"
+                class="bg-cancel-query-bg! text-button-primary-foreground! rounded-default h-[2.125rem]! w-[5.875rem]! p-0 px-1! text-center leading-4! font-medium! break-words whitespace-normal [transition:box-shadow_0.3s_ease,opacity_0.2s_ease]"
+                @click="autoRun.engine.cancelGeneration(null, { cause: 'user' })"
+                >{{ t("search.cancel") }}</OButton
+              >
+              <OButton
+                v-else-if="isGridInFlight"
                 data-test="logs-search-bar-refresh-btn"
                 data-cy="search-bar-refresh-button"
-                dense
+                variant="primary"
                 :title="t('search.cancel')"
-                class="q-pa-none o2-run-query-button o2-color-cancel element-box-shadow"
-                :class="
-                  config.isEnterprise == 'true'
-                    ? 'search-button-enterprise-border-radius'
-                    : 'search-button-normal-border-radius'
-                "
-                @click="cancelQuery"
-                >{{ t("search.cancel") }}</q-btn
+                size="sm-toolbar"
+                class="bg-cancel-query-bg! text-button-primary-foreground! rounded-s-default! h-[2.125rem]! w-[5.875rem]! rounded-e-none! p-0 px-1! text-center leading-4! font-medium! break-words whitespace-normal [transition:box-shadow_0.3s_ease,opacity_0.2s_ease]"
+                @click="cancelRun"
+                >{{ t("search.cancel") }}</OButton
               >
-              <!-- Main action button: "Ask AI" when NL detected but AI bar not open, otherwise "Run Query" -->
-              <q-btn
+              <OButton
                 v-else
                 data-test="logs-search-bar-refresh-btn"
                 data-cy="search-bar-refresh-button"
-                dense
-                :title="
-                  isNaturalLanguageDetected && !searchObj.meta.nlpMode
-                    ? t('search.generateQueryTooltip')
-                    : t('search.runQuery')
-                "
-                class="q-pa-none tw:h-[30px] element-box-shadow"
+                :data-run-pending="showRunQueryPending ? 'true' : undefined"
+                :aria-label="showRunQueryPending ? t('search.runQueryPendingLabel') : undefined"
+                :variant="showRunQueryPending ? 'pending' : 'primary'"
+                :title="t('search.runQuery')"
+                size="sm-toolbar"
+                class="rounded-s-default! relative h-[2.125rem]! w-[5.875rem]! rounded-e-none! p-0 px-1! text-center leading-4! font-medium! break-words whitespace-normal [transition:box-shadow_0.3s_ease,opacity_0.2s_ease]"
                 :class="[
-                  isNaturalLanguageDetected && !searchObj.meta.nlpMode
-                    ? 'o2-ai-generate-button'
-                    : 'o2-run-query-button o2-color-primary',
-                  config.isEnterprise == 'true' || store.state.zoConfig.auto_query_enabled
-                    ? 'search-button-enterprise-border-radius'
-                    : 'search-button-normal-border-radius',
+                  showRunQueryPending
+                    ? ''
+                    : [
+                        runButtonTone,
+                        'hover:shadow-button-primary/70 hover:opacity-90 hover:shadow-md',
+                      ],
+                  showRunQueryPending ? 'border-e-button-pending-hover-bg!' : '',
                 ]"
-                :color="
-                  isNaturalLanguageDetected && !searchObj.meta.nlpMode
-                    ? 'primary'
-                    : undefined
-                "
-                no-caps
-                @click="
-                  isNaturalLanguageDetected && !searchObj.meta.nlpMode
-                    ? handleGenerateSQLQuery()
-                    : handleRunQueryFn()
-                "
+                @click="handleRunQueryFn()"
                 :loading="searchObj.loading || searchObj.loadingHistogram"
-                :disable="
+                :disabled="
                   searchObj.loading == true ||
                   searchObj.loadingHistogram == true ||
-                  isGeneratingSQL ||
-                  (isNaturalLanguageDetected &&
-                    !searchObj.meta.nlpMode &&
-                    !searchObj.data.stream.selectedStream.length)
+                  patternsState.loading
                 "
               >
-                <q-tooltip
+                <OTooltip
                   v-if="
-                    searchObj.meta.liveMode &&
-                    store.state.zoConfig.auto_query_enabled &&
-                    !(isNaturalLanguageDetected && !searchObj.meta.nlpMode)
+                    (searchObj.meta.liveMode && store.state.zoConfig.auto_query_enabled) ||
+                    showRunQueryPending
                   "
-                >{{ t("search.autoRunEnabled") }}</q-tooltip>
-                <q-icon
-                  v-if="
-                    searchObj.meta.liveMode &&
-                    store.state.zoConfig.auto_query_enabled &&
-                    !(isNaturalLanguageDetected && !searchObj.meta.nlpMode)
+                  :content="
+                    showRunQueryPending ? t('search.autoRunPendingDot') : t('search.autoRunEnabled')
                   "
-                  name="autorenew"
-                  size="14px"
-                  class="q-mr-xs"
                 />
-                {{
-                  isNaturalLanguageDetected && !searchObj.meta.nlpMode
-                    ? t("search.generateQuery")
-                    : t("search.runQuery")
-                }}
-              </q-btn>
-              <!-- Dropdown: shown for enterprise or when live mode feature is enabled -->
-              <q-separator
-                v-if="config.isEnterprise == 'true' || store.state.zoConfig.auto_query_enabled"
-                class="tw:h-[29px] tw:w-[1px]"
+                <OIcon
+                  v-if="searchObj.meta.liveMode && store.state.zoConfig.auto_query_enabled"
+                  name="autorenew"
+                  size="xs"
+                  class="me-1"
+                />
+                {{ t("search.runQuery") }}
+              </OButton>
+              <OSeparator
+                v-if="!showRunQueryPending || isRunQueryCancelShown"
+                class="h-[2.125rem]! w-px"
+                vertical
               />
-              <q-btn-dropdown
-                v-if="config.isEnterprise == 'true' || store.state.zoConfig.auto_query_enabled"
-                flat
-                class="tw:h-[29px] search-button-dropdown"
-                :class="[
-                  isNaturalLanguageDetected && !searchObj.meta.nlpMode
-                    ? 'o2-ai-dropdown-button'
-                    : '',
-                  !(isNaturalLanguageDetected && !searchObj.meta.nlpMode) &&
-                  config.isEnterprise == 'true' &&
-                  (!!searchObj.data.searchRequestTraceIds.length ||
-                    !!searchObj.data.searchWebSocketTraceIds.length) &&
-                  (searchObj.loading == true ||
-                    searchObj.loadingHistogram == true)
-                    ? 'o2-color-cancel'
-                    : !(isNaturalLanguageDetected && !searchObj.meta.nlpMode)
-                      ? 'o2-color-primary'
-                      : '',
-                  config.isEnterprise == 'true' || store.state.zoConfig.auto_query_enabled
-                    ? 'search-button-dropdown-enterprise-border-radius'
-                    : 'search-button-normal-border-radius',
-                ]"
-                unelevated
-                dense
-              >
-                <!-- SQL Mode / AI bar open: Refresh option + Live Mode toggle -->
-                <template
-                  v-if="!(isNaturalLanguageDetected && !searchObj.meta.nlpMode)"
+              <ODropdown align="end" side="bottom">
+                <template #trigger>
+                  <OButton
+                    :variant="showRunQueryPending && !isRunQueryCancelShown ? 'pending' : 'ghost'"
+                    size="icon-xs"
+                    class="h-[2.125rem]!"
+                    :aria-label="t('search.refreshCacheAndRunQuery')"
+                    data-test="logs-search-bar-refresh-cache-dropdown-trigger"
+                    :class="[
+                      isRunQueryCancelShown
+                        ? 'bg-cancel-query-bg! text-button-primary-foreground!'
+                        : !showRunQueryPending
+                          ? [
+                              runButtonTone,
+                              'hover:shadow-button-primary/70 hover:opacity-90 hover:shadow-md',
+                            ]
+                          : showRunQueryPending
+                            ? 'border-s-0'
+                            : '',
+                      'rounded-e-default! rounded-s-none!',
+                    ]"
+                  >
+                    <OIcon name="arrow-drop-down" size="sm" />
+                  </OButton>
+                </template>
+                <ODropdownItem
+                  data-test="logs-search-bar-refresh-btn"
+                  data-cy="search-bar-refresh-button"
+                  :disabled="searchObj.loading == true || searchObj.loadingHistogram == true"
+                  @select="handleRunQueryFn(true)"
                 >
-                  <q-list class="tw:min-w-[200px] tw:py-1">
-                    <q-item
-                      v-if="config.isEnterprise == 'true'"
-                      data-test="logs-search-bar-refresh-btn"
-                      data-cy="search-bar-refresh-button"
-                      clickable
-                      v-close-popup
-                      :disable="
-                        searchObj.loading == true ||
-                        searchObj.loadingHistogram == true
-                      "
-                      @click="handleRunQueryFn(true)"
-                      class="tw:text-[12px] tw:rounded-md tw:mx-1"
-                    >
-                      <q-item-section avatar class="tw:min-w-0 tw:pr-2">
-                        <q-icon name="refresh" size="16px" />
-                      </q-item-section>
-                      <q-item-section>
-                        {{ t("search.refreshCacheAndRunQuery") }}
-                      </q-item-section>
-                    </q-item>
-
-                    <q-separator
-                      v-if="
-                        config.isEnterprise == 'true' &&
-                        store.state.zoConfig.auto_query_enabled
-                      "
-                      class="tw:my-1"
+                  <template #icon-left><OIcon name="refresh" size="sm" /></template>
+                  {{ t("search.refreshCacheAndRunQuery") }}
+                </ODropdownItem>
+                <ODropdownSeparator v-if="store.state.zoConfig.auto_query_enabled" />
+                <ODropdownItem
+                  v-if="store.state.zoConfig.auto_query_enabled"
+                  data-test="logs-search-bar-live-mode-toggle-btn"
+                  @select="toggleLiveMode"
+                >
+                  <template #icon-left>
+                    <OIcon
+                      :name="searchObj.meta.liveMode ? 'autorenew' : 'sync-disabled'"
+                      size="sm"
+                      :class="searchObj.meta.liveMode ? 'text-accent' : ''"
                     />
-
-                    <!-- Live Mode toggle — only when backend flag is enabled -->
-                    <q-item
-                      v-if="store.state.zoConfig.auto_query_enabled"
-                      data-test="logs-search-bar-live-mode-toggle-btn"
-                      clickable
-                      v-close-popup
-                      @click="toggleLiveMode"
-                      class="tw:text-[12px] tw:rounded-md tw:mx-1"
-                    >
-                      <q-item-section avatar class="tw:min-w-0 tw:pr-2">
-                        <q-icon
-                          :name="searchObj.meta.liveMode ? 'autorenew' : 'sync_disabled'"
-                          size="16px"
-                          :color="searchObj.meta.liveMode ? 'primary' : ''"
-                        />
-                      </q-item-section>
-                      <q-item-section>
-                        <q-item-label class="tw:font-medium">
-                          {{
-                            searchObj.meta.liveMode
-                              ? t("search.turnOffLiveMode")
-                              : t("search.turnOnLiveMode")
-                          }}
-                        </q-item-label>
-                        <q-item-label caption class="tw:text-[11px]">
-                          {{ t("search.liveModeTooltip") }}
-                        </q-item-label>
-                      </q-item-section>
-                    </q-item>
-                  </q-list>
-                </template>
-                <!-- NL detected, AI bar not open: Empty menu -->
-                <template v-else>
-                  <q-list class="tw:min-w-[140px] tw:p-2">
-                    <q-item-label
-                      class="tw:text-xs tw:text-gray-500 tw:text-center"
-                    >
-                      No additional options
-                    </q-item-label>
-                  </q-list>
-                </template>
-              </q-btn-dropdown>
+                  </template>
+                  <span>
+                    <div class="font-medium">
+                      {{
+                        searchObj.meta.liveMode
+                          ? t("search.turnOffLiveMode")
+                          : t("search.turnOnLiveMode")
+                      }}
+                    </div>
+                    <div class="text-text-secondary text-xs">
+                      {{ t("search.liveModeTooltip") }}
+                    </div>
+                    <div class="text-text-secondary text-xs">
+                      {{ t("search.autoRunAppliesTo") }}
+                    </div>
+                  </span>
+                </ODropdownItem>
+              </ODropdown>
               <!-- Compact Auto Refresh Button -->
-              <auto-refresh-interval
-                class="q-ml-xs"
+              <AutoRefreshInterval
+                class="ms-1 *:size-[2.125rem]!"
                 v-model="searchObj.meta.refreshInterval"
                 :trigger="true"
                 :is-compact="true"
-                :min-refresh-interval="
-                  store.state?.zoConfig?.min_auto_refresh_interval ?? 0
-                "
+                :min-refresh-interval="store.state?.zoConfig?.min_auto_refresh_interval ?? 0"
                 @update:model-value="onRefreshIntervalUpdate"
                 @trigger="$emit('onAutoIntervalTrigger')"
               />
@@ -1415,101 +1282,118 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
         </div>
       </div>
     </div>
-    <div class="row query-editor-container">
-      <div
-        class="col tw:h-full"
-        :class="{ 'expand-on-focus': isFocused }"
-        :style="backgroundColorStyle"
+    <!-- pe-1.5 mirrors the editor's ms-1.5 so the editor area sits at 10px on
+         the right (4px wrapper + 6px), aligning with the results panel below.
+         data-fullscreen is a stable test hook exposing the fullscreen state
+         (the styling itself is driven by the inline `isFocused` class binding).
+         Expanded state carries no border/radius/shadow of its own: the editor
+         fills the area it is given, and the panel chrome around it already
+         supplies the frame — a second curved, shadowed edge on top of it just
+         reads as a stray card. -->
+    <div
+      ref="editorContainerRef"
+      class="query-editor-container relative flex w-full overflow-visible"
+      :class="{ 'bg-theme-body-bg-primary! overflow-hidden!': isFocused }"
+      :data-fullscreen="isFocused ? 'true' : 'false'"
+      :style="editorFullscreenStyle"
+    >
+      <!-- Expand / collapse button — always top-right of the full editor area -->
+      <OButton
+        :icon-left="isFocused ? 'fullscreen-exit' : 'fullscreen'"
+        data-test="logs-query-editor-full_screen-btn"
+        variant="ghost"
+        size="icon-toolbar"
+        @click="toggleEditorFullscreen"
+        class="rounded-default border-card-glass-border! absolute! top-0.75 right-1 z-51 h-7.5! min-h-7.5! w-7.5! min-w-7.5! border!"
       >
-        <q-splitter
-          class="logs-search-splitter tw:h-full!"
-          no-scroll
+        <OTooltip :content="isFocused ? t('search.collapse') : t('search.expand')" />
+      </OButton>
+      <div class="flex h-full w-full min-w-0 flex-col">
+        <OSplitter
+          class="h-full!"
           v-model="searchObj.config.fnSplitterModel"
           :limits="searchObj.config.fnSplitterLimit"
+          :horizontal="false"
+          :separator="!!searchObj.data.transformType"
+          separator-class="w-px! bg-card-glass-border"
         >
           <template #before>
             <div
-              class="col tw:border tw:solid tw:border-[var(--o2-border-color)] tw:mb-[0.375rem] tw:rounded-[0.375rem] tw:overflow-hidden tw:h-full tw:relative"
-              :class="
-                searchObj.data.transformType &&
-                searchObj.meta.showTransformEditor
-                  ? 'tw:ml-[0.375rem]'
-                  : 'tw:ml-[0.375rem]'
-              "
+              ref="queryEditorBoxRef"
+              class="relative flex h-full flex-col overflow-hidden"
+              @keydown.capture="onRecentEditorKeydown"
+              @pointerdown.capture="noteEditorPointer"
+              :class="{
+                'rounded-r-none border-e-0': searchObj.data.transformType,
+                'fn-editor-open': showFunctionEditor,
+              }"
             >
               <!-- Unified Query Editor (with built-in AI bar) -->
-              <unified-query-editor
+              <UnifiedQueryEditor
                 v-if="router.currentRoute.value.name === 'logs'"
                 ref="queryEditorRef"
                 :query="searchObj.data.query"
                 :keywords="effectiveKeywords"
                 :suggestions="effectiveSuggestions"
+                :field-value-resolver="resolveFieldValues"
+                :recent-queries="recentQueries"
+                :values-time-range="valuesWindow"
                 :debounce-time="100"
                 :nlp-mode="searchObj.meta.nlpMode"
-                :show-ai-icon="
-                  config.isEnterprise == 'true' &&
-                  store.state.zoConfig.ai_enabled
-                "
-                :disable-ai="
-                  !searchObj.data.stream.selectedStream.length ||
-                  isSqlModeDisabled
-                "
+                :has-expand-button="!showFunctionEditor"
+                :show-ai-icon="config.isEnterprise == 'true' && store.state.zoConfig.ai_enabled"
+                :disable-ai="!searchObj.data.stream.selectedStream.length || isSqlModeDisabled"
                 :disable-ai-reason="
                   !searchObj.data.stream.selectedStream.length
                     ? t('search.selectStreamForAI')
                     : t('search.nlpModeDisabledForVisualization')
                 "
+                :ai-placeholder="aiQueryPlaceholder || t('search.askAIPlaceholder')"
                 data-test="logs-search-bar-query-editor"
-                v-model:query="searchObj.data.query"
                 data-test-prefix="logs-search-bar"
+                text-preview
+                :free-text-decorations="
+                  searchObj.meta.sqlMode ? null : searchObj.data.freeTextDecorations
+                "
+                :filter-mode="!searchObj.meta.sqlMode"
                 editor-height="100%"
                 :style="editorWidthToggleFunction"
-                :class="
-                  searchObj.data.editorValue == '' &&
-                  searchObj.meta.queryEditorPlaceholderFlag
-                    ? 'empty-query'
-                    : ''
-                "
                 language="sql"
                 :readOnly="
                   searchObj.meta.logsVisualizeToggle === 'build' &&
                   searchObj.meta.buildModeQueryEditorDisabled
                 "
                 @update:query="updateQueryValue"
+                @user-edit="onEditorUserEdit"
                 @update:nlp-mode="(val) => (searchObj.meta.nlpMode = val)"
                 @run-query="handleRunQueryFn"
                 @keydown="handleKeyDown"
-                @focus="searchObj.meta.queryEditorPlaceholderFlag = false"
-                @blur="searchObj.meta.queryEditorPlaceholderFlag = true"
+                @focus="onQueryEditorFocus"
+                @blur="handleQueryEditorBlur"
               />
-              <!-- Mode Toggle for Build Mode -->
+              <RecentSearchesFocusDropdown
+                ref="recentFocusRef"
+                v-model:open="recentFocusOpen"
+                source="logs"
+                :anchor="queryEditorBoxRef"
+                :examples="recentExamples"
+                @run="(entry, when) => restoreRecent(entry, when, true)"
+                @load="(entry, when) => restoreRecent(entry, when, false)"
+                @view-all="openRecentSearches"
+                @example="applyRecentExample"
+                @dismiss="dismissRecentFocus"
+              />
+              <!-- Query editor placeholder overlay — shown when editor is empty and unfocused -->
               <div
-                v-if="searchObj.meta.logsVisualizeToggle === 'build'"
-                class="query-mode-toggle"
+                v-if="
+                  searchObj.data.editorValue == '' &&
+                  searchObj.meta.queryEditorPlaceholderFlag &&
+                  !searchObj.meta.nlpMode &&
+                  !recentFocusOpen
+                "
+                class="query-editor-placeholder-overlay pointer-events-none absolute top-0 right-0 bottom-0 left-0 z-1 flex items-start [padding:0.1875rem_0.5rem_0_2.15rem] select-none"
               >
-                <span class="mode-label">Mode:</span>
-                <div class="mode-buttons">
-                  <button
-                    :class="[
-                      'mode-btn',
-                      { selected: searchObj.meta.buildModeQueryEditorDisabled },
-                    ]"
-                    @click="onBuildModeToggle(true)"
-                  >
-                    Builder
-                  </button>
-                  <button
-                    :class="[
-                      'mode-btn',
-                      {
-                        selected: !searchObj.meta.buildModeQueryEditorDisabled,
-                      },
-                    ]"
-                    @click="onBuildModeToggle(false)"
-                  >
-                    Custom
-                  </button>
-                </div>
+                <span class="query-editor-placeholder-typewriter">{{ editorPlaceholder }}</span>
               </div>
             </div>
           </template>
@@ -1517,15 +1401,13 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
             <div
               data-test="logs-vrl-function-editor"
               v-if="searchObj.data.transformType"
-              style="width: 100%; height: 100%"
+              class="h-full w-full"
             >
               <template v-if="showFunctionEditor">
-                <div class="tw:relative tw:h-full tw:w-full">
-                  <div
-                    class="tw:border tw:solid tw:border-[var(--o2-border-color)] tw:mr-[0.375rem] tw:mb-[0.375rem] tw:rounded-[0.375rem] tw:relative tw:h-full"
-                  >
+                <div class="relative h-full w-full">
+                  <div class="relative h-full">
                     <!-- Unified Query Editor (with built-in AI bar) -->
-                    <unified-query-editor
+                    <UnifiedQueryEditor
                       v-if="router.currentRoute.value.name === 'logs'"
                       data-test="logs-vrl-function-editor"
                       ref="fnEditorRef"
@@ -1534,818 +1416,330 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
                       :query="searchObj.data.tempFunctionContent"
                       :nlp-mode="vrlEditorNlpMode"
                       :hide-nl-toggle="false"
+                      :has-expand-button="true"
                       :disable-ai="isVrlEditorDisabled"
                       :disable-ai-reason="
-                        isVrlEditorDisabled ? t('search.vrlOnlyForTable') : ''
+                        isVrlEditorDisabled ? t('search.vrlOnlyForTableWarning') : ''
                       "
                       :ai-placeholder="t('search.askAIFunctionPlaceholder')"
                       :ai-tooltip="t('search.enterFunctionPrompt')"
                       :read-only="isVrlEditorDisabled"
                       editor-height="100%"
-                      class="monaco-editor"
-                      :class="
-                        searchObj.data.tempFunctionContent == '' &&
-                        searchObj.meta.functionEditorPlaceholderFlag
-                          ? 'empty-function'
-                          : ''
-                      "
-                      @update:query="
-                        searchObj.data.tempFunctionContent = $event
-                      "
+                      @update:query="searchObj.data.tempFunctionContent = $event"
                       @update:nlp-mode="(val) => (vrlEditorNlpMode = val)"
                       @keydown="handleKeyDown"
-                      @focus="
-                        searchObj.meta.functionEditorPlaceholderFlag = false
-                      "
-                      @blur="
-                        searchObj.meta.functionEditorPlaceholderFlag = true
-                      "
+                      @focus="searchObj.meta.functionEditorPlaceholderFlag = false"
+                      @blur="searchObj.meta.functionEditorPlaceholderFlag = true"
                     />
+                    <div
+                      v-if="
+                        !searchObj.data.tempFunctionContent &&
+                        searchObj.meta.functionEditorPlaceholderFlag &&
+                        !isVrlEditorDisabled
+                      "
+                      class="query-editor-placeholder-overlay pointer-events-none absolute top-0 right-0 bottom-0 left-0 z-1 flex items-start [padding:0.1875rem_0.5rem_0_2.15rem] select-none"
+                    >
+                      <span class="query-editor-placeholder-typewriter">{{ vrlPlaceholder }}</span>
+                    </div>
                     <!-- VRL disabled warning for non-table charts -->
                     <div
                       v-if="isVrlEditorDisabled"
-                      class="tw:absolute tw:bottom-0 tw:w-full"
-                      :style="{
-                        marginTop: '12px',
-                        display: 'flex',
-                        alignItems: 'center',
-                        backgroundColor:
-                          store.state.theme == 'dark'
-                            ? 'rgba(255, 255, 255, 0.1)'
-                            : 'rgba(0, 0, 0, 0.1)',
-                      }"
+                      class="absolute bottom-0 mt-3 flex w-full items-center bg-black/10 dark:bg-[rgba(255,255,255,0.1)]"
                       data-test="vrl-editor-disabled-warning"
                     >
-                      <q-icon
-                        name="warning"
-                        color="warning"
-                        size="20px"
-                        class="q-mx-sm"
-                      />
-                      <span
-                        class="text-negative q-pa-sm"
-                        style="font-weight: 600; font-size: 14px"
-                        >VRL function is only supported for table chart.</span
-                      >
+                      <OIcon name="warning" size="md" class="mx-2" />
+                      <span class="text-status-error-text p-2 font-semibold">{{
+                        t("search.vrlOnlyForTableWarning")
+                      }}</span>
                     </div>
                   </div>
                 </div>
               </template>
-              <template v-else-if="searchObj.data.transformType === 'action'">
-                <code-query-editor
-                  v-if="router.currentRoute.value.name === 'logs'"
-                  data-test="logs-vrl-function-editor"
-                  ref="fnEditorRef"
-                  editor-id="fnEditor"
-                  class="monaco-editor"
-                  :query="actionEditorQuery"
-                  read-only
-                  language="markdown"
-                />
-              </template>
             </div>
           </template>
-        </q-splitter>
+        </OSplitter>
       </div>
-      <q-btn
-        data-test="logs-query-editor-full_screen-btn"
-        :title="isFocused ? t('search.collapse') : t('search.expand')"
-        dense
-        size="10px"
-        round
-        @click="isFocused = !isFocused"
-        class="q-pa-xs tw:absolute! tw:z-50 fullscreen-hover-btn"
-        :style="{
-          top:
-            (searchObj.meta.nlpMode && !searchObj.meta.showTransformEditor) ||
-            (vrlEditorNlpMode &&
-              searchObj.meta.showTransformEditor &&
-              searchObj.data.transformType === 'function')
-              ? '6.5rem'
-              : '3.5rem',
-          right:
-            (searchObj.meta.nlpMode && !searchObj.meta.showTransformEditor) ||
-            (vrlEditorNlpMode &&
-              searchObj.meta.showTransformEditor &&
-              searchObj.data.transformType === 'function')
-              ? '1.6rem'
-              : '4rem',
-        }"
-      >
-        <Maximize size="0.8rem" v-if="!isFocused" />
-        <Minimize size="0.8rem" v-else />
-      </q-btn>
     </div>
 
-    <q-dialog ref="confirmDialog" v-model="confirmDialogVisible">
-      <q-card>
-        <q-card-section>
-          {{ confirmMessage }}
-        </q-card-section>
-
-        <q-card-actions align="right">
-          <q-btn
-            data-test="logs-search-bar-confirm-dialog-cancel-btn"
-            :label="t('confirmDialog.cancel')"
-            color="primary"
-            @click="cancelConfirmDialog"
-          />
-          <q-btn
-            data-test="logs-search-bar-confirm-dialog-ok-btn"
-            :label="t('confirmDialog.ok')"
-            color="positive"
-            @click="confirmDialogOK"
-          />
-        </q-card-actions>
-      </q-card>
-    </q-dialog>
-    <q-dialog
-      ref="confirmSavedViewDialog"
-      v-model="confirmSavedViewDialogVisible"
+    <RecentSearchesDrawer ref="recentDrawerRef" source="logs" @restore="restoreRecent" />
+    <ODialog
+      data-test="search-bar-confirm-dialog"
+      ref="confirmDialog"
+      v-model:open="confirmDialogVisible"
+      size="xs"
+      :title="t('common.confirm')"
+      :secondary-button-label="t('confirmDialog.cancel')"
+      :primary-button-label="t('confirmDialog.ok')"
+      @click:secondary="cancelConfirmDialog"
+      @click:primary="confirmDialogOK"
     >
-      <q-card>
-        <q-card-section>
-          {{ confirmMessageSavedView }}
-        </q-card-section>
+      <p>{{ confirmMessage }}</p>
+    </ODialog>
 
-        <q-card-actions align="right">
-          <q-btn
-            data-test="logs-search-bar-confirm-dialog-cancel-btn"
-            :label="t('confirmDialog.cancel')"
-            color="primary"
-            @click="cancelConfirmDialog"
-          />
-          <q-btn
-            data-test="logs-search-bar-confirm-dialog-ok-btn"
-            :label="t('confirmDialog.ok')"
-            color="positive"
-            @click="confirmDialogOK"
-          />
-        </q-card-actions>
-      </q-card>
-    </q-dialog>
-    <q-dialog v-model="customDownloadDialog">
-      <q-card>
-        <q-card-section>
-          {{ t("search.customDownloadMessage") }}
-        </q-card-section>
-
-        <q-card-section>
-          <q-input
-            type="number"
-            data-test="custom-download-initial-number-input"
-            v-model="downloadCustomInitialNumber"
-            :label="t('search.initialNumber')"
-            default-value="1"
-            color="input-border"
-            bg-color="input-bg"
-            class="showLabelOnTop"
-            stack-label
-            outlined
-            filled
-            dense
-            tabindex="0"
-            min="1"
-          />
-          <q-select
-            data-test="custom-download-range-select"
-            v-model="downloadCustomRange"
-            :options="downloadCustomRangeOptions"
-            :label="t('search.range')"
-            color="input-border"
-            bg-color="input-bg"
-            class="q-py-sm showLabelOnTop"
-            stack-label
-            outlined
-            filled
-            dense
-          />
-          <div class="q-py-sm file-type">
-            <label class="q-pr-sm">{{ t("search.fileType") }}</label
-            ><br />
-            <q-btn-group
-              data-test="custom-download-file-type-button-group"
-              class="file-type-button-group q-mt-xs"
-            >
-              <q-btn
-                v-for="option in downloadCustomFileTypeOptions"
-                :key="option.value"
-                :data-test="`custom-download-file-type-${option.value}-btn`"
-                :class="
-                  downloadCustomFileType === option.value ? 'selected' : ''
-                "
-                @click="downloadCustomFileType = option.value"
-                :label="option.label"
-                no-caps
-                size="sm"
-                outline
-              />
-            </q-btn-group>
+    <ODialog
+      data-test="search-bar-confirm-saved-view-dialog"
+      ref="confirmSavedViewDialog"
+      v-model:open="confirmSavedViewDialogVisible"
+      size="xs"
+      :secondary-button-label="t('confirmDialog.cancel')"
+      :primary-button-label="t('confirmDialog.ok')"
+      @click:secondary="cancelConfirmDialog"
+      @click:primary="confirmDialogOK"
+    >
+      <p>{{ confirmMessageSavedView }}</p>
+    </ODialog>
+    <ODialog
+      data-test="search-bar-custom-download-dialog"
+      v-model:open="customDownloadDialog"
+      size="md"
+      :title="t('search.customDownloadTitle')"
+      :secondary-button-label="t('confirmDialog.cancel')"
+      :primary-button-label="t('search.btnDownload')"
+      @click:secondary="customDownloadDialog = false"
+      @click:primary="downloadRangeData"
+    >
+      <div class="flex flex-col gap-y-2">
+        <p>{{ t("search.customDownloadMessage") }}</p>
+        <OInput
+          type="number"
+          data-test="custom-download-initial-number-input"
+          v-model="downloadCustomInitialNumber"
+          :label="t('search.initialNumber')"
+          min="1"
+        />
+        <OSelect
+          data-test="custom-download-range-select"
+          v-model="downloadCustomRange"
+          :options="downloadCustomRangeOptions"
+          :label="t('search.range')"
+          class="py-2"
+        />
+        <div>
+          <div class="text-compact text-input-label-text pe-2 leading-tight font-medium">
+            {{ t("search.fileType") }}
           </div>
-        </q-card-section>
-
-        <q-card-actions align="right">
-          <q-btn
-            unelevated
-            no-caps
-            class="q-mr-sm o2-secondary-button"
-            data-test="logs-search-bar-confirm-dialog-cancel-btn"
-            :label="t('confirmDialog.cancel')"
-            v-close-popup
-          />
-          <q-btn
-            unelevated
-            no-caps
-            class="q-mr-sm o2-primary-button"
-            data-test="logs-search-bar-confirm-dialog-ok-btn"
-            :label="t('search.btnDownload')"
-            @click="downloadRangeData"
-          />
-        </q-card-actions>
-      </q-card>
-    </q-dialog>
-    <q-dialog v-model="store.state.savedViewDialog">
-      <q-card style="width: 700px; max-width: 80vw">
-        <q-card-section>
-          <div class="text-h6">{{ t("search.savedViewsLabel") }}</div>
-        </q-card-section>
-
-        <q-card-section class="q-pt-none">
-          <div v-if="isSavedViewAction == 'create'">
-            <q-input
-              data-test="add-alert-name-input"
-              v-model="savedViewName"
-              :label="t('search.savedViewName')"
-              color="input-border"
-              bg-color="input-bg"
-              class="showLabelOnTop"
-              stack-label
-              borderless
-              dense
-              :rules="[
-                (val) => !!val.trim() || 'This field is required',
-                (val) =>
-                  /^[-A-Za-z0-9 /@/_]+$/.test(val) ||
-                  'Input must be alphanumeric',
-              ]"
-              tabindex="0"
-            />
-          </div>
-          <div v-else>
-            <q-select
-              data-test="saved-view-name-select"
-              v-model="savedViewSelectedName"
-              :options="searchObj.data.savedViews"
-              option-label="view_name"
-              option-value="view_id"
-              :label="t('search.savedViewName')"
-              :popup-content-style="{ textTransform: 'capitalize' }"
-              color="input-border"
-              bg-color="input-bg"
-              class="q-py-sm showLabelOnTop"
-              stack-label
-              borderless
-              dense
-              :rules="[(val: any) => !!val || 'Field is required!']"
-            />
-          </div>
-        </q-card-section>
-
-        <q-card-actions align="right">
-          <q-btn
-            data-test="saved-view-dialog-cancel-btn"
-            unelevated
-            no-caps
-            class="q-mr-sm o2-secondary-button"
-            :label="t('confirmDialog.cancel')"
-            v-close-popup
-          />
-          <q-btn
-            data-test="saved-view-dialog-save-btn"
-            v-if="!saveViewLoader"
-            unelevated
-            no-caps
-            :label="t('common.save')"
-            class="o2-primary-button"
-            @click="handleSavedView"
-          />
-          <q-btn
-            data-test="saved-view-dialog-loading-btn"
-            v-if="saveViewLoader"
-            unelevated
-            no-caps
-            :label="t('confirmDialog.loading')"
-            color="primary"
-            class="text-bold"
-          />
-        </q-card-actions>
-      </q-card>
-    </q-dialog>
-    <q-dialog v-model="store.state.savedFunctionDialog">
-      <q-card style="width: 700px; max-width: 80vw">
-        <q-card-section>
-          <div class="text-h6">{{ t("search.functionPlaceholder") }}</div>
-        </q-card-section>
-
-        <q-card-section class="q-pt-none">
-          <div class="tw:flex tw:items-center">
-            <span class="tw:mt-2">Update</span>
-            <q-toggle
-              data-test="saved-function-action-toggle"
-              v-bind:disable="functionOptions.length == 0"
-              name="saved_function_action"
-              v-model="isSavedFunctionAction"
-              true-value="create"
-              false-value="update"
-              label=""
-              size="lg"
-              class="o2-toggle-button-lg"
-              @change="savedFunctionName = ''"
-            />
-            <span class="tw:mt-2">Create</span>
-          </div>
-          <div v-if="isSavedFunctionAction == 'create'">
-            <q-input
-              data-test="saved-function-name-input"
-              v-model="savedFunctionName"
-              :label="t('search.saveFunctionName')"
-              class="showLabelOnTop"
-              stack-label
-              borderless
-              dense
-              :rules="[
-                (val) => !!val.trim() || 'This field is required',
-                (val) =>
-                  /^[-A-Za-z0-9/_]+$/.test(val) || 'Input must be alphanumeric',
-              ]"
-              tabindex="0"
-            />
-          </div>
-          <div v-else>
-            <q-select
-              data-test="saved-function-name-select"
-              v-model="savedFunctionSelectedName"
-              :options="functionOptions"
-              option-label="name"
-              option-value="name"
-              :label="t('search.saveFunctionName')"
-              placeholder="Select Function Name"
-              :popup-content-style="{ textTransform: 'capitalize' }"
-              class="q-py-sm showLabelOnTop"
-              stack-label
-              borderless
-              dense
-              :rules="[(val: any) => !!val || 'Field is required!']"
-            />
-          </div>
-        </q-card-section>
-
-        <q-card-actions align="right">
-          <q-btn
-            data-test="saved-function-dialog-cancel-btn"
-            unelevated
-            no-caps
-            class="q-mr-sm o2-secondary-button"
-            :label="t('confirmDialog.cancel')"
-            v-close-popup
-          />
-          <q-btn
-            data-test="saved-view-dialog-save-btn"
-            v-if="!saveFunctionLoader"
-            unelevated
-            no-caps
-            :label="t('confirmDialog.ok')"
-            class="o2-primary-button"
-            @click="saveFunction"
-          />
-          <q-btn
-            data-test="saved-function-dialog-loading-btn"
-            v-if="saveFunctionLoader"
-            unelevated
-            no-caps
-            :label="t('confirmDialog.loading')"
-            class="o2-primary-button"
-          />
-        </q-card-actions>
-      </q-card>
-    </q-dialog>
-    <q-dialog v-model="searchSchedulerJob">
-      <q-card style="width: 700px; max-width: 80vw">
-        <q-card-section>
-          <div class="text-h6">{{ t("search.scheduleSearchJob") }}</div>
-        </q-card-section>
-
-        <q-card-section class="q-pt-none">
-          <div>
-            <div class="text-left q-mb-xs">
-              {{ t("search.noOfRecords") }}:
-              <q-icon name="info" size="17px" class="q-ml-xs cursor-pointer">
-                <q-tooltip
-                  anchor="center right"
-                  self="center left"
-                  max-width="300px"
-                >
-                  <span style="font-size: 14px">{{
-                    t("search.noOfRecordsTooltip")
-                  }}</span>
-                </q-tooltip>
-              </q-icon>
-            </div>
-            <q-input
-              type="number"
-              data-test="search-scheuduler-max-number-of-records-input"
-              v-model="searchObj.meta.jobRecords"
-              default-value="100"
-              color="input-border"
-              bg-color="input-bg"
-              class="showLabelOnTop"
-              stack-label
-              borderless
-              dense
-              tabindex="0"
-              min="100"
-            />
-          </div>
-          <div class="text-left">
-            {{ t("search.maxEventsScheduleJob") }}
-          </div>
-          <div
-            style="opacity: 0.8"
-            class="text-left mapping-warning-msg q-mt-md"
+          <OButtonGroup
+            data-test="custom-download-file-type-button-group"
+            class="file-type-button-group mt-1"
           >
-            <q-icon name="warning" color="red" class="q-mr-sm" />
-            <span>{{ t("search.histogramDisabledScheduleJob") }}</span>
-          </div>
-        </q-card-section>
+            <OButton
+              v-for="option in downloadCustomFileTypeOptions"
+              :key="option.value"
+              :data-test="`custom-download-file-type-${option.value}-btn`"
+              :active="downloadCustomFileType === option.value"
+              variant="outline"
+              size="sm"
+              @click="downloadCustomFileType = option.value"
+              >{{ option.label }}</OButton
+            >
+          </OButtonGroup>
+        </div>
+      </div>
+    </ODialog>
+    <ODialog
+      data-test="search-bar-store-state-saved-view-dialog"
+      v-model:open="store.state.savedViewDialog"
+      size="md"
+      form-id="saved-view-form"
+      :title="t('search.savedViewsLabel')"
+      :secondary-button-label="t('confirmDialog.cancel')"
+      :primary-button-label="t('common.save')"
+      @click:secondary="store.state.savedViewDialog = false"
+    >
+      <OForm
+        id="saved-view-form"
+        ref="savedViewFormRef"
+        :schema="savedViewSchema"
+        :default-values="savedViewDefaults"
+        @submit="handleSavedView"
+      >
+        <div v-if="isSavedViewAction == 'create'">
+          <OFormInput
+            name="savedViewName"
+            data-test="add-alert-name-input"
+            :label="t('search.savedViewName')"
+            required
+          />
+        </div>
+        <div v-else>
+          <OFormSelect
+            name="savedViewSelectedName"
+            data-test="saved-view-name-select"
+            :options="searchObj.data.savedViews"
+            label-key="view_name"
+            value-key="view_id"
+            :label="t('search.savedViewName')"
+            class="py-2"
+            required
+          />
+        </div>
+      </OForm>
+    </ODialog>
+    <ODialog
+      data-test="search-bar-store-state-saved-function-dialog"
+      v-model:open="store.state.savedFunctionDialog"
+      size="md"
+      form-id="saved-function-form"
+      :title="t('search.functionPlaceholder')"
+      :secondary-button-label="t('confirmDialog.cancel')"
+      :primary-button-label="t('confirmDialog.ok')"
+      @click:secondary="
+        store.state.savedFunctionDialog = false;
+        functionUpdateConfirm = false;
+      "
+      @update:open="
+        (open) => {
+          if (!open) functionUpdateConfirm = false;
+        }
+      "
+    >
+      <OForm id="saved-function-form" :form="savedFunctionForm">
+        <!-- Form-owned create/update mode (OFormToggleGroup binds it to the
+             `isSavedFunctionAction` field so the schema's superRefine branches
+             on it). The v-if reads `savedFunctionMode`, a mirror of that field. -->
+        <OFormToggleGroup
+          name="isSavedFunctionAction"
+          data-test="saved-function-action-toggle"
+          :disabled="functionOptions.length == 0"
+          class="mb-3"
+        >
+          <OToggleGroupItem value="update" size="sm">{{ t("common.update") }}</OToggleGroupItem>
+          <OToggleGroupItem value="create" size="sm">{{ t("common.create") }}</OToggleGroupItem>
+        </OFormToggleGroup>
+        <div v-if="savedFunctionMode == 'create'">
+          <OFormInput
+            name="savedFunctionName"
+            data-test="saved-function-name-input"
+            :label="t('search.saveFunctionName')"
+            required
+          />
+        </div>
+        <div v-else>
+          <OFormSelect
+            name="savedFunctionSelectedName"
+            data-test="saved-function-name-select"
+            :options="functionOptions"
+            label-key="name"
+            value-key="name"
+            :label="t('search.saveFunctionName')"
+            :placeholder="t('search.selectFunctionNamePlaceholder')"
+            class="py-2"
+            required
+          />
+        </div>
+      </OForm>
+    </ODialog>
 
-        <q-card-actions align="right">
-          <q-btn
-            data-test="search-scheduler-max-records-cancel-btn"
-            unelevated
-            no-caps
-            class="q-mr-sm o2-secondary-button"
-            :label="t('confirmDialog.cancel')"
-            v-close-popup
-            @click="
-              {
-                searchSchedulerJob = false;
-                searchObj.meta.showSearchScheduler = false;
-              }
-            "
-          />
-          <q-btn
-            data-test="search-scheduler-max-records-submit-btn"
-            unelevated
-            no-caps
-            :label="t('confirmDialog.ok')"
-            class="o2-primary-button"
-            @click="addJobScheduler"
-            v-close-popup
-          />
-        </q-card-actions>
-      </q-card>
-    </q-dialog>
+    <!-- Function update confirmation dialog -->
+    <ConfirmDialog
+      data-test="search-bar-function-update-confirm-dialog"
+      :title="t('search.confirmFunctionUpdateTitle')"
+      :message="t('search.confirmFunctionUpdateMsg', { name: functionToUpdateName })"
+      v-model="functionUpdateConfirm"
+      @update:ok="executeFunctionUpdate"
+      @update:cancel="functionUpdateConfirm = false"
+    />
+    <ODialog
+      data-test="search-bar-search-scheduler-job-dialog"
+      v-model:open="searchSchedulerJob"
+      size="md"
+      :title="t('search.scheduleSearchJob')"
+      :secondary-button-label="t('confirmDialog.cancel')"
+      :primary-button-label="t('confirmDialog.ok')"
+      @click:secondary="
+        searchSchedulerJob = false;
+        searchObj.meta.showSearchScheduler = false;
+      "
+      @click:primary="addJobScheduler"
+    >
+      <div>
+        <div class="mb-1 text-left">
+          {{ t("search.noOfRecords") }}:
+          <OIcon name="info-outline" size="sm" class="ms-1 cursor-pointer" />
+          <OTooltip side="right" align="center" max-width="18.75rem">
+            <template #content>
+              <span class="text-sm">{{ t("search.noOfRecordsTooltip") }}</span>
+            </template>
+          </OTooltip>
+        </div>
+        <OInput
+          type="number"
+          data-test="search-scheuduler-max-number-of-records-input"
+          v-model="searchObj.meta.jobRecords"
+          min="100"
+        />
+      </div>
+      <div class="text-left">
+        {{ t("search.maxEventsScheduleJob") }}
+      </div>
+      <div class="mapping-warning-msg mt-3 text-left opacity-80">
+        <OIcon name="warning" size="sm" class="text-status-error-text me-2" />
+        <span>{{ t("search.histogramDisabledScheduleJob") }}</span>
+      </div>
+    </ODialog>
 
     <!-- Search Inspect Dialog -->
-    <q-dialog v-model="searchInspectDialog">
-      <q-card style="width: 500px; max-width: 90vw">
-        <q-card-section>
-          <div class="text-h6">Search Inspect</div>
-        </q-card-section>
-        <q-card-section class="q-pt-none">
-          <div class="text-left q-mb-xs">Trace ID:</div>
-          <q-input
-            v-model="searchInspectTraceId"
-            placeholder="Enter trace ID"
-            color="input-border"
-            bg-color="input-bg"
-            class="showLabelOnTop"
-            stack-label
-            borderless
-            dense
-            autofocus
-            data-test="search-inspect-trace-id-input"
-          />
-        </q-card-section>
-        <q-card-actions align="right">
-          <q-btn
-            unelevated
-            no-caps
-            class="q-mr-sm o2-secondary-button"
-            :label="t('confirmDialog.cancel')"
-            v-close-popup
-            @click="searchInspectDialog = false"
-          />
-          <q-btn
-            unelevated
-            no-caps
-            :label="t('confirmDialog.ok')"
-            class="o2-primary-button"
-            :disable="!searchInspectTraceId.trim()"
-            @click="navigateToSearchInspect"
-            v-close-popup
-            data-test="search-inspect-submit-btn"
-          />
-        </q-card-actions>
-      </q-card>
-    </q-dialog>
+    <ODialog
+      data-test="search-bar-search-inspect-dialog"
+      v-model:open="searchInspectDialog"
+      size="sm"
+      :title="t('search.searchInspect')"
+      :secondary-button-label="t('confirmDialog.cancel')"
+      :primary-button-label="t('confirmDialog.ok')"
+      :primary-button-disabled="!searchInspectTraceId.trim()"
+      @click:secondary="searchInspectDialog = false"
+      @click:primary="navigateToSearchInspect"
+    >
+      <div class="mb-1 text-left">{{ t("search.traceIdLabel") }}</div>
+      <OInput
+        v-model="searchInspectTraceId"
+        :placeholder="t('search.enterTraceIdPlaceholder')"
+        autofocus
+        data-test="search-inspect-trace-id-input"
+      />
+    </ODialog>
 
     <ConfirmDialog
-      title="Change Query Mode"
-      message="Are you sure you want to change the query mode? The data saved for X-Axis, Y-Axis and Filters will be wiped off."
+      :title="t('search.changeQueryModeTitle')"
+      :message="t('search.changeQueryModeConfirm')"
       @update:ok="confirmBuildModeChangeOk"
       @update:cancel="confirmBuildModeChange = false"
       v-model="confirmBuildModeChange"
     />
     <ConfirmDialog
-      title="Delete Saved View"
-      message="Are you sure you want to delete saved view?"
+      :title="t('search.deleteSavedView')"
+      message-keypath="search.deleteSavedViewConfirm"
+      :message-name="deleteViewName"
+      ok-variant="destructive"
       @update:ok="confirmDeleteSavedViews"
       @update:cancel="confirmDelete = false"
       v-model="confirmDelete"
     />
     <ConfirmDialog
-      title="Update Saved View"
-      message="Are you sure you want to update the saved view? This action will overwrite the existing one."
-      @update:ok="confirmUpdateSavedViews"
-      @update:cancel="confirmUpdate = false"
-      v-model="confirmUpdate"
+      :title="t('search.overwriteSavedView')"
+      message-keypath="search.overwriteSavedViewConfirm"
+      :message-name="overwriteViewName"
+      :ok-label="t('search.overwriteSavedViewOk')"
+      focus-cancel
+      @update:ok="confirmOverwriteSavedView"
+      @update:cancel="cancelOverwriteSavedView"
+      v-model="confirmOverwrite"
     />
     <!-- Query Plan Dialog -->
     <QueryPlanDialog v-model="showExplainDialog" :searchObj="searchObj" />
-
-    <!-- Saved Views List Dialog -->
-    <q-dialog
-      v-model="savedViewsListDialog"
-      data-test="saved-views-list-dialog"
-    >
-      <q-card
-        :style="
-          localSavedViews.length > 0
-            ? 'width: 600px; max-width: 80vw'
-            : 'width: 350px; max-width: 80vw'
-        "
-      >
-        <q-card-section class="row items-center q-pb-none q-pa-md">
-          <div class="text-h6">{{ t("search.savedViewsLabel") }}</div>
-          <q-space />
-          <q-btn icon="cancel" flat round dense v-close-popup />
-        </q-card-section>
-
-        <q-separator />
-
-        <q-card-section class="q-pt-md">
-          <q-list data-test="logs-search-saved-view-list">
-            <q-item style="padding: 0px 0px 0px 0px">
-              <q-item-section
-                class="column"
-                no-hover
-                :style="
-                  localSavedViews.length > 0
-                    ? 'width: 60%; border-right: 1px solid lightgray'
-                    : 'width: 100%'
-                "
-              >
-                <q-table
-                  data-test="log-search-saved-view-list-fields-table"
-                  :visible-columns="['view_name']"
-                  :rows="searchObj.data.savedViews"
-                  :row-key="(row) => 'saved_view_' + row.view_id"
-                  :filter="searchObj.data.savedViewFilterFields"
-                  :filter-method="filterSavedViewFn"
-                  :pagination="{ rowsPerPage }"
-                  hide-header
-                  :wrap-cells="searchObj.meta.resultGrid.wrapCells"
-                  class="saved-view-table full-height"
-                  no-hover
-                  :rows-per-page-options="[]"
-                  style="min-height: 420px; height: 420px"
-                  :hide-bottom="searchObj.data.savedViews.length == 0"
-                >
-                  <template #top>
-                    <div class="full-width">
-                      <q-input
-                        data-test="log-search-saved-view-field-search-input"
-                        v-model="searchObj.data.savedViewFilterFields"
-                        borderless
-                        dense
-                        clearable
-                        debounce="300"
-                        class="tw:mx-2 tw:my-2"
-                        :placeholder="t('search.searchSavedView')"
-                      >
-                        <template #prepend>
-                          <q-icon name="search" />
-                        </template>
-                      </q-input>
-                    </div>
-                    <div
-                      v-if="searchObj.loadingSavedView == true"
-                      class="full-width q-pa-sm"
-                    >
-                      <div class="text-subtitle2 text-weight-bold">
-                        <q-spinner-hourglass size="20px" />
-                        {{ t("confirmDialog.loading") }}
-                      </div>
-                    </div>
-                  </template>
-                  <template v-slot:no-data>
-                    <div
-                      v-if="searchObj.loadingSavedView == false"
-                      class="text-center q-pa-sm tw:w-full"
-                    >
-                      <q-item-label>{{
-                        t("search.savedViewsNotFound")
-                      }}</q-item-label>
-                    </div>
-                  </template>
-                  <template v-slot:body-cell-view_name="props">
-                    <q-td :props="props" class="field_list" no-hover>
-                      <q-item class="q-pa-xs saved-view-item" clickable>
-                        <q-item-section
-                          @click.stop="
-                            applySavedView(props.row);
-                            savedViewsListDialog = false;
-                          "
-                          :title="props.row.view_name"
-                        >
-                          <q-item-label
-                            class="ellipsis"
-                            style="max-width: 140px"
-                            >{{ props.row.view_name }}</q-item-label
-                          >
-                        </q-item-section>
-                        <q-item-section
-                          :data-test="`logs-search-bar-favorite-${props.row.view_name}-saved-view-btn`"
-                          side
-                          @click.stop="
-                            handleFavoriteSavedView(
-                              props.row,
-                              favoriteViews.includes(props.row.view_id),
-                            )
-                          "
-                        >
-                          <q-btn
-                            :icon="
-                              favoriteViews.includes(props.row.view_id)
-                                ? 'favorite'
-                                : 'favorite_border'
-                            "
-                            :title="t('common.favourite')"
-                            class="logs-saved-view-icon"
-                            padding="xs"
-                            unelevated
-                            size="xs"
-                            round
-                            flat
-                          ></q-btn>
-                        </q-item-section>
-                        <q-item-section
-                          :data-test="`logs-search-bar-update-${props.row.view_name}-saved-view-btn`"
-                          side
-                          @click.stop="handleUpdateSavedView(props.row)"
-                        >
-                          <q-btn
-                            icon="edit"
-                            :title="t('common.edit')"
-                            class="logs-saved-view-icon"
-                            padding="xs"
-                            unelevated
-                            size="xs"
-                            round
-                            flat
-                          ></q-btn>
-                        </q-item-section>
-                        <q-item-section
-                          :data-test="`logs-search-bar-delete-${props.row.view_name}-saved-view-btn`"
-                          side
-                          @click.stop="handleDeleteSavedView(props.row)"
-                        >
-                          <q-btn
-                            icon="delete"
-                            :title="t('common.delete')"
-                            class="logs-saved-view-icon"
-                            padding="xs"
-                            unelevated
-                            size="xs"
-                            round
-                            flat
-                          ></q-btn>
-                        </q-item-section>
-                      </q-item>
-                    </q-td>
-                  </template>
-                </q-table>
-              </q-item-section>
-
-              <q-item-section
-                class="column"
-                style="width: 40%; margin-left: 0px"
-                v-if="localSavedViews.length > 0"
-              >
-                <q-table
-                  data-test="log-search-saved-view-favorite-list-fields-table"
-                  :visible-columns="['view_name']"
-                  :rows="localSavedViews"
-                  :row-key="(row) => 'favorite_saved_view_' + row.view_name"
-                  hide-header
-                  :wrap-cells="searchObj.meta.resultGrid.wrapCells"
-                  class="saved-view-table full-height"
-                  :rows-per-page-options="[]"
-                  :hide-bottom="true"
-                >
-                  <template #top-right>
-                    <q-item style="padding: 0px"
-                      ><q-item-label
-                        header
-                        class="q-pa-sm text-bold favorite-label"
-                        >{{ t("search.favoriteViews") }}</q-item-label
-                      ></q-item
-                    >
-                    <q-separator horizontal inset></q-separator>
-                  </template>
-                  <template v-slot:body-cell-view_name="props">
-                    <q-td :props="props" class="field_list q-pa-xs">
-                      <q-item class="q-pa-xs saved-view-item" clickable>
-                        <q-item-section
-                          @click.stop="
-                            applySavedView(props.row);
-                            savedViewsListDialog = false;
-                          "
-                        >
-                          <q-item-label
-                            class="ellipsis"
-                            style="max-width: 90px"
-                            >{{ props.row.view_name }}</q-item-label
-                          >
-                        </q-item-section>
-                        <q-item-section
-                          :data-test="`logs-search-bar-favorite-${props.row.view_name}-saved-view-btn`"
-                          side
-                          @click.stop="
-                            handleFavoriteSavedView(
-                              props.row,
-                              favoriteViews.includes(props.row.view_id),
-                            )
-                          "
-                        >
-                          <q-icon
-                            :name="
-                              favoriteViews.includes(props.row.view_id)
-                                ? 'favorite'
-                                : 'favorite_border'
-                            "
-                            color="grey"
-                            size="xs"
-                          />
-                        </q-item-section>
-                        <q-item-section
-                          :data-test="`logs-search-bar-update-${props.row.view_name}-favorite-saved-view-btn`"
-                          side
-                          @click.stop="handleUpdateSavedView(props.row)"
-                        >
-                          <q-btn
-                            icon="edit"
-                            :title="t('common.edit')"
-                            class="logs-saved-view-icon"
-                            padding="xs"
-                            unelevated
-                            size="xs"
-                            round
-                            flat
-                          ></q-btn>
-                        </q-item-section>
-                        <q-item-section
-                          :data-test="`logs-search-bar-delete-${props.row.view_name}-favorite-saved-view-btn`"
-                          side
-                          @click.stop="handleDeleteSavedView(props.row)"
-                        >
-                          <q-btn
-                            icon="delete"
-                            :title="t('common.delete')"
-                            class="logs-saved-view-icon"
-                            padding="xs"
-                            unelevated
-                            size="xs"
-                            round
-                            flat
-                          ></q-btn>
-                        </q-item-section>
-                      </q-item>
-                    </q-td>
-                  </template>
-                </q-table>
-              </q-item-section>
-            </q-item>
-          </q-list>
-        </q-card-section>
-      </q-card>
-    </q-dialog>
   </div>
 </template>
 
 <script lang="ts">
 // @ts-nocheck
+import { saveFunctionMutation } from "@/services/jstransform.queries";
+import {
+  createSavedViewMutation,
+  updateSavedViewMutation,
+  deleteSavedViewMutation,
+} from "@/services/saved_views.queries";
+import { useOrgId } from "@/composables/query/useOrgId";
+import { useMutation } from "@tanstack/vue-query";
 import {
   defineComponent,
   ref,
@@ -2357,36 +1751,65 @@ import {
   onUnmounted,
   onDeactivated,
   defineAsyncComponent,
-  onBeforeMount,
   onBeforeUnmount,
+  inject,
+  toRef,
+  computed,
 } from "vue";
-import { useI18n } from "vue-i18n";
+import { useI18nTyped, raw, type I18nText } from "@/types/i18n";
 import { useRouter } from "vue-router";
 import { useStore } from "vuex";
-import { useQuasar, copyToClipboard, is, QTooltip } from "quasar";
-
+import { useTheme } from "@/composables/useTheme";
+import useBreakpoint from "@/composables/useBreakpoint";
 import DateTime from "@/components/DateTime.vue";
 import ShareButton from "@/components/common/ShareButton.vue";
+import OButton from "@/lib/core/Button/OButton.vue";
+import OPageHeaderStatus from "@/lib/core/PageHeader/OPageHeaderStatus.vue";
+import ODialog from "@/lib/overlay/Dialog/ODialog.vue";
+import RecentSearchesButton from "@/components/queryHistory/RecentSearchesButton.vue";
+import RecentSearchesDrawer from "@/components/queryHistory/RecentSearchesDrawer.vue";
+import RecentSearchesFocusDropdown from "@/components/queryHistory/RecentSearchesFocusDropdown.vue";
+import {
+  useRecentSearches,
+  useRecentSearchesList,
+} from "@/composables/queryHistory/useRecentSearches";
+import { useLogsHistoryRecorder } from "@/composables/queryHistory/useLogsHistoryRecorder";
+import {
+  recentQueryList,
+  recentsOpenAfterEdit,
+  routeEditorKeyToRecents,
+  type RestoreTime,
+} from "@/utils/queryHistory/recentSearches";
+import { openRecentOnItsPage } from "@/utils/queryHistory/routes";
+import {
+  isUntouchedLogsQuery,
+  logsExampleQueries,
+  logsRouteQuery,
+  requestLogsReapply,
+} from "@/utils/queryHistory/logs";
+import type { HistoryStatus, QueryHistoryEntry } from "@/services/query_history";
+import OSplitter from "@/lib/core/Splitter/OSplitter.vue";
 import useLogs from "@/composables/useLogs";
+import { useToolbarResponsive } from "@/composables/useToolbarResponsive";
+import { useToolbarPins } from "@/composables/useToolbarPins";
 import useStreams from "@/composables/useStreams";
 import SyntaxGuide from "./SyntaxGuide.vue";
-import jsTransformService from "@/services/jstransform";
 import searchService from "@/services/search";
-import shortURLService from "@/services/short_url";
 
-import segment from "@/services/segment_analytics";
+import analytics from "@/services/product_analytics";
 import config from "@/aws-exports";
-// Lazy load CodeQueryEditor to avoid loading Monaco Editor eagerly
-const CodeQueryEditor = defineAsyncComponent(
-  () => import("@/components/CodeQueryEditor.vue"),
-);
+import { useEnterpriseUpgradeDialog } from "@/composables/useEnterpriseUpgradeDialog";
+import { checkFeatureAccess, buildFeatureGateContext } from "@/utils/enterpriseFeatures";
 // Unified QueryEditor for main query editor (with built-in AI bar)
-const UnifiedQueryEditor = defineAsyncComponent(
-  () => import("@/components/QueryEditor.vue"),
-);
+const UnifiedQueryEditor = defineAsyncComponent(() => import("@/components/QueryEditor.vue"));
+const RECENT_SEARCHES_LAYERS =
+  '[data-test="recent-searches-popover"], [data-test="recent-searches-drawer"]';
+const EDITOR_POINTER_FOCUS_MS = 1000;
 
 import AutoRefreshInterval from "@/components/AutoRefreshInterval.vue";
+import { getConsumableRelativeTime } from "@/utils/date";
 import useSqlSuggestions from "@/composables/useSuggestions";
+import { pageValuesSetting, pageValuesWindow } from "@/composables/fieldValueStore";
 import { json2csv } from "json-2-csv";
 import QueryPlanDialog from "@/components/QueryPlanDialog.vue";
 import {
@@ -2394,61 +1817,102 @@ import {
   b64DecodeUnicode,
   getImageURL,
   useLocalInterestingFields,
-  useLocalSavedView,
-  queryIndexSplit,
   timestampToTimezoneDate,
   b64EncodeUnicode,
   buildDateTimeObject,
 } from "@/utils/zincutils";
 
-import { debounce } from "lodash-es";
 import savedviewsService from "@/services/saved_views";
 
 import ConfirmDialog from "@/components/ConfirmDialog.vue";
-import useDashboardPanelData from "@/composables/dashboard/useDashboardPanel";
-import { inject } from "vue";
+import useDashboardPanelData, {
+  getPanelDataForPageKey,
+} from "@/composables/dashboard/useDashboardPanel";
 import useCancelQuery from "@/composables/dashboard/useCancelQuery";
-import { computed } from "vue";
-import { useLoading } from "@/composables/useLoading";
-import TransformSelector from "./TransformSelector.vue";
+import { useTypewriterPlaceholder } from "@/components/ai-assistant/welcome/useTypewriterPlaceholder";
+import { useQueryPlaceholder } from "@/components/logs/useQueryPlaceholder";
 import FunctionSelector from "./FunctionSelector.vue";
 import useSearchWebSocket from "@/composables/useSearchWebSocket";
 import useNotifications from "@/composables/useNotifications";
 import histogram_svg from "../../assets/images/common/histogram_image.svg";
 import { allSelectionFieldsHaveAlias } from "@/utils/query/visualizationUtils";
 import { quoteSqlIdentifierIfNeeded } from "@/utils/query/sqlIdentifiers";
-import {
-  logsUtils,
-  removeFieldFromWhereAST,
-} from "@/composables/useLogs/logsUtils";
+import { isExplainQuery, isSqlQuery } from "@/utils/query/sqlUtils";
+import { isSchemaBackedField } from "@/utils/logs/interestingFields";
+import { appendConjunct, looksLikeSqlStatement } from "@/utils/query/freeTextFilter";
+import { buildFilterContext, isFilterHeld } from "@/composables/useLogs/freeTextSearch";
+import { useFreeTextPreview } from "@/composables/useLogs/useFreeTextPreview";
+import { useSqlEditorDiagnostics } from "@/composables/useSqlEditorDiagnostics";
+import { setFieldTypeOf } from "@/utils/query/sqlDiagnostics";
+import { useVrlPlaceholder } from "@/composables/useVrlPlaceholder";
+import { logsUtils, removeFieldFromWhereAST } from "@/composables/useLogs/logsUtils";
 import { searchState } from "@/composables/useLogs/searchState";
 import {
   getVisualizationConfig,
   encodeVisualizationConfig,
-  decodeVisualizationConfig,
+  getBuildConfig,
+  encodeBuildConfig,
 } from "@/composables/useLogs/logsVisualization";
 
 import useSearchBar from "@/composables/useLogs/useSearchBar";
+import usePatterns, { patternsState } from "@/composables/useLogs/usePatterns";
+import { useLogsAutoRun } from "@/composables/useLogs/logsAutoRun";
+import { writeLogsUrl } from "@/composables/useLogs/useLogsUrl";
+import {
+  clearColumnsFromUrl,
+  clearPermalink,
+  noteUserScopeChange,
+} from "@/composables/useLogs/useLogPermalink";
+import {
+  isAutoRunActive,
+  sameSignature,
+  type LogsSignature,
+  type PersistAction,
+  type PersistSurface,
+  type PersistReasonCode,
+} from "@/composables/useLogs/useAutoRun";
+import { applySearchSnapshot, prepareSearchForSave } from "@/utils/logs/transientSearchKeys";
 import { useSearchStream } from "@/composables/useLogs/useSearchStream";
 import useStreamFields from "@/composables/useLogs/useStreamFields";
+import OIcon from "@/lib/core/Icon/OIcon.vue";
+import OButtonGroup from "@/lib/core/Button/OButtonGroup.vue";
+import OToggleGroup from "@/lib/core/ToggleGroup/OToggleGroup.vue";
+import OToggleGroupItem from "@/lib/core/ToggleGroup/OToggleGroupItem.vue";
+import OFormToggleGroup from "@/lib/core/ToggleGroup/OFormToggleGroup.vue";
+import ODropdown from "@/lib/overlay/Dropdown/ODropdown.vue";
+import ODropdownSub from "@/lib/overlay/Dropdown/ODropdownSub.vue";
+import ODropdownItem from "@/lib/overlay/Dropdown/ODropdownItem.vue";
+import ODropdownSeparator from "@/lib/overlay/Dropdown/ODropdownSeparator.vue";
+import ODropdownGroup from "@/lib/overlay/Dropdown/ODropdownGroup.vue";
 import {
-  Bookmark,
-  ChartLine,
-  ChartNoAxesColumn,
-  RefreshCcw,
-  ScanSearch,
-  Share,
-  Menu,
-  Maximize,
-  Minimize,
-} from "lucide-vue-next";
-import { outlinedShowChart } from "@quasar/extras/material-icons-outlined";
-import {
-  getFieldFromExpression,
+  appendSqlFilter,
   hasFieldCondition,
-  replaceExistingFieldCondition,
+  qualifyFieldConditions,
   removeFieldCondition,
+  replaceInOuterWhere,
 } from "@/plugins/logs/filterUtils";
+import OTooltip from "@/lib/overlay/Tooltip/OTooltip.vue";
+import { useFeatureLock, useLicenseLock } from "@/composables/useFeatureLock";
+import OInput from "@/lib/forms/Input/OInput.vue";
+import OSelect from "@/lib/forms/Select/OSelect.vue";
+import OSwitch from "@/lib/forms/Switch/OSwitch.vue";
+import OForm from "@/lib/forms/Form/OForm.vue";
+import { useOForm } from "@/lib/forms/Form/useOForm";
+import OFormInput from "@/lib/forms/Input/OFormInput.vue";
+import OFormSelect from "@/lib/forms/Select/OFormSelect.vue";
+import { toast } from "@/lib/feedback/Toast/useToast";
+import CreateAlertAction from "@/components/alerts/CreateAlertAction.vue";
+import { buildPrefillFromLogs, logsAlertSnapshot } from "@/utils/alerts/prefill/fromLogs";
+import { usePatternActions } from "@/plugins/logs/patterns/usePatternActions";
+import type { AlertBuildOptions } from "@/ts/interfaces/alertPrefill";
+import OSeparator from "@/lib/core/Separator/OSeparator.vue";
+import OTree from "@/lib/data/Tree/OTree.vue";
+import { makeSavedViewSchema, type SavedViewForm } from "./SearchBar.SavedView.schema";
+import SavedViewsMenu from "@/components/savedViews/SavedViewsMenu.vue";
+import SavedViewsSubmenu from "@/components/savedViews/SavedViewsSubmenu.vue";
+import { useFavoriteSavedViews } from "@/composables/useFavoriteSavedViews";
+import { makeSavedFunctionSchema, type SavedFunctionForm } from "./SearchBar.SavedFunction.schema";
+import { applySessionTimezone } from "@/utils/storage";
 
 const defaultValue: any = () => {
   return {
@@ -2483,24 +1947,22 @@ const replaceExistingFieldCondition = (
   newExpression: string,
 ): string => {
   const esc = fieldName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const valPat = `(?:'[^']*'|null|\\d+(?:\\.\\d+)?|true|false)`;
+  const valPat = `(?:'(?:[^']|'')*'|null|\\d+(?:\\.\\d+)?|true|false)`;
   const opPat = `(?:=|!=|is(?:\\s+not)?)`;
   const fieldPat = `(?:"${esc}"|${esc})`;
-  const condPat = `(?:"[^"]+"\\.)?${fieldPat}\\s*${opPat}\\s*${valPat}`;
+  // The lookbehind stops `operation_name` from matching inside `db_operation_name`.
+  const condPat = `(?<!\\w)(?:"[^"]+"\\.)?${fieldPat}\\s*${opPat}\\s*${valPat}`;
 
   // Try parenthesized multi-value group first: (field = 'x' OR/AND field = 'y')
-  const multiRegex = new RegExp(
-    `\\(\\s*${condPat}(?:\\s+(?:OR|AND)\\s+${condPat})*\\s*\\)`,
-    "gi",
-  );
+  const multiRegex = new RegExp(`\\(\\s*${condPat}(?:\\s+(?:OR|AND)\\s+${condPat})*\\s*\\)`, "gi");
   if (multiRegex.test(queryStr)) {
-    return queryStr.replace(multiRegex, newExpression);
+    return queryStr.replace(multiRegex, () => newExpression);
   }
 
   // Try single condition
   const singleRegex = new RegExp(condPat, "gi");
   if (singleRegex.test(queryStr)) {
-    return queryStr.replace(singleRegex, newExpression);
+    return queryStr.replace(singleRegex, () => newExpression);
   }
 
   return queryStr;
@@ -2509,25 +1971,43 @@ const replaceExistingFieldCondition = (
 export default defineComponent({
   name: "ComponentSearchSearchBar",
   components: {
+    OPageHeaderStatus,
+    CreateAlertAction,
+    OSeparator,
+    OSplitter,
+    OButtonGroup,
+    ODialog,
+    ODropdown,
+    ODropdownSub,
+    ODropdownItem,
+    ODropdownSeparator,
+    ODropdownGroup,
     DateTime,
     ShareButton,
+    OButton,
     SyntaxGuide,
     AutoRefreshInterval,
     ConfirmDialog,
-    TransformSelector,
     FunctionSelector,
-    CodeQueryEditor,
     UnifiedQueryEditor,
     QueryPlanDialog,
-    ScanSearch,
-    ChartLine,
-    ChartNoAxesColumn,
-    RefreshCcw,
-    Bookmark,
-    Share,
-    Menu,
-    Maximize,
-    Minimize,
+    OIcon,
+    OToggleGroup,
+    OToggleGroupItem,
+    OFormToggleGroup,
+    OTooltip,
+    OInput,
+    OSelect,
+    OForm,
+    OFormInput,
+    OFormSelect,
+    OSwitch,
+    OTree,
+    RecentSearchesButton,
+    RecentSearchesDrawer,
+    RecentSearchesFocusDropdown,
+    SavedViewsMenu,
+    SavedViewsSubmenu,
   },
   emits: [
     "searchdata",
@@ -2547,78 +2027,50 @@ export default defineComponent({
         this.$emit("searchdata");
       }
     },
-    changeFunctionName(value) {
-      // alert(value)
-      // console.log(value);
-    },
     createNewValue(inputValue, doneFn) {
       // Call the doneFn with the new value
       doneFn(inputValue);
     },
     updateSelectedValue() {
       // Update the selected value with the newly created value
-      if (
-        this.functionModel &&
-        !this.functionOptions.includes(this.functionModel)
-      ) {
+      if (this.functionModel && !this.functionOptions.includes(this.functionModel)) {
         this.functionOptions.push(this.functionModel);
       }
     },
     handleDeleteSavedView(item: any) {
       this.savedViewDropdownModel = false;
+      this.savedViewsDropdownOpen = false;
+      this.utilitiesMenuOpen = false;
       this.deleteViewID = item.view_id;
+      this.deleteViewName = item.view_name;
       this.confirmDelete = true;
-    },
-    handleUpdateSavedView(item: any) {
-      if (this.searchObj.data.stream.selectedStream.length == 0) {
-        this.$q.notify({
-          type: "negative",
-          message: "No stream available to update save view.",
-        });
-        return;
-      }
-      this.savedViewDropdownModel = false;
-      this.updateViewObj = item;
-      this.confirmUpdate = true;
     },
     confirmDeleteSavedViews() {
       this.deleteSavedViews();
     },
     toggleCustomDownloadDialog() {
+      if (this.blockWithReason(this.customRangeReason || this.downloadReason)) return;
       this.customDownloadDialog = true;
-    },
-    confirmUpdateSavedViews() {
-      this.updateSavedViews(
-        this.updateViewObj.view_id,
-        this.updateViewObj.view_name,
-      );
-      return;
     },
     downloadRangeData() {
       let initNumber = parseInt(this.downloadCustomInitialNumber);
       if (initNumber < 0) {
-        this.$q.notify({
-          message: "Initial number must be positive number.",
-          color: "negative",
-          position: "bottom",
-          timeout: 2000,
+        toast({
+          message: this.t("logs.searchBar.initialNumberPositive"),
+          variant: "warning",
         });
         return;
       }
       if (!this.searchObj?.data?.customDownloadQueryObj?.query) {
-        this.$q.notify({
-          message: "Please run a query first before downloading.",
-          color: "negative",
-          position: "bottom",
-          timeout: 2000,
+        toast({
+          message: this.t("logs.searchBar.runQueryBeforeDownload"),
+          variant: "warning",
         });
         return;
       }
       // const queryReq = this.buildSearch();
-      this.searchObj.data.customDownloadQueryObj.query.from =
-        initNumber == 0 ? 0 : initNumber - 1;
-      this.searchObj.data.customDownloadQueryObj.query.size =
-        this.downloadCustomRange;
+      this.searchObj.data.customDownloadQueryObj.query.from = initNumber == 0 ? 0 : initNumber - 1;
+      this.searchObj.data.customDownloadQueryObj.query.size = this.downloadCustomRange;
       searchService
         .search(
           {
@@ -2633,20 +2085,16 @@ export default defineComponent({
           if (res.data.hits.length > 0) {
             this.downloadLogs(res.data.hits, this.downloadCustomFileType);
           } else {
-            this.$q.notify({
-              message: "No data found to download.",
-              color: "positive",
-              position: "bottom",
-              timeout: 2000,
+            toast({
+              message: this.t("logs.searchBar.noDataToDownload"),
+              variant: "warning",
             });
           }
         })
         .catch((err) => {
-          this.$q.notify({
+          toast({
             message: err.message,
-            color: "negative",
-            position: "bottom",
-            timeout: 2000,
+            variant: "error",
           });
         });
     },
@@ -2661,37 +2109,169 @@ export default defineComponent({
       type: Object,
       default: () => ({}),
     },
+    buildRunBlocked: {
+      type: Boolean,
+      default: false,
+    },
   },
   setup(props, { emit }) {
     const router = useRouter();
-    const { t } = useI18n();
-    const $q = useQuasar();
+    const { t } = useI18nTyped();
     const store = useStore();
+    // The patterns API only reads logs streams, so a traces or metrics stream of the same name must not reach it.
+    const patternsUnavailableForStreamType = computed(
+      () => !!searchObj.data.stream.streamType && searchObj.data.stream.streamType !== "logs",
+    );
+
+    // Log-pattern mining ("Patterns" toggle) — shown locked (not hidden) in
+    // builds that don't unlock it, with the shared nav/settings tooltip.
+    const patternsAccess = computed(() =>
+      checkFeatureAccess("logPatterns", buildFeatureGateContext(store.state.zoConfig)),
+    );
+    // Scheduled Search menu — shown locked (not hidden) in builds that don't
+    // unlock it, same treatment as the Patterns toggle above.
+    const scheduledSearchAccess = computed(() =>
+      checkFeatureAccess("scheduledSearch", buildFeatureGateContext(store.state.zoConfig)),
+    );
+    const { open: openUpgradeDialog } = useEnterpriseUpgradeDialog();
+    const orgIdForWrites = useOrgId();
+    const createSavedView = useMutation(() => createSavedViewMutation(orgIdForWrites.value));
+    const updateSavedView = useMutation(() => updateSavedViewMutation(orgIdForWrites.value));
+    const deleteSavedView = useMutation(() => deleteSavedViewMutation(orgIdForWrites.value));
+    const createFunctionWrite = useMutation(() =>
+      saveFunctionMutation(orgIdForWrites.value, () => false),
+    );
+    const updateFunctionWrite = useMutation(() =>
+      saveFunctionMutation(orgIdForWrites.value, () => true),
+    );
+    const { isDark } = useTheme();
     const { showErrorNotification } = useNotifications();
-    const rowsPerPage = ref(10);
     const regionFilter = ref();
+    const { locked: superClusterLocked, lockedReason: superClusterLockedReason } =
+      useLicenseLock("super_cluster");
+    const { locked: pageLocked } = useFeatureLock();
+    // The forced primary fill hides the disabled look, so it yields only on a license-locked page.
+    const runButtonTone = computed(() =>
+      pageLocked.value
+        ? "enabled:bg-button-primary! enabled:text-button-primary-foreground!"
+        : "bg-button-primary! text-button-primary-foreground!",
+    );
     const regionFilterRef = ref(null);
     const { resetStreamData, searchObj } = searchState();
-    const { buildSearch } = useSearchStream();
+    const { buildPatternsAlertPrefill } = usePatternActions();
+    const { buildSearch } = useSearchStream(t);
 
     const {
       fnParsedSQL,
       fnUnparsedSQL,
       updatedLocalLogFilterField,
-      updateUrlQueryParams,
+      patchUrlViewState,
       generateURLQuery,
-      isActionsEnabled,
       checkTimestampAlias,
     } = logsUtils();
-    const {
-      getSavedViews,
-      setSelectedStreams,
-      onStreamChange,
-      getQueryData,
-      cancelQuery,
-    } = useSearchBar();
+    const { getSavedViews, setSelectedStreams, onStreamChange, cancelQuery } = useSearchBar(t);
     const { loadStreamLists, extractFields } = useStreamFields();
+    const { cancelPatterns } = usePatterns(t);
+    const autoRun = useLogsAutoRun();
 
+    const activeSurface = computed<PersistSurface>(() => {
+      const mode = searchObj.meta.logsVisualizeToggle;
+      if (mode === "patterns" || mode === "visualize" || mode === "build") return mode;
+      return "logs";
+    });
+    const EDITOR_QUERY_ACTIONS = new Set<PersistAction>([
+      "save-view",
+      "create-alert",
+      "search-job",
+    ]);
+    type PersistControlReason = PersistReasonCode | "edited-query" | "unrun-query";
+    const persistReason = (
+      surface: PersistSurface,
+      action?: PersistAction,
+    ): PersistControlReason | null => {
+      if (surface === "logs" && autoRun.searchAroundActive()) return "search-around";
+      const decision = autoRun.engine.canPersistOrShare(surface, action, {
+        allowNotRun: !!action && EDITOR_QUERY_ACTIONS.has(action),
+      });
+      if (decision.ok) return null;
+      if (decision.code !== "needs-run" || action === "share-link") return decision.code;
+      return isQueryEdited.value ? "edited-query" : "unrun-query";
+    };
+    const persistReasonText = (surface: PersistSurface, action?: PersistAction) => {
+      const code = persistReason(surface, action);
+      if (code === null) return null;
+      const keys = {
+        "search-around": "search.autoRunSearchAroundActive",
+        "free-text-blocked": "search.freeTextChooseFirst",
+        "needs-run": "search.autoRunPersistNeedsRun",
+        "free-text-scan": "search.freeTextScanLogsOnly",
+        "edited-query": "search.queryActions.runEditedFirst",
+        "unrun-query": "search.queryActions.runFirst",
+      } as const;
+      return t(keys[code]);
+    };
+    const unrunQueryNote = (surface: PersistSurface, action: PersistAction) => {
+      if (persistReason(surface, action)) return null;
+      const decision = autoRun.engine.canPersistOrShare(surface, action);
+      if (decision.ok || decision.code !== "needs-run") return null;
+      return isQueryEdited.value
+        ? t("search.queryActions.usesEditedQuery")
+        : t("search.queryActions.usesUnrunQuery");
+    };
+    const isQueryEdited = computed(
+      () =>
+        !!(
+          searchObj.meta.executed ||
+          searchObj.meta.executedPatterns ||
+          searchObj.meta.executedPanel
+        ) &&
+        (autoRun.engine.isResultsStale() || !!searchObj.meta.editorDirty),
+    );
+    const queryRunReason = computed(() =>
+      isQueryEdited.value
+        ? t("search.queryActions.runEditedFirst")
+        : t("search.queryActions.runFirst"),
+    );
+    const saveViewReason = computed(() => persistReasonText(activeSurface.value, "save-view"));
+    const saveViewNote = computed(() => unrunQueryNote(activeSurface.value, "save-view"));
+    const shareReason = computed(() => persistReasonText(activeSurface.value, "share-link"));
+    const scheduleJobReason = computed(() => persistReasonText("logs", "search-job"));
+    const scheduleJobNote = computed(() => unrunQueryNote("logs", "search-job"));
+    const visualizeReason = computed(() =>
+      searchObj.meta.logsVisualizeToggle === "visualize"
+        ? null
+        : persistReasonText("logs", "visualize"),
+    );
+    const isGridInFlight = computed(
+      () =>
+        searchObj.meta.logsVisualizeToggle !== "patterns" &&
+        (searchObj.loading === true || searchObj.loadingHistogram === true),
+    );
+    const showRunQueryPending = computed(
+      () =>
+        !!searchObj.meta.runPending ||
+        !!searchObj.meta.editorDirty ||
+        (searchObj.meta.logsVisualizeToggle === "logs" && autoRun.engine.isRunDirty()),
+    );
+    // Logs-mode pending flags (a guard block, a dirty-time run) say nothing about a freshly loaded chart.
+    const panelRunPending = computed(
+      () => !!searchObj.meta.editorDirty || autoRun.isPanelScopeStale(),
+    );
+    const visualizeRunPending = computed(
+      () =>
+        panelRunPending.value &&
+        !(config.isEnterprise === "true" && visualizeSearchRequestTraceIds.value.length),
+    );
+    const isRunQueryCancelShown = computed(
+      () =>
+        (searchObj.meta.logsVisualizeToggle === "patterns" && patternsState.value.loading) ||
+        isGridInFlight.value,
+    );
+    const blockWithReason = (reason: I18nText | null) => {
+      if (!reason) return false;
+      toast({ variant: "warning", message: reason });
+      return true;
+    };
 
     const {
       refreshData,
@@ -2699,12 +2279,58 @@ export default defineComponent({
       getJobData,
       routeToSearchSchedule,
       getHistogramTitle,
-    } = useLogs();
+      getHistogramTitleParts,
+    } = useLogs(t);
 
-    const { isStreamExists, isStreamFetched, getStreams, getStream } =
-      useStreams();
+    const { isStreamExists, isStreamFetched, getStreams, getStream } = useStreams(t);
     const queryEditorRef = ref(null);
+    const queryEditorBoxRef = ref<HTMLElement | null>(null);
+    const recentFocusRef = ref<InstanceType<typeof RecentSearchesFocusDropdown> | null>(null);
+    const recentDrawerRef = ref<InstanceType<typeof RecentSearchesDrawer> | null>(null);
+    const recentFocusOpen = ref(false);
     const syntaxGuideRef = ref(null);
+
+    const {
+      onFocus: _sqlOnFocus,
+      onBlur: _sqlOnBlur,
+      onQueryChange: _sqlOnQueryChange,
+    } = useSqlEditorDiagnostics({
+      queryEditorRef,
+      sqlMode: computed(() => searchObj.meta.sqlMode),
+      query: computed(() => searchObj.data.query ?? ""),
+      streamName: computed(() => searchObj.data.stream.selectedStream?.[0]),
+      externalErrors: toRef(searchObj.data, "sqlSyntaxErrorRanges"),
+    });
+
+    // A server type error names only types, so the squiggle needs the stream's column types to pick its operand.
+    const releaseFieldTypes = setFieldTypeOf((name) => {
+      // The field loader stores dataType; a raw stream schema written straight in carries type.
+      const field = (searchObj.data.stream.selectedStreamFields ?? []).find(
+        (f: any) => f.name === name,
+      );
+      return field?.dataType || field?.type;
+    });
+    onBeforeUnmount(releaseFieldTypes);
+
+    const onQueryEditorFocus = () => {
+      searchObj.meta.queryEditorPlaceholderFlag = false;
+      _sqlOnFocus();
+      openRecentOnFocus();
+    };
+
+    const focusEditor = () => queryEditorRef.value?.focus?.();
+
+    // Escape in the list hands focus back to the editor, and that focus must not reopen the list.
+    let recentFocusDismissed = false;
+    const dismissRecentFocus = () => {
+      recentFocusDismissed = true;
+      focusEditor();
+    };
+
+    const handleQueryEditorBlur = async () => {
+      searchObj.meta.queryEditorPlaceholderFlag = true;
+      await _sqlOnBlur();
+    };
 
     const formData: any = ref(defaultValue());
     const functionOptions = ref(searchObj.data.transforms);
@@ -2712,19 +2338,88 @@ export default defineComponent({
     const { closeSocketWithError } = useSearchWebSocket();
 
     const transformsExpandState = ref({
-      actions: false,
       functions: false,
     });
 
     const functionModel: string = ref(null);
     const fnEditorRef: any = ref(null);
 
-    const isSavedFunctionAction: string = ref("create");
-    const savedFunctionName: string = ref("");
-    const savedFunctionSelectedName: string = ref("");
-    const saveFunctionLoader = ref(false);
+    // savedFunctionName / savedFunctionSelectedName are now OForm-owned fields
+    // (see savedFunctionSchema). The name the confirm dialog + update flow show
+    // is captured into this ref when the update is requested.
+    const functionToUpdateName = ref("");
+    const functionUpdateConfirm = ref(false);
+    const savedFunctionSchema = makeSavedFunctionSchema(t);
+    // The dialog body unmounts on close + remounts on open; the form is created
+    // here (owner pattern), so re-seed it to "create" mode on open. The
+    // OFormToggleGroup changes the mode within the open session.
+    const savedFunctionDefaults = computed((): SavedFunctionForm => ({
+      isSavedFunctionAction: "create",
+      savedFunctionName: "",
+      savedFunctionSelectedName: "",
+    }));
+
+    // Owner-pattern form (Rule ③): SearchBar OWNS this <OForm> and its dialog
+    // body needs the create/update mode to drive a v-if. We create the form here
+    // with useOForm and read `isSavedFunctionAction` reactively via
+    // form.useStore — ONE source of truth (no mirror ref / store.subscribe).
+    // Handed to <OForm :form="savedFunctionForm">.
+    const savedFunctionForm = useOForm<SavedFunctionForm>({
+      defaultValues: savedFunctionDefaults.value,
+      schema: savedFunctionSchema,
+      onSubmit: saveFunction,
+    });
+    const savedFunctionMode = savedFunctionForm.useStore(
+      (s) => (s.values.isSavedFunctionAction as string) ?? "create",
+    );
+    // Re-seed on open (the form persists in setup across the dialog remount).
+    watch(
+      () => store.state.savedFunctionDialog,
+      (open) => {
+        if (open) savedFunctionForm.reset(savedFunctionDefaults.value);
+      },
+    );
+    // Clear ONLY the create-mode name field when the mode changes so toggling
+    // update→create shows a blank input, not a stale name (the update select is
+    // untouched). `dontUpdateMeta`/`dontValidate` avoid touched/dirty marking
+    // and a premature "required" flash.
+    watch(savedFunctionMode, () => {
+      savedFunctionForm.setFieldValue("savedFunctionName", "", {
+        dontUpdateMeta: true,
+        dontValidate: true,
+      });
+    });
 
     const isFocused = ref(false);
+    const editorContainerRef = ref<HTMLElement | null>(null);
+    const fullscreenRect = ref<{ left: number; width: number; top: number } | null>(null);
+
+    const editorFullscreenStyle = computed(() => {
+      if (!isFocused.value || !fullscreenRect.value) return {};
+      const { left, width, top } = fullscreenRect.value;
+      return {
+        position: "fixed" as const,
+        left: `${left}px`,
+        width: `${width}px`,
+        top: `${top}px`,
+        height: `${Math.round(window.innerHeight * 0.75)}px !important`,
+        zIndex: 50,
+      };
+    });
+
+    const toggleEditorFullscreen = () => {
+      if (!isFocused.value) {
+        const el = editorContainerRef.value;
+        if (el) {
+          const rect = el.getBoundingClientRect();
+          fullscreenRect.value = { left: rect.left, width: rect.width, top: rect.top };
+        }
+        isFocused.value = true;
+      } else {
+        isFocused.value = false;
+        fullscreenRect.value = null;
+      }
+    };
 
     const confirmDialogVisible: boolean = ref(false);
     const confirmSavedViewDialogVisible: boolean = ref(false);
@@ -2736,22 +2431,12 @@ export default defineComponent({
     let streamName = "";
 
     const dateTimeRef = ref(null);
-    const saveViewLoader = ref(false);
-    const favoriteViews = ref([]);
-
-    const localSavedViews = ref([]);
-    let savedViews = useLocalSavedView();
-    if (savedViews.value != null) {
-      const favoriteValues = [];
-      Object.values(savedViews.value).forEach((view) => {
-        if (view.org_id === store.state.selectedOrganization.identifier) {
-          favoriteViews.value.push(view.view_id);
-          favoriteValues.push(view);
-        }
-      });
-
-      localSavedViews.value.push(...favoriteValues);
-    }
+    const {
+      favoriteIds: favoriteViews,
+      toggleFavorite: handleFavoriteSavedView,
+      removeFavorite,
+      pruneFavorites,
+    } = useFavoriteSavedViews("logs");
 
     const {
       autoCompleteData,
@@ -2763,20 +2448,46 @@ export default defineComponent({
       updateFieldKeywords,
       updateFunctionKeywords,
       updateStreamKeywords,
+      resolveFieldValues,
+      setValuesTimeRange,
     } = useSqlSuggestions();
+
+    const currentValuesWindow = () =>
+      pageValuesWindow(searchObj.data.datetime ?? {}, getConsumableRelativeTime);
+    setValuesTimeRange(currentValuesWindow);
+    // A lookup keeps the function it began with, so a new one tells a lookup in flight the range changed.
+    watch(
+      () => pageValuesSetting(searchObj.data.datetime ?? {}),
+      () => setValuesTimeRange(() => currentValuesWindow()),
+    );
+    // The editor reads only whether a range is set and whether it was cut, so the clock need not refresh this.
+    const valuesWindow = computed(currentValuesWindow);
 
     const refreshTimeChange = (item) => {
       searchObj.meta.refreshInterval = Number(item.value);
     };
 
+    // Mode flag (always "create" in the current flow — the update branch is
+    // dead UI). Kept as a local ref AND seeded into the saved-view OForm so the
+    // schema's superRefine can branch on it.
     const isSavedViewAction = ref("create");
-    const savedViewName = ref("");
-    const savedViewSelectedName = ref("");
+    // savedViewName / savedViewSelectedName are now OForm-owned fields (see
+    // savedViewSchema).
+    const savedViewFormRef = ref<any>(null);
+    const savedViewSchema = makeSavedViewSchema(t);
+    const savedViewDefaults = computed((): SavedViewForm => ({
+      isSavedViewAction: isSavedViewAction.value,
+      savedViewName: "",
+      savedViewSelectedName: "",
+    }));
     const showExplainDialog = ref(false);
     const confirmDelete = ref(false);
+    const confirmOverwrite = ref(false);
+    const overwriteViewId = ref("");
+    const overwriteViewName = ref("");
     const deleteViewID = ref("");
+    const deleteViewName = ref("");
     const savedViewDropdownModel = ref(false);
-    const savedViewsListDialog = ref(false);
     const moreOptionsDropdownModel = ref(false);
     const searchTerm = ref("");
 
@@ -2788,22 +2499,8 @@ export default defineComponent({
       );
     });
 
-    const filteredActionOptions = computed(() => {
-      if (searchObj.data.transformType !== "action") return [];
-      if (!searchTerm.value) return searchObj.data.actions;
-      return searchObj.data.actions.filter((item) =>
-        item.name.toLowerCase().includes(searchTerm.value.toLowerCase()),
-      );
-    });
-
     const filteredTransformOptions = computed(() => {
-      if (!searchObj.data.transformType) return [];
-
-      if (searchObj.data.transformType === "action")
-        return filteredActionOptions.value;
-
-      if (searchObj.data.transformType === "function")
-        return filteredFunctionOptions.value;
+      if (searchObj.data.transformType === "function") return filteredFunctionOptions.value;
 
       return [];
     });
@@ -2819,48 +2516,150 @@ export default defineComponent({
       },
     });
 
-    // Track if AI is currently generating SQL query
-    // Updated via @generation-start / @generation-end events from QueryEditor
-    const isGeneratingSQL = ref(false);
-
-    const hasInteractedWithAI = ref(false); // Track if user has used AI in non-NLP mode
-    const isNaturalLanguageDetected = ref(false); // Track NL detection without switching modes
-
     // Track window width for responsive toolbar layout
     const windowWidth = ref(window.innerWidth);
     const onWindowResize = () => {
       windowWidth.value = window.innerWidth;
     };
 
-    // Responsive breakpoints: progressively move items into menus
-    // <= 1440px: saved views + reset → left hamburger menu
-    // <= 1280px: also histogram + SQL toggles → left hamburger menu
-    // <= 1024px: also share + transform selector → right overflow menu
-    const shouldMoveSavedViewToMenu = computed(
-      () => windowWidth.value <= 1440,
-    );
-    const shouldMoveSqlToggleToMenu = computed(
-      () => windowWidth.value <= 1280,
-    );
+    // Responsive breakpoint: share button moves into overflow menu at narrow widths
     const shouldMoveShareToMenu = computed(() => windowWidth.value <= 1100);
+
+    // Responsive toolbar — width tracking via shared composable
+    const { toolbarLeftRef, toolbarRightRef, availableLeftWidth } = useToolbarResponsive();
+
+    // Approximate rendered widths of left-section content at each collapse state:
+    // Each threshold has a small buffer (+16px) so collapse fires before clipping.
+    const shouldHideToolbarButtonText = computed(() => availableLeftWidth.value < 810);
+    const toolbarToggleIconOnly = computed(() => availableLeftWidth.value < 658);
+    const toolbarMoveResetToMenu = computed(() => availableLeftWidth.value < 288);
+    const toolbarToggleAsDropdown = computed(() => availableLeftWidth.value < 216);
+
+    // ── Pinned toolbar items ──────────────────────────────────────────────
+    // Items pinned out of the "More" menu render as fixed-position toolbar
+    // controls. They share the left section with the toggle group / reset, so we
+    // allocate the leftover width to pinned items with a running budget: the More
+    // button is always reserved, then pinned items are kept in priority order
+    // (histogram kept longest, syntax guide dropped first).
+    const { isPinned, togglePin } = useToolbarPins();
+
+    // Approximate rendered widths (px) of each pinned control and of the fixed
+    // left-section content, used only to decide how many pinned items fit before
+    // they would clip. Hidden pinned items stay reachable inside the More menu.
+    const PIN_ITEM_WIDTH = { histogram: 46, sqlMode: 46, quickMode: 46, savedViews: 89 };
+    const SYNTAX_GUIDE_LABEL_WIDTH = 108;
+    const SYNTAX_GUIDE_ICON_WIDTH = 40;
+    const PIN_ITEM_GAP = 4;
+
+    // Width consumed by the always-present left content (toggle group in its
+    // current collapse state, reset) plus the reserved More button.
+    const baseReservedWidth = computed(() => {
+      let w = 0;
+      if (toolbarToggleAsDropdown.value) w += 120;
+      else if (toolbarToggleIconOnly.value) w += 230;
+      else w += 440;
+      if (!toolbarMoveResetToMenu.value) w += shouldHideToolbarButtonText.value ? 40 : 88;
+      w += 92; // More button (always visible)
+      w += 24; // inter-item gaps / padding buffer
+      return w;
+    });
+
+    const pinBudget = computed(() =>
+      Math.max(0, availableLeftWidth.value - baseReservedWidth.value),
+    );
+
+    // Greedily fit pinned items within the budget. Order = kept-longest-first, so
+    // the last item (syntax guide) is the first to drop when space runs out.
+    const pinnedVisibility = computed(() => {
+      const budget = pinBudget.value;
+      let used = 0;
+      const res = {
+        histogram: false,
+        sqlMode: false,
+        quickMode: false,
+        savedViews: false,
+        syntaxGuide: false,
+        syntaxGuideIconOnly: false,
+      };
+      const tryFit = (width: number) => {
+        const need = (used > 0 ? PIN_ITEM_GAP : 0) + width;
+        if (used + need <= budget) {
+          used += need;
+          return true;
+        }
+        return false;
+      };
+      if (isPinned("histogram")) res.histogram = tryFit(PIN_ITEM_WIDTH.histogram);
+      if (isPinned("sqlMode")) res.sqlMode = tryFit(PIN_ITEM_WIDTH.sqlMode);
+      if (isPinned("quickMode")) res.quickMode = tryFit(PIN_ITEM_WIDTH.quickMode);
+      if (isPinned("savedViews")) res.savedViews = tryFit(PIN_ITEM_WIDTH.savedViews);
+      if (isPinned("syntaxGuide")) {
+        if (tryFit(SYNTAX_GUIDE_LABEL_WIDTH)) {
+          res.syntaxGuide = true;
+        } else if (tryFit(SYNTAX_GUIDE_ICON_WIDTH)) {
+          res.syntaxGuide = true;
+          res.syntaxGuideIconOnly = true;
+        }
+      }
+      return res;
+    });
+
+    // Function editor lives on the right toolbar (next to the date picker), so it
+    // is not part of the left-section budget.
+    const showPinnedHistogram = computed(() => pinnedVisibility.value.histogram);
+    const showPinnedSqlMode = computed(() => pinnedVisibility.value.sqlMode);
+    const showPinnedQuickMode = computed(() => pinnedVisibility.value.quickMode);
+    const showPinnedFunctionEditor = computed(() => isPinned("functionEditor"));
+    const showPinnedSavedViews = computed(() => pinnedVisibility.value.savedViews);
+    const showPinnedSyntaxGuide = computed(() => pinnedVisibility.value.syntaxGuide);
+    const pinSyntaxGuideIconOnly = computed(() => pinnedVisibility.value.syntaxGuideIconOnly);
+
+    // Computed label/icon for the toggle-group-as-dropdown trigger
+    const toggleViewOptions = computed(() => [
+      { value: "logs", icon: "search", label: t("common.search"), disabled: false },
+      ...(store.state.zoConfig.timechart_enabled
+        ? [
+            {
+              value: "visualize",
+              icon: "timeline",
+              label: t("search.visualize"),
+              disabled:
+                (!searchObj.meta.sqlMode && searchObj.data.stream.selectedStream.length > 1) ||
+                !!visualizeReason.value,
+            },
+          ]
+        : []),
+      { value: "build", icon: "build", label: t("search.buildQuery"), disabled: false },
+      {
+        value: "drilldown",
+        icon: "query-stats",
+        label: t("search.drillDown"),
+        disabled: searchObj.meta.sqlMode,
+      },
+      ...(config.isEnterprise === "true"
+        ? [
+            {
+              value: "patterns",
+              icon: "layers",
+              label: t("search.showPatternsLabel"),
+              disabled: patternsUnavailableForStreamType.value,
+            },
+          ]
+        : []),
+    ]);
+    const currentToggleOption = computed(
+      () =>
+        toggleViewOptions.value.find((o) => o.value === searchObj.meta.logsVisualizeToggle) ??
+        toggleViewOptions.value[0],
+    );
+
     const vrlEditorNlpMode = ref(false); // Track VRL editor's AI mode
 
-    const confirmUpdate = ref(false);
-    const updateViewObj = ref({});
-
     const transformTypes = computed(() => {
-      return [
-        { label: "Function", value: "function" },
-        { label: "Action", value: "action" },
-      ];
+      return [{ label: t("logs.searchBar.transformTypeFunction"), value: "function" }];
     });
 
-    const showFunctionEditor = computed(() => {
-      // IF actions are disabled, we are reverting to the old behavior of function editor
-      if (!isActionsEnabled.value) return searchObj.meta.showTransformEditor;
-
-      return searchObj.data.transformType === "function";
-    });
+    const showFunctionEditor = computed(() => searchObj.meta.showTransformEditor);
 
     // Check if VRL editor should be disabled (in visualize mode with non-table chart)
     const isVrlEditorDisabled = computed(() => {
@@ -2888,9 +2687,7 @@ export default defineComponent({
     watch(
       () => searchObj.data.streamResults?.list,
       (list) => {
-        updateStreamKeywords(
-          (list ?? []).map((s: any) => ({ name: s.name })),
-        );
+        updateStreamKeywords((list ?? []).map((s: any) => ({ name: s.name })));
       },
       { immediate: true, deep: false },
     );
@@ -2913,11 +2710,9 @@ export default defineComponent({
             searchObj.data.tempFunctionContent != "")
         ) {
           if (!checkFnQuery(searchObj.data.tempFunctionContent)) {
-            $q.notify({
-              message: "Job Context have been removed",
-              color: "warning",
-              position: "bottom",
-              timeout: 2000,
+            toast({
+              message: t("logs.searchBar.jobContextRemoved"),
+              variant: "info",
             });
             searchObj.meta.jobId = "";
             searchObj.data.queryResults.hits = [];
@@ -2931,11 +2726,9 @@ export default defineComponent({
       () => searchObj.meta.showHistogram,
       (val) => {
         if (val == true && searchObj.meta.jobId != "") {
-          $q.notify({
-            message: "Histogram is not available for scheduled search",
-            color: "negative",
-            position: "bottom",
-            timeout: 2000,
+          toast({
+            message: t("logs.searchBar.histogramNotAvailableScheduled"),
+            variant: "info",
           });
           searchObj.meta.showHistogram = false;
           searchObj.loadingHistogram = false;
@@ -2951,21 +2744,6 @@ export default defineComponent({
       { immediate: true, deep: true },
     );
 
-    // Watch NLP mode toggle - AI mode is independent of SQL mode
-    watch(
-      () => searchObj.meta.nlpMode,
-      (newNlpMode, oldNlpMode) => {
-        if (newNlpMode === true && oldNlpMode === false) {
-          // NLP mode turned ON - reset detection flag
-          isNaturalLanguageDetected.value = false;
-        } else if (newNlpMode === false && oldNlpMode === true) {
-          // NLP mode turned OFF - reset flags
-          isNaturalLanguageDetected.value = false;
-          hasInteractedWithAI.value = false;
-        }
-      },
-    );
-
     onBeforeUnmount(() => {
       queryEditorRef.value = null;
       fnEditorRef.value = null;
@@ -2973,46 +2751,39 @@ export default defineComponent({
 
     const transformsLabel = computed(() => {
       if (
-        searchObj.data.selectedTransform?.type ===
-          searchObj.data.transformType &&
+        searchObj.data.selectedTransform?.type === searchObj.data.transformType &&
         searchObj.data.transformType
       ) {
         return searchObj.data.selectedTransform.name;
       }
 
-      return searchObj.data.transformType === "action"
-        ? "Action"
-        : searchObj.data.transformType === "function"
-          ? "Function"
-          : "Transform";
+      return searchObj.data.transformType === "function" ? "Function" : "Transform";
     });
 
-    const actionEditorQuery = computed(() => {
-      if (
-        searchObj.data.transformType === "action" &&
-        searchObj.data.selectedTransform?.type === "action" &&
-        searchObj.data.selectedTransform?.name
-      ) {
-        return `${searchObj.data.selectedTransform?.name} action applied successfully. Run Query to see results.`;
-      }
-
-      return "Select an action to apply";
-    });
+    // Set as soon as the stream is chosen, so a value lookup on the first keystroke is not left without one.
+    const syncSuggestStreamContext = () => {
+      autoCompleteData.value.org = store.state.selectedOrganization?.identifier ?? "";
+      autoCompleteData.value.streamType = searchObj.data.stream.streamType ?? "logs";
+      autoCompleteData.value.streamName = searchObj.data.stream.selectedStream?.[0] ?? "";
+      autoCompleteData.value.fieldValues = props.fieldValues;
+    };
+    watch(
+      () => [
+        store.state.selectedOrganization?.identifier,
+        searchObj.data.stream.streamType,
+        searchObj.data.stream.selectedStream?.[0],
+        props.fieldValues,
+      ],
+      syncSuggestStreamContext,
+      { immediate: true },
+    );
 
     const updateAutoComplete = (value) => {
       autoCompleteData.value.query = value;
-      autoCompleteData.value.cursorIndex =
-        queryEditorRef?.value?.getCursorIndex();
+      autoCompleteData.value.cursorIndex = queryEditorRef?.value?.getCursorIndex();
       autoCompleteData.value.fieldValues = props.fieldValues;
-      autoCompleteData.value.popup.open =
-        queryEditorRef?.value?.triggerAutoComplete;
-      // [NEW] Pass stream context for IndexedDB value lookups
-      autoCompleteData.value.org =
-        store.state.selectedOrganization.identifier;
-      autoCompleteData.value.streamType =
-        searchObj.data.stream.streamType ?? "logs";
-      autoCompleteData.value.streamName =
-        searchObj.data.stream.selectedStream?.[0] ?? "";
+      autoCompleteData.value.popup.open = queryEditorRef?.value?.triggerAutoComplete;
+      syncSuggestStreamContext();
       getSuggestions();
     };
 
@@ -3020,10 +2791,9 @@ export default defineComponent({
       if (searchObj.data.transformType === "function")
         return "img:" + getImageURL("images/common/function.svg");
 
-      if (searchObj.data.transformType === "action") return "code";
+      if (!searchObj.data.transformType) return "img:" + getImageURL("images/common/transform.svg");
 
-      if (!searchObj.data.transformType)
-        return "img:" + getImageURL("images/common/transform.svg");
+      return undefined;
     });
 
     const getColumnNames = (parsedSQL: any) => {
@@ -3033,7 +2803,10 @@ export default defineComponent({
         if (item.expr.type === "column_ref") {
           columnNames.push(item.expr.column?.expr?.value);
         } else if (item.expr.type === "aggr_func") {
-          if (item.expr.args?.expr?.hasOwnProperty("column")) {
+          if (
+            item.expr.args?.expr &&
+            Object.prototype.hasOwnProperty.call(item.expr.args.expr, "column")
+          ) {
             columnNames.push(item.expr.args?.expr?.column?.value);
           } else if (item.expr.args?.expr?.value) {
             columnNames.push(item.expr.args?.expr?.value);
@@ -3048,20 +2821,75 @@ export default defineComponent({
       }
 
       if (parsedSQL?._next) {
-        columnNames = [
-          ...new Set([...columnNames, ...getColumnNames(parsedSQL._next)]),
-        ];
+        columnNames = [...new Set([...columnNames, ...getColumnNames(parsedSQL._next)])];
       }
 
       return columnNames;
     };
 
-    const updateQueryValue = (value: string, event?: any) => {
+    const sqlStatementLookup = {
+      hasStream: () => true,
+      fieldsOf: (name: string) => {
+        const list: any[] = searchObj.data.streamResults?.list ?? [];
+        const entry = list.find((stream: any) => stream?.name === name);
+        if (!entry) return list.length ? new Set<string>() : undefined;
+        return Array.isArray(entry.schema)
+          ? new Set<string>(entry.schema.map((field: any) => field.name))
+          : undefined;
+      },
+    };
+
+    const updateQueryValue = (value: string, origin?: { fromUser?: boolean }) => {
+      // During stream changes, the editor's debounced onDidChangeModelContent
+      // callback can re-emit a stale value after onStreamChange has cleared the
+      // query. Reject these stale re-emissions to prevent the old filter from
+      // reappearing in the search bar.
+      if (searchObj.loadingStream) {
+        return;
+      }
+
+      // A URL / short-link restore has just set the SQL query, but the lazy-loaded
+      // Monaco editor fires this callback with an empty "" as it mounts, BEFORE the
+      // restored value is applied. Treating that transient empty as a real edit
+      // wipes searchObj.data.query and (below) flips SQL mode off — the intermittent
+      // "shared SQL link opens an empty editor" bug. While a restore is pending,
+      // ignore the empty emission; clear the flag as soon as the real (non-empty)
+      // value lands so genuine later clears by the user still work.
+      if (searchObj.meta.pendingUrlQueryRestore) {
+        if (value.trim() === "") {
+          return;
+        }
+        searchObj.meta.pendingUrlQueryRestore = false;
+      }
+
       // if (searchObj.meta.jobId != "") {
       //   searchObj.meta.jobId = "";
       //   getQueryData(false);
       // }
       searchObj.data.editorValue = value;
+      searchObj.data.query = value;
+
+      _sqlOnQueryChange();
+
+      if (value.trim() === "" && searchObj.meta.sqlMode === true) {
+        // An emptied query names no stream, so its stream-not-found error goes however it was emptied.
+        searchObj.data.filterErrMsg = "";
+        // A write the user did not make must not change their mode: the Build tab's panel reset arrives as an empty value, and off SQL mode it syncs the generated SQL back as a WHERE clause an aggregate query does not have.
+        if (origin?.fromUser !== false) {
+          searchObj.meta.sqlMode = false;
+        }
+      }
+
+      // Turn off SQL mode when the query is no longer a SQL statement (user
+      // removed the SELECT/WITH prefix). Set sqlModeEditTransition so the
+      // Index.vue watcher preserves the remaining filter expression instead of
+      // clearing the editor.
+      if (value.trim() !== "" && searchObj.meta.sqlMode === true && !isSqlQuery(value)) {
+        searchObj.meta.sqlModeEditTransition = true;
+        searchObj.meta.sqlMode = false;
+        searchObj.data.filterErrMsg = "";
+      }
+
       if (searchObj.meta.quickMode === true) {
         const parsedSQL = fnParsedSQL();
         if (
@@ -3083,26 +2911,22 @@ export default defineComponent({
           );
 
           for (const col of columnNames) {
-            if (
-              !searchObj.data.stream.interestingFieldList.includes(col) &&
-              col != "*"
-            ) {
+            if (!searchObj.data.stream.interestingFieldList.includes(col) && col != "*") {
               // searchObj.data.stream.interestingFieldList.push(col);
               const localInterestingFields: any = useLocalInterestingFields();
               let localFields: any = {};
               if (localInterestingFields.value != null) {
                 localFields = localInterestingFields.value;
               }
-              for (const stream of searchObj.data.stream
-                ?.selectedStreamFields || []) {
+              for (const stream of searchObj.data.stream?.selectedStreamFields || []) {
                 if (
                   stream.name == col &&
+                  // A VRL-derived column must not be stored, nor persisted, as interesting.
+                  isSchemaBackedField(stream) &&
                   !searchObj.data.stream.interestingFieldList.includes(col) &&
                   col !== store.state.zoConfig?.timestamp_column
                 ) {
-                  const interestingFieldsCopy = [
-                    ...searchObj.data.stream.interestingFieldList,
-                  ];
+                  const interestingFieldsCopy = [...searchObj.data.stream.interestingFieldList];
 
                   searchObj.data.stream.interestingFieldList.push(col);
 
@@ -3111,9 +2935,7 @@ export default defineComponent({
                   }
 
                   localFields[
-                    searchObj.organizationIdentifier +
-                      "_" +
-                      searchObj.data.stream.selectedStream[0]
+                    searchObj.organizationIdentifier + "_" + searchObj.data.stream.selectedStream[0]
                   ] = interestingFieldsCopy;
                 }
               }
@@ -3126,11 +2948,8 @@ export default defineComponent({
             store.state.zoConfig?.timestamp_column,
           );
 
-          for (const item of searchObj.data.stream?.selectedStreamFields ||
-            []) {
-            if (
-              searchObj.data.stream.interestingFieldList.includes(item.name)
-            ) {
+          for (const item of searchObj.data.stream?.selectedStreamFields || []) {
+            if (searchObj.data.stream.interestingFieldList.includes(item.name)) {
               item.isInterestingField = true;
             } else {
               item.isInterestingField = false;
@@ -3140,8 +2959,8 @@ export default defineComponent({
       }
       if (
         searchObj.meta.sqlMode === false &&
-        value.toLowerCase().includes("select") &&
-        value.toLowerCase().includes("from")
+        searchObj.meta.logsVisualizeToggle !== "build" &&
+        looksLikeSqlStatement(value, sqlStatementLookup)
       ) {
         searchObj.meta.sqlMode = true;
         searchObj.meta.sqlModeManualTrigger = true;
@@ -3150,8 +2969,7 @@ export default defineComponent({
       if (value != "" && searchObj.meta.sqlMode === true) {
         const parsedSQL = fnParsedSQL();
         if (
-          (Object.hasOwn(parsedSQL, "from") ||
-            Object.hasOwn(parsedSQL, "select")) &&
+          (Object.hasOwn(parsedSQL, "from") || Object.hasOwn(parsedSQL, "select")) &&
           isStreamFetched(searchObj.data.stream.streamType) &&
           isStreamExists(value, searchObj.data.stream.streamType)
         ) {
@@ -3174,8 +2992,7 @@ export default defineComponent({
             //this condition is to handle the with queries so for WITH queries the table name is not present in the from array it will be there in the with array
             //the table which is there in from array is the temporary array
             const tableName: string = !parsedQuery.with
-              ? parsedQuery.from[0].table ||
-                parsedQuery.from[0].expr?.ast?.from?.[0]?.table
+              ? parsedQuery.from[0].table || parsedQuery.from[0].expr?.ast?.from?.[0]?.table
               : "";
             if (
               !searchObj.data.stream.selectedStream.includes(tableName) &&
@@ -3183,6 +3000,7 @@ export default defineComponent({
             ) {
               let streamFound = false;
               searchObj.data.stream.selectedStream = [];
+              searchObj.data.filterErrMsg = "";
 
               streamName = tableName;
               searchObj.data.streamResults.list.forEach((stream) => {
@@ -3195,35 +3013,33 @@ export default defineComponent({
 
                   // searchObj.data.stream.selectedStream = itemObj;
                   searchObj.data.stream.selectedStream.push(itemObj.value);
-                  onStreamChange(searchObj.data.query);
+                  onStreamChange(searchObj.data.query, { origin: "editor" });
                 }
               });
 
+              // Distinct from "no stream picked yet" (LogsNoStreamState): the
+              // query names a specific stream, and the frontend already has the
+              // full stream list, so it can tell the user which name is wrong
+              // instead of falling back to the generic "select a stream" empty
+              // state (which reads as if nothing was ever typed).
               if (streamFound == false) {
-                // searchObj.data.stream.selectedStream = { label: "", value: "" };
                 searchObj.data.stream.selectedStream = [];
                 searchObj.data.stream.selectedStreamFields = [];
-                // $q.notify({
-                //   message: "Stream not found",
-                //   color: "info",
-                //   position: "bottom",
-                //   timeout: 2000,
-                // });
+                if (tableName) {
+                  searchObj.data.filterErrMsg = t("logs.searchBar.streamNotFoundInQuery", {
+                    stream: tableName,
+                  });
+                }
               }
             }
           }
         }
         //here we reset the job id if user change the query and move outside of the editor
-        if (
-          searchObj.meta.jobId != "" &&
-          searchObj.meta.queryEditorPlaceholderFlag == true
-        ) {
+        if (searchObj.meta.jobId != "" && searchObj.meta.queryEditorPlaceholderFlag == true) {
           if (!checkQuery(value)) {
-            $q.notify({
-              message: "Job Context have been removed",
-              color: "warning",
-              position: "bottom",
-              timeout: 2000,
+            toast({
+              message: t("logs.searchBar.jobContextRemoved"),
+              variant: "info",
             });
             searchObj.meta.jobId = "";
             searchObj.data.queryResults.hits = [];
@@ -3233,40 +3049,112 @@ export default defineComponent({
       } catch (e) {
         console.log(e, "Logs: Error while updating query value");
       }
+      autoRun.engine.reconcileEditorDirty();
     };
+    // Esc first closes an open recent-searches list or drawer; only the next one leaves full-screen.
     const handleEscKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        isFocused.value = false;
-      }
+      if (event.key !== "Escape") return;
+      if (document.querySelector(RECENT_SEARCHES_LAYERS)) return;
+      isFocused.value = false;
     };
 
-    // Debounced auto-run for absolute time — gives the user 2.5s to finish
-    // typing start/end time before firing the query.
-    const debouncedAutoRunAbsolute = debounce(() => {
-      emit("searchdata");
-    }, 2500);
+    // DateTime.setCustomDate keeps second-precision local date/time strings; a zoom is matched on those.
+    const zoomLabels = (range: { start: number; end: number }) => {
+      const label = (ms: number) => {
+        const d = new Date(Math.floor(ms));
+        const two = (n: number) => String(n).padStart(2, "0");
+        return {
+          date: `${d.getFullYear()}/${two(d.getMonth() + 1)}/${two(d.getDate())}`,
+          time: `${two(d.getHours())}:${two(d.getMinutes())}:${two(d.getSeconds())}`,
+        };
+      };
+      const from = label(range.start);
+      const to = label(range.end);
+      return { from: from.date, to: to.date, startTime: from.time, endTime: to.time };
+    };
+
+    let pendingZoom: ReturnType<typeof zoomLabels> | null = null;
+    const markZoom = (range: { start: number; end: number }) => {
+      const zoom = zoomLabels(range);
+      pendingZoom = zoom;
+      // An unchanged range never emits, so the zoom must not outlive the setCustomDate that follows.
+      setTimeout(() => {
+        if (pendingZoom === zoom) pendingZoom = null;
+      }, 0);
+    };
+
+    const takeZoom = (value: any): boolean => {
+      const zoom = pendingZoom;
+      const matches =
+        !!zoom &&
+        value.valueType === "absolute" &&
+        value.selectedDate?.from === zoom.from &&
+        value.selectedDate?.to === zoom.to &&
+        value.selectedTime?.startTime === zoom.startTime &&
+        value.selectedTime?.endTime === zoom.endTime;
+      if (!matches) pendingZoom = null;
+      return matches;
+    };
+
+    const requestTimeRun = (valueType: string, isZoom: boolean) => {
+      let reason: "zoom" | "time-typed" | "time" = "time";
+      if (isZoom) reason = "zoom";
+      else if (valueType === "absolute") reason = "time-typed";
+      autoRun.request(reason);
+    };
 
     let ignoreAutoTrigger = false;
+    // Guard against the cascade that happens when we auto-clamp an absolute
+    // range that exceeds queryRangeRestrictionInHour. The clamp path calls
+    // dateTimeRef.setAbsoluteTime + setDateType, each of which re-triggers
+    // DateTime.vue's selectedDate watcher → saveDate → on:date-change, so
+    // without this flag updateDateTime would re-enter twice.
+    let suppressUpdateDateTime = false;
+    // Drill down is built from the logs results, so a date change re-runs that search too.
+    const isLogsResultsMode = () =>
+      searchObj.meta.logsVisualizeToggle === "logs" ||
+      searchObj.meta.logsVisualizeToggle === "drilldown";
+
+    const keepsSubSecondWindow = (value: any): boolean => {
+      const current = searchObj.data.datetime;
+      const programmatic = value.userChangedValue === false || !!searchObj.shouldIgnoreWatcher;
+      if (!programmatic || value.relativeTimePeriod) return false;
+      if (current?.type !== "absolute") return false;
+      const toSecond = (us: unknown) => Math.floor(Number(us) / 1_000_000) * 1_000_000;
+      return (
+        toSecond(current.startTime) === Number(value.startTime) &&
+        toSecond(current.endTime) === Number(value.endTime)
+      );
+    };
+
     const updateDateTime = async (value: object) => {
+      if (suppressUpdateDateTime) return;
+      const isZoom = takeZoom(value);
+      if (value.userChangedValue === true) noteUserScopeChange();
       ignoreAutoTrigger = searchObj.shouldIgnoreWatcher;
       if (
         value.valueType == "absolute" &&
         searchObj.data.stream.selectedStream.length > 0 &&
         searchObj.data.datetime.queryRangeRestrictionInHour > 0 &&
-        value.hasOwnProperty("selectedDate") &&
-        value.hasOwnProperty("selectedTime") &&
-        value.selectedDate.hasOwnProperty("from") &&
-        value.selectedTime.hasOwnProperty("startTime")
+        Object.prototype.hasOwnProperty.call(value, "selectedDate") &&
+        Object.prototype.hasOwnProperty.call(value, "selectedTime") &&
+        Object.prototype.hasOwnProperty.call(value.selectedDate, "from") &&
+        Object.prototype.hasOwnProperty.call(value.selectedTime, "startTime")
       ) {
         // Convert hours to microseconds
         let newStartTime =
           parseInt(value.endTime) -
-          searchObj.data.datetime.queryRangeRestrictionInHour *
-            60 *
-            60 *
-            1000000;
+          searchObj.data.datetime.queryRangeRestrictionInHour * 60 * 60 * 1000000;
 
         if (parseInt(newStartTime) > parseInt(value.startTime)) {
+          // User-visible warning so the silent rewrite isn't invisible.
+          toast({
+            variant: "warning",
+            message: t("logs.searchBar.rangeExceedsLimit", {
+              hours: searchObj.data.datetime.queryRangeRestrictionInHour,
+            }),
+          });
+
           value.startTime = newStartTime;
 
           value.selectedDate.from = timestampToTimezoneDate(
@@ -3280,23 +3168,33 @@ export default defineComponent({
             "HH:mm",
           );
 
-          dateTimeRef.value.setAbsoluteTime(value.startTime, value.endTime);
-          dateTimeRef.value.setDateType("absolute");
+          // Suppress the re-entrant cascade: setAbsoluteTime + setDateType
+          // each fire DateTime.vue's auto-apply watchers, which would call
+          // updateDateTime again twice with the already-clamped values.
+          suppressUpdateDateTime = true;
+          try {
+            dateTimeRef.value.setAbsoluteTime(value.startTime, value.endTime);
+            dateTimeRef.value.setDateType("absolute");
+          } finally {
+            // Release on the next microtask so all queued watchers see the
+            // suppress flag.
+            await nextTick();
+            suppressUpdateDateTime = false;
+          }
         }
       }
+      const precise = keepsSubSecondWindow(value);
       searchObj.data.datetime = {
-        startTime: value.startTime,
-        endTime: value.endTime,
+        startTime: precise ? searchObj.data.datetime.startTime : value.startTime,
+        endTime: precise ? searchObj.data.datetime.endTime : value.endTime,
         relativeTimePeriod: value.relativeTimePeriod
           ? value.relativeTimePeriod
           : searchObj.data.datetime.relativeTimePeriod,
         type: value.relativeTimePeriod ? "relative" : "absolute",
         selectedDate: value?.selectedDate,
         selectedTime: value?.selectedTime,
-        queryRangeRestrictionMsg:
-          searchObj.data.datetime?.queryRangeRestrictionMsg || "",
-        queryRangeRestrictionInHour:
-          searchObj.data.datetime?.queryRangeRestrictionInHour || 0,
+        queryRangeRestrictionMsg: searchObj.data.datetime?.queryRangeRestrictionMsg || "",
+        queryRangeRestrictionInHour: searchObj.data.datetime?.queryRangeRestrictionInHour || 0,
       };
 
       await nextTick();
@@ -3305,39 +3203,38 @@ export default defineComponent({
       await nextTick();
 
       if (
+        value.userChangedValue !== false &&
         searchObj.loading == false &&
-        store.state.zoConfig.query_on_stream_selection == false
+        store.state.zoConfig.query_on_stream_selection == false &&
+        isLogsResultsMode() &&
+        searchObj.data.stream.selectedStream.length > 0
       ) {
         searchObj.loading = true;
         searchObj.runQuery = true;
       }
 
-      if (config.isCloud == "true" && value.userChangedValue) {
-        segment.track("Button Click", {
-          button: "Date Change",
-          tab: value.tab,
-          value: value,
-          //user_org: this.store.state.selectedOrganization.identifier,
-          //user_id: this.store.state.userInfo.email,
+      if (value.userChangedValue) {
+        analytics.track("logs_time_range_changed", {
           stream_name: searchObj.data.stream.selectedStream.join(","),
-          page: "Search Logs",
+          value_type: value.valueType,
+          relative_period: value.relativeTimePeriod,
         });
       }
 
       if (
         value.valueType === "relative" &&
-        store.state.zoConfig.query_on_stream_selection == false
+        store.state.zoConfig.query_on_stream_selection == false &&
+        isLogsResultsMode()
       ) {
         emit("searchdata");
         return;
       }
 
-      if (searchObj.meta.liveMode && ignoreAutoTrigger == false) {
-        if (value.valueType === "absolute") {
-          debouncedAutoRunAbsolute();
-        } else {
-          emit("searchdata");
-        }
+      if (
+        ignoreAutoTrigger === false &&
+        (isLogsResultsMode() || searchObj.meta.logsVisualizeToggle === "patterns")
+      ) {
+        requestTimeRun(value.valueType, isZoom);
       }
     };
 
@@ -3348,11 +3245,16 @@ export default defineComponent({
     };
 
     const updateQuery = () => {
-      if (queryEditorRef.value?.setValue)
-        queryEditorRef.value.setValue(searchObj.data.query);
+      if (queryEditorRef.value?.setValue) queryEditorRef.value.setValue(searchObj.data.query);
+    };
+
+    const showRanQuery = (text: string) => {
+      if (queryEditorRef.value?.replaceValue) queryEditorRef.value.replaceValue(text);
+      else updateQuery();
     };
 
     const downloadLogs = async (data, format) => {
+      if (isDownloadDisabled.value) return;
       //here we are using a package json2csv which converts json to csv data
       //why package because we faced one issue where user has , in some of the fields so
       //it is treating it as seperate fields
@@ -3361,11 +3263,9 @@ export default defineComponent({
       //to solve this issue we are using json2csv package
 
       if (!data || data.length === 0) {
-        $q.notify({
-          message: "No data found to download.",
-          color: "positive",
-          position: "bottom",
-          timeout: 2000,
+        toast({
+          message: t("logs.searchBar.noDataToDownload"),
+          variant: "warning",
         });
         return;
       }
@@ -3401,24 +3301,22 @@ export default defineComponent({
         document.body.removeChild(link);
         URL.revokeObjectURL(url);
         showDownloadMenu.value = false;
+        analytics.track("logs_downloaded", { format });
       } catch (error) {
         showDownloadMenu.value = false;
-        $q.notify({
-          type: "negative",
-          message: "Error downloading logs",
-          timeout: 2000,
+        toast({
+          variant: "error",
+          message: t("logs.searchBar.errorDownloadingLogs"),
         });
       }
     };
 
     onMounted(async () => {
-      searchObj.data.transformType =
-        router.currentRoute.value.query.transformType || "function";
+      searchObj.data.transformType = router.currentRoute.value.query.transformType || "function";
 
       if (
         router.currentRoute.value.query.transformType === "function" &&
-        (router.currentRoute.value.query.functionContent ||
-          searchObj.data.tempFunctionContent)
+        (router.currentRoute.value.query.functionContent || searchObj.data.tempFunctionContent)
       ) {
         const fnContent = router.currentRoute.value.query.functionContent
           ? b64DecodeUnicode(router.currentRoute.value.query.functionContent)
@@ -3446,8 +3344,7 @@ export default defineComponent({
       updateEditorWidth();
 
       if (
-        (router.currentRoute.value.query.functionContent ||
-          searchObj.data.tempFunctionContent) &&
+        (router.currentRoute.value.query.functionContent || searchObj.data.tempFunctionContent) &&
         searchObj.data.transformType === "function"
       ) {
         const fnContent = router.currentRoute.value.query.functionContent
@@ -3469,34 +3366,23 @@ export default defineComponent({
       });
     });
 
-    const saveFunction = () => {
-      saveFunctionLoader.value = true;
-      let callTransform: Promise<{ data: any }>;
+    // @submit handler — the schema already gated the name/select per mode
+    // (required + alphanumeric regexes), so there is no imperative
+    // field validation here. The content check is a NON-form guard (about the
+    // function-editor content). Loading is form-driven (OForm awaits this).
+    // Declared as a hoisted function so useOForm (above) can reference it.
+    async function saveFunction(value: SavedFunctionForm) {
       const content = searchObj.data.tempFunctionContent;
-      let fnName = "";
-      if (isSavedFunctionAction.value == "create") {
-        fnName = savedFunctionName.value;
-      } else {
-        fnName = savedFunctionSelectedName.value.name;
-      }
+      const fnName =
+        value.isSavedFunctionAction == "create"
+          ? value.savedFunctionName
+          : value.savedFunctionSelectedName;
 
       if (content.trim() == "") {
-        $q.notify({
-          type: "warning",
-          message:
-            "The function field must contain a value and cannot be left empty.",
+        toast({
+          variant: "warning",
+          message: t("logs.searchBar.functionFieldRequired"),
         });
-        saveFunctionLoader.value = false;
-        return;
-      }
-
-      const pattern = /^[a-zA-Z][a-zA-Z0-9_]*$/;
-      if (!pattern.test(fnName)) {
-        $q.notify({
-          type: "negative",
-          message: "Function name is not valid.",
-        });
-        saveFunctionLoader.value = false;
         return;
       }
 
@@ -3506,100 +3392,80 @@ export default defineComponent({
       formData.value.name = fnName;
       searchObj.data.tempFunctionContent = content;
 
-      // const result = functionOptions.value.find((obj) => obj.name === fnName);
-      if (isSavedFunctionAction.value == "create") {
-        callTransform = jsTransformService.create(
-          store.state.selectedOrganization.identifier,
-          formData.value,
-        );
-
-        callTransform
-          .then((res: { data: any }) => {
-            $q.notify({
-              type: "positive",
-              message: res.data.message,
-            });
-
-            functionModel.value = {
-              name: formData.value.name,
-              function: formData.value.function,
-            };
-            functionOptions.value.push({
-              name: formData.value.name,
-              function: formData.value.function,
-              transType: 0,
-              params: "row",
-            });
-            store.dispatch("setSavedFunctionDialog", false);
-            isSavedFunctionAction.value = "create";
-            savedFunctionName.value = "";
-            saveFunctionLoader.value = false;
-            savedFunctionSelectedName.value = "";
-          })
-          .catch((err) => {
-            saveFunctionLoader.value = false;
-            $q.notify({
-              type: "negative",
-              message:
-                JSON.stringify(err.response.data["message"]) ||
-                "Function creation failed",
-              timeout: 5000,
-            });
+      if (value.isSavedFunctionAction == "create") {
+        try {
+          const res: { data: any } = await createFunctionWrite.mutateAsync(formData.value);
+          toast({
+            variant: "success",
+            message: res.data.message,
           });
+
+          functionModel.value = {
+            name: formData.value.name,
+            function: formData.value.function,
+          };
+          functionOptions.value.push({
+            name: formData.value.name,
+            function: formData.value.function,
+            transType: 0,
+            params: "row",
+          });
+          store.dispatch("setSavedFunctionDialog", false);
+        } catch (err: any) {
+          toast({
+            variant: "error",
+            message:
+              JSON.stringify(err.response.data["message"]) ||
+              t("logs.searchBar.functionCreationFailed"),
+            timeout: 5000,
+          });
+        }
       } else {
-        saveFunctionLoader.value = false;
-        showConfirmDialog(() => {
-          saveFunctionLoader.value = true;
-          callTransform = jsTransformService.update(
-            store.state.selectedOrganization.identifier,
-            formData.value,
-          );
-
-          callTransform
-            .then((res: { data: any }) => {
-              $q.notify({
-                type: "positive",
-                message: "Function updated successfully.",
-              });
-
-              const transformIndex = searchObj.data.transforms.findIndex(
-                (obj) => obj.name === formData.value.name,
-              );
-              if (transformIndex !== -1) {
-                searchObj.data.transforms[transformIndex].name =
-                  formData.value.name;
-                searchObj.data.transforms[transformIndex].function =
-                  formData.value.function;
-              }
-
-              functionOptions.value = searchObj.data.transforms;
-              store.dispatch("setSavedFunctionDialog", false);
-              isSavedFunctionAction.value = "create";
-              savedFunctionName.value = "";
-              saveFunctionLoader.value = false;
-              savedFunctionSelectedName.value = "";
-            })
-            .catch((err) => {
-              saveFunctionLoader.value = false;
-              $q.notify({
-                type: "negative",
-                message:
-                  JSON.stringify(err.response.data["message"]) ||
-                  "Function updation failed",
-                timeout: 5000,
-              });
-            });
-        });
+        // Update mode → capture the function name + open the confirmation
+        // overlay (the update itself runs in executeFunctionUpdate).
+        functionToUpdateName.value = fnName;
+        functionUpdateConfirm.value = true;
       }
+    }
+
+    const executeFunctionUpdate = () => {
+      const callTransform = updateFunctionWrite.mutateAsync(formData.value);
+
+      callTransform
+        .then(() => {
+          toast({
+            variant: "success",
+            message: t("logs.searchBar.functionUpdatedSuccess"),
+          });
+
+          const transformIndex = searchObj.data.transforms.findIndex(
+            (obj) => obj.name === formData.value.name,
+          );
+          if (transformIndex !== -1) {
+            searchObj.data.transforms[transformIndex].name = formData.value.name;
+            searchObj.data.transforms[transformIndex].function = formData.value.function;
+          }
+
+          functionOptions.value = searchObj.data.transforms;
+          store.dispatch("setSavedFunctionDialog", false);
+          functionUpdateConfirm.value = false;
+        })
+        .catch((err) => {
+          functionUpdateConfirm.value = false;
+          toast({
+            variant: "error",
+            message:
+              JSON.stringify(err.response.data["message"]) ||
+              t("logs.searchBar.functionUpdationFailed"),
+            timeout: 5000,
+          });
+        });
     };
 
     const resetFunctionContent = () => {
       fnEditorRef?.value?.setValue("");
       store.dispatch("setSavedFunctionDialog", false);
-      isSavedFunctionAction.value = "create";
-      savedFunctionName.value = "";
-      saveFunctionLoader.value = false;
-      savedFunctionSelectedName.value = "";
+      functionUpdateConfirm.value = false;
     };
 
     const resetEditorLayout = () => {
@@ -3609,20 +3475,11 @@ export default defineComponent({
       }, 100);
     };
 
-    const applyAction = (actionId) => {
-      searchObj.data.actionId = actionId.id;
-    };
-
-    const populateFunctionImplementation = (
-      fnValue,
-      flag = false,
-      openEditor = true,
-    ) => {
+    const populateFunctionImplementation = (fnValue, flag = false, openEditor = true) => {
       if (flag) {
-        $q.notify({
-          type: "positive",
-          message: `${fnValue.name} function applied successfully.`,
-          timeout: 3000,
+        toast({
+          variant: "success",
+          message: t("logs.searchBar.functionAppliedSuccess", { name: fnValue.name }),
         });
       }
 
@@ -3634,28 +3491,19 @@ export default defineComponent({
       searchObj.data.tempFunctionName = fnValue.name;
       searchObj.data.tempFunctionContent = fnValue.function;
 
-      if (
-        store.state.zoConfig?.auto_query_enabled &&
-        searchObj.meta.liveMode
-      ) {
-        emit("searchdata");
-      }
+      if (!store.state.savedViewFlag) autoRun.request("function");
     };
 
     const fnSavedFunctionDialog = () => {
       const content = searchObj.data.tempFunctionContent;
       if (content == "") {
-        $q.notify({
-          type: "negative",
-          message: "No function definition found.",
+        toast({
+          variant: "error",
+          message: t("logs.searchBar.noFunctionDefinition"),
         });
         return;
       }
       store.dispatch("setSavedFunctionDialog", true);
-      isSavedFunctionAction.value = "create";
-      savedFunctionName.value = "";
-      saveFunctionLoader.value = false;
-      savedFunctionSelectedName.value = "";
     };
 
     const showConfirmDialog = (callback) => {
@@ -3701,23 +3549,72 @@ export default defineComponent({
 
     const fnSavedView = () => {
       if (searchObj.data.stream.selectedStream.length == 0) {
-        $q.notify({
-          type: "negative",
-          message: "No stream available to save view.",
+        toast({
+          variant: "error",
+          message: t("logs.searchBar.noStreamSaveView"),
         });
         return;
       }
+      if (blockWithReason(saveViewReason.value)) return;
       store.dispatch("setSavedViewDialog", true);
       isSavedViewAction.value = "create";
-      savedViewName.value = "";
-      saveViewLoader.value = false;
-      savedViewSelectedName.value = "";
       savedViewDropdownModel.value = false;
     };
 
-    const openSavedViewsList = () => {
-      loadSavedView();
-      savedViewsListDialog.value = true;
+    // ── Saved views quick dropdown (pinned toolbar) ──────────────────────
+    // Controlled open state so a quick update can close the menu itself.
+    const savedViewsDropdownOpen = ref(false);
+    const onSavedViewsDropdownOpenChange = (open: boolean) => {
+      savedViewsDropdownOpen.value = open;
+      // Lazy-fetch the list the first time the menu opens.
+      if (open) loadSavedView();
+    };
+
+    const appliedSavedViewId = ref<string | null>(null);
+    const savedViewSignature = () =>
+      JSON.stringify([searchObj.data.query, searchObj.data.stream.selectedStream]);
+    let appliedSignature = "";
+    const markSavedViewApplied = (viewId: string) => {
+      appliedSignature = savedViewSignature();
+      appliedSavedViewId.value = viewId;
+    };
+    // While a view is being applied the search state is rewritten on purpose, so it re-baselines instead of clearing.
+    watch(savedViewSignature, (signature) => {
+      if (!appliedSavedViewId.value) return;
+      if (searchObj.shouldIgnoreWatcher) appliedSignature = signature;
+      else if (signature !== appliedSignature) appliedSavedViewId.value = null;
+    });
+
+    const utilitiesMenuOpen = ref(false);
+    const onUtilitiesMenuOpenChange = (open: boolean) => {
+      utilitiesMenuOpen.value = open;
+      if (open) loadSavedView();
+    };
+
+    // Overwriting destroys the stored query, so it is confirmed first.
+    const requestUpdateSavedView = (item: any) => {
+      if (searchObj.data.stream.selectedStream.length == 0) {
+        toast({
+          variant: "error",
+          message: t("logs.searchBar.noStreamUpdateView"),
+        });
+        return;
+      }
+      if (blockWithReason(saveViewReason.value)) return;
+      savedViewsDropdownOpen.value = false;
+      utilitiesMenuOpen.value = false;
+      overwriteViewId.value = item.view_id;
+      overwriteViewName.value = item.view_name;
+      confirmOverwrite.value = true;
+    };
+
+    const cancelOverwriteSavedView = () => {
+      confirmOverwrite.value = false;
+    };
+
+    const confirmOverwriteSavedView = () => {
+      confirmOverwrite.value = false;
+      updateSavedViews(overwriteViewId.value, overwriteViewName.value);
     };
 
     // Common function to restore visualization data and sync to URL
@@ -3733,35 +3630,53 @@ export default defineComponent({
       }
 
       // Sync visualization data to URL
-      const currentVisualizationData =
-        getVisualizationConfig(dashboardPanelData);
+      const currentVisualizationData = getVisualizationConfig(dashboardPanelData);
       if (currentVisualizationData) {
         const encoded = encodeVisualizationConfig(currentVisualizationData);
         if (encoded) {
           const currentQuery = { ...router.currentRoute.value.query };
           currentQuery.visualization_data = encoded;
 
-          await router.replace({
-            name: router.currentRoute.value.name,
-            query: currentQuery,
-          });
+          await writeLogsUrl("replace", currentQuery);
         }
       }
     };
 
+    // Point build_data at the view being applied. Without this the URL keeps the
+    // build_data of whatever was open before, which a later toggle back to the
+    // build tab would restore instead of the view the user opened.
+    const restoreBuildData = async (buildData) => {
+      const currentQuery = { ...router.currentRoute.value.query };
+      const encoded = buildData ? encodeBuildConfig(buildData) : null;
+      if (encoded) {
+        currentQuery.build_data = encoded;
+      } else {
+        delete currentQuery.build_data;
+      }
+
+      await writeLogsUrl("replace", currentQuery);
+    };
+
     const applySavedView = async (item) => {
-      await cancelQuery();
+      savedViewDropdownModel.value = false;
+      autoRun.engine.resetScope("saved-view");
+      clearPermalink();
+      clearColumnsFromUrl();
       searchObj.shouldIgnoreWatcher = true;
-      searchObj.meta.sqlMode = false;
+      let shortenedToHours = 0;
+      const viewOrg = store.state.selectedOrganization.identifier;
+      const leftViewOrg = () => store.state.selectedOrganization.identifier !== viewOrg;
       savedviewsService
-        .getViewDetail(
-          store.state.selectedOrganization.identifier,
-          item.view_id,
-        )
+        .getViewDetail(viewOrg, item.view_id)
         .then(async (res) => {
+          if (leftViewOrg()) return;
           if (res.status == 200) {
             store.dispatch("setSavedViewFlag", true);
             const extractedObj = res.data.data;
+
+            // A saved view's columns are an explicit user choice, not a system
+            // FTS default, so they must persist and never be auto-overridden.
+            searchObj.meta.isFtsDefaultColumn = false;
 
             // Resetting columns as its not required in searchObj
             // As we reassign columns from selectedFields and search results
@@ -3775,20 +3690,15 @@ export default defineComponent({
               ];
             }
 
-            if (extractedObj.data?.timezone) {
-              store.dispatch("setTimezone", extractedObj.data.timezone);
-            }
+            applySessionTimezone(store, extractedObj.data?.timezone);
 
-            if (!extractedObj.data.stream.hasOwnProperty("streamType")) {
+            if (!Object.prototype.hasOwnProperty.call(extractedObj.data.stream, "streamType")) {
               extractedObj.data.stream.streamType = "logs";
             }
 
             delete searchObj.data.queryResults.aggs;
 
-            if (
-              searchObj.data.stream.streamType ==
-              extractedObj.data.stream.streamType
-            ) {
+            if (searchObj.data.stream.streamType == extractedObj.data.stream.streamType) {
               // if (
               //   extractedObj.data.stream.selectedStream.value !=
               //   searchObj.data.stream.selectedStream.value
@@ -3798,22 +3708,17 @@ export default defineComponent({
               // }
               // ----- Here we are explicitly handling stream change for multistream -----
               let selectedStreams = [];
-              const streamValues = searchObj.data.stream.streamLists.map(
-                (item) => item.value,
-              );
+              const streamValues = searchObj.data.stream.streamLists.map((item) => item.value);
               if (typeof extractedObj.data.stream.selectedStream == "object") {
                 if (
-                  extractedObj.data.stream.selectedStream.hasOwnProperty(
+                  Object.prototype.hasOwnProperty.call(
+                    extractedObj.data.stream.selectedStream,
                     "value",
                   )
                 ) {
-                  selectedStreams.push(
-                    extractedObj.data.stream.selectedStream.value,
-                  );
+                  selectedStreams.push(extractedObj.data.stream.selectedStream.value);
                 } else {
-                  selectedStreams.push(
-                    ...extractedObj.data.stream.selectedStream,
-                  );
+                  selectedStreams.push(...extractedObj.data.stream.selectedStream);
                 }
               } else {
                 selectedStreams.push(extractedObj.data.stream.selectedStream);
@@ -3822,20 +3727,21 @@ export default defineComponent({
                 (stream_str) => !streamValues.includes(stream_str),
               );
               if (streamNotExist.length > 0) {
-                let errMsg = t("search.streamNotExist").replace(
-                  "[STREAM_NAME]",
-                  streamNotExist,
-                );
-                throw new Error(errMsg);
-                return;
+                let errMsg = t("search.streamNotExist").replace("[STREAM_NAME]", streamNotExist);
+                throw Object.assign(new Error(errMsg), { userFacing: true });
               }
+              // Reset only once the view is known to apply, so a failed view keeps the SQL query.
+              searchObj.meta.sqlMode = false;
+              // Let the SQL-mode watcher clear the old query before the view's query is merged.
+              await nextTick();
+              if (leftViewOrg()) return;
               // extractedObj.data.stream.selectedStream = [];
               // extractedObj.data.stream.selectedStream = selectedStreams;
               delete extractedObj.data.stream.streamLists;
               delete extractedObj.data.stream.selectedStream;
               delete searchObj.data.stream.selectedStream;
               delete searchObj.meta.regions;
-              if (extractedObj.meta.hasOwnProperty("regions")) {
+              if (Object.prototype.hasOwnProperty.call(extractedObj.meta, "regions")) {
                 searchObj.meta["regions"] = extractedObj.meta.regions;
               } else {
                 searchObj.meta["regions"] = [];
@@ -3844,8 +3750,7 @@ export default defineComponent({
               delete searchObj.data.stream.interestingFieldList;
               searchObj.data.stream.selectedStream = [];
               extractedObj.data.transforms = searchObj.data.transforms;
-              extractedObj.data.stream.functions =
-                searchObj.data.stream.functions;
+              extractedObj.data.stream.functions = searchObj.data.stream.functions;
               extractedObj.data.histogram = {
                 xData: [],
                 yData: [],
@@ -3855,15 +3760,20 @@ export default defineComponent({
               extractedObj.data.queryResults = [];
               extractedObj.meta.scrollInfo = {};
               //here we are merging deep to the searchObj with the extractedObj
-              mergeDeep(searchObj, extractedObj);
+              applySearchSnapshot(searchObj, extractedObj, mergeDeep);
               searchObj.shouldIgnoreWatcher = true;
+
+              // Hand the saved builder chart to BuildQueryPage. Must be set
+              // synchronously after the merge: the merge flips
+              // logsVisualizeToggle to "build", and the first await below lets
+              // Vue mount BuildQueryPage, which reads this on mount.
+              searchObj.meta.savedBuildConfig = extractedObj.data.buildData ?? null;
 
               // Restore visualization data if available
               if (extractedObj.data.visualizationData) {
-                await restoreVisualizationData(
-                  extractedObj.data.visualizationData,
-                );
+                await restoreVisualizationData(extractedObj.data.visualizationData);
               }
+              await restoreBuildData(extractedObj.data.buildData ?? null);
               // await nextTick();
               if (extractedObj.data.tempFunctionContent != "") {
                 populateFunctionImplementation(
@@ -3874,12 +3784,10 @@ export default defineComponent({
                   false,
                   extractedObj.meta.showTransformEditor, // Use saved view's editor state
                 );
-                searchObj.data.tempFunctionContent =
-                  extractedObj.data.tempFunctionContent;
+                searchObj.data.tempFunctionContent = extractedObj.data.tempFunctionContent;
                 searchObj.meta.functionEditorPlaceholderFlag = false;
                 searchObj.data.transformType = "function";
-                if (showFunctionEditor.value)
-                  searchObj.meta.showTransformEditor = true;
+                if (showFunctionEditor.value) searchObj.meta.showTransformEditor = true;
               } else {
                 populateFunctionImplementation(
                   {
@@ -3896,7 +3804,7 @@ export default defineComponent({
               //here we are getting data so we need to check here
               //before we set the time to the dateTimeRef.value we need to check if the startTime and endTime difference is greater than maxQueryRange in hours
               //solution will be we will do endTime - startTime and convert that difference into hours and check with both global and stream level maxQueryRange and if it is less than or equal to that we will keep that as it is
-              //if that exceeds the maxQueryRange we will convert that to relative type (because we cannot assume the start and end date) or we can do that by converting present time - maxQueryRange
+              //if that exceeds the maxQueryRange we keep the end (the saved end for absolute views, now for relative ones) and move the start to end - maxQueryRange
 
               // Validate and adjust time range based on maxQueryRange
               //before we check all this we need to get the current selected stream max query range and also global max query range
@@ -3905,29 +3813,22 @@ export default defineComponent({
 
               // Get max query range for all selected streams and take the minimum
               // Preference: stream max query range > global max query range
-              const globalMaxQueryRange =
-                store.state.zoConfig.max_query_range || 0;
+              const globalMaxQueryRange = store.state.zoConfig.max_query_range || 0;
               let effectiveMaxQueryRange = -1;
 
               if (selectedStreams && selectedStreams.length > 0) {
                 // Fetch all stream data in parallel
                 const streamDataPromises = selectedStreams.map((streamName) =>
-                  getStream(
-                    streamName,
-                    searchObj.data.stream.streamType,
-                    false,
-                  ),
+                  getStream(streamName, searchObj.data.stream.streamType, false),
                 );
 
                 try {
                   const streamDataList = await Promise.all(streamDataPromises);
+                  if (leftViewOrg()) return;
 
                   // Extract max_query_range from each stream's settings
                   const streamMaxQueryRanges = streamDataList
-                    .map(
-                      (streamData) =>
-                        streamData?.settings?.max_query_range || 0,
-                    )
+                    .map((streamData) => streamData?.settings?.max_query_range || 0)
                     .filter((range) => range > 0); // Only consider positive values
 
                   // If we have stream-specific max query ranges, find the minimum (stream takes preference)
@@ -3939,8 +3840,7 @@ export default defineComponent({
                   }
                 } catch (error) {
                   // On error, fall back to global max query range
-                  effectiveMaxQueryRange =
-                    globalMaxQueryRange > 0 ? globalMaxQueryRange : -1;
+                  effectiveMaxQueryRange = globalMaxQueryRange > 0 ? globalMaxQueryRange : -1;
                 }
               } else if (globalMaxQueryRange > 0) {
                 // No selected streams, use global max query range
@@ -3954,27 +3854,20 @@ export default defineComponent({
                 searchObj.data.datetime?.endTime
               ) {
                 // Calculate time difference in hours
-                const startTimeMicros = parseInt(
-                  searchObj.data.datetime.startTime,
-                );
+                const startTimeMicros = parseInt(searchObj.data.datetime.startTime);
                 const endTimeMicros = parseInt(searchObj.data.datetime.endTime);
-                const timeDiffInHours =
-                  (endTimeMicros - startTimeMicros) / (60 * 60 * 1000000);
+                const timeDiffInHours = (endTimeMicros - startTimeMicros) / (60 * 60 * 1000000);
 
                 // Check if time difference exceeds effective max query range
                 if (timeDiffInHours > effectiveMaxQueryRange) {
-                  // Adjust to current time - maxQueryRange
-                  const currentTimeMicros = Date.now() * 1000; // Convert milliseconds to microseconds
-                  const maxQueryRangeMicros =
-                    effectiveMaxQueryRange * 60 * 60 * 1000000;
+                  const maxQueryRangeMicros = effectiveMaxQueryRange * 60 * 60 * 1000000;
+                  const currentType = searchObj.data.datetime.type || "relative";
 
-                  const adjustedStartTime =
-                    currentTimeMicros - maxQueryRangeMicros;
-                  const adjustedEndTime = currentTimeMicros;
-
-                  // Get the current datetime type
-                  const currentType =
-                    searchObj.data.datetime.type || "relative";
+                  // Keep the saved end and move only the start, as the backend clamp does.
+                  const adjustedEndTime =
+                    currentType === "absolute" ? endTimeMicros : Date.now() * 1000;
+                  const adjustedStartTime = adjustedEndTime - maxQueryRangeMicros;
+                  shortenedToHours = effectiveMaxQueryRange;
 
                   // Build the complete datetime object with all required fields
                   const updatedDateTime = buildDateTimeObject(
@@ -3989,14 +3882,11 @@ export default defineComponent({
 
                   if (currentType === "relative") {
                     // For relative type, update relativeTimePeriod
-                    searchObj.data.datetime.relativeTimePeriod =
-                      updatedDateTime.relativeTimePeriod;
+                    searchObj.data.datetime.relativeTimePeriod = updatedDateTime.relativeTimePeriod;
                   } else if (currentType === "absolute") {
                     // For absolute type, update selectedDate and selectedTime
-                    searchObj.data.datetime.selectedDate =
-                      updatedDateTime.selectedDate;
-                    searchObj.data.datetime.selectedTime =
-                      updatedDateTime.selectedTime;
+                    searchObj.data.datetime.selectedDate = updatedDateTime.selectedDate;
+                    searchObj.data.datetime.selectedTime = updatedDateTime.selectedTime;
                     searchObj.data.datetime.relativeTimePeriod = null;
                   }
                 }
@@ -4013,18 +3903,24 @@ export default defineComponent({
               // if visualize is there for any saved views we will get right any previous local filter fields
               // they will get applied to the current visualize selected stream
               // so we need to make sure we dont update that local filter fields when it is visualize
-              if (extractedObj.meta.logsVisualizeToggle == "logs") {
+              if (
+                extractedObj.meta.logsVisualizeToggle == "logs" ||
+                extractedObj.meta.logsVisualizeToggle == "drilldown"
+              ) {
                 await updatedLocalLogFilterField();
               }
               await getStreams("logs", true);
+              if (leftViewOrg()) return;
             } else {
               // ----- Here we are explicitly handling stream change -----
+              searchObj.meta.sqlMode = false;
+              await nextTick();
+              if (leftViewOrg()) return;
               resetStreamData();
-              searchObj.data.stream.streamType =
-                extractedObj.data.stream.streamType;
+              searchObj.data.stream.streamType = extractedObj.data.stream.streamType;
 
               delete searchObj.meta.regions;
-              if (extractedObj.meta.hasOwnProperty("regions")) {
+              if (Object.prototype.hasOwnProperty.call(extractedObj.meta, "regions")) {
                 searchObj.meta["regions"] = extractedObj.meta.regions;
               } else {
                 searchObj.meta["regions"] = [];
@@ -4037,17 +3933,14 @@ export default defineComponent({
               let selectedStreams = [];
               if (typeof extractedObj.data.stream.selectedStream == "object") {
                 if (
-                  extractedObj.data.stream.selectedStream.hasOwnProperty(
+                  Object.prototype.hasOwnProperty.call(
+                    extractedObj.data.stream.selectedStream,
                     "value",
                   )
                 ) {
-                  selectedStreams.push(
-                    extractedObj.data.stream.selectedStream.value,
-                  );
+                  selectedStreams.push(extractedObj.data.stream.selectedStream.value);
                 } else {
-                  selectedStreams.push(
-                    ...extractedObj.data.stream.selectedStream,
-                  );
+                  selectedStreams.push(...extractedObj.data.stream.selectedStream);
                 }
               } else {
                 selectedStreams.push(extractedObj.data.stream.selectedStream);
@@ -4064,37 +3957,34 @@ export default defineComponent({
               extractedObj.meta.scrollInfo = {};
               delete searchObj.data.queryResults.aggs;
 
-              mergeDeep(searchObj, extractedObj);
+              applySearchSnapshot(searchObj, extractedObj, mergeDeep);
               searchObj.data.streamResults = {};
+
+              // Hand the saved builder chart to BuildQueryPage. Must be set
+              // synchronously after the merge: the merge flips
+              // logsVisualizeToggle to "build", and the first await below lets
+              // Vue mount BuildQueryPage, which reads this on mount.
+              searchObj.meta.savedBuildConfig = extractedObj.data.buildData ?? null;
 
               // Restore visualization data if available
               if (extractedObj.data.visualizationData) {
-                await restoreVisualizationData(
-                  extractedObj.data.visualizationData,
-                );
+                await restoreVisualizationData(extractedObj.data.visualizationData);
               }
+              await restoreBuildData(extractedObj.data.buildData ?? null);
 
-              const streamData = await getStreams(
-                searchObj.data.stream.streamType,
-                true,
-              );
+              const streamData = await getStreams(searchObj.data.stream.streamType, true);
+              if (leftViewOrg()) return;
               searchObj.data.streamResults = streamData;
               await loadStreamLists();
               searchObj.data.stream.selectedStream = [selectedStreams];
 
-              const streamValues = searchObj.data.stream.streamLists.map(
-                (item) => item.value,
-              );
+              const streamValues = searchObj.data.stream.streamLists.map((item) => item.value);
               const streamNotExist = selectedStreams.filter(
                 (stream_str) => !streamValues.includes(stream_str),
               );
               if (streamNotExist.length > 0) {
-                let errMsg = t("search.streamNotExist").replace(
-                  "[STREAM_NAME]",
-                  streamNotExist,
-                );
-                throw new Error(errMsg);
-                return;
+                let errMsg = t("search.streamNotExist").replace("[STREAM_NAME]", streamNotExist);
+                throw Object.assign(new Error(errMsg), { userFacing: true });
               }
               // await nextTick();
               if (extractedObj.data.tempFunctionContent != "") {
@@ -4106,8 +3996,7 @@ export default defineComponent({
                   false,
                   extractedObj.meta.showTransformEditor, // Use saved view's editor state
                 );
-                searchObj.data.tempFunctionContent =
-                  extractedObj.data.tempFunctionContent;
+                searchObj.data.tempFunctionContent = extractedObj.data.tempFunctionContent;
                 searchObj.meta.functionEditorPlaceholderFlag = false;
               } else {
                 populateFunctionImplementation(
@@ -4131,39 +4020,47 @@ export default defineComponent({
               // if visualize is there for any saved views we will get right any previous local filter fields
               // they will get applied to the current visualize selected stream
               // so we need to make sure we dont update that local filter fields when it is visualize
-              if (extractedObj.meta.logsVisualizeToggle == "logs") {
+              if (
+                extractedObj.meta.logsVisualizeToggle == "logs" ||
+                extractedObj.meta.logsVisualizeToggle == "drilldown"
+              ) {
                 await updatedLocalLogFilterField();
               }
             }
 
             // Only reset function content if there's no function in the saved view
-            if (
-              searchObj.meta.toggleFunction == false &&
-              !extractedObj.data.tempFunctionContent
-            ) {
+            if (searchObj.meta.toggleFunction == false && !extractedObj.data.tempFunctionContent) {
               searchObj.config.fnSplitterModel = 100;
               resetFunctionContent();
             }
 
             updateEditorWidth();
 
-            $q.notify({
-              message: `${item.view_name} view applied successfully.`,
-              color: "positive",
-              position: "bottom",
-              timeout: 1000,
-            });
+            toast(
+              shortenedToHours > 0
+                ? {
+                    message: t("logs.searchBar.viewAppliedRangeShortened", {
+                      name: item.view_name,
+                      hours: shortenedToHours,
+                    }),
+                    variant: "warning",
+                  }
+                : {
+                    message: t("logs.searchBar.viewAppliedSuccess", { name: item.view_name }),
+                    variant: "success",
+                  },
+            );
+            markSavedViewApplied(item.view_id);
             setTimeout(async () => {
+              if (leftViewOrg()) return;
               try {
                 searchObj.loadingHistogram = false;
-                searchObj.loading = true;
                 searchObj.meta.refreshHistogram = true;
                 // TODO OK: Remove all the instances of communicationMethod and below assignment aswell
                 searchObj.communicationMethod = "streaming";
                 await extractFields();
-                await getQueryData();
+                autoRun.engine.requestRun("saved-view", { op: "full" });
                 store.dispatch("setSavedViewFlag", false);
-                updateUrlQueryParams();
                 searchObj.shouldIgnoreWatcher = false;
               } catch (e) {
                 searchObj.shouldIgnoreWatcher = false;
@@ -4173,152 +4070,93 @@ export default defineComponent({
 
             if (
               extractedObj.data.resultGrid.colOrder &&
-              extractedObj.data.resultGrid.colOrder.hasOwnProperty(
+              Object.prototype.hasOwnProperty.call(
+                extractedObj.data.resultGrid.colOrder,
                 searchObj.data.stream.selectedStream,
               )
             ) {
-              searchObj.data.stream.selectedFields =
-                extractedObj.data.resultGrid.colOrder[
-                  searchObj.data.stream.selectedStream
-                ].filter(
-                  (_field) =>
-                    _field !==
-                    (store?.state?.zoConfig?.timestamp_column || "_timestamp"),
-                );
+              searchObj.data.stream.selectedFields = extractedObj.data.resultGrid.colOrder[
+                searchObj.data.stream.selectedStream
+              ].filter(
+                (_field) => _field !== (store?.state?.zoConfig?.timestamp_column || "_timestamp"),
+              );
             } else {
-              searchObj.data.stream.selectedFields =
-                extractedObj.data.stream.selectedFields;
+              searchObj.data.stream.selectedFields = extractedObj.data.stream.selectedFields;
             }
 
             if (
               extractedObj.data.resultGrid.colSizes &&
-              extractedObj.data.resultGrid.colSizes.hasOwnProperty(
+              Object.prototype.hasOwnProperty.call(
+                extractedObj.data.resultGrid.colSizes,
                 searchObj.data.stream.selectedStream,
               )
             ) {
-              searchObj.data.resultGrid.colSizes[
-                searchObj.data.stream.selectedStream
-              ] =
-                extractedObj.data.resultGrid.colSizes[
-                  searchObj.data.stream.selectedStream
-                ];
+              searchObj.data.resultGrid.colSizes[searchObj.data.stream.selectedStream] =
+                extractedObj.data.resultGrid.colSizes[searchObj.data.stream.selectedStream];
             }
           } else {
             searchObj.shouldIgnoreWatcher = false;
             store.dispatch("setSavedViewFlag", false);
-            $q.notify({
-              message: err.message || `Error while applying saved view.`,
-              color: "negative",
-              position: "bottom",
-              timeout: 3000,
+            toast({
+              message: res.data?.message || t("search.errorWhileApplyingSavedView"),
+              variant: "error",
             });
           }
         })
         .catch((err) => {
+          if (leftViewOrg()) return;
           searchObj.shouldIgnoreWatcher = false;
           store.dispatch("setSavedViewFlag", false);
-          $q.notify({
-            message: `Error while applying saved view.`,
-            color: "negative",
-            position: "bottom",
-            timeout: 1000,
+          toast({
+            message:
+              (err?.userFacing && err.message) ||
+              err?.response?.data?.message ||
+              t("logs.searchBar.errorApplyingSavedView"),
+            variant: "error",
           });
           console.log("Error while applying saved view", err);
         });
     };
 
-    const handleSavedView = () => {
-      if (isSavedViewAction.value == "create") {
-        if (
-          savedViewName.value == "" ||
-          /^[A-Za-z0-9 \-\_]+$/.test(savedViewName.value) == false
-        ) {
-          $q.notify({
-            message: `Please provide valid view name.`,
-            color: "negative",
-            position: "bottom",
-            timeout: 1000,
-          });
-        } else {
-          saveViewLoader.value = true;
-          createSavedViews(savedViewName.value);
-        }
+    // @submit handler — the schema already gated the name (required + the
+    // `/^[A-Za-z0-9 _-]+$/` alphanumeric rule) in create mode and the
+    // selected view in update mode, so there is no imperative validation here.
+    // Loading is form-driven (OForm awaits createSavedViews).
+    const handleSavedView = async (value: SavedViewForm) => {
+      if (value.isSavedViewAction == "create") {
+        await createSavedViews(value.savedViewName);
       }
-      //  else {
-      //   if (savedViewSelectedName.value.view_id) {
-      //     saveViewLoader.value = false;
-      //     showSavedViewConfirmDialog(() => {
-      //       saveViewLoader.value = true;
-      //       updateSavedViews(
-      //         savedViewSelectedName.value.view_id,
-      //         savedViewSelectedName.value.view_name,
-      //       );
-      //     });
-      //   } else {
-      //     $q.notify({
-      //       message: `Please select saved view to update.`,
-      //       color: "negative",
-      //       position: "bottom",
-      //       timeout: 1000,
-      //     });
-      //   }
-      // }
+      // The update branch is intentionally a no-op: updating from this dialog
+      // is disabled; the schema still requires a selected view so this path
+      // can't run with an empty select.
     };
 
     const deleteSavedViews = async () => {
       try {
-        savedviewsService
-          .delete(
-            store.state.selectedOrganization.identifier,
-            deleteViewID.value,
-          )
-          .then((res) => {
-            //remove it from localstorage as well
-            const localStoredSavedViews = JSON.parse(
-              localStorage.getItem("savedViews") || "[]",
-            );
-            delete localStoredSavedViews[deleteViewID.value];
-            favoriteViews.value.forEach((item: any) => {
-              //remove it from favorite views list because we dont need to show it in the favorite views list
-              if (item == deleteViewID.value) {
-                favoriteViews.value.splice(
-                  favoriteViews.value.indexOf(item),
-                  1,
-                );
-              }
-            });
-            //remove it from local saved views list because we dont need to show it in the local saved views list
-            localSavedViews.value = localSavedViews.value.filter(
-              (item: any) => item.view_id !== deleteViewID.value,
-            );
-            localStorage.setItem(
-              "savedViews",
-              JSON.stringify(localStoredSavedViews),
-            );
-            //we are deleting the local storage item and also we are removing the item from the favoriteViews array
+        deleteSavedView
+          .mutateAsync(deleteViewID.value)
+          .then((res: any) => {
+            removeFavorite(deleteViewID.value);
             if (res.status == 200) {
-              $q.notify({
+              if (appliedSavedViewId.value === deleteViewID.value) appliedSavedViewId.value = null;
+              toast({
                 message: t("search.viewDeletedSuccessfully"),
-                color: "positive",
-                position: "bottom",
-                timeout: 1000,
+                variant: "success",
               });
-              getSavedViews();
+              refreshSavedViews();
             } else {
-              $q.notify({
-                message: `${t("search.errorDeletingSavedView")} ${res.data.error_detail}`,
-                color: "negative",
-                position: "bottom",
-                timeout: 1000,
+              toast({
+                message: t("search.errorDeletingSavedViewDetail", {
+                  detail: res.data.error_detail,
+                }),
+                variant: "error",
               });
             }
           })
           .catch((err) => {
-            $q.notify({
+            toast({
               message: t("search.errorDeletingSavedView"),
-              color: "negative",
-              position: "bottom",
-              timeout: 1000,
+              variant: "error",
             });
             console.log("Error while deleting saved view", err);
           });
@@ -4357,47 +4195,61 @@ export default defineComponent({
         }
 
         // Include visualization data if in visualization mode
-        if (
-          searchObj.meta.logsVisualizeToggle === "visualize" &&
-          dashboardPanelData
-        ) {
+        if (searchObj.meta.logsVisualizeToggle === "visualize" && dashboardPanelData) {
           const visualizationData = getVisualizationConfig(dashboardPanelData);
           if (visualizationData) {
             savedSearchObj.data.visualizationData = visualizationData;
           }
         }
 
-        return savedSearchObj;
+        // Include the builder chart (stream, fields, joins, chart type, config) when
+        // in build mode — without it the builder is re-derived from the logs query on
+        // restore and loses everything the user configured.
+        if (searchObj.meta.logsVisualizeToggle === "build") {
+          const buildData = getBuildConfig(getPanelDataForPageKey("build"));
+          if (buildData) {
+            savedSearchObj.data.buildData = buildData;
+          }
+        }
+
+        // Transient hand-off to BuildQueryPage, never part of a saved view.
+        delete savedSearchObj.meta.savedBuildConfig;
+
+        return prepareSearchForSave(
+          savedSearchObj,
+          searchObj as unknown as Record<string, unknown>,
+        );
         // return b64EncodeUnicode(JSON.stringify(savedSearchObj));
       } catch (e) {
         console.log("Error while encoding search obj", e);
       }
     };
 
+    // Returns the post promise so the @submit handler can await it (the Save
+    // spinner is form-driven and spans the request).
     const createSavedViews = (viewName: string) => {
       try {
+        if (blockWithReason(saveViewReason.value)) return;
         if (viewName.trim() == "") {
-          $q.notify({
-            message: `Please provide valid view name.`,
-            color: "negative",
-            position: "bottom",
-            timeout: 1000,
+          toast({
+            message: t("logs.searchBar.provideValidViewName"),
+            variant: "warning",
           });
-          saveViewLoader.value = false;
           return;
         }
 
         const viewObj: any = {
           data: getSearchObj(),
           view_name: viewName,
+          view_type: "logs",
         };
 
-        savedviewsService
-          .post(store.state.selectedOrganization.identifier, viewObj)
-          .then((res) => {
+        return createSavedView
+          .mutateAsync(viewObj)
+          .then((res: any) => {
             if (res.status == 200) {
               store.dispatch("setSavedViewDialog", false);
-              if (searchObj.data.hasOwnProperty("savedViews") == false) {
+              if (Object.prototype.hasOwnProperty.call(searchObj.data, "savedViews") === false) {
                 searchObj.data.savedViews = [];
               }
               searchObj.data.savedViews.push({
@@ -4406,45 +4258,34 @@ export default defineComponent({
                 view_id: res.data.view_id,
                 view_name: viewName,
               });
-              $q.notify({
+              toast({
                 message: t("search.viewCreatedSuccessfully"),
-                color: "positive",
-                position: "bottom",
-                timeout: 1000,
+                variant: "success",
               });
-              getSavedViews();
+              if (res.data.view_id) markSavedViewApplied(res.data.view_id);
+              refreshSavedViews();
               isSavedViewAction.value = "create";
-              savedViewName.value = "";
-              saveViewLoader.value = false;
             } else {
-              saveViewLoader.value = false;
-              $q.notify({
-                message: `${t("search.errorCreatingSavedView")} ${res.data.error_detail}`,
-                color: "negative",
-                position: "bottom",
-                timeout: 1000,
+              toast({
+                message: t("search.errorCreatingSavedViewDetail", {
+                  detail: res.data.error_detail,
+                }),
+                variant: "error",
               });
             }
           })
           .catch((err) => {
-            saveViewLoader.value = false;
-            $q.notify({
+            toast({
               message: t("search.errorCreatingSavedView"),
-              color: "negative",
-              position: "bottom",
-              timeout: 1000,
+              variant: "error",
             });
             console.log("Error while creating saved view", err);
           });
       } catch (e: any) {
         isSavedViewAction.value = "create";
-        savedViewName.value = "";
-        saveViewLoader.value = false;
-        $q.notify({
-          message: `Error while saving view: ${e}`,
-          color: "negative",
-          position: "bottom",
-          timeout: 1000,
+        toast({
+          message: t("logs.searchBar.errorSavingView", { e }),
+          variant: "error",
         });
         console.log("Error while saving view", e);
       }
@@ -4452,20 +4293,21 @@ export default defineComponent({
 
     const updateSavedViews = (viewID: string, viewName: string) => {
       try {
+        if (blockWithReason(saveViewReason.value)) return;
         const viewObj: any = {
           data: getSearchObj(),
           view_name: viewName,
         };
 
-        const dismiss = $q.notify({
-          message: "Updating saved view...",
-          position: "bottom",
+        const dismiss = toast({
+          message: t("logs.searchBar.updatingSavedView"),
+          variant: "loading",
           timeout: 0,
         });
 
-        savedviewsService
-          .put(store.state.selectedOrganization.identifier, viewID, viewObj)
-          .then((res) => {
+        updateSavedView
+          .mutateAsync({ viewId: viewID, view: viewObj })
+          .then((res: any) => {
             dismiss();
             if (res.status == 200) {
               store.dispatch("setSavedViewDialog", false);
@@ -4479,46 +4321,35 @@ export default defineComponent({
                 },
               );
 
-              $q.notify({
+              markSavedViewApplied(viewID);
+              toast({
                 message: t("search.viewUpdatedSuccessfully"),
-                color: "positive",
-                position: "bottom",
-                timeout: 1000,
+                variant: "success",
               });
               isSavedViewAction.value = "create";
-              savedViewSelectedName.value = "";
-              saveViewLoader.value = false;
               confirmSavedViewDialogVisible.value = false;
             } else {
-              saveViewLoader.value = false;
-              $q.notify({
-                message: `${t("search.errorUpdatingSavedView")} ${res.data.error_detail}`,
-                color: "negative",
-                position: "bottom",
-                timeout: 1000,
+              toast({
+                message: t("search.errorUpdatingSavedViewDetail", {
+                  detail: res.data.error_detail,
+                }),
+                variant: "error",
               });
             }
           })
           .catch((err) => {
             dismiss();
-            saveViewLoader.value = false;
-            $q.notify({
+            toast({
               message: t("search.errorUpdatingSavedView"),
-              color: "negative",
-              position: "bottom",
-              timeout: 1000,
+              variant: "error",
             });
             console.log("Error while updating saved view", err);
           });
       } catch (e: any) {
         isSavedViewAction.value = "create";
-        savedViewSelectedName.value = "";
-        saveViewLoader.value = false;
-        $q.notify({
-          message: `Error while saving view: ${e}`,
-          color: "negative",
-          position: "bottom",
-          timeout: 1000,
+        toast({
+          message: t("logs.searchBar.errorSavingView", { e }),
+          variant: "error",
         });
         console.log("Error while saving view", e);
       }
@@ -4534,10 +4365,7 @@ export default defineComponent({
       // especially when the user performs multi-select on streams and shares the URL.
       delete queryObj?.type;
       const queryString = Object.entries(queryObj)
-        .map(
-          ([key, value]) =>
-            `${encodeURIComponent(key)}=${encodeURIComponent(value)}`,
-        )
+        .map(([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(value)}`)
         .join("&");
 
       let url = window.location.origin + window.location.pathname;
@@ -4554,18 +4382,9 @@ export default defineComponent({
 
     const QUERY_TEMPLATE = 'SELECT [FIELD_LIST] FROM "[STREAM_NAME]"';
 
-    function getFieldList(
-      stream,
-      streamFields,
-      interestingFields,
-      isQuickMode,
-    ) {
+    function getFieldList(stream, streamFields, interestingFields) {
       searchObj.data.streamResults.list.forEach((item) => {
-        if (
-          item.name == stream &&
-          Object.hasOwn(item, "schema") &&
-          item.schema.length > 0
-        ) {
+        if (item.name == stream && Object.hasOwn(item, "schema") && item.schema.length > 0) {
           streamFields = item.schema;
         }
       });
@@ -4577,18 +4396,15 @@ export default defineComponent({
     function buildStreamQuery(stream, fieldList, isQuickMode) {
       const selectFields =
         fieldList.length > 0 && isQuickMode
-          ? fieldList
-              .map((field) => quoteSqlIdentifierIfNeeded(field))
-              .join(",")
+          ? fieldList.map((field) => quoteSqlIdentifierIfNeeded(field)).join(",")
           : "*";
 
-      return QUERY_TEMPLATE.replace("[STREAM_NAME]", stream).replace(
-        "[FIELD_LIST]",
-        selectFields,
-      );
+      return QUERY_TEMPLATE.replace("[STREAM_NAME]", stream).replace("[FIELD_LIST]", selectFields);
     }
 
     const resetFilters = () => {
+      appliedSavedViewId.value = null;
+      flushEditorValue();
       if (searchObj.meta.sqlMode == true) {
         const parsedSQL = fnParsedSQL();
         if (Object.hasOwn(parsedSQL, "from") && parsedSQL.from.length > 0) {
@@ -4613,17 +4429,11 @@ export default defineComponent({
           const queries = searchObj.data.stream.selectedStream
             .map((stream) => {
               // Destructure for better readability
-              const { selectedStreamFields, interestingFieldList } =
-                searchObj.data.stream;
+              const { selectedStreamFields, interestingFieldList } = searchObj.data.stream;
               const { quickMode } = searchObj.meta;
 
               // Generate the field list for the current stream
-              const fieldList = getFieldList(
-                stream,
-                selectedStreamFields,
-                interestingFieldList,
-                quickMode,
-              );
+              const fieldList = getFieldList(stream, selectedStreamFields, interestingFieldList);
 
               // Ensure fieldList is valid before building the query
               if (!fieldList || fieldList.length === 0) {
@@ -4645,11 +4455,10 @@ export default defineComponent({
       }
 
       queryEditorRef.value?.setValue(searchObj.data.query);
-      if (
-        store.state.zoConfig.query_on_stream_selection == false ||
-        (store.state.zoConfig.auto_query_enabled && searchObj.meta.liveMode)
-      ) {
+      if (store.state.zoConfig.query_on_stream_selection === false) {
         handleRunQueryFn();
+      } else {
+        autoRun.request("filter");
       }
     };
 
@@ -4660,98 +4469,59 @@ export default defineComponent({
     const downloadCustomRangeOptions = ref([100, 500, 1000, 5000, 10000]);
     const downloadCustomFileName = ref("");
     const downloadCustomFileType = ref("csv");
+    // Hover-triggered submenu state for "Download results → CSV/JSON" in the more-options dropdown.
+    // Resets automatically when the parent ODropdown closes (via @update:open handler).
+    const showDownloadSubmenu = ref(false);
+    const { isMobile } = useBreakpoint();
+    const isDownloadDisabled = computed(
+      () =>
+        !searchObj.data.stream.selectedStream?.length ||
+        !searchObj.data.queryResults?.hits?.length ||
+        (!autoRun.searchAroundActive() && !searchObj.meta.executed?.complete),
+    );
+
+    watch(isDownloadDisabled, (disabled) => {
+      if (disabled) showDownloadSubmenu.value = false;
+    });
+
+    const downloadReason = computed<I18nText | null>(() => {
+      if (!autoRun.searchAroundActive() && !searchObj.meta.executed?.complete)
+        return queryRunReason.value;
+      if (!searchObj.data.stream.selectedStream?.length)
+        return t("logs.searchBar.selectStreamBeforeSchedule");
+      if (!searchObj.data.queryResults?.hits?.length) return t("logs.searchBar.noDataToDownload");
+      return null;
+    });
+    const customRangeReason = computed<I18nText | null>(() => {
+      if (autoRun.searchAroundActive()) return t("search.autoRunSearchAroundActive");
+      if (!searchObj.meta.executed?.complete) return queryRunReason.value;
+      return null;
+    });
+    const downloadNote = computed<I18nText | null>(() =>
+      !isDownloadDisabled.value && !autoRun.searchAroundActive() && autoRun.engine.isResultsStale()
+        ? t("search.queryActions.downloadsShownResults")
+        : null,
+    );
+    const customRangeNote = computed<I18nText | null>(() =>
+      !isDownloadDisabled.value && !customRangeReason.value && autoRun.engine.isResultsStale()
+        ? t("search.queryActions.downloadsLastRun")
+        : null,
+    );
     const downloadCustomFileTypeOptions = ref([
       { label: "CSV", value: "csv" },
       { label: "JSON", value: "json" },
     ]);
 
+    // Only a successful fetch is the complete list; pruning on error would drop every favourite.
+    const refreshSavedViews = async () => {
+      const views = await getSavedViews();
+      if (views) pruneFavorites(views.map((view) => view.view_id));
+    };
+
     const loadSavedView = () => {
       if (searchObj.data.savedViews.length == 0) {
-        getSavedViews();
+        refreshSavedViews();
       }
-    };
-
-    const handleFavoriteSavedView = (row: any, flag: boolean) => {
-      let localSavedView: any = {};
-      let savedViews = useLocalSavedView();
-
-      if (savedViews.value != null) {
-        localSavedView = savedViews.value;
-      }
-
-      Object.keys(localSavedView).forEach((item, key) => {
-        if (item == row.view_id) {
-          if (flag) {
-            delete localSavedView[item];
-            useLocalSavedView(localSavedView);
-            const index = favoriteViews.value.indexOf(row.view_id);
-            if (index > -1) {
-              favoriteViews.value.splice(index, 1);
-            }
-
-            let favoriteViewsList = localSavedViews.value;
-            if (favoriteViewsList.length > 0) {
-              favoriteViewsList = favoriteViewsList.filter(
-                (item) => item.view_id != row.view_id,
-              );
-              // for (const [key, item] of favoriteViewsList.entries()) {
-              //   console.log(item, key);
-              //   if (item.view_id == row.view_id) {
-              //     delete favoriteViewsList[key];
-              //   }
-              // }
-              localSavedViews.value = favoriteViewsList;
-            }
-          }
-        }
-      });
-
-      if (!flag) {
-        if (favoriteViews.value.length >= 10) {
-          $q.notify({
-            message: "You can only save 10 views.",
-            color: "info",
-            position: "bottom",
-            timeout: 2000,
-          });
-          return;
-        }
-        localSavedView[row.view_id] = JSON.parse(JSON.stringify(row));
-        favoriteViews.value.push(row.view_id);
-        localSavedViews.value.push(row);
-
-        // moveItemsToTop(localSavedView, favoriteViews.value);
-
-        useLocalSavedView(localSavedView);
-        $q.notify({
-          message: "View added to favorites.",
-          color: "positive",
-          position: "bottom",
-          timeout: 2000,
-        });
-      } else {
-        // alert(favoriteViews.value.length)
-        // moveItemsToTop(localSavedView, favoriteViews.value);
-        $q.notify({
-          message: "View removed from favorites.",
-          color: "positive",
-          position: "bottom",
-          timeout: 2000,
-        });
-      }
-    };
-
-    const filterSavedViewFn = (rows: any, terms: any) => {
-      var filtered = [];
-      if (terms != "") {
-        terms = terms.toLowerCase();
-        for (var i = 0; i < rows.length; i++) {
-          if (rows[i]["view_name"].toLowerCase().includes(terms)) {
-            filtered.push(rows[i]);
-          }
-        }
-      }
-      return filtered;
     };
 
     const regionFilterMethod = (node, filter) => {
@@ -4785,16 +4555,124 @@ export default defineComponent({
 
     const handleHistogramMode = () => {};
 
+    const flushEditorValue = () => {
+      const currentEditorVal = queryEditorRef.value?.getValue?.();
+      if (typeof currentEditorVal === "string") {
+        searchObj.data.editorValue = currentEditorVal;
+        searchObj.data.query = currentEditorVal;
+      }
+    };
+
+    const updateFreeTextPreview = useFreeTextPreview(
+      searchObj,
+      () => store.state.zoConfig,
+      () => queryEditorRef.value?.getValue?.() ?? searchObj.data.query,
+      t,
+    );
+
+    const onEditorUserEdit = (isBlank = false, wasBlank = false) => {
+      recentFocusDismissed = false;
+      autoRun.engine.markEditorDirty();
+      updateFreeTextPreview();
+      recentFocusOpen.value = recentsOpenAfterEdit(
+        recentFocusOpen.value,
+        wasBlank,
+        recentSearchesEnabled.value && isBlank,
+      );
+    };
+
+    useLogsHistoryRecorder();
+    const { enabled: recentSearchesEnabled } = useRecentSearches();
+    const recentListActive = ref(false);
+    const recentList = useRecentSearchesList("logs", recentListActive);
+    const recentQueries = computed(() =>
+      recentSearchesEnabled.value ? recentQueryList(recentList.data.value ?? []) : [],
+    );
+    const recentExamples = computed(() =>
+      logsExampleQueries(
+        String(searchObj.data.stream.selectedStream?.[0] ?? ""),
+        !!searchObj.meta.sqlMode,
+      ),
+    );
+
+    let lastEditorPointer = 0;
+    const noteEditorPointer = () => {
+      lastEditorPointer = Date.now();
+    };
+
+    function openRecentOnFocus() {
+      if (recentFocusDismissed) {
+        recentFocusDismissed = false;
+        return;
+      }
+      if (!recentSearchesEnabled.value) return;
+      // Full-screen opens it for a click into the editor only, so a scripted focus keeps Esc collapsing.
+      if (isFocused.value && Date.now() - lastEditorPointer > EDITOR_POINTER_FOCUS_MS) return;
+      recentListActive.value = true;
+      const text = String(searchObj.data.editorValue ?? searchObj.data.query ?? "");
+      if (isUntouchedLogsQuery(text, !!searchObj.meta.sqlMode)) recentFocusOpen.value = true;
+    }
+
+    // Capture phase: the editor's Escape binding stops the event, and that binding must still run.
+    const onRecentEditorKeydown = (e: KeyboardEvent) => {
+      if (!recentFocusOpen.value) return;
+      // In full-screen the first Esc only closes the list; the editor's own Esc would also collapse it.
+      if (isFocused.value && e.key === "Escape") {
+        recentFocusOpen.value = false;
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
+      const text = String(searchObj.data.editorValue ?? searchObj.data.query ?? "");
+      routeEditorKeyToRecents(
+        e,
+        recentFocusRef.value,
+        () => (recentFocusOpen.value = false),
+        !text.trim(),
+      );
+    };
+
+    const openRecentSearches = (status: HistoryStatus | null = null) => {
+      if (!recentSearchesEnabled.value) return false;
+      recentDrawerRef.value?.show(status);
+      return true;
+    };
+
+    const restoreRecent = (entry: QueryHistoryEntry, when: RestoreTime, run: boolean) => {
+      const orgId = store.state.selectedOrganization.identifier;
+      if (entry.source !== "logs") {
+        void openRecentOnItsPage(router, entry, when, orgId, run);
+        return;
+      }
+      router
+        .push({ path: "/logs", query: logsRouteQuery(entry, when, orgId, false) })
+        .finally(() => requestLogsReapply(run));
+    };
+
+    const applyRecentExample = (query: string) => {
+      searchObj.data.query = query;
+      searchObj.data.editorValue = query;
+      updateQuery();
+      focusEditor();
+    };
+
+    const cancelRun = () => {
+      autoRun.engine.cancelGeneration(null, { cause: "user" });
+      toast({
+        variant: "info",
+        message: t("toastMessages.useLogs.runningQueryCancelledSuccessfully"),
+      });
+    };
+
     const handleRunQueryFn = (clear_cache = false) => {
+      flushEditorValue();
+
       if (
         searchObj.meta.logsVisualizeToggle == "visualize" ||
         searchObj.meta.logsVisualizeToggle == "patterns" ||
         searchObj.meta.logsVisualizeToggle == "build"
       ) {
-        emit(
-          "handleRunQueryFn",
-          typeof clear_cache === "boolean" ? clear_cache : false,
-        );
+        emit("handleRunQueryFn", typeof clear_cache === "boolean" ? clear_cache : false);
       } else {
         handleRunQuery(typeof clear_cache === "boolean" ? clear_cache : false);
       }
@@ -4822,22 +4700,60 @@ export default defineComponent({
       emit("buildModeToggle", false); // isCustomMode = false
     };
 
+    const GRID_TABS = ["logs", "drilldown"];
+    const AWAY_TABS = ["visualize", "build", "patterns"];
+    let scopeWhenGridLeft: LogsSignature | null = null;
+
+    // Build writes its own SQL and SQL/quick mode into the search, which is not a scope move.
+    const absorbBuildRewrite = (baseline: LogsSignature): LogsSignature => {
+      const { query, sqlMode, quickMode, quickModeFields } = autoRun.readSignature();
+      return { ...baseline, query, sqlMode, quickMode, quickModeFields };
+    };
+
+    const trackScopeAwayFromGrid = (from: string, to: string): boolean => {
+      if (GRID_TABS.includes(from) && AWAY_TABS.includes(to)) {
+        scopeWhenGridLeft = autoRun.readSignature();
+        return false;
+      }
+      if (!scopeWhenGridLeft || !AWAY_TABS.includes(from)) return false;
+      if (from === "build") scopeWhenGridLeft = absorbBuildRewrite(scopeWhenGridLeft);
+      if (!GRID_TABS.includes(to)) return false;
+      const baseline = scopeWhenGridLeft;
+      scopeWhenGridLeft = null;
+      return !sameSignature(autoRun.readSignature(), baseline);
+    };
+
+    watch(patternsUnavailableForStreamType, (unavailable) => {
+      if (unavailable && searchObj.meta.logsVisualizeToggle === "patterns") {
+        onLogsVisualizeToggleUpdate("logs");
+      }
+    });
+
     const onLogsVisualizeToggleUpdate = async (value: any) => {
+      // OToggleGroup is controlled (`:model-value`), so refusing to advance
+      // here is what keeps the locked Patterns view from becoming active —
+      // clicking it opens the upgrade dialog instead of switching.
+      if (value === "patterns" && patternsUnavailableForStreamType.value) return;
+      if (value === "patterns" && !patternsAccess.value.allowed) {
+        openUpgradeDialog();
+        return;
+      }
+
+      let tabRunPending: "tab" | "patterns" | null = null;
+      if (value === "visualize" && blockWithReason(visualizeReason.value)) return;
       // prevent action if visualize is disabled (SQL mode disabled with multiple streams)
       if (
         value === "visualize" &&
         !searchObj.meta.sqlMode &&
         searchObj.data.stream.selectedStream.length > 1
       ) {
-        showErrorNotification(
-          "Please enable SQL mode or select a single stream to visualize",
-        );
+        showErrorNotification(t("search.enableSqlOrSelectStream"));
         return;
       }
 
-      // confirm with user on toggle from visualize to logs
+      // confirm with user on toggle from visualize to logs (or drill down, which reads the logs results)
       if (
-        value == "logs" &&
+        (value == "logs" || value == "drilldown") &&
         searchObj.meta.logsVisualizeToggle == "visualize"
       ) {
         // cancel all the visualize queries
@@ -4848,56 +4764,40 @@ export default defineComponent({
           !Object.hasOwn(searchObj.data?.queryResults, "hits") ||
           searchObj.data?.queryResults?.hits?.length == 0
         ) {
-          searchObj.loading = true;
           if (searchObj.meta.sqlMode) {
             searchObj.data.queryResults.aggs = undefined;
           }
-          searchObj.meta.refreshHistogram = true;
-          getQueryData();
+          tabRunPending = "tab";
           searchObj.meta.logsVisualizeDirtyFlag = false;
         }
       } else if (
-        value == "logs" &&
+        (value == "logs" || value == "drilldown") &&
         searchObj.meta.logsVisualizeToggle == "patterns"
       ) {
         // Switching from patterns to logs - check if we need to fetch logs
         const hasLogs =
-          searchObj.data?.queryResults?.hits &&
-          searchObj.data.queryResults.hits.length > 0;
+          searchObj.data?.queryResults?.hits && searchObj.data.queryResults.hits.length > 0;
 
-        // console.log("[SearchBar] Switching patterns → logs, hasLogs:", hasLogs);
+        // console.log("[SearchBar] Switching patterns ? logs, hasLogs:", hasLogs);
 
         // Reset pagination visibility when switching back to logs
         searchObj.meta.resultGrid.showPagination = true;
 
         if (!hasLogs) {
-          // No logs data - fetch them
-          // console.log("[SearchBar] Fetching logs data");
-          searchObj.loading = true;
-          searchObj.meta.refreshHistogram = true;
-          getQueryData();
-        } else {
-          // Logs exist - just switch the view
-          // console.log("[SearchBar] Reusing existing logs data");
+          tabRunPending = "tab";
         }
       } else if (
         value == "patterns" &&
         (searchObj.meta.logsVisualizeToggle == "logs" ||
-          searchObj.meta.logsVisualizeToggle == "visualize")
+          searchObj.meta.logsVisualizeToggle == "visualize" ||
+          searchObj.meta.logsVisualizeToggle == "drilldown")
       ) {
-        // Switching to patterns mode - this will be handled by a separate watcher in Index.vue
-        emit("extractPatterns");
-        // console.log("[SearchBar] Switching to patterns mode");
+        tabRunPending = "patterns";
       } else if (value == "visualize") {
         // validate query
         // return if query is empty and stream is not selected
-        if (
-          searchObj.data.query === "" &&
-          searchObj?.data?.stream?.selectedStream?.length === 0
-        ) {
-          showErrorNotification(
-            "Query is empty, please write query to visualize",
-          );
+        if (searchObj.data.query === "" && searchObj?.data?.stream?.selectedStream?.length === 0) {
+          showErrorNotification(t("search.queryEmptyToVisualize"));
           return;
         }
 
@@ -4910,86 +4810,76 @@ export default defineComponent({
         }
 
         // if multiple sql, then do not allow to visualize
-        if (
-          logsPageQuery &&
-          Array.isArray(logsPageQuery) &&
-          logsPageQuery.length > 1
-        ) {
-          showErrorNotification(
-            "Multiple SQL queries are not allowed to visualize",
-          );
+        if (logsPageQuery && Array.isArray(logsPageQuery) && logsPageQuery.length > 1) {
+          showErrorNotification(t("search.multipleSqlNotAllowed"));
           return;
         }
 
         // validate that timestamp column is not used as an alias
         if (!checkTimestampAlias(logsPageQuery)) {
           showErrorNotification(
-            `Alias '${store.state.zoConfig.timestamp_column || "_timestamp"}' is not allowed.`,
+            t("search.aliasNotAllowed", {
+              alias: store.state.zoConfig.timestamp_column || "_timestamp",
+            }),
           );
           return;
         }
 
         // validate sql query that all fields have alias
         if (!allSelectionFieldsHaveAlias(logsPageQuery)) {
-          showErrorNotification(
-            "Fields using aggregation functions must have aliases to visualize.",
-          );
+          showErrorNotification(t("search.aggregationFieldsNeedAlias"));
           return;
         }
 
         // cancel all the logs queries
-        cancelQuery();
+        autoRun.engine.cancelGeneration(null, { cause: "reset" });
       } else if (value == "build") {
-        // Switching to build mode - enable SQL mode and generate query using buildSearch
-        const wasSqlMode = searchObj.meta.sqlMode;
-        if (!wasSqlMode) {
-          searchObj.meta.sqlMode = true;
-        }
-
-        // Generate query using buildSearch if query is empty or doesn't have SELECT
-        if (
-          !searchObj.data.query ||
-          searchObj.data.query.toLowerCase().indexOf("select") < 0
-        ) {
-          const queryBuild = buildSearch();
-          const builtQuery = queryBuild?.query?.sql ?? "";
-          if (builtQuery) {
-            searchObj.data.query = builtQuery;
-            searchObj.data.editorValue = builtQuery;
+        // Only generate SQL query if user is already in SQL mode (Case 3).
+        // When SQL mode is OFF (Case 1), BuildQueryPage will set up builder
+        // mode with default histogram/count fields and carry over WHERE clause.
+        if (searchObj.meta.sqlMode) {
+          // Generate query using buildSearch if query is empty or doesn't have SELECT
+          if (!searchObj.data.query || searchObj.data.query.toLowerCase().indexOf("select") < 0) {
+            const queryBuild = buildSearch();
+            const builtQuery = queryBuild?.query?.sql ?? "";
+            if (builtQuery) {
+              searchObj.data.query = builtQuery;
+              searchObj.data.editorValue = builtQuery;
+            }
           }
         }
 
         // Wait for Vue reactivity to process query changes before switching tabs
         await nextTick();
 
-        // Enable quick mode if config allows (same as visualization)
-        const isSelectAllQuery = /^\s*select\s+\*\s+from\s+/i.test(
-          searchObj.data.query || "",
-        );
-        const shouldEnableQuickMode =
-          !searchObj.meta.sqlMode || isSelectAllQuery;
-        const isQuickModeDisabled = !searchObj.meta.quickMode;
-        const isQuickModeConfigEnabled =
-          store.state.zoConfig.quick_mode_enabled === true;
+        // Quick mode logic only relevant for SQL mode
+        if (searchObj.meta.sqlMode) {
+          const isSelectAllQuery = /^\s*select\s+\*\s+from\s+/i.test(searchObj.data.query || "");
+          const shouldEnableQuickMode = !searchObj.meta.sqlMode || isSelectAllQuery;
+          const isQuickModeDisabled = !searchObj.meta.quickMode;
+          const isQuickModeConfigEnabled = store.state.zoConfig.quick_mode_enabled === true;
 
-        if (
-          shouldEnableQuickMode &&
-          isQuickModeDisabled &&
-          isQuickModeConfigEnabled
-        ) {
-          searchObj.meta.quickMode = true;
+          if (shouldEnableQuickMode && isQuickModeDisabled && isQuickModeConfigEnabled) {
+            searchObj.meta.quickMode = true;
+          }
         }
       }
+      if (
+        trackScopeAwayFromGrid(searchObj.meta.logsVisualizeToggle, value) &&
+        isAutoRunActive(store.state.zoConfig ?? {}, searchObj.meta)
+      )
+        tabRunPending = "tab";
       searchObj.meta.logsVisualizeToggle = value;
-      updateUrlQueryParams();
+      patchUrlViewState();
+      if (tabRunPending) autoRun.request(tabRunPending);
 
       if (searchObj.meta.logsVisualizeToggle === "logs") {
         const hasLogs =
-          searchObj.data?.queryResults?.hits &&
-          searchObj.data.queryResults.hits.length > 0;
+          searchObj.data?.queryResults?.hits && searchObj.data.queryResults.hits.length > 0;
 
         if (hasLogs) {
-          searchObj.data.histogram.chartParams.title = getHistogramTitle(false);
+          searchObj.data.histogram.chartParams.title = getHistogramTitle();
+          searchObj.data.histogram.chartParams.titleParts = getHistogramTitleParts();
         }
       }
 
@@ -4997,12 +4887,8 @@ export default defineComponent({
       window.dispatchEvent(new Event("resize"));
     };
 
-    const dashboardPanelDataPageKey = inject(
-      "dashboardPanelDataPageKey",
-      "logs",
-    );
-    const { dashboardPanelData, resetDashboardPanelData } =
-      useDashboardPanelData(dashboardPanelDataPageKey);
+    const dashboardPanelDataPageKey = inject("dashboardPanelDataPageKey", "logs");
+    const { dashboardPanelData } = useDashboardPanelData(dashboardPanelDataPageKey, t);
 
     // [START] cancel running queries
 
@@ -5023,36 +4909,11 @@ export default defineComponent({
 
       return searchIds;
     });
-    const backgroundColorStyle = computed(() => {
-      const isDarkMode = store.state.theme === "dark";
-      return {
-        backgroundColor:
-          searchObj.data.transformType === "function" && isFocused.value
-            ? isDarkMode
-              ? "var(--o2-card-bg)"
-              : "white" // Dark mode: grey, Light mode: yellow (or any color)
-            : "",
-        borderBottom:
-          searchObj.data.transformType === "function" && isFocused.value
-            ? isDarkMode
-              ? "0.375rem solid var(--o2-card-bg)"
-              : "0.375rem solid var(--o2-card-bg)"
-            : "none",
-        // Conditional width when focused (expand-on-focus active)
-        width: isFocused.value
-          ? store.state.isAiChatEnabled
-            ? "calc(75% - 104px)" // AI chat enabled: 75% minus nav width
-            : "calc(100% - 104px)" // AI chat disabled: full width minus nav
-          : undefined,
-      };
-    });
     const editorWidthToggleFunction = computed(() => {
-      const isDarkMode = store.state.theme === "dark";
-
       if (!searchObj.data.transformType === "function" && isFocused.value) {
         return {
           width: `calc(100 - ${searchObj.config.fnSplitterModel})%`,
-          borderBottom: isDarkMode ? "2px solid #575A5A" : "2px solid #E0E0E0",
+          borderBottom: "0.125rem solid var(--color-card-glass-border)",
         };
       } else {
         return {
@@ -5061,7 +4922,7 @@ export default defineComponent({
         };
       }
     });
-    const { traceIdRef, cancelQuery: cancelVisualizeQuery } = useCancelQuery();
+    const { traceIdRef, cancelQuery: cancelVisualizeQuery } = useCancelQuery(t);
 
     const cancelVisualizeQueries = () => {
       // Filter out the dummy id before sending to backend cancel API
@@ -5075,20 +4936,14 @@ export default defineComponent({
     const disable = ref(false);
 
     watch(variablesAndPanelsDataLoadingState, () => {
-      const panelsValues = Object.values(
-        variablesAndPanelsDataLoadingState?.panels,
-      );
+      const panelsValues = Object.values(variablesAndPanelsDataLoadingState?.panels);
       disable.value = panelsValues.some((item: any) => item === true);
     });
 
     const iconRight = computed(() => {
       return (
         "img:" +
-        getImageURL(
-          store.state.theme === "dark"
-            ? "images/common/function_dark.svg"
-            : "images/common/function.svg",
-        )
+        getImageURL(isDark.value ? "images/common/function_dark.svg" : "images/common/function.svg")
       );
     });
     const functionToggleIcon = computed(() => {
@@ -5110,18 +4965,16 @@ export default defineComponent({
           !searchObj.data.stream.selectedStream ||
           searchObj.data.stream.selectedStream.length === 0
         ) {
-          $q.notify({
-            type: "negative",
-            message: "Please select a stream before scheduling a job",
-            timeout: 3000,
+          toast({
+            variant: "error",
+            message: t("logs.searchBar.selectStreamBeforeSchedule"),
           });
           return;
         }
         if (searchObj.meta.jobId != "") {
-          $q.notify({
-            type: "negative",
+          toast({
+            variant: "error",
             message: t("search.jobAlreadyScheduled"),
-            timeout: 3000,
           });
           return;
         }
@@ -5130,33 +4983,85 @@ export default defineComponent({
           searchObj.meta.jobRecords == 0 ||
           searchObj.meta.jobRecords < 0
         ) {
-          $q.notify({
-            type: "negative",
+          toast({
+            variant: "error",
             message: t("search.jobSchedulerRange"),
-            timeout: 3000,
           });
           return;
         }
 
         searchSchedulerJob.value = false;
         searchObj.meta.showSearchScheduler = false;
-        await getJobData();
+        const snapshot = guardJobSnapshot.value;
+        guardJobSnapshot.value = null;
+        await getJobData(false, snapshot);
       } catch (e) {
-        if (e.response.status != 403) {
-          $q.notify({
-            type: "negative",
-            message: t("search.errorAddingJob"),
-            timeout: 3000,
-          });
-          return;
-        }
+        if (e?.response?.status === 403) return;
+        toast({
+          variant: "error",
+          message: e?.response?.data?.message
+            ? raw(e.response.data.message)
+            : t("search.errorAddingJob"),
+        });
       }
     };
 
+    const guardJobSnapshot = ref<any>(null);
+
     const createScheduleJob = () => {
+      if (blockWithReason(scheduleJobReason.value)) return;
+      guardJobSnapshot.value = null;
       searchSchedulerJob.value = true;
       searchObj.meta.jobRecords = 100;
     };
+
+    const openGuardSearchJob = (snapshot: any) => {
+      guardJobSnapshot.value = snapshot;
+      searchSchedulerJob.value = true;
+      searchObj.meta.jobRecords = 100;
+    };
+
+    // ── Create alert from this search ────────────────────────────────────
+    // Stated up front rather than as a toast after the click: a control that
+    // explains why it is unavailable beats a dead-end action.
+    const createAlertDisabledReason = computed(() => {
+      if (!searchObj.data.stream.selectedStream?.length) {
+        return t("logs.searchBar.selectStreamBeforeSchedule");
+      }
+      return persistReasonText(isPatternsTab.value ? "patterns" : "logs", "create-alert");
+    });
+    const createAlertNote = computed(() =>
+      createAlertDisabledReason.value
+        ? null
+        : unrunQueryNote(isPatternsTab.value ? "patterns" : "logs", "create-alert"),
+    );
+
+    /**
+     * This page's contribution to alert creation: a plain snapshot of searchObj
+     * in, an AlertPrefill out. The resolved SQL comes from buildSearch's
+     * read-only mode — the same query the backend runs, so the alert cannot
+     * drift from what the user is looking at. ignoreQuickMode is on because
+     * quick mode narrows the SELECT list for display, which is meaningless when
+     * only the row count matters.
+     */
+    const buildLogsAlertPrefill = () => {
+      const held = isFilterHeld(searchObj, store.state.zoConfig);
+      const payload = buildSearch(true, true, held ? "" : undefined);
+
+      return buildPrefillFromLogs(
+        logsAlertSnapshot(searchObj, payload?.query?.sql ?? "", store.state.timezone, held),
+      );
+    };
+
+    // On the patterns tab the alert is about patterns, so the patterns adapter
+    // takes over — which is what surfaces the include/exclude-all control in the
+    // confirm dialog. Same menu item either way; the source just changes.
+    const isPatternsTab = computed(() => searchObj.meta.logsVisualizeToggle === "patterns");
+
+    const createAlertSource = computed(() => (isPatternsTab.value ? "patterns" : "logs"));
+
+    const buildAlertPrefill = (options: AlertBuildOptions = {}) =>
+      isPatternsTab.value ? buildPatternsAlertPrefill(options) : buildLogsAlertPrefill();
 
     const openSearchInspectDialog = () => {
       searchInspectTraceId.value = "";
@@ -5199,24 +5104,11 @@ export default defineComponent({
         populateFunctionImplementation(item, isSelected);
       }
 
-      // If action is selected notify the user
-      if (searchObj.data.transformType === "action") {
-        updateActionSelection(item);
-      }
-
       if (typeof item === "object")
         searchObj.data.selectedTransform = {
           ...item,
           type: searchObj.data.transformType,
         };
-    };
-
-    const updateActionSelection = (item: any) => {
-      $q.notify({
-        message: `${item?.name} action applied successfully`,
-        timeout: 3000,
-        color: "secondary",
-      });
     };
 
     const updateEditorWidth = () => {
@@ -5237,47 +5129,47 @@ export default defineComponent({
     const visualizeIcon = computed(() => {
       return searchObj.meta.logsVisualizeToggle === "visualize"
         ? getImageURL("images/common/visualize_icon_light.svg")
-        : store.state.theme == "dark"
+        : isDark.value
           ? getImageURL("images/common/visualize_icon_light.svg")
           : getImageURL("images/common/visualize_icon_dark.svg");
     });
     const histogramIcon = computed(() => {
-      return store.state.theme === "dark"
+      return isDark.value
         ? getImageURL("images/common/bar_chart_histogram_light.svg")
         : getImageURL("images/common/bar_chart_histogram.svg");
     });
     const sqlIcon = computed(() => {
-      return store.state.theme === "dark"
+      return isDark.value
         ? getImageURL("images/common/hugeicons_sql_light.svg")
         : getImageURL("images/common/hugeicons_sql.svg");
     });
     const quickModeIcon = computed(() => {
-      return store.state.theme === "dark"
+      return isDark.value
         ? getImageURL("images/common/quick_mode_light.svg")
         : getImageURL("images/common/quick_mode.svg");
     });
     const searchHistoryIcon = computed(() => {
-      return store.state.theme === "dark"
+      return isDark.value
         ? getImageURL("images/common/search_history_light.svg")
         : getImageURL("images/common/search_history.svg");
     });
     const downloadTableIcon = computed(() => {
-      return store.state.theme === "dark"
+      return isDark.value
         ? getImageURL("images/common/download_table_light.svg")
         : getImageURL("images/common/download_table.svg");
     });
     const customRangeIcon = computed(() => {
-      return store.state.theme === "dark"
+      return isDark.value
         ? getImageURL("images/common/custom_range_light.svg")
         : getImageURL("images/common/custom_range.svg");
     });
     const createScheduledSearchIcon = computed(() => {
-      return store.state.theme === "dark"
+      return isDark.value
         ? getImageURL("images/common/create_scheduled_search_light.svg")
         : getImageURL("images/common/create_scheduled_search.svg");
     });
     const listScheduledSearchIcon = computed(() => {
-      return store.state.theme === "dark"
+      return isDark.value
         ? getImageURL("images/common/list_scheduled_search_light.svg")
         : getImageURL("images/common/list_scheduled_search.svg");
     });
@@ -5292,17 +5184,70 @@ export default defineComponent({
     };
     // [END] explain query functionality
 
+    // [START] query editor placeholder overlay
+    const _streamFields = computed(() => searchObj.data.stream.selectedStreamFields ?? []);
+    const _fieldValues = computed(() => props.fieldValues ?? {});
+    const _sqlMode = computed(() => searchObj.meta.sqlMode);
+    const _noStream = computed(() => !searchObj.data.stream.selectedStream.length);
+    const { placeholder: editorPlaceholder } = useQueryPlaceholder(
+      _streamFields,
+      _fieldValues,
+      _sqlMode,
+      _noStream,
+      t,
+      { freeText: true },
+    );
+    // [END] query editor placeholder overlay
+
+    const { placeholder: vrlPlaceholder } = useVrlPlaceholder();
+
+    // [START] typewriter placeholder for AI query input
+    const aiQueryPlaceholderPrompts = computed(() => [
+      t("search.askAIPlaceholderRotation.one"),
+      t("search.askAIPlaceholderRotation.two"),
+      t("search.askAIPlaceholderRotation.three"),
+      t("search.askAIPlaceholderRotation.four"),
+    ]);
+    const { placeholder: aiQueryPlaceholder } = useTypewriterPlaceholder(aiQueryPlaceholderPrompts);
+    // [END] typewriter placeholder for AI query input
+
     return {
-      $q,
+      autoRun,
+      saveViewReason,
+      saveViewNote,
+      shareReason,
+      scheduleJobReason,
+      scheduleJobNote,
+      visualizeReason,
+      isGridInFlight,
+      showRunQueryPending,
+      visualizeRunPending,
+      panelRunPending,
+      isRunQueryCancelShown,
+      blockWithReason,
+      flushEditorValue,
+      onEditorUserEdit,
+      cancelRun,
+      markZoom,
+      openGuardSearchJob,
       t,
       store,
       router,
       fnEditorRef,
       searchObj,
       queryEditorRef,
+      focusEditor,
+      dismissRecentFocus,
       syntaxGuideRef,
       confirmDialogVisible,
       confirmCallback,
+      showDownloadSubmenu,
+      downloadReason,
+      isMobile,
+      isDownloadDisabled,
+      customRangeReason,
+      downloadNote,
+      customRangeNote,
       refreshTimes: searchObj.config.refreshTimes,
       refreshTimeChange,
       updateQueryValue,
@@ -5312,6 +5257,7 @@ export default defineComponent({
       cancelConfirmDialog,
       confirmDialogOK,
       updateQuery,
+      showRanQuery,
       downloadLogs,
       saveFunction,
       resetFunctionContent,
@@ -5323,32 +5269,61 @@ export default defineComponent({
       refreshData,
       handleRunQuery,
       handleRunQueryFn,
+      onQueryEditorFocus,
+      handleQueryEditorBlur,
+      queryEditorBoxRef,
+      recentFocusRef,
+      recentDrawerRef,
+      recentFocusOpen,
+      recentQueries,
+      valuesWindow,
+      recentExamples,
+      onRecentEditorKeydown,
+      noteEditorPointer,
+      openRecentSearches,
+      restoreRecent,
+      applyRecentExample,
       autoCompleteKeywords,
       autoCompleteSuggestions,
       effectiveKeywords,
+      resolveFieldValues,
       effectiveSuggestions,
       onRefreshIntervalUpdate,
       updateTimezone,
       dateTimeRef,
       fnSavedView,
-      openSavedViewsList,
       applySavedView,
+      savedViewsDropdownOpen,
+      onSavedViewsDropdownOpenChange,
       isSavedViewAction,
-      savedViewName,
-      savedViewSelectedName,
+      // Saved-view OForm (schema returned from setup() so the Options-API
+      // template resolves :schema; a bare import would be out of scope).
+      savedViewSchema,
+      savedViewDefaults,
+      savedViewFormRef,
       handleSavedView,
       deleteSavedViews,
       deleteViewID,
+      deleteViewName,
       confirmDelete,
-      saveViewLoader,
+      confirmOverwrite,
+      overwriteViewName,
+      requestUpdateSavedView,
+      confirmOverwriteSavedView,
+      cancelOverwriteSavedView,
       savedViewDropdownModel,
-      savedViewsListDialog,
       moreOptionsDropdownModel,
       fnSavedFunctionDialog,
-      isSavedFunctionAction,
-      savedFunctionName,
-      savedFunctionSelectedName,
-      saveFunctionLoader,
+      // Saved-function OForm (owner pattern, Rule ③): the form is created with
+      // useOForm and handed to <OForm :form>; `savedFunctionMode` is a reactive
+      // form.useStore read of `isSavedFunctionAction` that drives the dialog v-if.
+      savedFunctionForm,
+      savedFunctionMode,
+      savedFunctionSchema,
+      savedFunctionDefaults,
+      functionToUpdateName,
+      functionUpdateConfirm,
+      executeFunctionUpdate,
       shareURL,
       showSearchHistoryfn,
       getImageURL,
@@ -5359,19 +5334,26 @@ export default defineComponent({
       downloadCustomRangeOptions,
       buildSearch,
       confirmSavedViewDialogVisible,
-      rowsPerPage,
       handleFavoriteSavedView,
       favoriteViews,
-      localSavedViews,
+      appliedSavedViewId,
+      onUtilitiesMenuOpenChange,
+      utilitiesMenuOpen,
       loadSavedView,
-      filterSavedViewFn,
       config,
+      patternsAccess,
+      patternsUnavailableForStreamType,
+      scheduledSearchAccess,
+      openUpgradeDialog,
       handleRegionsSelection,
       handleQuickMode,
       handleHistogramMode,
       regionFilterMethod,
       regionFilterRef,
       regionFilter,
+      superClusterLocked,
+      runButtonTone,
+      superClusterLockedReason,
       resetRegionFilter,
       cancelQuery,
       onLogsVisualizeToggleUpdate,
@@ -5382,7 +5364,10 @@ export default defineComponent({
       disable,
       cancelVisualizeQueries,
       isFocused,
-      backgroundColorStyle,
+      editorContainerRef,
+      editorFullscreenStyle,
+      toggleEditorFullscreen,
+
       editorWidthToggleFunction,
       fnParsedSQL,
       fnUnparsedSQL,
@@ -5393,15 +5378,16 @@ export default defineComponent({
       addJobScheduler,
       routeToSearchSchedule,
       createScheduleJob,
+      buildAlertPrefill,
+      createAlertSource,
+      createAlertDisabledReason,
+      createAlertNote,
       searchInspectDialog,
       searchInspectTraceId,
       openSearchInspectDialog,
       navigateToSearchInspect,
       searchTerm,
-      filteredActionOptions,
       filteredFunctionOptions,
-      confirmUpdate,
-      updateViewObj,
       updateSavedViews,
       checkQuery,
       checkFnQuery,
@@ -5412,8 +5398,6 @@ export default defineComponent({
       filteredTransformOptions,
       updateTransforms,
       selectTransform,
-      actionEditorQuery,
-      isActionsEnabled,
       showFunctionEditor,
       isVrlEditorDisabled,
       closeSocketWithError,
@@ -5438,29 +5422,42 @@ export default defineComponent({
       // Expose additional functions for testing
       updateAutoComplete,
       handleEscKey,
-      applyAction,
       getFieldList,
       buildStreamQuery,
-      updateActionSelection,
       updateEditorWidth,
       showExplainDialog,
+      isExplainQuery,
       openExplainDialog,
-      outlinedShowChart,
-      isNaturalLanguageDetected,
-      isGeneratingSQL,
       vrlEditorNlpMode,
-      shouldMoveSavedViewToMenu,
-      shouldMoveSqlToggleToMenu,
       shouldMoveShareToMenu,
+      toolbarLeftRef,
+      toolbarRightRef,
+      shouldHideToolbarButtonText,
+      toolbarToggleIconOnly,
+      toolbarMoveResetToMenu,
+      toolbarToggleAsDropdown,
+      isPinned,
+      togglePin,
+      pinSyntaxGuideIconOnly,
+      showPinnedHistogram,
+      showPinnedSqlMode,
+      showPinnedQuickMode,
+      showPinnedFunctionEditor,
+      showPinnedSavedViews,
+      showPinnedSyntaxGuide,
+      toggleViewOptions,
+      currentToggleOption,
       toggleLiveMode,
+      aiQueryPlaceholder,
+      editorPlaceholder,
+      vrlPlaceholder,
+      patternsState,
+      cancelPatterns,
     };
   },
   computed: {
     isVisualizeDisabled() {
-      return (
-        !this.searchObj.meta.sqlMode &&
-        this.searchObj.data.stream.selectedStream.length > 1
-      );
+      return !this.searchObj.meta.sqlMode && this.searchObj.data.stream.selectedStream.length > 1;
     },
     isSqlModeDisabled() {
       return (
@@ -5478,10 +5475,10 @@ export default defineComponent({
       return this.searchObj.meta.showTransformEditor;
     },
     confirmMessage() {
-      return "Are you sure you want to update the function?";
+      return this.t("logs.searchBar.confirmUpdateFunction");
     },
     confirmMessageSavedView() {
-      return "Are you sure you want to update the saved view?";
+      return this.t("logs.searchBar.confirmUpdateSavedViewMsg");
     },
     resetFunction() {
       return this.searchObj.data.tempFunctionName;
@@ -5493,196 +5490,104 @@ export default defineComponent({
   watch: {
     addSearchTerm() {
       if (this.searchObj.data.stream.addToFilter != "") {
-        let currentQuery = this.searchObj.data.query.split("|");
-        if (currentQuery.length > 1) {
-          if (currentQuery[1].trim() != "") {
-            currentQuery[1] += " and " + filter;
-          } else {
-            currentQuery[1] = filter;
-          }
-          this.searchObj.data.query = currentQuery.join("| ");
-          this.searchObj.data.editorValue = this.searchObj.data.query;
-        } else {
-          let unionType: string = "";
-          if (
-            currentQuery[0]
-              .replace("union all", "UNION ALL")
-              .includes("UNION ALL")
-          ) {
-            unionType = "UNION ALL";
-          } else if (
-            currentQuery[0].replace("union", "UNION").includes("UNION")
-          ) {
-            unionType = "UNION";
-          }
-
-          // Use regular expression to match "UNION" or "UNION ALL" (case insensitive)
-          const unionRegex = /\bUNION ALL\b|\bUNION\b/i;
-
-          // Split the string by "UNION" or "UNION ALL" if they are present
-          const queries = currentQuery[0].split(unionRegex);
-
-          // Iterate over each part
-          queries.forEach((query, index) => {
-            let filter = this.searchObj.data.stream.addToFilter;
-
-            const isFilterValueNull = filter.split(/=|!=/)[1] === "'null'";
-
-            if (isFilterValueNull) {
-              filter = filter
-                .replace(/=|!=/, (match) => {
-                  return match === "=" ? " is " : " is not ";
-                })
-                .replace(/'null'/, "null");
-            }
-
-            if (this.searchObj.meta.sqlMode == true) {
-              if (
-                unionType == "" &&
-                this.searchObj.data.stream.selectedStream.length > 1
-              ) {
-                const parsedSQL = this.fnParsedSQL();
-                const streamPrefix: string =
-                  parsedSQL.from[0].as != null
-                    ? parsedSQL.from[0].as
-                    : parsedSQL.from[0].table;
-                filter = `"${streamPrefix}".${filter}`;
-              }
-
-              // if query contains order by clause or limit clause then add where clause before that
-              // if query contains where clause then add filter after that with and operator and keep order by or limit after that
-              // if query does not contain where clause then add where clause before filter
-              if (query.toLowerCase().includes("where")) {
-                // Replace an existing condition for this field, or append if none.
-                const fieldNameSQL = getFieldFromExpression(filter);
-                if (fieldNameSQL && hasFieldCondition(query, fieldNameSQL)) {
-                  query = replaceExistingFieldCondition(
-                    query,
-                    fieldNameSQL,
-                    filter,
-                  );
-                } else {
-                  // Find the earliest clause that ends the WHERE conditions.
-                  // Standard SQL clause order: WHERE → GROUP BY → HAVING → ORDER BY → LIMIT.
-                  // We must insert the new filter before whichever comes first so it
-                  // stays inside the WHERE clause rather than after GROUP BY / ORDER BY.
-                  const terminatingClauses = [
-                    "group by",
-                    "having",
-                    "order by",
-                    "limit",
-                  ];
-                  const lowerQuery = query.toLowerCase();
-                  let firstClause: string | null = null;
-                  let firstIndex = Infinity;
-                  for (const clause of terminatingClauses) {
-                    const idx = lowerQuery.indexOf(clause);
-                    if (idx !== -1 && idx < firstIndex) {
-                      firstIndex = idx;
-                      firstClause = clause;
-                    }
-                  }
-                  if (firstClause) {
-                    const [beforeClause, afterClause] = queryIndexSplit(
-                      query,
-                      firstClause,
-                    );
-                    query =
-                      beforeClause.trim() +
-                      " AND " +
-                      filter +
-                      " " +
-                      firstClause +
-                      afterClause;
-                  } else {
-                    query = query + " AND " + filter;
-                  }
-                }
-              } else {
-                if (query.toLowerCase().includes("order by")) {
-                  const [beforeOrderBy, afterOrderBy] = queryIndexSplit(
-                    query,
-                    "order by",
-                  );
-                  query =
-                    beforeOrderBy.trim() +
-                    " where " +
-                    filter +
-                    " order by" +
-                    afterOrderBy;
-                } else if (query.toLowerCase().includes("group by")) {
-                  const [beforeGroupBy, afterGroupBy] = queryIndexSplit(
-                    query,
-                    "group by",
-                  );
-                  query =
-                    beforeGroupBy.trim() +
-                    " where " +
-                    filter +
-                    " group by" +
-                    afterGroupBy;
-                } else if (query.toLowerCase().includes("limit")) {
-                  const [beforeLimit, afterLimit] = queryIndexSplit(
-                    query,
-                    "limit",
-                  );
-                  query =
-                    beforeLimit.trim() +
-                    " where " +
-                    filter +
-                    " limit" +
-                    afterLimit;
-                } else {
-                  query = query + " where " + filter;
-                }
-              }
-              currentQuery[0] = query;
-            } else {
-              const fieldName = getFieldFromExpression(filter);
-              if (fieldName && hasFieldCondition(currentQuery[0], fieldName)) {
-                currentQuery[0] = replaceExistingFieldCondition(
-                  currentQuery[0],
-                  fieldName,
-                  filter,
-                );
-              } else {
-                currentQuery[0].length == 0
-                  ? (currentQuery[0] = filter)
-                  : (currentQuery[0] += " and " + filter);
-              }
-            }
-
-            // this.searchObj.data.query = currentQuery[0];
-            queries[index] = currentQuery[0];
-          });
-
-          if (unionType == "") {
-            this.searchObj.data.query = queries.join("");
-          } else {
-            this.searchObj.data.query = queries.join(` ${unionType} `);
-          }
-          this.searchObj.data.editorValue = this.searchObj.data.query;
-          this.searchObj.data.stream.addToFilter = "";
-          if (this.queryEditorRef?.setValue)
-            this.queryEditorRef.setValue(this.searchObj.data.query);
-          if (
-            this.store.state.zoConfig.auto_query_enabled &&
-            this.searchObj.meta.liveMode
-          ) {
-            this.$emit("searchdata");
-          }
+        this.flushEditorValue();
+        // Never split the query on "|": the legacy "function | where" syntax is gone,
+        // and the split is quote-unaware, so a pipe inside a term such as
+        // match_all('text | error') would corrupt the query when a filter is added.
+        const currentQuery = [this.searchObj.data.query];
+        let unionType: string = "";
+        if (currentQuery[0].replace("union all", "UNION ALL").includes("UNION ALL")) {
+          unionType = "UNION ALL";
+        } else if (currentQuery[0].replace("union", "UNION").includes("UNION")) {
+          unionType = "UNION";
         }
+
+        // Use regular expression to match "UNION" or "UNION ALL" (case insensitive)
+        const unionRegex = /\bUNION ALL\b|\bUNION\b/i;
+
+        // Split the string by "UNION" or "UNION ALL" if they are present
+        const queries = currentQuery[0].split(unionRegex);
+
+        // Iterate over each part
+        queries.forEach((query, index) => {
+          let filter = this.searchObj.data.stream.addToFilter;
+
+          const isFilterValueNull = filter.split(/=|!=/)[1] === "'null'";
+
+          if (isFilterValueNull) {
+            filter = filter
+              .replace(/=|!=/, (match) => {
+                return match === "=" ? " is " : " is not ";
+              })
+              .replace(/'null'/, "null");
+          }
+
+          if (this.searchObj.meta.sqlMode == true) {
+            if (unionType == "" && this.searchObj.data.stream.selectedStream.length > 1) {
+              const parsedSQL = this.fnParsedSQL();
+              const streamPrefix: string =
+                parsedSQL.from[0].as != null ? parsedSQL.from[0].as : parsedSQL.from[0].table;
+              filter = qualifyFieldConditions(filter, streamPrefix);
+            }
+
+            // Replace an existing condition for this field, or append if none.
+            // Append mode (SearchResult include/exclude) skips the replace so values AND together.
+            const appendOnlySQL = this.searchObj.data.stream.addToFilterMode === "append";
+            const fieldNameSQL = appendOnlySQL ? null : getFieldFromExpression(filter);
+            const replaced = fieldNameSQL
+              ? replaceInOuterWhere(query, (piece) =>
+                  hasFieldCondition(piece, fieldNameSQL)
+                    ? replaceExistingFieldCondition(piece, fieldNameSQL, filter)
+                    : null,
+                )
+              : null;
+            query = replaced ?? appendSqlFilter(query, filter);
+            currentQuery[0] = query;
+          } else {
+            const appendOnly = this.searchObj.data.stream.addToFilterMode === "append";
+            const fieldName = appendOnly ? null : getFieldFromExpression(filter);
+            if (fieldName && hasFieldCondition(currentQuery[0], fieldName)) {
+              currentQuery[0] = replaceExistingFieldCondition(currentQuery[0], fieldName, filter);
+            } else {
+              const streams = this.searchObj.data.stream.selectedStream;
+              currentQuery[0] = appendConjunct(
+                currentQuery[0],
+                filter,
+                streams,
+                buildFilterContext(this.searchObj, this.store.state.zoConfig),
+              );
+            }
+          }
+
+          // this.searchObj.data.query = currentQuery[0];
+          queries[index] = currentQuery[0];
+        });
+
+        if (unionType == "") {
+          this.searchObj.data.query = queries.join("");
+        } else {
+          this.searchObj.data.query = queries.join(` ${unionType} `);
+        }
+        this.searchObj.data.editorValue = this.searchObj.data.query;
+        this.searchObj.data.stream.addToFilter = "";
+        this.searchObj.data.stream.addToFilterMode = "replace";
+        if (this.queryEditorRef?.setValue) this.queryEditorRef.setValue(this.searchObj.data.query);
+        this.autoRun.request("filter");
       }
     },
     removeFieldTerm(fieldName: string) {
       if (!fieldName) return;
+      this.flushEditorValue();
       let newValue: string;
       if (this.searchObj.meta.sqlMode) {
         try {
           const parsed = this.fnParsedSQL();
           if (parsed?.where) {
             const newWhere = removeFieldFromWhereAST(parsed.where, fieldName);
-            newValue = this.fnUnparsedSQL({ ...parsed, where: newWhere }).replaceAll("`", '"');
+            newValue = this.fnUnparsedSQL({
+              ...parsed,
+              where: newWhere,
+            }).replaceAll("`", '"');
           } else {
             newValue = this.searchObj.data.editorValue;
           }
@@ -5697,12 +5602,7 @@ export default defineComponent({
       this.searchObj.data.query = newValue;
       this.searchObj.data.stream.removeFilterField = "";
       if (this.queryEditorRef?.setValue) this.queryEditorRef.setValue(newValue);
-      if (
-        this.store.state.zoConfig.auto_query_enabled &&
-        this.searchObj.meta.liveMode
-      ) {
-        this.$emit("searchdata");
-      }
+      this.autoRun.request("filter");
     },
     toggleTransformEditor(newVal) {
       if (newVal == false) {
@@ -5716,12 +5616,7 @@ export default defineComponent({
     resetFunction(newVal) {
       if (newVal == "" && store && !store?.state?.savedViewFlag) {
         this.resetFunctionContent();
-        if (
-          this.store.state.zoConfig?.auto_query_enabled &&
-          this.searchObj.meta.liveMode
-        ) {
-          this.$emit("searchdata");
-        }
+        this.autoRun.request("function");
       }
     },
     resetFunctionDefinition(newVal) {
@@ -5731,275 +5626,51 @@ export default defineComponent({
 });
 </script>
 
-<style scoped lang="scss">
-.expand-on-focus {
-  position: fixed !important;
-  height: calc(100vh - 12.5rem) !important;
-  z-index: 20 !important;
-  /* Width is now handled dynamically via backgroundColorStyle computed property */
+<style scoped>
+/* ── .logs-search-bar-component: the root modifier this file puts on its own
+   wrapper. The rest of the former global block (18 nested rules — .reset-filters,
+   .toggle-container, .ddlWrapper/.listWrapper, .savedview-dropdown, #logsQueryEditor,
+   #fnEditor, the legacy `> .row` rules, …) targeted DOM that no longer exists
+   and was deleted rather than moved. */
+.logs-search-bar-component {
+  height: 100%;
+  overflow: visible;
 }
 
-.file-type label {
-  transform: translate(-0.75rem, -175%);
-  font-weight: bold;
-  font-size: 0.875rem; // 14px
-  color: var(--o2-text-secondary);
+.logs-search-bar-component .download-logs-btn {
+  border-radius: var(--radius-default);
+  transition: all 0.2s ease;
 }
-.q-dark .q-btn {
+
+.logs-search-bar-component .query-editor-container {
+  height: calc(100% - 2.9rem) !important;
+}
+
+@media (max-width: 47.99rem) {
+  .logs-search-bar-component .query-editor-container {
+    height: calc(100% - 5rem) !important;
+  }
+}
+
+/* padding-left intentionally outranks the `px-1` utility on this button — that
+   is the pre-existing computed result. */
+.logs-search-bar-component .region-dropdown-btn {
+  text-transform: capitalize;
   font-weight: 600;
-  border: 0 solid rgba(255, 255, 255, 0.2);
-}
-.q-dark .file-type label,
-.q-dark .file-type .q-btn {
-  color: var(--o2-text-secondary);
-}
-
-// Toolbar Icon and Toggle Styles
-.toolbar-toggle-container {
-  padding: 0 0.175rem; // 0 ~2.8px
-  margin-left: 0.25rem; // 8px
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  border: 0.0625rem solid var(--o2-border-color); // 1px
-  border-radius: 0.375rem; // 6px
-  transition: all 0.2s ease;
-  cursor: pointer;
-
-  &:hover {
-    background-color: var(--o2-hover-accent);
-  }
+  font-size: var(--text-xs);
+  padding-left: 0.5rem;
+  height: 2rem;
+  padding-top: 0.1875rem;
+  border-radius: var(--radius-default);
 }
 
-.dark-theme .toolbar-toggle-container {
-  border: 0.0625rem solid var(--o2-border-color);
+/* keep(lib-override:o2): .saved-view-item is rendered by the FunctionSelector
+   child component, so it needs :deep(). The !important outranks the
+   px-3/py-2 utilities FunctionSelector puts on the same node. */
+.logs-search-bar-component :deep(.saved-view-item) {
+  padding: 0.125rem 0.25rem !important;
 }
 
-.toolbar-icon {
-  width: 1rem; // 16px
-  height: 1rem; // 16px
-  object-fit: contain;
-}
-
-.q-dark .toolbar-icon {
-  filter: invert(1);
-}
-
-.toolbar-icon-in-toggle {
-  font-size: 0.9rem; // ~14.4px
-}
-
-.syntax-guide-in-menu {
-  :deep(.q-btn) {
-    border: none !important;
-    margin-left: 0 !important;
-
-    &:hover {
-      background-color: transparent !important;
-    }
-
-    &::before {
-      display: none !important;
-    }
-  }
-}
-
-.syntax-guide-menu-item {
-  :deep(.q-btn) {
-    padding: 0 !important;
-    min-height: unset !important;
-    border: none !important;
-    margin: 0 !important;
-    font-size: inherit !important;
-    font-weight: inherit !important;
-
-    .q-icon {
-      font-size: 1.25rem; // match q-icon size="xs" used by other items
-    }
-
-    .q-btn__content {
-      gap: 0.5rem; // match tw:gap-2
-    }
-
-    &:hover {
-      background-color: transparent !important;
-    }
-
-    &::before {
-      display: none !important;
-    }
-  }
-}
-
-.toolbar-reset-btn {
-  padding: 0.25rem 0.375rem; // 4px 6px
-  margin-left: 0.25rem; // 8px
-  border: 0.0625rem solid var(--o2-border-color); // 1px
-  border-radius: 0.375rem; // 6px
-  transition: all 0.2s ease;
-  min-height: 1.875rem; // 30px
-
-  .q-icon {
-    font-size: 1.215rem; // 16px
-  }
-
-  &:hover {
-    background-color: var(--o2-hover-accent);
-  }
-
-  &.theme-dark {
-    border-color: var(--o2-border-color) !important;
-  }
-}
-
-.q-dark .toolbar-reset-btn,
-.dark-theme .toolbar-reset-btn {
-  border-color: var(--o2-border-color);
-}
-
-.group-menu-btn {
-  padding: 0.25rem 0.25rem !important; // 4px 8px
-  margin-left: 0.25rem; // 8px
-  border: 0.0625rem solid rgba(0, 0, 0, 0.12) !important; // 1px
-  border-radius: 0.375rem; // 6px
-  transition: all 0.2s ease;
-  min-height: 1.875rem !important; // 30px
-  font-size: 0.75rem; // 12px
-  font-weight: 500;
-
-  .q-icon {
-    font-size: 1.125rem; // 18px
-  }
-
-  &:hover {
-    background-color: var(--o2-hover-accent);
-  }
-}
-
-.dark-theme .group-menu-btn,
-.q-dark .group-menu-btn {
-  border: 0.0625rem solid var(--o2-border-color) !important;
-}
-.o2-run-query-button {
-  font-size: 11px;
-  font-weight: 500 !important;
-  line-height: 16px !important;
-  padding: 0px 0px !important;
-  width: 94px !important;
-  transition:
-    box-shadow 0.3s ease,
-    opacity 0.2s ease;
-  /* subtle default glow */
-  // box-shadow: 0 0 8px color-mix(in srgb, var(--o2-primary-btn-bg), transparent 60%);
-}
-.o2-color-primary {
-  background-color: var(--o2-primary-btn-bg);
-  color: var(--o2-primary-btn-text);
-  &:hover {
-    opacity: 0.9;
-    box-shadow: 0 0 8px
-      color-mix(in srgb, var(--o2-primary-btn-bg), transparent 30%);
-  }
-}
-.search-button-enterprise-border-radius {
-  border-radius: 0.375rem 0px 0px 0.375rem !important;
-}
-.search-button-normal-border-radius {
-  border-radius: 0.375rem;
-}
-.search-button-dropdown-enterprise-border-radius {
-  border-radius: 0px 0.375rem 0.375rem 0px !important;
-}
-
-.o2-color-cancel {
-  background-color: #f67a7a;
-  color: var(--o2-primary-btn-text);
-}
-
-.logs-search-splitter {
-  :deep(.q-splitter__separator) {
-    height: 100%;
-  }
-}
-
-.query-mode-toggle {
-  position: absolute;
-  bottom: 6px;
-  right: 6px;
-  z-index: 10;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  background: var(--o2-muted-background);
-  padding: 3px 8px;
-  border-radius: 0.375rem;
-  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.1);
-  border: 0.0625rem solid var(--o2-border-color);
-
-  .mode-label {
-    font-size: 11px;
-    font-weight: 500;
-    color: var(--o2-text-secondary);
-  }
-
-  .mode-buttons {
-    display: flex;
-    border: 0.0625rem solid var(--o2-border-color);
-    border-radius: 0.375rem;
-    overflow: hidden;
-
-    .mode-btn {
-      border: none;
-      background: var(--o2-muted-background);
-      padding: 2px 8px;
-      font-size: 11px;
-      cursor: pointer;
-      transition: all 0.2s ease;
-      color: var(--o2-text-primary);
-
-      &:first-child {
-        border-right: 0.0625rem solid var(--o2-border-color);
-      }
-
-      &.selected {
-        background: var(--q-primary) !important;
-        color: white !important;
-        font-weight: 600;
-      }
-
-      &:hover:not(.selected) {
-        background: var(--o2-hover-accent);
-      }
-    }
-  }
-}
-
-// Dark mode support (both .dark-theme and .q-dark selectors)
-.dark-theme .query-mode-toggle,
-.q-dark .query-mode-toggle {
-  background: #1e1e1e;
-  border-color: #3a3a3a;
-
-  .mode-label {
-    color: rgba(255, 255, 255, 0.7);
-  }
-
-  .mode-buttons {
-    border-color: #3a3a3a;
-
-    .mode-btn {
-      background: #2a2a2a;
-      color: rgba(255, 255, 255, 0.8);
-
-      &:first-child {
-        border-color: #3a3a3a;
-      }
-
-      &:hover:not(.selected) {
-        background: #3a3a3a;
-        color: white;
-      }
-    }
-  }
-}
+/* Query editor placeholder text styling is global (styles/tailwind.css) —
+   shared with traces, RUM sessions, RUM error tracking, and alerts. */
 </style>

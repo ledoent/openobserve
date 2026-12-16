@@ -1,0 +1,1446 @@
+// Copyright 2026 OpenObserve Inc.
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
+import { mount, VueWrapper, flushPromises } from "@vue/test-utils";
+import { nextTick } from "vue";
+import store from "@/test/unit/helpers/store";
+import router from "@/test/unit/helpers/router";
+import i18n from "@/locales";
+import mockOverview from "@/test/unit/mockData/overview";
+
+// ── Module mocks (hoisted — the real modules are never loaded) ───────────────
+// Data payloads are wired up per-test in beforeEach so each `it()` owns its
+// own state; the factories below stay data-free to survive vi.mock hoisting.
+
+const upgradeDialogOpen = vi.hoisted(() => vi.fn());
+vi.mock("@/composables/useEnterpriseUpgradeDialog", () => ({
+  useEnterpriseUpgradeDialog: () => ({ open: upgradeDialogOpen }),
+}));
+
+vi.mock("@/services/alerts", async (importOriginal) => {
+  const { overlayServiceMock } = await import("@/test/unit/helpers/mockService");
+  return overlayServiceMock(await importOriginal(), {
+    default: { getHistory: vi.fn() },
+  });
+});
+vi.mock("@/services/anomaly_detection", async (importOriginal) => {
+  const { overlayServiceMock } = await import("@/test/unit/helpers/mockService");
+  return overlayServiceMock(await importOriginal(), {
+    default: { list: vi.fn(), getAllHistory: vi.fn(), getHistory: vi.fn() },
+  });
+});
+vi.mock("@/services/incidents", async (importOriginal) => {
+  const { overlayServiceMock } = await import("@/test/unit/helpers/mockService");
+  return overlayServiceMock(await importOriginal(), {
+    default: { list: vi.fn() },
+  });
+});
+vi.mock("@/services/organizations", async (importOriginal) => {
+  const { overlayServiceMock } = await import("@/test/unit/helpers/mockService");
+  return overlayServiceMock(await importOriginal(), {
+    default: { get_organization_summary: vi.fn() },
+  });
+});
+vi.mock("@/services/stream", async (importOriginal) => {
+  const { overlayServiceMock } = await import("@/test/unit/helpers/mockService");
+  return overlayServiceMock(await importOriginal(), {
+    default: { nameList: vi.fn() },
+  });
+});
+vi.mock("@/services/service_graph", async (importOriginal) => {
+  const { overlayServiceMock } = await import("@/test/unit/helpers/mockService");
+  return overlayServiceMock(await importOriginal(), {
+    default: { getCurrentTopology: vi.fn() },
+  });
+});
+
+// Heavy children — stubbed to keep the suite focused on OverviewTab's own
+// render gating. OverviewSkeleton and OEmptyState are deliberately left REAL
+// so the assertions below exercise the actual rendered output.
+vi.mock("@/components/DateTime.vue", () => ({
+  default: {
+    name: "DateTime",
+    props: ["autoApply", "menuAlign", "defaultType", "defaultAbsoluteTime", "defaultRelativeTime"],
+    emits: ["on:date-change"],
+    template: '<div data-test="overview-date-time-stub" />',
+  },
+}));
+vi.mock("@/lib/core/RefreshButton/ORefreshButton.vue", () => ({
+  default: {
+    name: "ORefreshButton",
+    props: ["lastRunAt", "loading", "disabled"],
+    emits: ["click"],
+    template: '<button data-test="overview-refresh-btn-stub" @click="$emit(\'click\')" />',
+  },
+}));
+vi.mock("@/plugins/traces/ServiceGraphNodeSidePanel.vue", () => ({
+  default: {
+    name: "ServiceGraphNodeSidePanel",
+    props: ["selectedNode", "graphData", "timeRange", "visible", "streamFilter"],
+    emits: ["close", "view-traces"],
+    template: '<div data-test="overview-service-panel-stub" />',
+  },
+}));
+vi.mock("@/components/alerts/AlertHistoryDrawer.vue", () => ({
+  default: {
+    name: "AlertHistoryDrawer",
+    props: ["open", "alertDetails", "alertId", "alertType"],
+    emits: ["update:open"],
+    template: '<div data-test="overview-alert-history-drawer-stub" />',
+  },
+}));
+
+import alertsService from "@/services/alerts";
+import anomalyService from "@/services/anomaly_detection";
+import incidentsService from "@/services/incidents";
+import serviceGraphService from "@/services/service_graph";
+import organizationsService from "@/services/organizations";
+import streamService from "@/services/stream";
+import config from "@/aws-exports";
+import OverviewTab from "./OverviewTab.vue";
+import { queryClient } from "@/composables/query/queryClient";
+import { streamProbeQuery } from "@/services/stream.queries";
+import { firstDataStorageKey } from "@/composables/firstEvent/useFirstDataNotice";
+
+// OverviewTab renders only O2 `lib` components.
+
+// ── Local helpers ────────────────────────────────────────────────────────────
+
+type SectionKey = "incidents" | "services" | "anomalies" | "recentEvents";
+
+interface Deferred<T> {
+  promise: Promise<T>;
+  resolve: (value: T) => void;
+}
+
+/** A promise whose settlement the test controls — lets one section hang while
+ *  the others resolve, which is how the interleaving tests below are staged. */
+function deferred<T>(): Deferred<T> {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((res) => {
+    resolve = res;
+  });
+  return { promise, resolve };
+}
+
+const mountOverviewTab = () =>
+  mount(OverviewTab, {
+    global: { plugins: [i18n, store, router] },
+  });
+
+/**
+ * `hasAnyData` / `isLoading` / `sectionState` are `<script setup>` bindings with
+ * no public API. Reading them is how we pin the state machine itself: a
+ * template-only assertion cannot tell "computed returns false" from "identifier
+ * was deleted and silently evaluates to undefined".
+ */
+const internals = (w: VueWrapper) =>
+  w.vm as unknown as {
+    hasAnyData: boolean;
+    isLoading: boolean;
+    sectionState: Record<SectionKey, { loading: boolean; loaded: boolean }>;
+  };
+
+describe("OverviewTab", () => {
+  let wrapper: VueWrapper;
+  let orgSeq = 0;
+  let originalZoConfig: Record<string, unknown>;
+  let originalFlags: { isEnterprise: string; isCloud: string };
+
+  const EMPTY_STATE = '[data-test="overview-all-clear-empty-state"]';
+  const RECENT_EVENTS = '[data-test="overview-recent-events-section"]';
+  const ANOMALIES = '[data-test="overview-anomalies-section"]';
+  const INCIDENTS = '[data-test="overview-incidents-section"]';
+  const SERVICES = '[data-test="overview-services-section"]';
+  const REFRESH_BTN = '[data-test="overview-refresh-btn-stub"]';
+
+  const skeletonOf = (section: SectionKey) => `[data-test="overview-skeleton-${section}"]`;
+
+  /**
+   * Every skeleton currently on screen, by section. Asserted against an exact
+   * array rather than `.exists() === false` per selector: a prefix query keeps
+   * working if the sections are renamed, so a typo'd selector can't quietly
+   * turn a "no skeleton" assertion into a vacuous pass.
+   */
+  const visibleSkeletons = () =>
+    wrapper
+      .findAll('[data-test^="overview-skeleton-"]')
+      .map((s) => s.attributes("data-test")?.replace("overview-skeleton-", ""));
+
+  /** Resolve every loader with an empty payload — the "no data" baseline. */
+  const givenNoData = () => {
+    vi.mocked(alertsService.getHistory).mockResolvedValue({
+      data: mockOverview.emptyAlertHistory,
+    } as never);
+    vi.mocked(anomalyService.list).mockResolvedValue({ data: [] } as never);
+    vi.mocked(anomalyService.getAllHistory).mockResolvedValue({
+      data: { configs: [] },
+    } as never);
+    vi.mocked(incidentsService.list).mockResolvedValue({
+      data: mockOverview.emptyIncidentList,
+    } as never);
+    vi.mocked(serviceGraphService.getCurrentTopology).mockResolvedValue({
+      data: mockOverview.emptyServiceGraphTopology,
+    } as never);
+  };
+
+  /** The org's stream lists by type; a type left out answers an empty list. */
+  const givenStreams = (byType: Record<string, Array<{ name: string; stream_type: string }>>) => {
+    vi.mocked(streamService.nameList).mockImplementation(((
+      _org: string,
+      type: string,
+      _schema: boolean,
+      offset = -1,
+      limit = -1,
+    ) => {
+      const all = byType[type] ?? [];
+      const list = limit > 0 ? all.slice(Math.max(offset, 0), Math.max(offset, 0) + limit) : all;
+      return Promise.resolve({ data: { list, total: all.length } });
+    }) as never);
+  };
+
+  /** Recent Events is the one section that renders on OSS and enterprise alike. */
+  const givenRecentEvents = () => {
+    vi.mocked(alertsService.getHistory).mockResolvedValue({
+      data: mockOverview.buildAlertHistory(),
+    } as never);
+  };
+
+  /** The deployment serves anomaly detection; the OSS build reports it off. */
+  const givenAnomalyDetectionOn = () =>
+    store.commit("setConfig", { ...store.state.zoConfig, anomaly_detection_enabled: true });
+
+  /** Make the anomalies fetch hang until the returned deferred is resolved. */
+  const givenAnomaliesHang = () => {
+    const pending = deferred<{ data: unknown[] }>();
+    vi.mocked(anomalyService.list).mockReturnValue(pending.promise as never);
+    return pending;
+  };
+
+  /** Make the recent-events fetch hang until the returned deferred is resolved. */
+  const givenRecentEventsHang = () => {
+    const pending = deferred<{ data: { hits: unknown[] } }>();
+    vi.mocked(alertsService.getHistory).mockReturnValue(pending.promise as never);
+    return pending;
+  };
+
+  beforeEach(() => {
+    originalZoConfig = { ...store.state.zoConfig };
+
+    // Pin the build flags to OSS. `config` is built from import.meta.env, and
+    // this repo's .env sets VITE_OPENOBSERVE_ENTERPRISE=true — so without this
+    // the suite would inherit whatever the local/CI .env happens to say and
+    // silently change which sections exist. The enterprise-gated branches get
+    // their own describe below, which opts in explicitly.
+    originalFlags = { isEnterprise: config.isEnterprise, isCloud: config.isCloud };
+    config.isEnterprise = "false";
+    config.isCloud = "false";
+
+    // OverviewTab caches anomaly history in a module-level Map keyed by org id.
+    // A unique org per test keeps that cache cold, so no test can inherit
+    // another's anomalies.
+    store.commit("setSelectedOrganization", {
+      ...store.state.selectedOrganization,
+      identifier: `overview-org-${++orgSeq}`,
+    });
+    // The time window is persisted to localStorage; drop it so every mount
+    // computes the same fresh relative window.
+    localStorage.removeItem("o2_overview_time");
+
+    givenNoData();
+    givenStreams({ logs: [{ name: "app", stream_type: "logs" }] });
+  });
+
+  afterEach(() => {
+    wrapper?.unmount();
+    store.commit("setConfig", originalZoConfig);
+    config.isEnterprise = originalFlags.isEnterprise;
+    config.isCloud = originalFlags.isCloud;
+    vi.clearAllMocks();
+  });
+
+  describe("alerts entry point under a license lock", () => {
+    it("locks the alerts card while alerts is locked", async () => {
+      store.commit("setConfig", { ...store.state.zoConfig, features: { alerts: "locked" } });
+      const push = vi.spyOn(router, "push");
+      wrapper = mountOverviewTab();
+      await flushPromises();
+
+      const card = wrapper.find('[data-test="overview-empty-alerts-card"]');
+      expect(card.attributes("aria-disabled")).toBe("true");
+      await card.trigger("click");
+      expect(push).not.toHaveBeenCalled();
+      push.mockRestore();
+    });
+  });
+
+  describe("signal entry points under a license lock", () => {
+    const LOGS_CARD = '[data-test="overview-empty-logs-card"]';
+    const TRACES_CARD = '[data-test="overview-empty-traces-card"]';
+
+    it("locks the Traces card and keeps Logs live while traces is locked", async () => {
+      store.commit("setConfig", { ...store.state.zoConfig, features: { traces: "locked" } });
+      const push = vi.spyOn(router, "push");
+      wrapper = mountOverviewTab();
+      await flushPromises();
+
+      expect(wrapper.find(TRACES_CARD).exists()).toBe(true);
+      expect(wrapper.find(TRACES_CARD).attributes("aria-disabled")).toBe("true");
+      expect(wrapper.find(TRACES_CARD).classes()).toContain("cursor-not-allowed");
+      await wrapper.find(TRACES_CARD).trigger("click");
+      expect(push).not.toHaveBeenCalled();
+
+      expect(wrapper.find(LOGS_CARD).attributes("aria-disabled")).toBeUndefined();
+      await wrapper.find(LOGS_CARD).trigger("click");
+      expect(push).toHaveBeenCalledWith(expect.objectContaining({ name: "logs" }));
+      push.mockRestore();
+    });
+
+    it("locks the Logs card while logs is locked", async () => {
+      store.commit("setConfig", { ...store.state.zoConfig, features: { logs: "locked" } });
+      const push = vi.spyOn(router, "push");
+      wrapper = mountOverviewTab();
+      await flushPromises();
+
+      expect(wrapper.find(LOGS_CARD).attributes("aria-disabled")).toBe("true");
+      await wrapper.find(LOGS_CARD).trigger("click");
+      expect(push).not.toHaveBeenCalled();
+      expect(wrapper.find(TRACES_CARD).attributes("aria-disabled")).toBeUndefined();
+      push.mockRestore();
+    });
+  });
+
+  describe("loaded with no data", () => {
+    beforeEach(async () => {
+      wrapper = mountOverviewTab();
+      await flushPromises();
+    });
+
+    it("should render the all-clear empty state when loading finished with no data", () => {
+      expect(internals(wrapper).isLoading).toBe(false);
+      expect(internals(wrapper).hasAnyData).toBe(false);
+      expect(wrapper.find(EMPTY_STATE).exists()).toBe(true);
+    });
+
+    it("should not render any skeleton when loading finished with no data", () => {
+      expect(visibleSkeletons()).toEqual([]);
+    });
+
+    it("should not render any content section when there is no data", () => {
+      expect(wrapper.find(RECENT_EVENTS).exists()).toBe(false);
+      expect(wrapper.find(ANOMALIES).exists()).toBe(false);
+    });
+  });
+
+  describe("the recent-events request", () => {
+    // Off every minute and 5-minute mark, so a rounded bound cannot pass for the exact one.
+    const NOW = Date.UTC(2026, 8, 23, 11, 44, 30);
+
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(NOW);
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it("should ask the server for the exact window, so the newest alerts are not cut off", async () => {
+      wrapper = mountOverviewTab();
+      await flushPromises();
+
+      expect(alertsService.getHistory).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.objectContaining({
+          start_time: (NOW - 15 * 60 * 1000) * 1000,
+          end_time: NOW * 1000,
+        }),
+      );
+    });
+  });
+
+  describe("first load with every section still in flight", () => {
+    let anomaliesPending: Deferred<{ data: unknown[] }>;
+    let recentEventsPending: Deferred<{ data: { hits: unknown[] } }>;
+
+    beforeEach(async () => {
+      // Recreated per test — a describe-scoped deferred would already be
+      // settled by the time the second test mounts.
+      givenAnomalyDetectionOn();
+      anomaliesPending = givenAnomaliesHang();
+      recentEventsPending = givenRecentEventsHang();
+      wrapper = mountOverviewTab();
+      await nextTick();
+    });
+
+    afterEach(() => {
+      anomaliesPending.resolve({ data: [] });
+      recentEventsPending.resolve({ data: { hits: [] } });
+    });
+
+    it("should render a skeleton for each pending section when nothing has landed yet", () => {
+      expect(internals(wrapper).isLoading).toBe(true);
+      expect(internals(wrapper).hasAnyData).toBe(false);
+      // incidents/services are enterprise-gated and absent on OSS.
+      expect(visibleSkeletons()).toEqual(["anomalies", "recentEvents"]);
+    });
+
+    it("should not render the empty state while the first load is in flight", () => {
+      expect(wrapper.find(EMPTY_STATE).exists()).toBe(false);
+    });
+  });
+
+  // ── The bug this block exists for ─────────────────────────────────────────
+  // The four datasets are fetched concurrently and land at different times. A
+  // single global placeholder gated on `hasAnyData` dies the moment the FIRST
+  // dataset arrives, so the sections still in flight go blank and then pop in.
+  // Each section must hold its own placeholder until its own data lands.
+  describe("sections resolve independently", () => {
+    let anomaliesPending: Deferred<{ data: unknown[] }>;
+
+    beforeEach(async () => {
+      // Recent events resolves immediately with rows; anomalies hangs.
+      givenAnomalyDetectionOn();
+      givenRecentEvents();
+      anomaliesPending = givenAnomaliesHang();
+      wrapper = mountOverviewTab();
+      await flushPromises();
+    });
+
+    afterEach(() => {
+      anomaliesPending.resolve({ data: [] });
+    });
+
+    it("should render the anomalies skeleton while anomalies are in flight and recent events have landed", () => {
+      // The exact user complaint: content and placeholder coexist. Under a
+      // global `isLoading && !hasAnyData` gate the arrival of recentEvents
+      // flips hasAnyData true and this skeleton vanishes.
+      expect(wrapper.find(RECENT_EVENTS).exists()).toBe(true);
+      expect(wrapper.find(RECENT_EVENTS).text()).toContain("High error rate");
+      expect(wrapper.find(skeletonOf("anomalies")).exists()).toBe(true);
+    });
+
+    it("should still be loading with data on screen while one section is pending", () => {
+      expect(internals(wrapper).isLoading).toBe(true);
+      expect(internals(wrapper).hasAnyData).toBe(true);
+    });
+
+    it("should not render a skeleton for the section that already landed", () => {
+      expect(visibleSkeletons()).toEqual(["anomalies"]);
+      expect(internals(wrapper).sectionState.recentEvents).toEqual({
+        loading: false,
+        loaded: true,
+      });
+      expect(internals(wrapper).sectionState.anomalies).toEqual({
+        loading: true,
+        loaded: false,
+      });
+    });
+
+    it("should swap the anomalies skeleton for its content when the fetch resolves", async () => {
+      vi.mocked(anomalyService.list).mockResolvedValue({
+        data: mockOverview.anomalyConfigs,
+      } as never);
+      vi.mocked(anomalyService.getAllHistory).mockResolvedValue({
+        data: mockOverview.buildAnomalyHistory(),
+      } as never);
+      anomaliesPending.resolve({ data: mockOverview.anomalyConfigs });
+      await flushPromises();
+
+      expect(visibleSkeletons()).toEqual([]);
+      expect(wrapper.find(ANOMALIES).exists()).toBe(true);
+      expect(wrapper.find(RECENT_EVENTS).exists()).toBe(true);
+    });
+  });
+
+  describe("a section that completed with an empty result", () => {
+    let anomaliesPending: Deferred<{ data: unknown[] }>;
+
+    beforeEach(async () => {
+      givenAnomalyDetectionOn();
+      givenRecentEvents();
+      anomaliesPending = givenAnomaliesHang();
+      wrapper = mountOverviewTab();
+      await flushPromises();
+    });
+
+    afterEach(() => {
+      anomaliesPending.resolve({ data: [] });
+    });
+
+    it("should not render a skeleton once the section resolves empty", async () => {
+      expect(wrapper.find(skeletonOf("anomalies")).exists()).toBe(true);
+
+      anomaliesPending.resolve({ data: [] });
+      await flushPromises();
+
+      // Empty is a legitimate answer — `loaded` is true, so it never
+      // re-skeletons even though the section renders nothing.
+      expect(internals(wrapper).sectionState.anomalies).toEqual({
+        loading: false,
+        loaded: true,
+      });
+      expect(wrapper.find(ANOMALIES).exists()).toBe(false);
+      expect(visibleSkeletons()).toEqual([]);
+    });
+  });
+
+  // ── The original regression ───────────────────────────────────────────────
+  // The skeleton is a first-load placeholder, not a refresh spinner. When it
+  // was gated on `isLoading` alone, refreshing with rows on screen rendered the
+  // skeleton BELOW them instead of standing in for them.
+  describe("refreshing with data already on screen", () => {
+    let pending: Deferred<{ data: { hits: unknown[] } }>;
+
+    beforeEach(async () => {
+      givenRecentEvents();
+      wrapper = mountOverviewTab();
+      await flushPromises();
+
+      // Second fetch never settles — freezes the component mid-refresh.
+      pending = givenRecentEventsHang();
+      await wrapper.find(REFRESH_BTN).trigger("click");
+      await nextTick();
+    });
+
+    afterEach(() => {
+      pending.resolve({ data: { hits: [] } });
+    });
+
+    it("should not render any skeleton when refreshing with data already on screen", () => {
+      expect(internals(wrapper).isLoading).toBe(true);
+      expect(internals(wrapper).hasAnyData).toBe(true);
+      expect(visibleSkeletons()).toEqual([]);
+    });
+
+    it("should keep the existing rows on screen while refreshing", () => {
+      expect(wrapper.find(RECENT_EVENTS).exists()).toBe(true);
+      expect(wrapper.find(RECENT_EVENTS).text()).toContain("High error rate");
+    });
+
+    it("should not render the empty state while refreshing with data on screen", () => {
+      expect(wrapper.find(EMPTY_STATE).exists()).toBe(false);
+    });
+
+    it("should pass the refresh loading state to the refresh button instead of a skeleton", () => {
+      const refreshBtn = wrapper.findComponent({ name: "ORefreshButton" });
+      expect(refreshBtn.exists()).toBe(true);
+      expect(refreshBtn.props("loading")).toBe(true);
+    });
+  });
+
+  // This is the ONLY arrangement that exercises the `!loaded` half of
+  // `isSectionPending`. A non-empty section renders its own `v-if` branch, so
+  // its `v-else-if` skeleton is unreachable no matter what the flag says — the
+  // section must be EMPTY (so the else-if is live) AND re-fetching. Anomalies
+  // can't be used: its cache short-circuits an unchanged window on refresh, so
+  // it never re-enters `loading`.
+  describe("refreshing a section that previously resolved empty", () => {
+    let recentEventsPending: Deferred<{ data: { hits: unknown[] } }>;
+
+    beforeEach(async () => {
+      // First load: anomalies has rows (so content is on screen), recent events
+      // legitimately empty.
+      givenAnomalyDetectionOn();
+      vi.mocked(anomalyService.list).mockResolvedValue({
+        data: mockOverview.anomalyConfigs,
+      } as never);
+      vi.mocked(anomalyService.getAllHistory).mockResolvedValue({
+        data: mockOverview.buildAnomalyHistory(),
+      } as never);
+      wrapper = mountOverviewTab();
+      await flushPromises();
+
+      // Refresh: the recent-events fetch hangs, leaving that empty section
+      // loading-but-already-loaded.
+      recentEventsPending = givenRecentEventsHang();
+      await wrapper.find(REFRESH_BTN).trigger("click");
+      await nextTick();
+    });
+
+    afterEach(() => {
+      recentEventsPending.resolve({ data: { hits: [] } });
+    });
+
+    it("should not re-render a skeleton for a section that already resolved empty", () => {
+      // Preconditions: anomalies holds content, recent events is empty.
+      expect(wrapper.find(ANOMALIES).exists()).toBe(true);
+      expect(wrapper.find(RECENT_EVENTS).exists()).toBe(false);
+
+      // Empty is a legitimate answer, so `loaded` stays true and the section
+      // must not fall back to its placeholder while re-fetching.
+      expect(internals(wrapper).sectionState.recentEvents).toEqual({
+        loading: true,
+        loaded: true,
+      });
+      expect(visibleSkeletons()).toEqual([]);
+    });
+  });
+
+  describe("placeholder and content are mutually exclusive", () => {
+    let pending: Deferred<{ data: { hits: unknown[] } }>;
+
+    beforeEach(() => {
+      pending = deferred<{ data: { hits: unknown[] } }>();
+    });
+
+    afterEach(() => {
+      pending.resolve({ data: { hits: [] } });
+    });
+
+    it("should never render a skeleton or the empty state alongside content across the refresh lifecycle", async () => {
+      givenRecentEvents();
+      wrapper = mountOverviewTab();
+      await flushPromises();
+
+      // Phase 1 — loaded with data: content only.
+      expect(wrapper.find(RECENT_EVENTS).exists()).toBe(true);
+      expect(visibleSkeletons()).toEqual([]);
+      expect(wrapper.find(EMPTY_STATE).exists()).toBe(false);
+
+      // Phase 2 — refreshing with data: still content only.
+      vi.mocked(alertsService.getHistory).mockReturnValue(pending.promise as never);
+      await wrapper.find(REFRESH_BTN).trigger("click");
+      await nextTick();
+      expect(wrapper.find(RECENT_EVENTS).exists()).toBe(true);
+      expect(visibleSkeletons()).toEqual([]);
+      expect(wrapper.find(EMPTY_STATE).exists()).toBe(false);
+
+      // Phase 3 — refresh returns nothing: empty state replaces the content.
+      pending.resolve({ data: { hits: [] } });
+      await flushPromises();
+      expect(wrapper.find(RECENT_EVENTS).exists()).toBe(false);
+      expect(visibleSkeletons()).toEqual([]);
+      expect(wrapper.find(EMPTY_STATE).exists()).toBe(true);
+    });
+  });
+
+  describe("hasAnyData sources", () => {
+    it("should count anomalies as data when the anomaly history returns hits", async () => {
+      givenAnomalyDetectionOn();
+      vi.mocked(anomalyService.list).mockResolvedValue({
+        data: mockOverview.anomalyConfigs,
+      } as never);
+      vi.mocked(anomalyService.getAllHistory).mockResolvedValue({
+        data: mockOverview.buildAnomalyHistory(),
+      } as never);
+
+      wrapper = mountOverviewTab();
+      await flushPromises();
+
+      expect(internals(wrapper).hasAnyData).toBe(true);
+      expect(wrapper.find(ANOMALIES).exists()).toBe(true);
+      expect(wrapper.find(ANOMALIES).text()).toContain("Checkout latency anomaly");
+      expect(wrapper.find(EMPTY_STATE).exists()).toBe(false);
+      expect(visibleSkeletons()).toEqual([]);
+    });
+
+    it("should not count a failed alert history fetch as data", async () => {
+      vi.mocked(alertsService.getHistory).mockRejectedValue(new Error("history unavailable"));
+
+      wrapper = mountOverviewTab();
+      await flushPromises();
+
+      expect(internals(wrapper).hasAnyData).toBe(false);
+      expect(wrapper.find(RECENT_EVENTS).exists()).toBe(false);
+      expect(wrapper.find(EMPTY_STATE).exists()).toBe(false);
+      // A rejected fetch must still mark the section loaded, or it skeletons
+      // forever.
+      expect(internals(wrapper).sectionState.recentEvents).toEqual({
+        loading: false,
+        loaded: true,
+      });
+      expect(visibleSkeletons()).toEqual([]);
+    });
+  });
+
+  // Incidents/Services are gated behind the `incidents` FeatureKey (shared by
+  // both — Services is the service-graph half of the same bundle). On a build
+  // that doesn't unlock it, the real content is replaced by a locked
+  // placeholder card, not omitted outright — this pins that it's still
+  // discoverable from OSS rather than silently absent.
+  describe("locked sections on a build without the incidents license", () => {
+    const INCIDENTS_LOCKED = '[data-test="overview-incidents-locked"]';
+    const SERVICES_LOCKED = '[data-test="overview-services-locked"]';
+
+    it("should show a locked placeholder for Incidents and Services instead of hiding them", async () => {
+      wrapper = mountOverviewTab();
+      await flushPromises();
+
+      expect(wrapper.find(INCIDENTS).exists()).toBe(false);
+      expect(wrapper.find(SERVICES).exists()).toBe(false);
+      expect(wrapper.find(INCIDENTS_LOCKED).exists()).toBe(true);
+      expect(wrapper.find(SERVICES_LOCKED).exists()).toBe(true);
+      expect(wrapper.find(INCIDENTS_LOCKED).text()).toContain(
+        i18n.global.t("enterpriseFeature.pitch.incidents"),
+      );
+      expect(wrapper.find(SERVICES_LOCKED).text()).toContain(
+        i18n.global.t("enterpriseFeature.pitch.incidents"),
+      );
+    });
+
+    it("should never fetch incidents/services data when the feature is locked", async () => {
+      wrapper = mountOverviewTab();
+      await flushPromises();
+
+      expect(incidentsService.list).not.toHaveBeenCalled();
+      expect(serviceGraphService.getCurrentTopology).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("license-locked incidents and anomaly sections", () => {
+    it("renders the locked cards with the reason and no upgrade dialog", async () => {
+      config.isEnterprise = "true";
+      store.commit("setConfig", {
+        ...store.state.zoConfig,
+        incidents_enabled: false,
+        anomaly_detection_enabled: false,
+        features: { incidents: "locked", anomaly_detection: "locked" },
+      });
+      wrapper = mountOverviewTab();
+      await flushPromises();
+
+      const incidents = wrapper.find('[data-test="overview-incidents-locked"]');
+      const anomalies = wrapper.find('[data-test="overview-anomalies-locked"]');
+      expect(incidents.exists()).toBe(true);
+      expect(anomalies.exists()).toBe(true);
+      expect(incidents.text()).not.toContain(i18n.global.t("enterpriseFeature.pitch.incidents"));
+      expect(incidents.text()).toContain("Locked: needs");
+    });
+  });
+
+  describe("license-locked alerts and anomaly detection", () => {
+    const lockFeatures = (features: Record<string, string>) =>
+      store.commit("setConfig", {
+        ...store.state.zoConfig,
+        anomaly_detection_enabled: true,
+        features,
+      });
+
+    it("should request neither alert history nor anomalies when both are locked", async () => {
+      lockFeatures({ alerts: "locked", anomaly_detection: "locked" });
+      givenRecentEvents();
+      wrapper = mountOverviewTab();
+      await flushPromises();
+
+      expect(alertsService.getHistory).not.toHaveBeenCalled();
+      expect(anomalyService.list).not.toHaveBeenCalled();
+      expect(anomalyService.getAllHistory).not.toHaveBeenCalled();
+      expect(wrapper.find(RECENT_EVENTS).exists()).toBe(false);
+      expect(wrapper.find('[data-test="overview-load-error-empty-state"]').exists()).toBe(false);
+    });
+
+    it("should load alert history and anomalies when both are enabled", async () => {
+      lockFeatures({ alerts: "enabled", anomaly_detection: "enabled" });
+      givenRecentEvents();
+      wrapper = mountOverviewTab();
+      await flushPromises();
+
+      expect(alertsService.getHistory).toHaveBeenCalled();
+      expect(anomalyService.list).toHaveBeenCalled();
+      expect(wrapper.find(RECENT_EVENTS).exists()).toBe(true);
+    });
+  });
+
+  describe("a build without anomaly detection", () => {
+    it("should not request anomalies when the build reports anomaly detection off", async () => {
+      config.isEnterprise = "false";
+      store.commit("setConfig", {
+        ...store.state.zoConfig,
+        anomaly_detection_enabled: false,
+        features: { incidents: "locked", oncall: "locked" },
+      });
+      givenRecentEvents();
+      wrapper = mountOverviewTab();
+      await flushPromises();
+
+      expect(anomalyService.list).not.toHaveBeenCalled();
+      expect(anomalyService.getAllHistory).not.toHaveBeenCalled();
+      expect(alertsService.getHistory).toHaveBeenCalled();
+      expect(wrapper.find(RECENT_EVENTS).exists()).toBe(true);
+    });
+
+    it("should request anomalies when the config reports anomaly detection on after mount", async () => {
+      givenRecentEvents();
+      wrapper = mountOverviewTab();
+      await flushPromises();
+      expect(anomalyService.list).not.toHaveBeenCalled();
+
+      givenAnomalyDetectionOn();
+      await flushPromises();
+
+      expect(anomalyService.list).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe("services under a traces license lock", () => {
+    const SERVICES_LOCKED = '[data-test="overview-services-locked"]';
+
+    beforeEach(() => {
+      config.isEnterprise = "true";
+      store.commit("setConfig", {
+        ...store.state.zoConfig,
+        incidents_enabled: true,
+        features: { traces: "locked" },
+      });
+    });
+
+    it("locks Services with the reason and never requests the topology", async () => {
+      wrapper = mountOverviewTab();
+      await flushPromises();
+
+      expect(serviceGraphService.getCurrentTopology).not.toHaveBeenCalled();
+      expect(wrapper.find(SERVICES_LOCKED).text()).toContain("Locked: needs");
+      expect(wrapper.find('[data-test="overview-load-error-empty-state"]').exists()).toBe(false);
+    });
+
+    it("does not open the upgrade dialog from the locked Services row", async () => {
+      wrapper = mountOverviewTab();
+      await flushPromises();
+
+      const row = wrapper.find(SERVICES_LOCKED).find(".rounded-default");
+      await row.trigger("click");
+
+      expect(row.classes()).not.toContain("cursor-pointer");
+
+      expect(upgradeDialogOpen).not.toHaveBeenCalled();
+    });
+
+    it("does not claim all clear for what the license kept it from checking", async () => {
+      wrapper = mountOverviewTab();
+      await flushPromises();
+
+      const hero = wrapper.find(EMPTY_STATE);
+      expect(hero.text()).toContain(i18n.global.t("overview.allClearPartial"));
+      expect(hero.text()).toContain(i18n.global.t("overview.areaServices"));
+      expect(hero.text()).not.toContain(i18n.global.t("overview.allClear"));
+    });
+  });
+
+  describe("enterprise sections", () => {
+    beforeEach(() => {
+      // `config` is a plain object read by `incidentsAccess` (useLockedAffordance)
+      // on first render; flipping it before mount is the only way to reach the
+      // enterprise-gated branches. The outer afterEach restores it.
+      config.isEnterprise = "true";
+      store.commit("setConfig", {
+        ...store.state.zoConfig,
+        incidents_enabled: true,
+      });
+    });
+
+    it("should count incidents as data when the incident list returns rows", async () => {
+      vi.mocked(incidentsService.list).mockResolvedValue({
+        data: mockOverview.buildIncidentList(),
+      } as never);
+
+      wrapper = mountOverviewTab();
+      await flushPromises();
+
+      expect(internals(wrapper).hasAnyData).toBe(true);
+      expect(wrapper.find(INCIDENTS).exists()).toBe(true);
+      expect(wrapper.find(INCIDENTS).text()).toContain("Checkout service degraded");
+      expect(wrapper.find(EMPTY_STATE).exists()).toBe(false);
+      expect(visibleSkeletons()).toEqual([]);
+    });
+
+    it("should count services as data when the topology returns nodes", async () => {
+      vi.mocked(serviceGraphService.getCurrentTopology).mockResolvedValue({
+        data: mockOverview.serviceGraphTopology,
+      } as never);
+
+      wrapper = mountOverviewTab();
+      await flushPromises();
+
+      expect(internals(wrapper).hasAnyData).toBe(true);
+      expect(wrapper.find(SERVICES).exists()).toBe(true);
+      expect(wrapper.find(EMPTY_STATE).exists()).toBe(false);
+      expect(visibleSkeletons()).toEqual([]);
+    });
+
+    it("should render only the incidents skeleton when the incident list alone is in flight", async () => {
+      const pending = deferred<{ data: { incidents: unknown[] } }>();
+      vi.mocked(incidentsService.list).mockReturnValue(pending.promise as never);
+      vi.mocked(serviceGraphService.getCurrentTopology).mockResolvedValue({
+        data: mockOverview.serviceGraphTopology,
+      } as never);
+
+      wrapper = mountOverviewTab();
+      await flushPromises();
+
+      // Services landed and render content; incidents still holds its shape.
+      expect(visibleSkeletons()).toEqual(["incidents"]);
+      expect(wrapper.find(SERVICES).exists()).toBe(true);
+
+      pending.resolve({ data: { incidents: [] } });
+      await flushPromises();
+      expect(visibleSkeletons()).toEqual([]);
+    });
+
+    it("should render only the services skeleton when the topology alone is in flight", async () => {
+      const pending = deferred<{ data: { nodes: unknown[]; edges: unknown[] } }>();
+      vi.mocked(serviceGraphService.getCurrentTopology).mockReturnValue(pending.promise as never);
+      vi.mocked(incidentsService.list).mockResolvedValue({
+        data: mockOverview.buildIncidentList(),
+      } as never);
+
+      wrapper = mountOverviewTab();
+      await flushPromises();
+
+      expect(visibleSkeletons()).toEqual(["services"]);
+      expect(wrapper.find(INCIDENTS).exists()).toBe(true);
+
+      pending.resolve({ data: { nodes: [], edges: [] } });
+      await flushPromises();
+      expect(visibleSkeletons()).toEqual([]);
+    });
+  });
+  describe("load failures", () => {
+    const LOAD_ERROR = '[data-test="overview-load-error-empty-state"]';
+    const RETRY_CARD = '[data-test="overview-load-error-retry-card"]';
+    const NO_ACCESS = '[data-test="overview-no-access-empty-state"]';
+    const SECTION_ERROR = '[data-test$="-load-error"]';
+    const forbidden = () => Object.assign(new Error("forbidden"), { response: { status: 403 } });
+    const serverError = () => Object.assign(new Error("boom"), { response: { status: 500 } });
+    const refreshLastRun = () =>
+      wrapper.findComponent({ name: "ORefreshButton" }).props("lastRunAt") as number | null;
+
+    const givenEnterprise = (flagOn: boolean) => {
+      config.isEnterprise = "true";
+      store.commit("setConfig", {
+        ...store.state.zoConfig,
+        incidents_enabled: true,
+        anomaly_detection_enabled: true,
+        restricted_routes_on_empty_data: flagOn,
+      });
+    };
+    const givenEverySectionFails = (err: () => Error) => {
+      vi.mocked(alertsService.getHistory).mockRejectedValue(err());
+      vi.mocked(anomalyService.list).mockRejectedValue(err());
+      vi.mocked(incidentsService.list).mockRejectedValue(err());
+      vi.mocked(serviceGraphService.getCurrentTopology).mockRejectedValue(err());
+    };
+
+    it("should show load-error with Retry, not all clear, when the only OSS section fails", async () => {
+      vi.mocked(alertsService.getHistory).mockRejectedValue(serverError());
+
+      wrapper = mountOverviewTab();
+      await flushPromises();
+
+      expect(wrapper.find(LOAD_ERROR).exists()).toBe(true);
+      expect(wrapper.find(RETRY_CARD).exists()).toBe(true);
+      expect(wrapper.find(EMPTY_STATE).exists()).toBe(false);
+      expect(refreshLastRun()).toBeNull();
+    });
+
+    it("should show load-error in every edition with the flag off when every section fails", async () => {
+      givenEnterprise(false);
+      givenEverySectionFails(serverError);
+
+      wrapper = mountOverviewTab();
+      await flushPromises();
+
+      expect(wrapper.find(LOAD_ERROR).exists()).toBe(true);
+      expect(wrapper.find(EMPTY_STATE).exists()).toBe(false);
+      expect(wrapper.findAll(SECTION_ERROR)).toHaveLength(0);
+    });
+
+    it("should reload every section when Retry is clicked", async () => {
+      givenEnterprise(false);
+      givenEverySectionFails(serverError);
+      wrapper = mountOverviewTab();
+      await flushPromises();
+      vi.mocked(alertsService.getHistory).mockClear();
+      givenNoData();
+
+      await wrapper.find(RETRY_CARD).trigger("click");
+      await flushPromises();
+
+      expect(alertsService.getHistory).toHaveBeenCalledTimes(1);
+      expect(wrapper.find(LOAD_ERROR).exists()).toBe(false);
+      expect(wrapper.find(EMPTY_STATE).exists()).toBe(true);
+      expect(refreshLastRun()).not.toBeNull();
+    });
+
+    it("should show one section error, never all clear or the full-page error, when one section fails", async () => {
+      givenEnterprise(false);
+      vi.mocked(incidentsService.list).mockRejectedValue(serverError());
+
+      wrapper = mountOverviewTab();
+      await flushPromises();
+
+      const errors = wrapper.findAll(SECTION_ERROR);
+      expect(errors.map((e) => e.attributes("data-test"))).toEqual([
+        "overview-incidents-load-error",
+      ]);
+      expect(wrapper.find(LOAD_ERROR).exists()).toBe(false);
+      expect(wrapper.find(EMPTY_STATE).exists()).toBe(false);
+      expect(refreshLastRun()).not.toBeNull();
+    });
+
+    it("should keep loaded rows beside the failed section and retry every section from its button", async () => {
+      givenEnterprise(false);
+      givenRecentEvents();
+      vi.mocked(anomalyService.list).mockRejectedValue(serverError());
+
+      wrapper = mountOverviewTab();
+      await flushPromises();
+
+      expect(wrapper.find(RECENT_EVENTS).exists()).toBe(true);
+      expect(wrapper.find('[data-test="overview-anomalies-load-error"]').exists()).toBe(true);
+      vi.mocked(alertsService.getHistory).mockClear();
+      vi.mocked(anomalyService.list).mockResolvedValue({ data: [] } as never);
+
+      await wrapper.find('[data-test="overview-anomalies-load-error-retry-btn"]').trigger("click");
+      await flushPromises();
+
+      expect(alertsService.getHistory).toHaveBeenCalledTimes(1);
+      expect(wrapper.find('[data-test="overview-anomalies-load-error"]').exists()).toBe(false);
+    });
+
+    it("should count a 403 as a failure and never show no-access with the flag off", async () => {
+      givenEnterprise(false);
+      givenEverySectionFails(forbidden);
+
+      wrapper = mountOverviewTab();
+      await flushPromises();
+
+      expect(wrapper.find(LOAD_ERROR).exists()).toBe(true);
+      expect(wrapper.find(NO_ACCESS).exists()).toBe(false);
+      expect(wrapper.find(EMPTY_STATE).exists()).toBe(false);
+    });
+
+    it("should show the no-access state without the toolbar when every section answers 403 with the flag on", async () => {
+      givenEnterprise(true);
+      givenEverySectionFails(forbidden);
+
+      wrapper = mountOverviewTab();
+      await flushPromises();
+
+      expect(wrapper.find(NO_ACCESS).exists()).toBe(true);
+      expect(wrapper.find(LOAD_ERROR).exists()).toBe(false);
+      expect(wrapper.find(REFRESH_BTN).exists()).toBe(false);
+    });
+
+    it("should show load-error, not no-access, when 403s mix with other failures and the flag is on", async () => {
+      givenEnterprise(true);
+      givenEverySectionFails(forbidden);
+      vi.mocked(alertsService.getHistory).mockRejectedValue(serverError());
+
+      wrapper = mountOverviewTab();
+      await flushPromises();
+
+      expect(wrapper.find(LOAD_ERROR).exists()).toBe(true);
+      expect(wrapper.find(NO_ACCESS).exists()).toBe(false);
+    });
+  });
+
+  describe("monitoring state with the empty-data flag on", () => {
+    const NOT_MONITORED = '[data-test="overview-not-monitored-empty-state"]';
+    const summaryWithAlerts = (count: number) => ({
+      data: { alerts: { num_realtime: count, num_scheduled: 0 } },
+    });
+
+    beforeEach(() => {
+      store.commit("setConfig", {
+        ...store.state.zoConfig,
+        anomaly_detection_enabled: true,
+        restricted_routes_on_empty_data: true,
+      });
+    });
+
+    it("should say nothing is watched yet when the org has no alert and no anomaly check", async () => {
+      vi.mocked(organizationsService.get_organization_summary).mockResolvedValue(
+        summaryWithAlerts(0) as never,
+      );
+
+      wrapper = mountOverviewTab();
+      await flushPromises();
+
+      expect(wrapper.find(NOT_MONITORED).exists()).toBe(true);
+      expect(wrapper.find(EMPTY_STATE).exists()).toBe(false);
+      expect(wrapper.find('[data-test="overview-not-monitored-alert-card"]').exists()).toBe(true);
+      expect(wrapper.find('[data-test="overview-not-monitored-anomaly-card"]').exists()).toBe(true);
+      expect(wrapper.find('[data-test="overview-not-monitored-logs-card"]').exists()).toBe(true);
+    });
+
+    it("should show all clear with the scoped sentence once one alert exists", async () => {
+      vi.mocked(organizationsService.get_organization_summary).mockResolvedValue(
+        summaryWithAlerts(1) as never,
+      );
+
+      wrapper = mountOverviewTab();
+      await flushPromises();
+
+      expect(wrapper.find(NOT_MONITORED).exists()).toBe(false);
+      expect(wrapper.find(EMPTY_STATE).text()).toContain(
+        "No open incidents, anomalies or degraded services in the selected time range.",
+      );
+      expect(wrapper.find(EMPTY_STATE).text()).not.toContain("looks healthy");
+    });
+
+    it("should show load-error with Retry, never all clear or nothing watched, when only the summary fails", async () => {
+      vi.mocked(organizationsService.get_organization_summary).mockRejectedValue(
+        Object.assign(new Error("boom"), { response: { status: 500 } }),
+      );
+
+      wrapper = mountOverviewTab();
+      await flushPromises();
+
+      expect(wrapper.find('[data-test="overview-load-error-empty-state"]').exists()).toBe(true);
+      expect(wrapper.find('[data-test="overview-load-error-retry-card"]').exists()).toBe(true);
+      expect(wrapper.find(EMPTY_STATE).exists()).toBe(false);
+      expect(wrapper.find(NOT_MONITORED).exists()).toBe(false);
+      expect(wrapper.findComponent({ name: "ORefreshButton" }).props("lastRunAt")).toBeNull();
+    });
+
+    it("should read the summary again on Retry and settle on nothing watched", async () => {
+      vi.mocked(organizationsService.get_organization_summary).mockRejectedValueOnce(
+        new Error("boom"),
+      );
+      vi.mocked(organizationsService.get_organization_summary).mockResolvedValue(
+        summaryWithAlerts(0) as never,
+      );
+      wrapper = mountOverviewTab();
+      await flushPromises();
+
+      await wrapper.find('[data-test="overview-load-error-retry-card"]').trigger("click");
+      await flushPromises();
+
+      expect(organizationsService.get_organization_summary).toHaveBeenCalledTimes(2);
+      expect(wrapper.find('[data-test="overview-load-error-empty-state"]').exists()).toBe(false);
+      expect(wrapper.find(NOT_MONITORED).exists()).toBe(true);
+    });
+
+    it("should keep rows on screen when only the summary fails", async () => {
+      givenRecentEvents();
+      vi.mocked(organizationsService.get_organization_summary).mockRejectedValue(new Error("boom"));
+
+      wrapper = mountOverviewTab();
+      await flushPromises();
+
+      expect(wrapper.find(RECENT_EVENTS).exists()).toBe(true);
+      expect(wrapper.find('[data-test="overview-load-error-empty-state"]').exists()).toBe(false);
+    });
+
+    it("should not read the org summary with the flag off", async () => {
+      store.commit("setConfig", {
+        ...store.state.zoConfig,
+        restricted_routes_on_empty_data: false,
+      });
+
+      wrapper = mountOverviewTab();
+      await flushPromises();
+
+      expect(organizationsService.get_organization_summary).not.toHaveBeenCalled();
+      expect(wrapper.find(NOT_MONITORED).exists()).toBe(false);
+      expect(wrapper.find(EMPTY_STATE).exists()).toBe(true);
+    });
+  });
+
+  describe("an org with no user streams and the flag off", () => {
+    const HERO = '[data-test="home-first-data-hero"]';
+    const LOAD_ERROR = '[data-test="overview-load-error-empty-state"]';
+    const RETRY_CARD = '[data-test="overview-load-error-retry-card"]';
+    const serverError = () => Object.assign(new Error("boom"), { response: { status: 500 } });
+    const internalOnly = {
+      logs: [
+        { name: "usage", stream_type: "logs" },
+        { name: "_o2_ingest_rejections", stream_type: "logs" },
+      ],
+      metrics: [{ name: "audit", stream_type: "metrics" }],
+    };
+    const refreshLastRun = () =>
+      wrapper.findComponent({ name: "ORefreshButton" }).props("lastRunAt") as number | null;
+
+    beforeEach(() => {
+      store.commit("setConfig", {
+        ...store.state.zoConfig,
+        restricted_routes_on_empty_data: false,
+      });
+      store.commit("setSelectedOrganization", {
+        ...store.state.selectedOrganization,
+        label: "Acme Prod",
+      });
+      givenStreams(internalOnly);
+    });
+
+    it("should show the no-data hero with the flag-off sentence instead of all clear", async () => {
+      wrapper = mountOverviewTab();
+      await flushPromises();
+
+      expect(wrapper.find(EMPTY_STATE).exists()).toBe(false);
+      const hero = wrapper.find(HERO);
+      expect(hero.exists()).toBe(true);
+      expect(hero.text()).toContain("Start sending data to OpenObserve");
+      expect(hero.text()).toContain(
+        "There's no data in Acme Prod yet. Alerts and recent events show here once it arrives. Pick how you want to start.",
+      );
+      for (const id of ["logs-card", "traces-card", "metrics-card", "otel-btn", "kubernetes-btn"]) {
+        expect(wrapper.find(`[data-test="home-no-data-${id}"]`).exists()).toBe(true);
+      }
+      expect(wrapper.find('[data-test="home-no-data-all-sources-link"]').exists()).toBe(true);
+      expect(wrapper.find('[data-test^="first-event-status"]').exists()).toBe(false);
+      expect(wrapper.find('[data-test="first-data-panel"]').exists()).toBe(false);
+    });
+
+    it("should keep the toolbar with a fresh refresh run beside the hero", async () => {
+      wrapper = mountOverviewTab();
+      await flushPromises();
+
+      expect(wrapper.find(REFRESH_BTN).exists()).toBe(true);
+      expect(refreshLastRun()).not.toBeNull();
+    });
+
+    it("should ask nothing when the first-data notice already probed every type empty", async () => {
+      const org = store.state.selectedOrganization.identifier;
+      for (const type of ["logs", "metrics", "traces", "profiles"]) {
+        queryClient.setQueryData(streamProbeQuery(org, type).queryKey, { list: [], total: 0 });
+      }
+
+      wrapper = mountOverviewTab();
+      await flushPromises();
+
+      expect(streamService.nameList).not.toHaveBeenCalled();
+      expect(wrapper.find(HERO).exists()).toBe(true);
+    });
+
+    it("should ask nothing and keep all clear when the notice recorded data for the org", async () => {
+      const org = store.state.selectedOrganization.identifier;
+      localStorage.setItem(
+        firstDataStorageKey(org),
+        JSON.stringify({ lastVisit: Date.now(), hadData: true }),
+      );
+
+      wrapper = mountOverviewTab();
+      await flushPromises();
+      localStorage.removeItem(firstDataStorageKey(org));
+
+      expect(streamService.nameList).not.toHaveBeenCalled();
+      expect(wrapper.find(EMPTY_STATE).exists()).toBe(true);
+      expect(wrapper.find(HERO).exists()).toBe(false);
+    });
+
+    it("should answer a later load from the cache, never a new request", async () => {
+      wrapper = mountOverviewTab();
+      await flushPromises();
+      const first = vi.mocked(streamService.nameList).mock.calls.length;
+      expect(first).toBeGreaterThan(0);
+
+      wrapper.findComponent({ name: "DateTime" }).vm.$emit("on:date-change", {
+        startTime: 1,
+        endTime: 2,
+        relativeTimePeriod: "1h",
+      });
+      await flushPromises();
+
+      expect(streamService.nameList).toHaveBeenCalledTimes(first);
+      expect(wrapper.find(HERO).exists()).toBe(true);
+    });
+
+    it("should keep all clear when a page of internal streams leaves the rest unread", async () => {
+      const many = Array.from({ length: 25 }, (_, i) => ({
+        name: `_o2_s${i}`,
+        stream_type: "logs",
+      }));
+      givenStreams({ logs: many });
+
+      wrapper = mountOverviewTab();
+      await flushPromises();
+
+      expect(wrapper.find(EMPTY_STATE).exists()).toBe(true);
+      expect(wrapper.find(HERO).exists()).toBe(false);
+    });
+
+    it("should re-read the lists on Refresh and show all clear once a user stream arrived", async () => {
+      wrapper = mountOverviewTab();
+      await flushPromises();
+      expect(wrapper.find(HERO).exists()).toBe(true);
+      givenStreams({ ...internalOnly, traces: [{ name: "default", stream_type: "traces" }] });
+
+      await wrapper.find(REFRESH_BTN).trigger("click");
+      await flushPromises();
+
+      expect(wrapper.find(HERO).exists()).toBe(false);
+      expect(wrapper.find(EMPTY_STATE).exists()).toBe(true);
+    });
+
+    it("should keep all clear unchanged for an org that has a user stream", async () => {
+      givenStreams({ ...internalOnly, logs: [{ name: "app", stream_type: "logs" }] });
+
+      wrapper = mountOverviewTab();
+      await flushPromises();
+
+      expect(wrapper.find(EMPTY_STATE).exists()).toBe(true);
+      expect(wrapper.find(HERO).exists()).toBe(false);
+    });
+
+    it("should keep all clear when a stream list answers 403", async () => {
+      vi.mocked(streamService.nameList).mockRejectedValue(
+        Object.assign(new Error("forbidden"), { response: { status: 403 } }),
+      );
+
+      wrapper = mountOverviewTab();
+      await flushPromises();
+
+      expect(wrapper.find(EMPTY_STATE).exists()).toBe(true);
+      expect(wrapper.find(HERO).exists()).toBe(false);
+      expect(wrapper.find(LOAD_ERROR).exists()).toBe(false);
+      expect(refreshLastRun()).not.toBeNull();
+    });
+
+    it("should show load-error with Retry, not all clear, when a stream probe hits a network error", async () => {
+      vi.mocked(streamService.nameList).mockRejectedValue(new Error("Network Error"));
+
+      wrapper = mountOverviewTab();
+      await flushPromises();
+
+      expect(wrapper.find(LOAD_ERROR).exists()).toBe(true);
+      expect(wrapper.find(RETRY_CARD).exists()).toBe(true);
+      expect(wrapper.find(EMPTY_STATE).exists()).toBe(false);
+      expect(wrapper.find(HERO).exists()).toBe(false);
+      expect(refreshLastRun()).toBeNull();
+    });
+
+    it("should show load-error, not all clear, when a stream probe answers 500", async () => {
+      vi.mocked(streamService.nameList).mockRejectedValue(serverError());
+
+      wrapper = mountOverviewTab();
+      await flushPromises();
+
+      expect(wrapper.find(LOAD_ERROR).exists()).toBe(true);
+      expect(wrapper.find(EMPTY_STATE).exists()).toBe(false);
+      expect(wrapper.find(HERO).exists()).toBe(false);
+      expect(refreshLastRun()).toBeNull();
+    });
+
+    it("should show load-error when only one type's probe answers 500 and the others are empty", async () => {
+      const answer = vi.mocked(streamService.nameList).getMockImplementation()!;
+      vi.mocked(streamService.nameList).mockImplementation(((org: string, type: string, ...rest) =>
+        type === "traces" ? Promise.reject(serverError()) : answer(org, type, ...rest)) as never);
+
+      wrapper = mountOverviewTab();
+      await flushPromises();
+
+      expect(wrapper.find(LOAD_ERROR).exists()).toBe(true);
+      expect(wrapper.find(EMPTY_STATE).exists()).toBe(false);
+    });
+
+    it("should keep all clear when one probe fails but another type has a user stream", async () => {
+      givenStreams({ ...internalOnly, logs: [{ name: "app", stream_type: "logs" }] });
+      const answer = vi.mocked(streamService.nameList).getMockImplementation()!;
+      vi.mocked(streamService.nameList).mockImplementation(((org: string, type: string, ...rest) =>
+        type === "traces" ? Promise.reject(serverError()) : answer(org, type, ...rest)) as never);
+
+      wrapper = mountOverviewTab();
+      await flushPromises();
+
+      expect(wrapper.find(EMPTY_STATE).exists()).toBe(true);
+      expect(wrapper.find(LOAD_ERROR).exists()).toBe(false);
+    });
+
+    it("should re-run the probes on Retry and show the hero once they answer empty", async () => {
+      vi.mocked(streamService.nameList).mockRejectedValue(serverError());
+      wrapper = mountOverviewTab();
+      await flushPromises();
+      expect(wrapper.find(LOAD_ERROR).exists()).toBe(true);
+      givenStreams(internalOnly);
+      const before = vi.mocked(streamService.nameList).mock.calls.length;
+
+      await wrapper.find(RETRY_CARD).trigger("click");
+      await flushPromises();
+
+      expect(vi.mocked(streamService.nameList).mock.calls.length).toBeGreaterThan(before);
+      expect(wrapper.find(LOAD_ERROR).exists()).toBe(false);
+      expect(wrapper.find(HERO).exists()).toBe(true);
+      expect(refreshLastRun()).not.toBeNull();
+    });
+
+    it("should re-run the probes on Retry and show all clear once a user stream is found", async () => {
+      vi.mocked(streamService.nameList).mockRejectedValue(new Error("Network Error"));
+      wrapper = mountOverviewTab();
+      await flushPromises();
+      expect(wrapper.find(LOAD_ERROR).exists()).toBe(true);
+      givenStreams({ ...internalOnly, metrics: [{ name: "cpu", stream_type: "metrics" }] });
+
+      await wrapper.find(RETRY_CARD).trigger("click");
+      await flushPromises();
+
+      expect(wrapper.find(LOAD_ERROR).exists()).toBe(false);
+      expect(wrapper.find(EMPTY_STATE).exists()).toBe(true);
+      expect(wrapper.find(HERO).exists()).toBe(false);
+    });
+
+    it("should show rows and no load-error when a section has rows, even if the probes would fail", async () => {
+      givenRecentEvents();
+      vi.mocked(streamService.nameList).mockRejectedValue(serverError());
+
+      wrapper = mountOverviewTab();
+      await flushPromises();
+
+      expect(wrapper.find(RECENT_EVENTS).exists()).toBe(true);
+      expect(wrapper.find(LOAD_ERROR).exists()).toBe(false);
+    });
+
+    it("should show rows and never ask for the stream lists when a section has rows", async () => {
+      givenRecentEvents();
+
+      wrapper = mountOverviewTab();
+      await flushPromises();
+
+      expect(wrapper.find(RECENT_EVENTS).exists()).toBe(true);
+      expect(wrapper.find(HERO).exists()).toBe(false);
+      expect(streamService.nameList).not.toHaveBeenCalled();
+    });
+
+    it("should let load-error win over the hero when every section fails", async () => {
+      vi.mocked(alertsService.getHistory).mockRejectedValue(new Error("boom"));
+
+      wrapper = mountOverviewTab();
+      await flushPromises();
+
+      expect(wrapper.find(LOAD_ERROR).exists()).toBe(true);
+      expect(wrapper.find(HERO).exists()).toBe(false);
+    });
+
+    it("should let a section error win over the hero when one section fails", async () => {
+      config.isEnterprise = "true";
+      store.commit("setConfig", { ...store.state.zoConfig, incidents_enabled: true });
+      vi.mocked(incidentsService.list).mockRejectedValue(new Error("boom"));
+
+      wrapper = mountOverviewTab();
+      await flushPromises();
+
+      expect(wrapper.find('[data-test="overview-incidents-load-error"]').exists()).toBe(true);
+      expect(wrapper.find(HERO).exists()).toBe(false);
+      expect(wrapper.find(EMPTY_STATE).exists()).toBe(false);
+    });
+
+    it("should leave the flag-on page unchanged and never ask for the stream lists", async () => {
+      store.commit("setConfig", { ...store.state.zoConfig, restricted_routes_on_empty_data: true });
+      vi.mocked(organizationsService.get_organization_summary).mockResolvedValue({
+        data: { alerts: { num_realtime: 1, num_scheduled: 0 } },
+      } as never);
+
+      wrapper = mountOverviewTab();
+      await flushPromises();
+
+      expect(wrapper.find(HERO).exists()).toBe(false);
+      expect(wrapper.find(EMPTY_STATE).exists()).toBe(true);
+      expect(streamService.nameList).not.toHaveBeenCalled();
+    });
+  });
+});

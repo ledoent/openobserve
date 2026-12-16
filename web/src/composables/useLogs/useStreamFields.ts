@@ -13,16 +13,21 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-import { nextTick, ref } from "vue";
+import { CancelledError } from "@tanstack/vue-query";
+import { effectScope, getCurrentScope, nextTick, onScopeDispose, ref, type EffectScope } from "vue";
 import { byString } from "@/utils/json";
-import { useI18n } from "vue-i18n";
+import { useI18nTyped, raw } from "@/types/i18n";
 import { useStore } from "vuex";
 import { useRouter } from "vue-router";
+import config from "@/aws-exports";
 
 import { searchState } from "@/composables/useLogs/searchState";
+import { columnsFromUrl } from "@/composables/useLogs/useLogPermalink";
 import useStreams from "@/composables/useStreams";
+import { queryClient } from "@/composables/query/queryClient";
+import { streamKeys } from "@/services/stream.querykeys";
 import useSqlSuggestions from "@/composables/useSuggestions";
-import { captureFromSearchHits } from "@/composables/useFieldValueStore";
+import { captureFromSearchHits } from "@/composables/fieldValueStore";
 
 import {
   useLocalLogFilterField,
@@ -34,19 +39,94 @@ import {
 import { useCorrelationFilters } from "@/composables/useCorrelationDefaultSlug";
 
 import { logsUtils } from "@/composables/useLogs/logsUtils";
+import { bumpSeveritySchemaGeneration } from "@/utils/logs/statusParser";
+import {
+  resolveFieldGroup,
+  buildSemanticIndex,
+  discoverPrefixes,
+  applyFieldGrouping,
+  shouldApplyFieldGrouping,
+  CATEGORY,
+  type FieldObj,
+} from "@/utils/fieldCategories";
+import { buildStreamNameColumn, shouldShowStreamNameColumn } from "@/utils/logs/streamNameColumn";
+import type { KeyFieldsConfig, FieldGroupingConfig } from "@/composables/useServiceCorrelation";
+import { useServiceCorrelation } from "@/composables/useServiceCorrelation";
+import { getCachedSemanticGroups } from "@/utils/semanticGroupsCache";
+import type { FieldAlias } from "@/services/service_streams";
+import { isGuardActive } from "@/composables/useLogs/useAutoRun";
+import { pickLatestStream, type StreamStatsEntry } from "@/utils/logs/estimateScanMb";
+import { restoreLogsSelectedStreams } from "@/utils/streamPersist";
+import { sqlSources } from "@/utils/logs/sqlSources";
+
+/** How long a cold load keeps the field list loading for the semantic groups before showing it ungrouped. */
+export const FIELD_GROUPS_WAIT_MS = 1000;
+
+let correlationWatcherUsers = 0;
+let correlationWatcherScope: EffectScope | null = null;
+let fieldGroupsHoldId = 0;
+// Streams a fresh list already lacked: re-asking for them on every load would only repeat the miss.
+const refetchedMissing = new Set<string>();
+
+export interface InitialStreamInput {
+  list: StreamStatsEntry[];
+  current: string[];
+  currentFromUrl: boolean;
+  persisted: string[];
+  allowLatest: boolean;
+}
+
+export interface InitialStreamPick {
+  selected: string[];
+  missing: string[];
+  source: "url" | "current" | "persisted" | "latest" | "none";
+}
+
+export interface StreamListOptions {
+  fromUrl?: boolean;
+  isCurrent?: () => boolean;
+}
+
+export interface ExtractFieldsOptions {
+  reuseLoadedSchema?: boolean;
+  /** Rebuilds the field list from already-loaded schemas with groups that changed after the first build; search errors and the loading flag are left alone. */
+  regroupWith?: FieldAlias[];
+}
+
+export function pickInitialLogsStreams(input: InitialStreamInput): InitialStreamPick {
+  const readable = new Set(input.list.map((entry) => entry.name));
+  const current = input.current.filter((name) => !!name);
+  if (current.length) {
+    const valid = current.filter((name) => readable.has(name));
+    const missing = current.filter((name) => !readable.has(name));
+    if (input.currentFromUrl) {
+      return missing.length
+        ? { selected: [], missing, source: "url" }
+        : { selected: valid, missing: [], source: "url" };
+    }
+    if (valid.length) return { selected: valid, missing, source: "current" };
+  }
+  const persisted = input.persisted.filter((name) => readable.has(name));
+  if (persisted.length) return { selected: persisted, missing: [], source: "persisted" };
+  const latest = input.allowLatest ? pickLatestStream(input.list) : null;
+  if (latest) return { selected: [latest], missing: [], source: "latest" };
+  return { selected: [], missing: [], source: "none" };
+}
 
 export const useStreamFields = () => {
-  const { getStreams, getStream } = useStreams();
+  const { t } = useI18nTyped();
+  const { getStreams, getStream, prefetchStreamSchema } = useStreams(t);
   const { updateFieldKeywords } = useSqlSuggestions();
+  const { loadSemanticGroups, loadKeyFields, loadFieldGrouping } = useServiceCorrelation();
 
   const store = useStore();
   const router = useRouter();
-  const { t } = useI18n();
 
   let {
     searchObj,
     searchObjDebug,
     fieldValues,
+    clearFieldValues,
     notificationMsg,
     streamSchemaFieldsIndexMapping,
     schemaRequestToken,
@@ -67,20 +147,19 @@ export const useStreamFields = () => {
     },
     querySource: () => searchObj.data.query,
   });
-  correlationFilters.watchQuery();
+  retainCorrelationQueryWatcher(correlationFilters.watchQuery);
 
   const updateFieldValues = () => {
     try {
       const hits = searchObj.data.queryResults.hits;
 
-      // [NEW] Background capture into IndexedDB — must be placed BEFORE the
-      // loop below because that loop contains an early `return` when it
-      // encounters excluded fields (pre-existing behaviour), which would
-      // prevent this code from running if placed after.
+      // Background capture into IndexedDB — must run BEFORE the loop below,
+      // which has an early `return` on excluded fields that would otherwise
+      // prevent this from running.
       if (hits?.length > 0) {
-        const schemaFields = (
-          searchObj.data.stream.selectedStreamFields ?? []
-        ).map((f: any) => f.name ?? f);
+        const schemaFields = (searchObj.data.stream.selectedStreamFields ?? []).map(
+          (f: any) => f.name ?? f,
+        );
         captureFromSearchHits(
           {
             org: searchObj.organizationIdentifier,
@@ -92,18 +171,14 @@ export const useStreamFields = () => {
         );
       }
 
-      const excludedFields = [
-        store.state.zoConfig.timestamp_column,
-        "log",
-        "msg",
-      ];
+      const excludedFields = [store.state.zoConfig.timestamp_column, "log", "msg"];
       // searchObj.data.queryResults.hits.forEach((item: { [x: string]: any }) => {
       for (const item of hits) {
         // Create set for each field values and add values to corresponding set
         // Object.keys(item).forEach((key) => {
         for (const key of Object.keys(item)) {
           if (excludedFields.includes(key)) {
-            return;
+            continue;
           }
 
           if (fieldValues.value === undefined) {
@@ -124,23 +199,36 @@ export const useStreamFields = () => {
     }
   };
 
-  const extractFields = async () => {
+  const extractFields = async (options: ExtractFieldsOptions = {}) => {
     schemaRequestToken.value++;
     const capturedToken = schemaRequestToken.value;
+    const regroupPass = options.regroupWith !== undefined;
+    const orgId = store.state.selectedOrganization.identifier;
+    let lateSemanticGroups: { load: Promise<FieldAlias[]>; used: FieldAlias[] } | null = null;
+    // A list still held for its groups has not been shown yet.
+    const listWasEmpty =
+      !searchObj.data.stream.selectedStreamFields?.length || searchObj.loadingFieldGroups;
+    if (!regroupPass) searchObj.loadingStream = true;
+    await nextTick();
     try {
       searchObjDebug["extractFieldsStartTime"] = performance.now();
       searchObjDebug["extractFieldsWithAPI"] = "";
-      searchObj.data.errorMsg = "";
-      searchObj.data.errorDetail = "";
-      searchObj.data.countErrorMsg = "";
-      searchObj.data.stream.selectedStreamFields = [];
+      if (!regroupPass) {
+        searchObj.data.errorMsg = "";
+        searchObj.data.errorDetail = "";
+        searchObj.data.countErrorMsg = "";
+      }
+      // Do NOT clear selectedStreamFields here — clearing it before the async
+      // work completes causes the field list to briefly render empty, which
+      // resets the scroll container's scrollTop to 0 and loses the user's
+      // scroll position. Instead we compute the new list locally and assign it
+      // atomically at the end (see assignments below).
       searchObj.data.stream.interestingFieldList = [];
       const schemaFields: any = [];
       const commonSchemaFields: any = [];
       if (searchObj.data.streamResults.list.length > 0) {
         const timestampField = store.state.zoConfig.timestamp_column;
         const allField = store.state.zoConfig?.all_fields_name;
-        const schemaInterestingFields: string[] = [];
         let userDefineSchemaSettings: any = [];
         const schemaMaps: any = [];
         const commonSchemaMaps: any = [];
@@ -151,22 +239,27 @@ export const useStreamFields = () => {
         let commonSchemaFieldsIndex: number = -1;
         let fieldObj: any = {};
         const localInterestingFields: any = useLocalInterestingFields();
-        const streamInterestingFields: any = [];
         let streamInterestingFieldsLocal: any = [];
 
-        const selectedStreamValues = searchObj.data.stream.selectedStream
-          .join(",")
-          .split(",");
+        const selectedStreamValues = searchObj.data.stream.selectedStream.join(",").split(",");
+
+        // Seed expand state for both legacy stream groups and semantic groups.
+        // Semantic groups are expanded by default when there is a single stream.
+        const semanticGroupKeys = Object.values(CATEGORY);
+        const semanticExpandDefaults = Object.fromEntries(
+          semanticGroupKeys.map((key) => [key, true]),
+        );
+        const semanticCountDefaults = Object.fromEntries(semanticGroupKeys.map((key) => [key, 0]));
 
         searchObj.data.stream.expandGroupRows = {
           common: true,
+          ...semanticExpandDefaults,
           ...Object.fromEntries(
             selectedStreamValues
               .sort()
               .map((stream: any) => [
                 stream,
-                searchObj.data.stream.expandGroupRows[stream] &&
-                selectedStreamValues.length > 1
+                searchObj.data.stream.expandGroupRows[stream] && selectedStreamValues.length > 1
                   ? searchObj.data.stream.expandGroupRows[stream]
                   : selectedStreamValues.length > 1
                     ? false
@@ -176,9 +269,8 @@ export const useStreamFields = () => {
         };
         searchObj.data.stream.expandGroupRowsFieldCount = {
           common: 0,
-          ...Object.fromEntries(
-            selectedStreamValues.sort().map((stream: any) => [stream, 0]),
-          ),
+          ...semanticCountDefaults,
+          ...Object.fromEntries(selectedStreamValues.sort().map((stream: any) => [stream, 0])),
         };
 
         searchObj.data.stream.interestingExpandedGroupRows = deepCopy(
@@ -188,14 +280,46 @@ export const useStreamFields = () => {
           searchObj.data.stream.expandGroupRowsFieldCount,
         );
 
+        const streamType = searchObj.data.stream.streamType || "logs";
+
+        const isEnterprise = config.isEnterprise === "true" || config.isCloud === "true";
+        let semanticAliases: FieldAlias[] = options.regroupWith ?? [];
+        if (isEnterprise && !regroupPass) {
+          // The search waits on this function, so a slow groups request must not hold it; changed groups regroup when they land.
+          semanticAliases = getCachedSemanticGroups(orgId) ?? [];
+          lateSemanticGroups = { load: loadSemanticGroups(), used: semanticAliases };
+        }
+        const [keyFieldsConfig, fieldGrouping] = await Promise.all([
+          loadKeyFields(),
+          loadFieldGrouping(),
+        ]);
+        const grouping = (fieldGrouping as FieldGroupingConfig).prefix_aliases
+          ? (fieldGrouping as FieldGroupingConfig)
+          : null;
+        const semanticIndex =
+          semanticAliases.length > 0 ? buildSemanticIndex(semanticAliases, grouping) : null;
+        const keySpec = (keyFieldsConfig as KeyFieldsConfig)[streamType] ?? {
+          fields: [],
+          groups: [],
+        };
+        const keyFieldSet = new Set(keySpec.fields.map((f) => f.toLowerCase()));
+        const keyGroupSet = new Set(keySpec.groups.map((g) => g.toLowerCase()));
+
+        // Pre-build dynamic prefixes from all stream schemas so the field loop
+        // resolves groups in a single pass.
+        const allSchemaFieldNames: string[] = [];
+        for (const stream of searchObj.data.streamResults.list) {
+          if (stream.schema) {
+            for (const f of stream.schema) allSchemaFieldNames.push(f.name);
+          }
+        }
+        const dynamicPrefixes = discoverPrefixes(allSchemaFieldNames, grouping);
+
         searchObj.data.datetime.queryRangeRestrictionMsg = "";
         searchObj.data.datetime.queryRangeRestrictionInHour = -1;
 
         const interestingFieldsMapping: { [key: string]: string[] } = {
           common: [],
-          ...Object.fromEntries(
-            selectedStreamValues.sort().map((stream: any) => [stream, []]),
-          ),
         };
 
         const interestingFieldsMap: { [key: string]: boolean } = {};
@@ -223,24 +347,29 @@ export const useStreamFields = () => {
 
             // check for schema exist in the object or not
             // if not pull the schema from server.
-            const streamData = await loadStreamFields(stream.name);
+            const streamData =
+              options.reuseLoadedSchema && Array.isArray(stream.schema)
+                ? {
+                    schema: stream.schema,
+                    settings: stream.settings,
+                    removedSchemaFields: stream.removedSchemaFields,
+                  }
+                : await loadStreamFields(stream.name);
             if (capturedToken !== schemaRequestToken.value) return;
             if (streamData.schema === undefined) {
               searchObj.loadingStream = false;
               searchObj.data.errorMsg = t("search.noFieldFound");
               throw new Error(searchObj.data.errorMsg);
-              return;
             }
 
             stream.settings = { ...streamData.settings };
             stream.schema = [...streamData.schema];
+            stream.removedSchemaFields = [...(streamData.removedSchemaFields ?? [])];
 
-            userDefineSchemaSettings =
-              stream.settings?.defined_schema_fields?.slice() || [];
+            userDefineSchemaSettings = stream.settings?.defined_schema_fields?.slice() || [];
 
             if (
-              (stream.settings.max_query_range > 0 ||
-                store.state.zoConfig.max_query_range > 0) &&
+              (stream.settings.max_query_range > 0 || store.state.zoConfig.max_query_range > 0) &&
               (searchObj.data.datetime.queryRangeRestrictionInHour >
                 stream.settings.max_query_range ||
                 stream.settings.max_query_range == 0 ||
@@ -256,19 +385,22 @@ export const useStreamFields = () => {
               searchObj.data.datetime.queryRangeRestrictionMsg = t(
                 "search.queryRangeRestrictionMsg",
                 {
-                  range:
-                    searchObj.data.datetime.queryRangeRestrictionInHour > 1
-                      ? searchObj.data.datetime.queryRangeRestrictionInHour +
-                        " hours"
-                      : searchObj.data.datetime.queryRangeRestrictionInHour +
-                        " hour",
+                  // `{range}` lands inside a translated sentence, so the unit has to be
+                  // translated too. Dedicated pipe-plural key rather than common.hrShort
+                  // ("{count} hr"), which would change the copy from "hours" to "hr".
+                  range: t("search.queryRangeHours", {
+                    count: searchObj.data.datetime.queryRangeRestrictionInHour,
+                  }),
                 },
               );
             }
 
             let environmentInterestingFields = new Set();
             if (
-              store.state.zoConfig.hasOwnProperty("default_quick_mode_fields")
+              Object.prototype.hasOwnProperty.call(
+                store.state.zoConfig,
+                "default_quick_mode_fields",
+              )
             ) {
               environmentInterestingFields = new Set(
                 store.state?.zoConfig?.default_quick_mode_fields,
@@ -276,20 +408,16 @@ export const useStreamFields = () => {
             }
 
             if (
-              stream.settings.hasOwnProperty("defined_schema_fields") &&
+              Object.prototype.hasOwnProperty.call(stream.settings, "defined_schema_fields") &&
               userDefineSchemaSettings.length > 0
             ) {
               searchObj.meta.hasUserDefinedSchemas = true;
-              if (store.state.zoConfig.hasOwnProperty("timestamp_column")) {
-                userDefineSchemaSettings.push(
-                  store.state.zoConfig?.timestamp_column,
-                );
+              if (Object.prototype.hasOwnProperty.call(store.state.zoConfig, "timestamp_column")) {
+                userDefineSchemaSettings.push(store.state.zoConfig?.timestamp_column);
               }
 
-              if (store.state.zoConfig.hasOwnProperty("all_fields_name")) {
-                userDefineSchemaSettings.push(
-                  store.state.zoConfig?.all_fields_name,
-                );
+              if (Object.prototype.hasOwnProperty.call(store.state.zoConfig, "all_fields_name")) {
+                userDefineSchemaSettings.push(store.state.zoConfig?.all_fields_name);
               }
             } else {
               searchObj.meta.hasUserDefinedSchemas =
@@ -301,21 +429,14 @@ export const useStreamFields = () => {
             if (hasInterestingFieldsInLocal(stream.name)) {
               const hasTimestampField = localInterestingFields.value[
                 searchObj.organizationIdentifier + "_" + stream.name
-              ].some(
-                (field: any) =>
-                  field === store.state.zoConfig?.timestamp_column,
-              );
+              ].some((field: any) => field === store.state.zoConfig?.timestamp_column);
 
               // remove timestamp field from the local interesting fields and update the local interesting fields
               if (hasTimestampField) {
-                localInterestingFields.value[
-                  searchObj.organizationIdentifier + "_" + stream.name
-                ] = localInterestingFields.value[
-                  searchObj.organizationIdentifier + "_" + stream.name
-                ].filter(
-                  (field: any) =>
-                    field !== store.state.zoConfig?.timestamp_column,
-                );
+                localInterestingFields.value[searchObj.organizationIdentifier + "_" + stream.name] =
+                  localInterestingFields.value[
+                    searchObj.organizationIdentifier + "_" + stream.name
+                  ].filter((field: any) => field !== store.state.zoConfig?.timestamp_column);
               }
 
               useLocalInterestingFields(localInterestingFields.value);
@@ -323,21 +444,13 @@ export const useStreamFields = () => {
 
             const deselectedFields =
               localInterestingFields.value?.[
-                "deselect" +
-                  "_" +
-                  searchObj.organizationIdentifier +
-                  "_" +
-                  stream.name
+                "deselect" + "_" + searchObj.organizationIdentifier + "_" + stream.name
               ];
 
             // Check if all deselected fields are present in the environment interesting fields
             if (deselectedFields && deselectedFields.length > 0) {
               localInterestingFields.value[
-                "deselect" +
-                  "_" +
-                  searchObj.organizationIdentifier +
-                  "_" +
-                  stream.name
+                "deselect" + "_" + searchObj.organizationIdentifier + "_" + stream.name
               ] = Array.from(deselectedFields).filter((field: any) =>
                 environmentInterestingFields.has(field),
               );
@@ -345,11 +458,7 @@ export const useStreamFields = () => {
 
             const filteredDeselectedFields = new Set(
               localInterestingFields.value?.[
-                "deselect" +
-                  "_" +
-                  searchObj.organizationIdentifier +
-                  "_" +
-                  stream.name
+                "deselect" + "_" + searchObj.organizationIdentifier + "_" + stream.name
               ] || [],
             );
 
@@ -357,13 +466,11 @@ export const useStreamFields = () => {
               environmentInterestingFields,
             ).filter((field: any) => !filteredDeselectedFields.has(field));
 
-            streamInterestingFieldsLocal = hasInterestingFieldsInLocal(
-              stream.name,
-            )
+            streamInterestingFieldsLocal = hasInterestingFieldsInLocal(stream.name)
               ? [
-                  ...localInterestingFields.value?.[
+                  ...(localInterestingFields.value?.[
                     searchObj.organizationIdentifier + "_" + stream.name
-                  ],
+                  ] ?? []),
                   ...filteredEnvironmentInterestingFields,
                 ]
               : [...filteredEnvironmentInterestingFields];
@@ -408,32 +515,36 @@ export const useStreamFields = () => {
               stream.settings?.defined_schema_fields &&
               searchObj.meta.useUserDefinedSchemas === "user_defined_schema"
             ) {
-              stream.schema.forEach(
-                (obj: any) => (schemaTypeMap[obj.name] = obj.type),
-              );
+              stream.schema.forEach((obj: any) => (schemaTypeMap[obj.name] = obj.type));
             }
+            // O(1) sets for hot-path lookups inside the field loop
+            const ftsKeySet = new Set<string>(stream.settings.full_text_search_keys || []);
+            const interestingFieldSet = new Set<string>(
+              (searchObj.data.stream as any).interestingFieldList || [],
+            );
             for (const field of fields) {
+              const fieldDataType = schemaTypeMap[field] || "";
+              const semanticGroup = resolveFieldGroup(
+                field,
+                fieldDataType,
+                semanticIndex,
+                dynamicPrefixes,
+              );
               fieldObj = {
                 name: field,
-                ftsKey:
-                  stream.settings.full_text_search_keys.indexOf(field) > -1
-                    ? true
-                    : false,
+                ftsKey: ftsKeySet.has(field),
                 isSchemaField: true,
-                group: stream.name,
+                group: semanticGroup,
                 streams: [stream.name],
                 showValues: field !== timestampField && field !== allField,
-                isInterestingField:
-                  searchObj.data.stream.interestingFieldList.includes(field)
-                    ? true
-                    : false,
-                dataType: schemaTypeMap[field] || "",
+                isInterestingField: interestingFieldSet.has(field),
+                dataType: fieldDataType,
               };
 
               if (
                 store.state.zoConfig.user_defined_schemas_enabled &&
                 searchObj.meta.useUserDefinedSchemas == "user_defined_schema" &&
-                stream.settings.hasOwnProperty("defined_schema_fields") &&
+                Object.prototype.hasOwnProperty.call(stream.settings, "defined_schema_fields") &&
                 userDefineSchemaSettings.length > 0
               ) {
                 if (userDefineSchemaSettings.includes(field)) {
@@ -443,12 +554,13 @@ export const useStreamFields = () => {
                     fieldObj.group = "common";
 
                     if (
-                      schemaMaps[schemaFieldsIndex].hasOwnProperty("streams") &&
+                      Object.prototype.hasOwnProperty.call(
+                        schemaMaps[schemaFieldsIndex],
+                        "streams",
+                      ) &&
                       schemaMaps[schemaFieldsIndex].streams.length > 0
                     ) {
-                      fieldObj.streams.push(
-                        ...schemaMaps[schemaFieldsIndex].streams,
-                      );
+                      fieldObj.streams.push(...schemaMaps[schemaFieldsIndex].streams);
                       searchObj.data.stream.expandGroupRowsFieldCount[
                         schemaMaps[schemaFieldsIndex].streams[0]
                       ] =
@@ -463,26 +575,21 @@ export const useStreamFields = () => {
                       interestingCommonSchemaMaps.push(fieldObj);
                       interestingFieldsMapping["common"].push(fieldObj.name);
                       interestingFieldsMap[fieldObj.name] = true;
-                      searchObj.data.stream.interestingExpandedGroupRowsFieldCount[
-                        "common"
-                      ] =
-                        searchObj.data.stream
-                          .interestingExpandedGroupRowsFieldCount["common"] + 1;
+                      searchObj.data.stream.interestingExpandedGroupRowsFieldCount["common"] =
+                        searchObj.data.stream.interestingExpandedGroupRowsFieldCount["common"] + 1;
 
                       if (
-                        searchObj.data.stream
-                          .interestingExpandedGroupRowsFieldCount[
+                        searchObj.data.stream.interestingExpandedGroupRowsFieldCount[
                           schemaMaps[schemaFieldsIndex].streams[0]
                         ] > 0 &&
-                        interestingFieldsMapping[
-                          schemaMaps[schemaFieldsIndex].streams[0]
-                        ].includes(fieldObj.name)
+                        interestingFieldsMapping[schemaMaps[schemaFieldsIndex].streams[0]].includes(
+                          fieldObj.name,
+                        )
                       ) {
                         searchObj.data.stream.interestingExpandedGroupRowsFieldCount[
                           schemaMaps[schemaFieldsIndex].streams[0]
                         ] =
-                          searchObj.data.stream
-                            .interestingExpandedGroupRowsFieldCount[
+                          searchObj.data.stream.interestingExpandedGroupRowsFieldCount[
                             schemaMaps[schemaFieldsIndex].streams[0]
                           ] - 1;
                       }
@@ -490,9 +597,7 @@ export const useStreamFields = () => {
 
                     commonSchemaFields.push(field);
                     searchObj.data.stream.expandGroupRowsFieldCount["common"] =
-                      searchObj.data.stream.expandGroupRowsFieldCount[
-                        "common"
-                      ] + 1;
+                      searchObj.data.stream.expandGroupRowsFieldCount["common"] + 1;
 
                     //remove the element from the index
                     schemaFields.splice(schemaFieldsIndex, 1);
@@ -504,33 +609,39 @@ export const useStreamFields = () => {
                       interestingSchemaMaps.splice(index, 1);
                     }
                   } else if (commonSchemaFieldsIndex > -1) {
-                    commonSchemaMaps[commonSchemaFieldsIndex].streams.push(
-                      stream.name,
-                    );
+                    commonSchemaMaps[commonSchemaFieldsIndex].streams.push(stream.name);
                     // searchObj.data.stream.expandGroupRowsFieldCount["common"] =
                     //   searchObj.data.stream.expandGroupRowsFieldCount[
                     //     "common"
                     //   ] + 1;
                   } else {
                     schemaMaps.push(fieldObj);
+
+                    if (!(fieldObj.group in searchObj.data.stream.expandGroupRows)) {
+                      searchObj.data.stream.expandGroupRows[fieldObj.group] = true;
+                      searchObj.data.stream.expandGroupRowsFieldCount[fieldObj.group] = 0;
+                      searchObj.data.stream.interestingExpandedGroupRows[fieldObj.group] = true;
+                      searchObj.data.stream.interestingExpandedGroupRowsFieldCount[fieldObj.group] =
+                        0;
+                      if (!(fieldObj.group in interestingFieldsMapping)) {
+                        interestingFieldsMapping[fieldObj.group] = [];
+                      }
+                    }
+
                     if (fieldObj.isInterestingField) {
                       interestingSchemaMaps.push(fieldObj);
-                      interestingFieldsMapping[stream.name].push(fieldObj.name);
+                      interestingFieldsMapping[fieldObj.group] =
+                        interestingFieldsMapping[fieldObj.group] || [];
+                      interestingFieldsMapping[fieldObj.group].push(fieldObj.name);
                       interestingFieldsMap[fieldObj.name] = true;
-                      searchObj.data.stream.interestingExpandedGroupRowsFieldCount[
-                        stream.name
-                      ] =
-                        searchObj.data.stream
-                          .interestingExpandedGroupRowsFieldCount[stream.name] +
-                        1;
+                      searchObj.data.stream.interestingExpandedGroupRowsFieldCount[fieldObj.group] =
+                        (searchObj.data.stream.interestingExpandedGroupRowsFieldCount[
+                          fieldObj.group
+                        ] ?? 0) + 1;
                     }
                     schemaFields.push(field);
-                    searchObj.data.stream.expandGroupRowsFieldCount[
-                      stream.name
-                    ] =
-                      searchObj.data.stream.expandGroupRowsFieldCount[
-                        stream.name
-                      ] + 1;
+                    searchObj.data.stream.expandGroupRowsFieldCount[fieldObj.group] =
+                      (searchObj.data.stream.expandGroupRowsFieldCount[fieldObj.group] ?? 0) + 1;
                   }
 
                   if (UDSFieldCount < userDefineSchemaSettings.length) {
@@ -549,12 +660,13 @@ export const useStreamFields = () => {
                 if (schemaFieldsIndex > -1) {
                   fieldObj.group = "common";
                   if (
-                    schemaMaps[schemaFieldsIndex].hasOwnProperty("streams") &&
+                    Object.prototype.hasOwnProperty.call(
+                      schemaMaps[schemaFieldsIndex],
+                      "streams",
+                    ) &&
                     schemaMaps[schemaFieldsIndex].streams.length > 0
                   ) {
-                    fieldObj.streams.push(
-                      ...schemaMaps[schemaFieldsIndex].streams,
-                    );
+                    fieldObj.streams.push(...schemaMaps[schemaFieldsIndex].streams);
 
                     searchObj.data.stream.expandGroupRowsFieldCount[
                       schemaMaps[schemaFieldsIndex].streams[0]
@@ -565,19 +677,17 @@ export const useStreamFields = () => {
 
                     if (fieldObj.isInterestingField) {
                       if (
-                        searchObj.data.stream
-                          .interestingExpandedGroupRowsFieldCount[
+                        searchObj.data.stream.interestingExpandedGroupRowsFieldCount[
                           schemaMaps[schemaFieldsIndex].streams[0]
                         ] > 0 &&
-                        interestingFieldsMapping[
-                          schemaMaps[schemaFieldsIndex].streams[0]
-                        ].includes(fieldObj.name)
+                        interestingFieldsMapping[schemaMaps[schemaFieldsIndex].streams[0]].includes(
+                          fieldObj.name,
+                        )
                       ) {
                         searchObj.data.stream.interestingExpandedGroupRowsFieldCount[
                           schemaMaps[schemaFieldsIndex].streams[0]
                         ] =
-                          searchObj.data.stream
-                            .interestingExpandedGroupRowsFieldCount[
+                          searchObj.data.stream.interestingExpandedGroupRowsFieldCount[
                             schemaMaps[schemaFieldsIndex].streams[0]
                           ] - 1;
                       }
@@ -590,62 +700,61 @@ export const useStreamFields = () => {
                     interestingCommonSchemaMaps.push(fieldObj);
                     interestingFieldsMapping["common"].push(fieldObj.name);
                     interestingFieldsMap[fieldObj.name] = true;
-                    searchObj.data.stream.interestingExpandedGroupRowsFieldCount[
-                      "common"
-                    ] =
-                      searchObj.data.stream
-                        .interestingExpandedGroupRowsFieldCount["common"] + 1;
+                    searchObj.data.stream.interestingExpandedGroupRowsFieldCount["common"] =
+                      searchObj.data.stream.interestingExpandedGroupRowsFieldCount["common"] + 1;
                   }
                   commonSchemaFields.push(field);
                   searchObj.data.stream.expandGroupRowsFieldCount["common"] =
-                    searchObj.data.stream.expandGroupRowsFieldCount["common"] +
-                    1;
+                    searchObj.data.stream.expandGroupRowsFieldCount["common"] + 1;
 
                   //remove the element from the index
                   schemaFields.splice(schemaFieldsIndex, 1);
                   schemaMaps.splice(schemaFieldsIndex, 1);
-                  const index = interestingSchemaMaps.findIndex(
-                    (item: any) => item.name == field,
-                  );
+                  const index = interestingSchemaMaps.findIndex((item: any) => item.name == field);
                   if (index > -1) {
                     interestingSchemaMaps.splice(index, 1);
                   }
                 } else if (commonSchemaFieldsIndex > -1) {
-                  commonSchemaMaps[commonSchemaFieldsIndex].streams.push(
-                    stream.name,
-                  );
+                  commonSchemaMaps[commonSchemaFieldsIndex].streams.push(stream.name);
                   // searchObj.data.stream.expandGroupRowsFieldCount["common"] =
                   //   searchObj.data.stream.expandGroupRowsFieldCount["common"] +
                   //   1;
                 } else {
                   schemaMaps.push(fieldObj);
 
+                  // Seed expand state for dynamic dot-namespace groups on first encounter
+                  if (!(fieldObj.group in searchObj.data.stream.expandGroupRows)) {
+                    searchObj.data.stream.expandGroupRows[fieldObj.group] = true;
+                    searchObj.data.stream.expandGroupRowsFieldCount[fieldObj.group] = 0;
+                    searchObj.data.stream.interestingExpandedGroupRows[fieldObj.group] = true;
+                    searchObj.data.stream.interestingExpandedGroupRowsFieldCount[fieldObj.group] =
+                      0;
+                    if (!(fieldObj.group in interestingFieldsMapping)) {
+                      interestingFieldsMapping[fieldObj.group] = [];
+                    }
+                  }
+
                   if (fieldObj.isInterestingField) {
                     interestingSchemaMaps.push(fieldObj);
-                    interestingFieldsMapping[stream.name].push(fieldObj.name);
+                    interestingFieldsMapping[fieldObj.group] =
+                      interestingFieldsMapping[fieldObj.group] || [];
+                    interestingFieldsMapping[fieldObj.group].push(fieldObj.name);
                     interestingFieldsMap[fieldObj.name] = true;
-                    searchObj.data.stream.interestingExpandedGroupRowsFieldCount[
-                      stream.name
-                    ] =
-                      searchObj.data.stream
-                        .interestingExpandedGroupRowsFieldCount[stream.name] +
-                      1;
+                    searchObj.data.stream.interestingExpandedGroupRowsFieldCount[fieldObj.group] =
+                      (searchObj.data.stream.interestingExpandedGroupRowsFieldCount[
+                        fieldObj.group
+                      ] ?? 0) + 1;
                   }
                   schemaFields.push(field);
-                  searchObj.data.stream.expandGroupRowsFieldCount[stream.name] =
-                    searchObj.data.stream.expandGroupRowsFieldCount[
-                      stream.name
-                    ] + 1;
+                  searchObj.data.stream.expandGroupRowsFieldCount[fieldObj.group] =
+                    (searchObj.data.stream.expandGroupRowsFieldCount[fieldObj.group] ?? 0) + 1;
                 }
               }
             }
 
-            if (
-              searchObj.data.stream.selectedStream.length > 1 &&
-              commonSchemaFields.length == 0
-            ) {
+            if (searchObj.data.stream.selectedStream.length > 1 && commonSchemaFields.length == 0) {
               commonSchemaMaps.unshift({
-                name: "Common Group Fields",
+                name: t("search.commonGroupFields"),
                 label: true,
                 ftsKey: false,
                 isSchemaField: false,
@@ -664,11 +773,7 @@ export const useStreamFields = () => {
             }
             //here we check whether timestamp field is present or not
             //as we append timestamp dynamically for userDefined schema we need to check this
-            if (
-              userDefineSchemaSettings.includes(
-                store.state.zoConfig?.timestamp_column,
-              )
-            ) {
+            if (userDefineSchemaSettings.includes(store.state.zoConfig?.timestamp_column)) {
               searchObj.data.hasSearchDataTimestampField = true;
             } else {
               searchObj.data.hasSearchDataTimestampField = false;
@@ -676,42 +781,32 @@ export const useStreamFields = () => {
 
             // check for user defined schema is false then only consider checking new fields from result set
             if (
-              searchObj.data.queryResults.hasOwnProperty("hits") &&
+              Object.prototype.hasOwnProperty.call(searchObj.data.queryResults, "hits") &&
               searchObj.data.queryResults?.hits.length > 0 &&
               searchObj.data.stream.selectedStream.length == 1 &&
               (!store.state.zoConfig.user_defined_schemas_enabled ||
                 !searchObj.meta.hasUserDefinedSchemas)
             ) {
               // Find the index of the record with max attributes
-              const maxAttributesIndex =
-                searchObj.data.queryResults.hits.reduce(
-                  (
-                    maxIndex: string | number,
-                    obj: {},
-                    currentIndex: any,
-                    array: { [x: string]: {} },
-                  ) => {
-                    const numAttributes = Object.keys(obj).length;
-                    const maxNumAttributes = Object.keys(
-                      array[maxIndex],
-                    ).length;
-                    return numAttributes > maxNumAttributes
-                      ? currentIndex
-                      : maxIndex;
-                  },
-                  0,
-                );
+              const maxAttributesIndex = searchObj.data.queryResults.hits.reduce(
+                (
+                  maxIndex: string | number,
+                  obj: {},
+                  currentIndex: any,
+                  array: { [x: string]: {} },
+                ) => {
+                  const numAttributes = Object.keys(obj).length;
+                  const maxNumAttributes = Object.keys(array[maxIndex]).length;
+                  return numAttributes > maxNumAttributes ? currentIndex : maxIndex;
+                },
+                0,
+              );
 
-              const recordwithMaxAttribute =
-                searchObj.data.queryResults.hits[maxAttributesIndex];
+              const recordwithMaxAttribute = searchObj.data.queryResults.hits[maxAttributesIndex];
 
               // Object.keys(recordwithMaxAttribute).forEach((key) => {
               for (const key of Object.keys(recordwithMaxAttribute)) {
-                if (
-                  key == "_o2_id" ||
-                  key == "_original" ||
-                  key == "_all_values"
-                ) {
+                if (key == "_o2_id" || key == "_original" || key == "_all_values") {
                   continue;
                 }
                 if (key == store.state.zoConfig.timestamp_column) {
@@ -726,45 +821,107 @@ export const useStreamFields = () => {
                     name: key,
                     type: "Utf8",
                     ftsKey: false,
-                    group: stream.name,
+                    group: resolveFieldGroup(key, "Utf8", semanticIndex, dynamicPrefixes),
                     isSchemaField: false,
                     showValues: false,
-                    isInterestingField:
-                      searchObj.data.stream.interestingFieldList.includes(key)
-                        ? true
-                        : false,
+                    // Never interesting: a persisted entry would be re-added on every extract.
+                    isInterestingField: false,
                     streams: [],
                   };
                   schemaMaps.push(fieldObj);
 
-                  if (fieldObj.isInterestingField) {
-                    interestingSchemaMaps.push(fieldObj);
-                    interestingFieldsMapping[stream.name].push(fieldObj);
-                    interestingFieldsMap[fieldObj.name] = true;
-                  }
                   schemaFields.push(key);
                 }
               }
             }
-            searchObj.data.stream.userDefinedSchema =
-              userDefineSchemaSettings || [];
+            searchObj.data.stream.userDefinedSchema = userDefineSchemaSettings || [];
           }
         }
-        searchObj.data.stream.interestingFieldList = Object.keys(
-          interestingFieldsMap,
-        ).filter((field: any) => interestingFieldsMap[field]);
+        searchObj.data.stream.interestingFieldList = Object.keys(interestingFieldsMap).filter(
+          (field: any) => interestingFieldsMap[field],
+        );
 
         if (capturedToken !== schemaRequestToken.value) return;
-        // searchObj.data.stream.selectedStreamFields = schemaMaps;
-        searchObj.data.stream.selectedStreamFields = [
-          ...commonSchemaMaps,
-          ...schemaMaps,
-        ];
 
-        searchObj.data.stream.selectedInterestingStreamFields = [
-          ...interestingCommonSchemaMaps,
-          ...interestingSchemaMaps,
-        ];
+        const udsActive =
+          store.state.zoConfig.user_defined_schemas_enabled &&
+          searchObj.meta.useUserDefinedSchemas === "user_defined_schema" &&
+          userDefineSchemaSettings.length > 0;
+        const totalSchemaFieldCount = commonSchemaFields.length + schemaFields.length;
+        // Group when:
+        //   - UDS active: group the UDS fields (already constrained, always safe)
+        //   - No UDS: group all fields only when count <= UDS field limit (perf guard);
+        //     if no UDS is defined at all (udsFieldLimit=0), fall back to a reasonable
+        //     default threshold so grouping still works for normal streams.
+        const udsFieldLimit = userDefineSchemaSettings.length;
+        const shouldGroup = shouldApplyFieldGrouping({
+          semanticIndex,
+          streamCount: searchObj.data.stream.selectedStream.length,
+          udsActive,
+          udsFieldLimit,
+          totalSchemaFieldCount,
+        });
+
+        if (!shouldGroup) {
+          searchObj.data.stream.selectedStreamFields = [...commonSchemaMaps, ...schemaMaps];
+          bumpSeveritySchemaGeneration();
+          searchObj.data.stream.selectedInterestingStreamFields = [
+            ...interestingCommonSchemaMaps,
+            ...interestingSchemaMaps,
+          ];
+        } else {
+          const streamState = searchObj.data.stream as any;
+          const allFields = [...commonSchemaMaps, ...schemaMaps] as FieldObj[];
+          const orderedFields = applyFieldGrouping(
+            allFields,
+            semanticIndex,
+            keyFieldSet,
+            keyGroupSet,
+          );
+          const orderedInterestingFields = applyFieldGrouping(
+            allFields.filter((f) => f.isInterestingField),
+            semanticIndex,
+            keyFieldSet,
+            keyGroupSet,
+          );
+
+          // Precompute per-group field counts in a single pass
+          const groupFieldCountMap = new Map<string, number>();
+          for (const r of orderedFields) {
+            if (!r.label && r.group) {
+              groupFieldCountMap.set(r.group, (groupFieldCountMap.get(r.group) ?? 0) + 1);
+            }
+          }
+          const interestingGroupFieldCountMap = new Map<string, number>();
+          for (const r of orderedInterestingFields) {
+            if (!r.label && r.group) {
+              interestingGroupFieldCountMap.set(
+                r.group,
+                (interestingGroupFieldCountMap.get(r.group) ?? 0) + 1,
+              );
+            }
+          }
+
+          // Sync expand-state counts from final buckets
+          for (const row of orderedFields) {
+            if (!row.label) continue;
+            const groupKey = row.group;
+            streamState.expandGroupRows[groupKey] = streamState.expandGroupRows[groupKey] ?? true;
+            streamState.expandGroupRowsFieldCount[groupKey] = groupFieldCountMap.get(groupKey) ?? 0;
+          }
+          for (const row of orderedInterestingFields) {
+            if (!row.label) continue;
+            const groupKey = row.group;
+            streamState.interestingExpandedGroupRows[groupKey] =
+              streamState.interestingExpandedGroupRows[groupKey] ?? true;
+            streamState.interestingExpandedGroupRowsFieldCount[groupKey] =
+              interestingGroupFieldCountMap.get(groupKey) ?? 0;
+          }
+
+          searchObj.data.stream.selectedStreamFields = orderedFields;
+          bumpSeveritySchemaGeneration();
+          searchObj.data.stream.selectedInterestingStreamFields = orderedInterestingFields;
+        }
 
         if (
           searchObj.data.stream.selectedStreamFields != undefined &&
@@ -778,118 +935,197 @@ export const useStreamFields = () => {
       correlationFilters.restore();
 
       searchObjDebug["extractFieldsEndTime"] = performance.now();
+      if (!regroupPass) {
+        // Without cached groups every row would move when they land, so the list stays loading for them.
+        searchObj.loadingFieldGroups = listWasEmpty && lateSemanticGroups?.used.length === 0;
+        searchObj.loadingStream = false;
+      }
+      if (lateSemanticGroups) {
+        regroupWhenSemanticGroupsArrive(lateSemanticGroups, capturedToken, orgId);
+      }
     } catch (e: any) {
-      searchObj.loadingStream = false;
+      if (!regroupPass) {
+        searchObj.loadingFieldGroups = false;
+        searchObj.loadingStream = false;
+      }
       console.log("Error while extracting fields.", e);
-      notificationMsg.value = "Error while extracting stream fields.";
+      notificationMsg.value = t("search.errorWhileExtractingStreamFields");
     }
   };
+
+  const regroupWhenSemanticGroupsArrive = (
+    late: { load: Promise<FieldAlias[]>; used: FieldAlias[] },
+    token: number,
+    orgId: string,
+  ) => {
+    const holdId = ++fieldGroupsHoldId;
+    const release = () => {
+      if (holdId === fieldGroupsHoldId) searchObj.loadingFieldGroups = false;
+    };
+    const timer = searchObj.loadingFieldGroups ? setTimeout(release, FIELD_GROUPS_WAIT_MS) : null;
+    void late.load
+      .then(async () => {
+        // fetchQuery returns the raw response; the cached copy keeps its reference when nothing changed, and survives a failed refresh.
+        const aliases = getCachedSemanticGroups(orgId);
+        if (!aliases?.length || aliases === late.used) return;
+        if (token !== schemaRequestToken.value) return;
+        // A stream or org change in flight runs its own extract, which reads these groups from the cache.
+        if (searchObj.loadingStream || orgId !== store.state.selectedOrganization.identifier)
+          return;
+        if (!selectedSchemasLoaded()) return;
+        await extractFields({ reuseLoadedSchema: true, regroupWith: aliases });
+      })
+      .finally(() => {
+        if (timer) clearTimeout(timer);
+        release();
+      });
+  };
+
+  const selectedSchemasLoaded = () =>
+    searchObj.data.stream.selectedStream.every((name: string) =>
+      searchObj.data.streamResults.list.some(
+        (stream: any) => stream.name === name && Array.isArray(stream.schema),
+      ),
+    );
 
   const loadStreamFields = async (streamName: string) => {
     try {
       if (streamName != "") {
-        searchObj.loadingStream = true;
-        return await getStream(
-          streamName,
-          searchObj.data.stream.streamType || "logs",
-          true,
-        ).then((res) => {
-          searchObj.loadingStream = false;
-          return res;
-        });
+        return await getStream(streamName, searchObj.data.stream.streamType || "logs", true);
       } else {
-        searchObj.data.errorMsg = "No stream found in selected organization!";
+        searchObj.data.errorMsg = t("search.noStreamFoundInOrganization");
       }
       return;
     } catch (e: any) {
-      searchObj.loadingStream = false;
       console.log("Error while loading stream fields");
     }
   };
 
-  const getStreamList = async (selectStream: boolean = true) => {
+  /** Starts the requests extractFields() would otherwise make one after another, once the URL names the streams. */
+  const prefetchSelectedStreamFields = () => {
+    const streamType = searchObj.data.stream.streamType || "logs";
+    void loadKeyFields();
+    void loadFieldGrouping();
+    if (config.isEnterprise === "true" || config.isCloud === "true") void loadSemanticGroups();
+    for (const name of searchObj.data.stream.selectedStream) prefetchStreamSchema(name, streamType);
+  };
+
+  const getStreamList = async (selectStream: boolean = true, options: StreamListOptions = {}) => {
     try {
       // commented below function as we are doing resetStreamData from all the places where getStreamList is called
       // resetStreamData();
       const streamType = searchObj.data.stream.streamType || "logs";
-      const streamData: any = await getStreams(streamType, false);
+      const requestOrg = store.state.selectedOrganization.identifier;
+      const cached: any = await getStreams(streamType, false);
+      const streamData = await withUnlistedRefetched(cached, streamType, requestOrg, options);
+      if (store.state.selectedOrganization.identifier !== requestOrg) return;
+      if (options.isCurrent && !options.isCurrent()) return;
       searchObj.data.streamResults = {
         ...streamData,
       };
       await nextTick();
-      await loadStreamLists(selectStream);
+      if (options.isCurrent && !options.isCurrent()) return;
+      await loadStreamLists(selectStream, options);
       return;
     } catch (e: any) {
+      if (e instanceof CancelledError) return;
       console.error("Error while getting stream list", e);
     }
   };
 
-  const loadStreamLists = async (selectStream: boolean = true) => {
+  // The list is cached for minutes, so a URL stream created since then would read as missing.
+  const withUnlistedRefetched = async (
+    cached: any,
+    streamType: string,
+    org: string,
+    options: StreamListOptions,
+  ) => {
+    if (!options.fromUrl) return cached;
+    const { missing } = pickInitialLogsStreams({
+      list: cached?.list ?? [],
+      current: requestedStreams(options),
+      currentFromUrl: true,
+      persisted: [],
+      allowLatest: false,
+    });
+    const key = (name: string) => `${org}/${streamType}/${name}`;
+    const unseen = missing.filter((name) => !refetchedMissing.has(key(name)));
+    if (!unseen.length) return cached;
+    try {
+      await queryClient.invalidateQueries({
+        queryKey: streamKeys.nameList(org, streamType),
+        exact: true,
+      });
+      const fresh: any = await getStreams(streamType, false);
+      // Marked only once a fresh list confirms the miss, so a failed or concurrent load still retries.
+      const listed = new Set((fresh?.list ?? []).map((entry: { name: string }) => entry.name));
+      unseen.filter((name) => !listed.has(name)).forEach((name) => refetchedMissing.add(key(name)));
+      return fresh;
+    } catch (e: unknown) {
+      if (e instanceof CancelledError) throw e;
+      return cached;
+    }
+  };
+
+  const requestedStreams = (options: StreamListOptions): string[] => {
+    const selected: string[] = Array.isArray(searchObj.data.stream.selectedStream)
+      ? [...searchObj.data.stream.selectedStream]
+      : [];
+    if (options.fromUrl && !selected.length && searchObj.meta.sqlMode && searchObj.data.query) {
+      return sqlSources(searchObj.data.query).sources;
+    }
+    return selected;
+  };
+
+  const initialStreamInput = (options: StreamListOptions): InitialStreamInput => {
+    const zoConfig = store.state.zoConfig ?? {};
+    const streamType = searchObj.data.stream.streamType || "logs";
+    const current = requestedStreams(options);
+    const legacy =
+      zoConfig.query_on_stream_selection === false ||
+      router?.currentRoute?.value?.query?.type === "stream_explorer";
+    return {
+      list: searchObj.data.streamResults.list,
+      current,
+      currentFromUrl: !!options.fromUrl,
+      persisted: zoConfig.auto_query_enabled
+        ? restoreLogsSelectedStreams(store.state.selectedOrganization?.identifier, streamType)
+        : [],
+      allowLatest: legacy || isGuardActive(zoConfig),
+    };
+  };
+
+  const loadStreamLists = async (selectStream: boolean = true, options: StreamListOptions = {}) => {
     try {
       if (searchObj.data.streamResults.list.length > 0) {
-        let lastUpdatedStreamTime = 0;
-        let latestStream = "";
+        searchObj.data.stream.streamLists = searchObj.data.streamResults.list.map((item: any) => ({
+          label: item.name,
+          value: item.name,
+          internal: item.is_internal === true,
+        }));
 
-        let selectedStream: any[] = [];
-        let existingValidStreams: any[] = [];
-
-        // Capture current selection (from localStorage restore or in-session state)
-        // to use as a fallback when no URL param is present.
-        const currentSelection: string[] = Array.isArray(
-          searchObj.data.stream.selectedStream,
-        )
-          ? searchObj.data.stream.selectedStream
-          : [];
-
-        searchObj.data.stream.streamLists = [];
-        let itemObj: {
-          label: string;
-          value: string;
-        };
-
-        for (const item of searchObj.data.streamResults.list) {
-          itemObj = {
-            label: item.name,
-            value: item.name,
-          };
-
-          searchObj.data.stream.streamLists.push(itemObj);
-
-          // If isFirstLoad is true, then select the stream from query params
-          if (router.currentRoute.value?.query?.stream == item.name) {
-            selectedStream.push(itemObj.value);
-          }
-          if (
-            !router.currentRoute.value?.query?.stream &&
-            currentSelection.includes(item.name)
-          ) {
-            existingValidStreams.push(itemObj.value);
-          }
-          if (
-            !router.currentRoute.value?.query?.stream &&
-            item.stats.doc_time_max >= lastUpdatedStreamTime
-          ) {
-            lastUpdatedStreamTime = item.stats.doc_time_max;
-            latestStream = item.name;
-          }
+        if (!selectStream) return;
+        const pick = pickInitialLogsStreams(initialStreamInput(options));
+        if (pick.source === "url" && pick.missing.length) {
+          searchObj.data.stream.selectedStream = [];
+          searchObj.data.filterErrMsg = t("search.streamNotExist").replace(
+            "[STREAM_NAME]",
+            pick.missing.join(", "),
+          );
+          return;
         }
-
-        // Priority: URL param > existing valid selection > latest by doc_time_max
-        if (!selectedStream.length && existingValidStreams.length) {
-          selectedStream = existingValidStreams;
-        } else if (!selectedStream.length && latestStream) {
-          selectedStream = [latestStream];
-        }
-
+        // A page that stays mounted keeps an earlier link's not-found message until a readable URL stream replaces it.
+        if (pick.source === "url") searchObj.data.filterErrMsg = "";
+        const current = searchObj.data.stream.selectedStream;
         if (
-          (store.state.zoConfig.query_on_stream_selection == false ||
-            router.currentRoute.value.query?.type == "stream_explorer") &&
-          selectStream
+          !Array.isArray(current) ||
+          current.length !== pick.selected.length ||
+          current.some((name: string, i: number) => name !== pick.selected[i])
         ) {
-          searchObj.data.stream.selectedStream = selectedStream;
+          searchObj.data.stream.selectedStream = pick.selected;
         }
       } else {
-        searchObj.data.errorMsg = "No stream found in selected organization!";
+        searchObj.data.errorMsg = t("search.noStreamFoundInOrganization");
       }
       return;
     } catch (e: any) {
@@ -898,35 +1134,39 @@ export const useStreamFields = () => {
   };
 
   const resetFieldValues = () => {
-    fieldValues.value = {};
+    clearFieldValues();
   };
 
   const hasInterestingFieldsInLocal = (streamName: string) => {
     const localInterestingFields: any = useLocalInterestingFields();
     return (
       localInterestingFields.value != null &&
-      localInterestingFields.value[
-        searchObj.organizationIdentifier + "_" + streamName
-      ] !== undefined &&
-      localInterestingFields.value[
-        searchObj.organizationIdentifier + "_" + streamName
-      ].length > 0
+      localInterestingFields.value[searchObj.organizationIdentifier + "_" + streamName] !==
+        undefined &&
+      localInterestingFields.value[searchObj.organizationIdentifier + "_" + streamName].length > 0
     );
   };
 
   const createFieldIndexMapping = async () => {
     Promise.resolve().then(() => {
       streamSchemaFieldsIndexMapping.value = {};
-      for (
-        let i = 0;
-        i < searchObj.data.stream.selectedStreamFields.length;
-        i++
-      ) {
-        streamSchemaFieldsIndexMapping.value[
-          searchObj.data.stream.selectedStreamFields[i].name
-        ] = i;
+      for (let i = 0; i < searchObj.data.stream.selectedStreamFields.length; i++) {
+        streamSchemaFieldsIndexMapping.value[searchObj.data.stream.selectedStreamFields[i].name] =
+          i;
       }
     });
+  };
+
+  const dropUnknownLinkColumns = () => {
+    const known = new Set(
+      (searchObj.data.stream.selectedStreamFields ?? []).map(
+        (field: { name?: string }) => field?.name,
+      ),
+    );
+    if (!known.size) return;
+    const fields = searchObj.data.stream.selectedFields ?? [];
+    const kept = fields.filter((name: string) => known.has(name));
+    if (kept.length !== fields.length) searchObj.data.stream.selectedFields = kept;
   };
 
   const updateGridColumns = () => {
@@ -934,39 +1174,43 @@ export const useStreamFields = () => {
       searchObj.data.resultGrid.columns = [];
 
       const logFilterField: any =
-        useLocalLogFilterField()?.value != null
-          ? useLocalLogFilterField()?.value
-          : {};
+        useLocalLogFilterField()?.value != null ? useLocalLogFilterField()?.value : {};
       const logFieldSelectedValue: any = [];
       const stream = searchObj.data.stream.selectedStream.sort().join("_");
-      // Check if logFilterField has keys (since it's an object, not an array)
+      if (columnsFromUrl.value) dropUnknownLinkColumns();
       if (
+        !columnsFromUrl.value &&
         Object.keys(logFilterField).length > 0 &&
-        logFilterField[
-          `${store.state.selectedOrganization.identifier}_${stream}`
-        ] != undefined &&
-        Array.isArray(
-          logFilterField[
-            `${store.state.selectedOrganization.identifier}_${stream}`
-          ],
-        )
+        logFilterField[`${store.state.selectedOrganization.identifier}_${stream}`] != undefined &&
+        Array.isArray(logFilterField[`${store.state.selectedOrganization.identifier}_${stream}`])
       ) {
         logFieldSelectedValue.push(
-          ...logFilterField[
-            `${store.state.selectedOrganization.identifier}_${stream}`
-          ],
+          ...logFilterField[`${store.state.selectedOrganization.identifier}_${stream}`],
         );
       }
 
-      let selectedFields = (
-        (logFilterField && logFieldSelectedValue) ||
-        []
-      ).filter(
-        (_field) =>
-          _field !== (store?.state?.zoConfig?.timestamp_column || "_timestamp"),
+      // In SQL mode the user's query authors the exact result columns. Neither
+      // the persisted selection (logFilterField, a quick-mode convenience) nor a
+      // lingering system-picked FTS default may drive SQL-mode rendering —
+      // otherwise a stale "body" column overrides an explicit SELECT. When
+      // entering SQL mode with a system-picked default still in memory, drop it
+      // so columns come only from the query (defaulting to the raw "source").
+      if (searchObj.meta.sqlMode && searchObj.meta.isFtsDefaultColumn) {
+        searchObj.data.stream.selectedFields = [];
+        searchObj.meta.isFtsDefaultColumn = false;
+      }
+
+      let selectedFields = searchObj.meta.sqlMode
+        ? []
+        : (logFilterField && logFieldSelectedValue) || [];
+      selectedFields = selectedFields.filter(
+        (_field: string) => _field !== (store?.state?.zoConfig?.timestamp_column || "_timestamp"),
       );
 
+      // Restore the persisted column selection (logFilterField) only outside SQL
+      // mode (see above).
       if (
+        !searchObj.meta.sqlMode &&
         searchObj.data.stream.selectedFields.length == 0 &&
         selectedFields.length > 0
       ) {
@@ -974,27 +1218,36 @@ export const useStreamFields = () => {
       }
 
       // As in saved view, we observed field getting duplicated in selectedFields
-      // So, we are removing duplicates before applying saved view
+      // So, we are removing duplicates before applying saved view.
+      // In SQL mode an explicit user pin can still populate selectedFields, but a
+      // system FTS default never should (handled above).
       if (searchObj.data.stream.selectedFields?.length) {
-        selectedFields = [...new Set(searchObj.data.stream.selectedFields)];
+        selectedFields = searchObj.meta.sqlMode
+          ? [...searchObj.data.stream.selectedFields]
+          : [...new Set(searchObj.data.stream.selectedFields)];
       }
 
       const parsedSQL: any = fnParsedSQL();
+
+      // Multi-stream hits carry _stream_name; show it next to the timestamp.
+      const showStreamName = shouldShowStreamNameColumn(
+        searchObj.data.stream.selectedStream,
+        searchObj.data.queryResults?.hits,
+        selectedFields,
+      );
 
       // By default when no fields are selected. Timestamp and Source will be visible. If user selects field, then only selected fields will be visible in table
       // In SQL and Quick mode.
       // If user adds timestamp manually then only we get it in response.
       // If we don’t add timestamp and add timestamp to table it should show invalid date.
 
-      if (
-        selectedFields.length == 0 ||
-        !searchObj.data.queryResults?.hits?.length
-      ) {
+      if (selectedFields.length == 0 || !searchObj.data.queryResults?.hits?.length) {
         searchObj.meta.resultGrid.manualRemoveFields = false;
         if (
           (searchObj.meta.sqlMode == true &&
-            parsedSQL.hasOwnProperty("columns") &&
-            searchObj.data.queryResults?.hits[0].hasOwnProperty(
+            Object.prototype.hasOwnProperty.call(parsedSQL, "columns") &&
+            Object.prototype.hasOwnProperty.call(
+              searchObj.data.queryResults?.hits[0] ?? {},
               store.state.zoConfig.timestamp_column,
             )) ||
           searchObj.meta.sqlMode == false ||
@@ -1015,8 +1268,8 @@ export const useStreamFields = () => {
                 store.state.timezone,
                 "yyyy-MM-dd HH:mm:ss.SSS",
               ),
-            label: t("search.timestamp") + ` (${store.state.timezone})`,
-            header: t("search.timestamp") + ` (${store.state.timezone})`,
+            label: t("search.timestampWithTimezone", { timezone: store.state.timezone }),
+            header: t("search.timestampWithTimezone", { timezone: store.state.timezone }),
             align: "left",
             sortable: true,
             enableResizing: false,
@@ -1025,8 +1278,16 @@ export const useStreamFields = () => {
               showWrap: false,
               wrapContent: false,
             },
-            size: 260,
+            // 236 + the 24px expand gutter = the 260 the pre-migration table
+            // gave the timestamp cell, which rendered the chevron INSIDE it.
+            // The arrow is its own column here (so it stays put if timestamp
+            // ever stops being first), so its width comes out of this budget.
+            size: 236,
           });
+        }
+
+        if (showStreamName) {
+          searchObj.data.resultGrid.columns.push(buildStreamNameColumn());
         }
 
         if (selectedFields.length == 0) {
@@ -1035,20 +1296,25 @@ export const useStreamFields = () => {
             id: "source",
             accessorFn: (row: any) => JSON.stringify(row),
             cell: (info: any) => info.getValue(),
-            header: "source",
+            // "source" here, "_source" in the CorrelatedLogsTable variant — the two
+            // columns are named differently on purpose; do not unify them.
+            header: raw("source"),
             sortable: true,
-            enableResizing: false,
+            // Elastic: the source column fills the width left beside the
+            // fixed-width timestamp column.
+            resizable: false,
             meta: {
               closable: false,
               showWrap: false,
               wrapContent: false,
+              autoWidth: true,
             },
           });
         }
       } else {
         if (
           searchObj.data.queryResults.hits?.some((item: any) =>
-            item.hasOwnProperty(store.state.zoConfig.timestamp_column),
+            Object.prototype.hasOwnProperty.call(item, store.state.zoConfig.timestamp_column),
           ) ||
           searchObj.data.hasSearchDataTimestampField ||
           selectedFields.includes(store.state.zoConfig.timestamp_column)
@@ -1068,8 +1334,8 @@ export const useStreamFields = () => {
                 store.state.timezone,
                 "yyyy-MM-dd HH:mm:ss.SSS",
               ),
-            label: t("search.timestamp") + ` (${store.state.timezone})`,
-            header: t("search.timestamp") + ` (${store.state.timezone})`,
+            label: t("search.timestampWithTimezone", { timezone: store.state.timezone }),
+            header: t("search.timestampWithTimezone", { timezone: store.state.timezone }),
             align: "left",
             sortable: true,
             enableResizing: false,
@@ -1078,21 +1344,29 @@ export const useStreamFields = () => {
               showWrap: false,
               wrapContent: false,
             },
-            size: 260,
+            // 236 + the 24px expand gutter = the 260 the pre-migration table
+            // gave the timestamp cell, which rendered the chevron INSIDE it.
+            // The arrow is its own column here (so it stays put if timestamp
+            // ever stops being first), so its width comes out of this budget.
+            size: 236,
           });
         }
 
+        if (showStreamName) {
+          searchObj.data.resultGrid.columns.push(buildStreamNameColumn());
+        }
+
         let sizes: any;
+        // selectedStream array is coerced to its comma-joined string form as key
         if (
           searchObj.data.resultGrid.colSizes &&
-          searchObj.data.resultGrid.colSizes.hasOwnProperty(
-            searchObj.data.stream.selectedStream,
+          Object.prototype.hasOwnProperty.call(
+            searchObj.data.resultGrid.colSizes,
+            searchObj.data.stream.selectedStream.join(","),
           )
         ) {
           sizes =
-            searchObj.data.resultGrid.colSizes[
-              searchObj.data.stream.selectedStream
-            ];
+            searchObj.data.resultGrid.colSizes[searchObj.data.stream.selectedStream.join(",")];
         }
 
         const canvas = document.createElement("canvas");
@@ -1100,15 +1374,12 @@ export const useStreamFields = () => {
 
         for (const field of selectedFields) {
           if (field != store.state.zoConfig.timestamp_column) {
-            let foundKey, foundValue;
+            let foundValue;
 
             if (sizes?.length > 0) {
               Object.keys(sizes[0]).forEach((key) => {
-                const trimmedKey = key
-                  .replace(/^--(header|col)-/, "")
-                  .replace(/-size$/, "");
+                const trimmedKey = key.replace(/^--(header|col)-/, "").replace(/-size$/, "");
                 if (trimmedKey === field) {
-                  foundKey = key;
                   foundValue = sizes[0][key];
                 }
               });
@@ -1133,12 +1404,30 @@ export const useStreamFields = () => {
             });
           }
         }
+
+        // The last column absorbs the leftover width; without it the auto layout
+        // spreads the surplus across EVERY column and the timestamp stretches.
+        // `fillRemaining`, not a plain `autoWidth`, so it truncates at the
+        // viewport instead of growing to a long `body` value.
+        // `resultGrid.columns` is untyped, so `.at()` widens to `{}` — name the
+        // few fields we touch rather than reaching through `any`.
+        interface GridColumn {
+          id: string;
+          size?: number;
+          minSize?: number;
+          meta?: Record<string, unknown>;
+        }
+        const lastColumn = searchObj.data.resultGrid.columns.at(-1) as GridColumn | undefined;
+        if (lastColumn && lastColumn.id !== store.state.zoConfig.timestamp_column) {
+          lastColumn.minSize = lastColumn.size;
+          lastColumn.meta = { ...lastColumn.meta, autoWidth: true, fillRemaining: true };
+        }
       }
 
       extractFTSFields();
     } catch (e: any) {
       searchObj.loadingStream = false;
-      notificationMsg.value = "Error while updating table columns.";
+      notificationMsg.value = t("search.errorWhileUpdatingTableColumns");
     }
   };
 
@@ -1167,7 +1456,7 @@ export const useStreamFields = () => {
         itemHits = {};
         // searchObj.data.stream.selectedFields.forEach((field) => {
         for (const field of searchObj.data.stream.selectedFields) {
-          if (hit.hasOwnProperty(field)) {
+          if (Object.prototype.hasOwnProperty.call(hit, field)) {
             itemHits[field] = hit[field];
           }
         }
@@ -1176,17 +1465,16 @@ export const useStreamFields = () => {
         searchObj.data.queryResults.filteredHit.push(itemHits);
       });
     } else {
-      searchObj.data.queryResults.filteredHit =
-        searchObj.data.queryResults.hits;
+      searchObj.data.queryResults.filteredHit = searchObj.data.queryResults.hits;
     }
 
     await correlationFilters.save();
   };
 
-
   return {
     updateFieldValues,
     extractFields,
+    prefetchSelectedStreamFields,
     loadStreamFields,
     getStreamList,
     loadStreamLists,
@@ -1198,5 +1486,19 @@ export const useStreamFields = () => {
     filterHitsColumns,
   };
 };
+
+// Every consumer syncs the same shared query, so one watcher serves all of them for as long as any is mounted.
+function retainCorrelationQueryWatcher(watchQuery: () => void): void {
+  if (correlationWatcherUsers++ === 0) {
+    correlationWatcherScope = effectScope(true);
+    correlationWatcherScope.run(watchQuery);
+  }
+  if (!getCurrentScope()) return;
+  onScopeDispose(() => {
+    if (--correlationWatcherUsers > 0) return;
+    correlationWatcherScope?.stop();
+    correlationWatcherScope = null;
+  });
+}
 
 export default useStreamFields;

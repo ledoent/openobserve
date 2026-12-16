@@ -17,23 +17,21 @@
  * Logs Highlighting Composable
  * ============================
  *
- * Extracted from LogsHighlighting.vue for reusability and performance optimization.
  * Provides the core highlighting logic that can be used with caching.
  */
 
-import { useTextHighlighter } from "@/composables/useTextHighlighter";
+import type { TranslateFn } from "@/types/i18n";
+import { useTextHighlighter, scopeHighlightQuery } from "@/composables/useTextHighlighter";
 import { getThemeColors } from "@/utils/logs/keyValueParser";
 import { escapeHtml } from "@/utils/html";
-import { computed, ref, watch, onBeforeUnmount } from "vue";
-import { useStore } from "vuex";
-import { searchState } from "@/composables/useLogs/searchState";
+import { ref, watch, onBeforeUnmount, getCurrentInstance } from "vue";
+import { useTheme } from "@/composables/useTheme";
 
-export function useLogsHighlighter() {
-  const processedResults = ref({});
+export function useLogsHighlighter(t: TranslateFn) {
+  const processedResults = ref<Record<string, string>>({});
 
-  const store = useStore();
-  const currentColors = ref(getThemeColors(store.state.theme === "dark"));
-  const { searchObj } = searchState();
+  const { isDark } = useTheme();
+  const currentColors = ref(getThemeColors(isDark.value));
 
   // Track active processing to prevent memory leaks
   let abortController: AbortController | null = null;
@@ -52,27 +50,24 @@ export function useLogsHighlighter() {
     }
   };
 
-  // Cleanup on component unmount (if used in a component context)
-  // Note: This only works if called within a component setup
-  try {
+  // Cleanup on component unmount (only register when in a component context)
+  if (getCurrentInstance()) {
     onBeforeUnmount(() => {
       cleanup();
     });
-  } catch (e) {
-    // onBeforeUnmount not available (not in component context)
-    // This is fine - cleanup will still happen on abort
   }
 
   watch(
-    () => store.state.theme,
+    () => isDark.value,
     (newTheme) => {
-      currentColors.value = getThemeColors(newTheme === "dark");
+      currentColors.value = getThemeColors(newTheme);
     },
   );
 
   const {
     processTextWithHighlights,
     extractKeywords,
+    extractHighlightPatterns,
     splitTextByKeywords,
     isFTSColumn,
   } = useTextHighlighter();
@@ -103,6 +98,11 @@ export function useLogsHighlighter() {
     if (!hits || hits.length === 0 || !columns || columns.length === 0) {
       return processedResults.value;
     }
+
+    // Scoping depends only on (query, column), so it runs once per column, not per cell
+    const columnQueries = columns.map((column) =>
+      column.id === "source" ? queryString : scopeHighlightQuery(queryString, column.id),
+    );
 
     // Split hits into chunks
     const chunks = [];
@@ -144,15 +144,14 @@ export function useLogsHighlighter() {
               columns[columnIndex].id === "source" ||
               isFTSColumn(
                 columns[columnIndex].id,
-                columns[columnIndex].id === "source"
-                  ? hit
-                  : hit[columns[columnIndex].id],
+                columns[columnIndex].id === "source" ? hit : hit[columns[columnIndex].id],
                 selectedStreamFtsKeys,
               )
             ),
             showBraces: columns[columnIndex].id === "source",
             showQuotes: columns[columnIndex].id === "source",
-            queryString,
+            // Field filters highlight only their own column; source scopes per key
+            queryString: columnQueries[columnIndex],
           });
 
           batchUpdates[cacheKey] = processedHtml;
@@ -216,7 +215,6 @@ export function useLogsHighlighter() {
   };
 
   /**
-   * Legacy function - kept for backward compatibility
    * @deprecated Use processHitsInChunks instead
    */
   const processHitsHighlighting = (data: any): Promise<any> => {
@@ -259,8 +257,7 @@ export function useLogsHighlighter() {
       if (keys.length === 0) return 2; // "{}" or "[]"
 
       // For very large objects (50+ fields), sample more aggressively
-      const sampleSize =
-        keys.length > 50 ? Math.min(10, keys.length) : Math.min(5, keys.length);
+      const sampleSize = keys.length > 50 ? Math.min(10, keys.length) : Math.min(5, keys.length);
       let totalSize = 0;
 
       // Sample values to estimate
@@ -305,10 +302,7 @@ export function useLogsHighlighter() {
   const truncateLargeContent = (data: any, maxSize: number = 50000): string => {
     if (typeof data === "string") {
       if (data.length > maxSize) {
-        return (
-          data.substring(0, maxSize) +
-          `... [truncated, original size: ${data.length} chars]`
-        );
+        return data.substring(0, maxSize) + t("search.contentTruncated", { size: data.length });
       }
       return data;
     }
@@ -318,13 +312,12 @@ export function useLogsHighlighter() {
         const jsonStr = JSON.stringify(data);
         if (jsonStr.length > maxSize) {
           return (
-            jsonStr.substring(0, maxSize) +
-            `... [truncated, original size: ${jsonStr.length} chars]`
+            jsonStr.substring(0, maxSize) + t("search.contentTruncated", { size: jsonStr.length })
           );
         }
         return jsonStr;
       } catch (error) {
-        return "[Object too large to display]";
+        return t("search.objectTooLargeToDisplay");
       }
     }
 
@@ -374,12 +367,7 @@ export function useLogsHighlighter() {
 
     // Handle single string values with semantic colorization and highlighting
     if (typeof data === "string") {
-      return processTextWithHighlights(
-        data,
-        effectiveQueryString,
-        currentColors.value,
-        showQuotes,
-      );
+      return processTextWithHighlights(data, effectiveQueryString, currentColors.value, showQuotes);
     }
 
     // Handle primitive data types
@@ -430,12 +418,7 @@ export function useLogsHighlighter() {
     // Handle complex objects with full JSON colorization
     //this is for objects and arrays if any
     try {
-      return colorizeObjectWithClasses(
-        data,
-        showBraces,
-        showQuotes,
-        effectiveQueryString,
-      );
+      return colorizeObjectWithClasses(data, showBraces, showQuotes, effectiveQueryString);
     } catch (error) {
       return escapeHtml(JSON.stringify(data));
     }
@@ -449,7 +432,7 @@ export function useLogsHighlighter() {
     if (!text || !queryString) return escapeHtml(text);
 
     const keywords = extractKeywords(queryString);
-    const parts = splitTextByKeywords(text, keywords);
+    const parts = splitTextByKeywords(text, keywords, extractHighlightPatterns(queryString));
 
     return parts
       .map((part) => {
@@ -480,8 +463,7 @@ export function useLogsHighlighter() {
     if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed)) return "email";
 
     // HTTP methods
-    if (/^(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)$/i.test(trimmed))
-      return "http-method";
+    if (/^(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)$/i.test(trimmed)) return "http-method";
 
     // HTTP Status codes - only match valid status codes
     // 1xx: Informational (100-103)
@@ -497,11 +479,7 @@ export function useLogsHighlighter() {
       return "status-code";
 
     // UUIDs
-    if (
-      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
-        trimmed,
-      )
-    )
+    if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(trimmed))
       return "uuid";
 
     // File paths
@@ -525,7 +503,11 @@ export function useLogsHighlighter() {
     showQuotes: boolean = false,
   ): string {
     const keywords = extractKeywords(queryString);
-    const highlightParts = splitTextByKeywords(text, keywords);
+    const highlightParts = splitTextByKeywords(
+      text,
+      keywords,
+      extractHighlightPatterns(queryString),
+    );
 
     let result = "";
 
@@ -558,7 +540,6 @@ export function useLogsHighlighter() {
   }
 
   /**
-   * Legacy function - kept for backward compatibility
    * @deprecated Use createStyledSpanWithClasses instead
    */
   function createStyledSpan(
@@ -568,12 +549,7 @@ export function useLogsHighlighter() {
     showQuotes: boolean = false,
   ): string {
     const semanticType = detectSemanticType(text);
-    return createStyledSpanWithClasses(
-      text,
-      semanticType,
-      queryString,
-      showQuotes,
-    );
+    return createStyledSpanWithClasses(text, semanticType, queryString, showQuotes);
   }
 
   /**
@@ -617,7 +593,11 @@ export function useLogsHighlighter() {
     }
 
     const entries = Object.entries(obj);
+    const allFieldsQuery = queryString;
     entries.forEach(([key, value], index) => {
+      // Field filters (str_match, re_match, ...) highlight only their own key
+      const queryString = scopeHighlightQuery(allFieldsQuery, key);
+
       // KEYS: Always colored, never highlighted
       let keyContent = "";
 
@@ -633,28 +613,12 @@ export function useLogsHighlighter() {
 
       // VALUES: Colored based on type + highlighted if matches search
       if (value === null) {
-        parts.push(
-          createStyledSpanWithClasses("null", "null", queryString, false),
-        );
+        parts.push(createStyledSpanWithClasses("null", "null", queryString, false));
       } else if (typeof value === "boolean") {
-        parts.push(
-          createStyledSpanWithClasses(
-            String(value),
-            "boolean",
-            queryString,
-            false,
-          ),
-        );
+        parts.push(createStyledSpanWithClasses(String(value), "boolean", queryString, false));
       } else if (typeof value === "number") {
         const numType = String(value).length >= 13 ? "timestamp" : "number";
-        parts.push(
-          createStyledSpanWithClasses(
-            String(value),
-            numType,
-            queryString,
-            false,
-          ),
-        );
+        parts.push(createStyledSpanWithClasses(String(value), numType, queryString, false));
       } else if (typeof value === "string") {
         // STRING VALUES: Detect semantic type and use appropriate class
         if (isLogLineWithMixedContent(value)) {
@@ -669,36 +633,17 @@ export function useLogsHighlighter() {
         } else {
           // Regular string processing with semantic detection
           parts.push(
-            processTextWithHighlights(
-              value,
-              queryString,
-              currentColors.value,
-              showQuotes,
-            ),
+            processTextWithHighlights(value, queryString, currentColors.value, showQuotes),
           );
         }
       } else if (typeof value === "object") {
         // NESTED OBJECTS/ARRAYS: Convert to JSON string and treat as object value
         const objStr = JSON.stringify(value);
-        parts.push(
-          createStyledSpanWithClasses(
-            objStr,
-            "object-value",
-            queryString,
-            showQuotes,
-          ),
-        );
+        parts.push(createStyledSpanWithClasses(objStr, "object-value", queryString, showQuotes));
       } else {
         // FALLBACK: Any other type (functions, symbols, etc.)
         const strValue = String(value);
-        parts.push(
-          createStyledSpanWithClasses(
-            strValue,
-            "default",
-            queryString,
-            showQuotes,
-          ),
-        );
+        parts.push(createStyledSpanWithClasses(strValue, "default", queryString, showQuotes));
       }
 
       // Add comma separator (except for last item): ","
@@ -715,7 +660,6 @@ export function useLogsHighlighter() {
   }
 
   /**
-   * Legacy function - kept for backward compatibility
    * @deprecated Use colorizeObjectWithClasses instead
    */
   function colorizeObject(
@@ -730,7 +674,6 @@ export function useLogsHighlighter() {
 
   /**
    * Main colorization logic with integrated highlighting
-   * This is the core function extracted from LogsHighlighting.vue
    */
   function colorizeJson(
     data: any,
@@ -767,12 +710,7 @@ export function useLogsHighlighter() {
 
     // Handle single string values with semantic colorization and highlighting
     if (typeof data === "string") {
-      return processTextWithHighlights(
-        data,
-        queryString,
-        currentColors,
-        showQuotes,
-      );
+      return processTextWithHighlights(data, queryString, currentColors, showQuotes);
     }
 
     // Handle primitive data types
@@ -782,53 +720,22 @@ export function useLogsHighlighter() {
       if (typeof data === "number") {
         // Detect timestamp-like numbers
         if (dataStr.length >= 13) {
-          return createStyledSpan(
-            dataStr,
-            currentColors.timestamp,
-            queryString,
-            false,
-          );
+          return createStyledSpan(dataStr, currentColors.timestamp, queryString, false);
         } else {
-          return createStyledSpan(
-            dataStr,
-            currentColors.numberValue,
-            queryString,
-            false,
-          );
+          return createStyledSpan(dataStr, currentColors.numberValue, queryString, false);
         }
       } else if (typeof data === "boolean") {
-        return createStyledSpan(
-          String(data),
-          currentColors.booleanValue,
-          queryString,
-          false,
-        );
+        return createStyledSpan(String(data), currentColors.booleanValue, queryString, false);
       } else if (data === null) {
-        return createStyledSpan(
-          "null",
-          currentColors.nullValue,
-          queryString,
-          false,
-        );
+        return createStyledSpan("null", currentColors.nullValue, queryString, false);
       } else {
-        return processTextWithHighlights(
-          dataStr,
-          queryString,
-          currentColors,
-          showQuotes,
-        );
+        return processTextWithHighlights(dataStr, queryString, currentColors, showQuotes);
       }
     }
 
     // Handle complex objects with full JSON colorization
     try {
-      return colorizeObject(
-        data,
-        currentColors,
-        showBraces,
-        showQuotes,
-        queryString,
-      );
+      return colorizeObject(data, currentColors, showBraces, showQuotes, queryString);
     } catch (error) {
       return escapeHtml(JSON.stringify(data));
     }
@@ -853,15 +760,7 @@ export function useLogsHighlighter() {
 
     // For non-objects, use regular colorization
     if (typeof data !== "object") {
-      return colorizeJson(
-        data,
-        isDarkTheme,
-        showBraces,
-        showQuotes,
-        queryString,
-        false,
-        true,
-      );
+      return colorizeJson(data, isDarkTheme, showBraces, showQuotes, queryString, false, true);
     }
 
     const currentColors = getThemeColors(isDarkTheme);
@@ -884,14 +783,12 @@ export function useLogsHighlighter() {
         let processedValue = value;
         if (typeof value === "string" && value.length > 100000) {
           processedValue =
-            value.substring(0, 100000) +
-            `... [field truncated, ${value.length} chars]`;
+            value.substring(0, 100000) + t("search.fieldTruncated", { size: value.length });
         } else if (typeof value === "object" && value !== null) {
           const valueStr = JSON.stringify(value);
           if (valueStr.length > 100000) {
             processedValue =
-              valueStr.substring(0, 100000) +
-              `... [field truncated, ${valueStr.length} chars]`;
+              valueStr.substring(0, 100000) + t("search.fieldTruncated", { size: valueStr.length });
           }
         }
 
@@ -932,7 +829,7 @@ export function useLogsHighlighter() {
 
   return {
     colorizeJson,
-    colorizeJsonProgressive, // New progressive rendering function
+    colorizeJsonProgressive, // Progressive rendering function
     simpleHighlight,
     createStyledSpan,
     createStyledSpanWithClasses,

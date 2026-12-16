@@ -62,7 +62,13 @@ function makeMockContext(overrides: Partial<any> = {}): any {
     },
     panelSchema: {
       type: "h-bar",
-      config: { unit: "default", unit_custom: "", decimals: 2, axis_label_truncate_width: 120, trellis: { layout: null } },
+      config: {
+        unit: "default",
+        unit_custom: "",
+        decimals: 2,
+        axis_label_truncate_width: 120,
+        trellis: { layout: null },
+      },
       queries: [{ fields: { y: [{ label: "Value" }], breakdown: [] }, customQuery: false }],
     },
     store: { state: { theme: "light", zoConfig: { timestamp_column: "_timestamp" } } },
@@ -142,6 +148,16 @@ describe("applyHBarChart", () => {
     // After swap, options.xAxis is what was options.yAxis (an array).
     // The source sets options.xAxis.name as a property on the array object.
     expect((ctx.options.xAxis as any).name).toBe("Value");
+  });
+
+  it("leaves xAxis.name empty when the axis label mode is hide", () => {
+    const ctx = makeMockContext();
+    ctx.panelSchema = {
+      ...ctx.panelSchema,
+      config: { ...ctx.panelSchema.config, axis_label_mode: "hide" },
+    };
+    applyHBarChart(ctx);
+    expect((ctx.options.xAxis as any).name).toBe("");
   });
 
   it("sets xAxis.nameGap to dynamicXAxisNameGap", () => {

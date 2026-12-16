@@ -6,6 +6,7 @@
 const crypto = require('crypto');
 const testLogger = require('./test-logger.js');
 const { getAuthHeaders, getOrgIdentifier } = require('./cloud-auth.js');
+const { ingestBase } = require('./ingest-url.js');
 
 /**
  * Generate a random hex string of specified byte length
@@ -27,16 +28,23 @@ function getTimestampNs() {
 /**
  * Generate a single distributed trace
  * @param {number} iteration - Trace iteration number
+ * @param {Object} [options]
+ * @param {'error'|'success'} [options.forceScenario] - Deterministically pick an
+ *   error (spanStatus=2) or success (spanStatus=1) scenario instead of a random
+ *   one. Used by tests that must guarantee error traces exist (e.g. the traces
+ *   error-only toggle), removing the data-dependent flake where a random draw
+ *   produced no error spans.
+ * @param {number} [options.ageMs] - Stamp the trace this many ms before now.
  * @returns {Object} OTLP trace data
  */
-function generateTrace(iteration) {
+function generateTrace(iteration, options = {}) {
   // Generate IDs
   const traceId = generateHexId(16);
   const rootSpanId = generateHexId(8);
   const clientSpanId = generateHexId(8);
   const serverSpanId = generateHexId(8);
 
-  const startTime = getTimestampNs();
+  const startTime = String((Date.now() - (options.ageMs || 0)) * 1000000);
 
   // Randomly choose scenario
   const scenarios = [
@@ -92,7 +100,19 @@ function generateTrace(iteration) {
     }
   ];
 
-  const selected = scenarios[Math.floor(Math.random() * scenarios.length)];
+  // Scenario selection. `forceScenario` makes the error/success mix deterministic
+  // (round-robin within the matching subset) so callers can guarantee at least one
+  // error span; without it we keep the original random draw.
+  let selected;
+  if (options.forceScenario === 'error') {
+    const errorScenarios = scenarios.filter((s) => s.spanStatus === 2);
+    selected = errorScenarios[iteration % errorScenarios.length];
+  } else if (options.forceScenario === 'success') {
+    const successScenarios = scenarios.filter((s) => s.spanStatus === 1);
+    selected = successScenarios[iteration % successScenarios.length];
+  } else {
+    selected = scenarios[Math.floor(Math.random() * scenarios.length)];
+  }
 
   // Calculate timestamps for distributed trace spans
   const clientStart = Number(startTime) + 1000000;
@@ -234,8 +254,8 @@ function generateTrace(iteration) {
  * @param {number} traceCount - Number of traces to generate and ingest
  * @returns {Promise<Object>} Ingestion result
  */
-async function ingestTraces(page, traceCount = 10) {
-  testLogger.info(`Starting trace ingestion`, { traceCount });
+async function ingestTraces(page, traceCount = 10, options = {}) {
+  testLogger.info(`Starting trace ingestion`, { traceCount, forceScenario: options.forceScenario, ageMs: options.ageMs });
 
   const orgId = getOrgIdentifier() || "default";
   const headers = getAuthHeaders();
@@ -245,11 +265,11 @@ async function ingestTraces(page, traceCount = 10) {
   const traceIds = [];
 
   for (let i = 1; i <= traceCount; i++) {
-    const traceData = generateTrace(i);
+    const traceData = generateTrace(i, options);
     traceIds.push(traceData.resourceSpans[0].scopeSpans[0].spans[0].traceId);
 
     try {
-      const response = await page.request.post(`${baseUrl}/api/${orgId}/v1/traces`, {
+      const response = await page.request.post(`${ingestBase(baseUrl)}/api/${orgId}/v1/traces`, {
         headers,
         data: traceData
       });
@@ -298,9 +318,49 @@ async function ingestTraces(page, traceCount = 10) {
   };
 }
 
+/**
+ * Ingest `count` single-span ERROR traces named err-op-000.. (newest first) into `streamName`,
+ * each followed by an OK span, so a span_status filter and page boundaries are both checkable.
+ * @returns {Promise<{status: number}>}
+ */
+async function ingestSequencedErrorSpans(page, streamName, count) {
+  const orgId = getOrgIdentifier() || "default";
+  const baseUrl = (process.env.ZO_BASE_URL || process.env.INGESTION_URL).replace(/\/$/, '');
+  const now = BigInt(Date.now()) * 1000000n;
+  const span = (name, startNs, durationMs, statusCode) => ({
+    traceId: generateHexId(16),
+    spanId: generateHexId(8),
+    name,
+    kind: 2,
+    startTimeUnixNano: String(startNs),
+    endTimeUnixNano: String(startNs + BigInt(durationMs) * 1000000n),
+    attributes: [],
+    status: { code: statusCode },
+  });
+  const spans = [];
+  for (let i = 0; i < count; i++) {
+    const start = now - BigInt(i + 1) * 4000000000n;
+    const seq = String(i).padStart(3, '0');
+    spans.push(span(`err-op-${seq}`, start, i + 1, 2));
+    spans.push(span(`ok-op-${seq}`, start + 2000000000n, 1, 1));
+  }
+  const response = await page.request.post(`${ingestBase(baseUrl)}/api/${orgId}/v1/traces`, {
+    headers: { ...getAuthHeaders(), 'stream-name': streamName },
+    data: {
+      resourceSpans: [{
+        resource: { attributes: [{ key: 'service.name', value: { stringValue: 'e2e-sequenced-errors' } }] },
+        scopeSpans: [{ scope: { name: 'e2e' }, spans }],
+      }],
+    },
+  });
+  testLogger.info('Sequenced error spans ingested', { streamName, count, status: response.status() });
+  return { status: response.status() };
+}
+
 module.exports = {
   generateTrace,
   ingestTraces,
+  ingestSequencedErrorSpans,
   generateHexId,
   getTimestampNs
 };

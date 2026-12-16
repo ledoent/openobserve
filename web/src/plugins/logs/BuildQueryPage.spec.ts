@@ -17,8 +17,9 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { mount, flushPromises } from "@vue/test-utils";
 import { reactive, nextTick } from "vue";
 import { createI18n } from "vue-i18n";
-import { Quasar, Dialog, Notify } from "quasar";
 import BuildQueryPage from "./BuildQueryPage.vue";
+import type { ParsedQuery } from "@/utils/query/sqlQueryParser";
+import { searchState } from "@/composables/useLogs/searchState";
 
 // Mock vuex store
 const mockStore = {
@@ -104,6 +105,7 @@ const mockDashboardPanelData = reactive({
       {
         query: "",
         customQuery: false,
+        config: { limit: 0 },
         fields: {
           stream: "",
           stream_type: "logs",
@@ -142,6 +144,7 @@ const mockDashboardPanelData = reactive({
 const mockResetDashboardPanelData = vi.fn();
 const mockMakeAutoSQLQuery = vi.fn();
 const mockUpdateGroupedFields = vi.fn().mockResolvedValue(undefined);
+const mockValidatePanel = vi.fn();
 
 vi.mock("@/composables/dashboard/useDashboardPanel", () => ({
   default: () => ({
@@ -150,40 +153,61 @@ vi.mock("@/composables/dashboard/useDashboardPanel", () => ({
     resetDashboardPanelData: mockResetDashboardPanelData,
     makeAutoSQLQuery: mockMakeAutoSQLQuery,
     updateGroupedFields: mockUpdateGroupedFields,
+    validatePanel: mockValidatePanel,
   }),
+}));
+
+// Mock useNotifications composable
+const mockShowErrorNotification = vi.fn();
+const persistReasonMock = vi.hoisted(() => ({ value: null as string | null }));
+const openPanelRunMock = vi.hoisted(() => vi.fn(() => 1));
+const markPanelDispatchedMock = vi.hoisted(() => vi.fn());
+const endPanelRunMock = vi.hoisted(() => vi.fn());
+vi.mock("@/composables/useLogs/logsAutoRun", () => ({
+  setAutoRunTransport: vi.fn(),
+  useLogsAutoRun: () => ({
+    persistReason: () => persistReasonMock.value,
+    openPanelRun: openPanelRunMock,
+    markPanelDispatched: markPanelDispatchedMock,
+    hasPanelRun: () => true,
+    endPanelRun: endPanelRunMock,
+  }),
+}));
+
+vi.mock("@/composables/useNotifications", () => ({
+  default: () => ({
+    showErrorNotification: mockShowErrorNotification,
+    showPositiveNotification: vi.fn(),
+  }),
+}));
+
+// Mock sqlUtils
+vi.mock("@/utils/query/sqlUtils", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/utils/query/sqlUtils")>()),
+  parseWhereClauseToFilter: vi.fn().mockResolvedValue([]),
 }));
 
 // Mock PanelEditor component
 vi.mock("@/components/dashboards/PanelEditor/PanelEditor.vue", () => ({
   default: {
     name: "PanelEditor",
-    template:
-      '<div class="panel-editor-mock" data-test="panel-editor"><slot /></div>',
-    props: [
-      "pageType",
-      "editMode",
-      "selectedDateTime",
-      "showAddToDashboardButton",
-    ],
-    emits: [
-      "addToDashboard",
-      "chartApiError",
-      "queryGenerated",
-      "customQueryModeChanged",
-    ],
+    template: '<div class="panel-editor-mock" data-test="panel-editor"><slot /></div>',
+    props: ["pageType", "editMode", "selectedDateTime", "showAddToDashboardButton"],
+    emits: ["addToDashboard", "chartApiError", "queryGenerated", "customQueryModeChanged"],
     methods: {
       runQuery: vi.fn(),
     },
   },
 }));
 
-// Mock AddToDashboard component
+// Mock AddToDashboard component (migrated: uses ODrawer with v-model:open)
 vi.mock("@/plugins/metrics/AddToDashboard.vue", () => ({
   default: {
     name: "AddToDashboard",
-    template: '<div class="add-to-dashboard-mock">AddToDashboard</div>',
-    props: ["dashboardPanelData"],
-    emits: ["save"],
+    template:
+      '<div class="add-to-dashboard-mock" data-test="add-to-dashboard" :data-open="open">AddToDashboard</div>',
+    props: ["dashboardPanelData", "open"],
+    emits: ["save", "update:open"],
   },
 }));
 
@@ -226,26 +250,52 @@ function createWrapper(props = {}) {
       ...props,
     },
     global: {
-      plugins: [i18n, [Quasar, { plugins: { Dialog, Notify } }]],
+      plugins: [i18n],
       provide: {
         store: mockStore,
         dashboardPanelDataPageKey: "build",
       },
       stubs: {
         PanelEditor: {
-          template:
-            '<div class="panel-editor-mock" data-test="panel-editor"><slot /></div>',
+          template: '<div class="panel-editor-mock" data-test="panel-editor"><slot /></div>',
           methods: {
             runQuery: vi.fn(),
           },
         },
-        AddToDashboard: true,
+        // Stub AddToDashboard explicitly: it is loaded via defineAsyncComponent and
+        // VTU otherwise tries to introspect the mocked ESM module shape (__isTeleport).
+        AddToDashboard: {
+          name: "AddToDashboard",
+          template:
+            '<div class="add-to-dashboard-mock" data-test="add-to-dashboard" :data-open="open"></div>',
+          props: ["dashboardPanelData", "open"],
+          emits: ["save", "update:open"],
+        },
         QueryTypeSelector: true,
-        "q-dialog": true,
       },
     },
   });
 }
+
+describe("BuildQueryPage parser recovery", () => {
+  it("renders a soft error with a readable outline Retry action", async () => {
+    const parser = vi
+      .spyOn(await import("@/utils/query/sqlUtils"), "parseWhereClauseToFilterChecked")
+      .mockRejectedValueOnce(new Error("parser unavailable"));
+    const wrapper = createWrapper({ whereClause: "code = 503", isSqlMode: false });
+    await flushPromises();
+    const banner = wrapper.get('[data-test="logs-build-parser-error"]');
+    expect(banner.attributes("role")).toBe("alert");
+    expect(banner.classes()).toContain("bg-banner-error-soft-bg");
+    expect(banner.classes()).toContain("text-banner-error-soft-text");
+    expect(banner.get('[data-test="logs-build-parser-retry"]').attributes("data-o2-variant")).toBe(
+      "outline",
+    );
+    expect(parser).toHaveBeenCalled();
+    wrapper.unmount();
+    vi.restoreAllMocks();
+  });
+});
 
 describe("BuildQueryPage Component", () => {
   let wrapper: any;
@@ -271,7 +321,7 @@ describe("BuildQueryPage Component", () => {
       wrapper = createWrapper();
       await flushPromises();
 
-      expect(wrapper.find(".build-query-page").exists()).toBe(true);
+      expect(wrapper.find('[data-test="logs-build-query-page"]').exists()).toBe(true);
     });
 
     it("should render the PanelEditor component", async () => {
@@ -347,11 +397,38 @@ describe("BuildQueryPage Component", () => {
       });
       await flushPromises();
 
-      expect(mockDashboardPanelData.data.queries[0].fields.stream).toBe(
-        "my_logs_stream",
-      );
-      expect(mockDashboardPanelData.data.queries[0].fields.stream_type).toBe(
-        "logs",
+      expect(mockDashboardPanelData.data.queries[0].fields.stream).toBe("my_logs_stream");
+      expect(mockDashboardPanelData.data.queries[0].fields.stream_type).toBe("logs");
+    });
+
+    it.each(["traces", "metrics"])(
+      "keeps the %s stream type of the selected stream when no query",
+      async (streamType) => {
+        wrapper = createWrapper({
+          searchQuery: "",
+          selectedStream: "my_stream",
+          selectedStreamType: streamType,
+        });
+        await flushPromises();
+
+        expect(mockDashboardPanelData.data.queries[0].fields.stream).toBe("my_stream");
+        expect(mockDashboardPanelData.data.queries[0].fields.stream_type).toBe(streamType);
+      },
+    );
+
+    it("parses the SQL query with the selected stream type", async () => {
+      const { parseSQL } = await import("@/utils/query/sqlQueryParser");
+      (parseSQL as any).mockClear();
+      wrapper = createWrapper({
+        searchQuery: 'SELECT count(_timestamp) as "y_axis_1" FROM "my_stream"',
+        selectedStream: "my_stream",
+        selectedStreamType: "traces",
+      });
+      await flushPromises();
+
+      expect(parseSQL).toHaveBeenCalledWith(
+        'SELECT count(_timestamp) as "y_axis_1" FROM "my_stream"',
+        "traces",
       );
     });
 
@@ -365,7 +442,7 @@ describe("BuildQueryPage Component", () => {
       expect(mockUpdateGroupedFields).toHaveBeenCalled();
     });
 
-    it("should emit 'initialized' and return early without running query for empty query", async () => {
+    it("should emit 'initialized' and call makeAutoSQLQuery for empty query with default fields", async () => {
       mockMakeAutoSQLQuery.mockClear();
 
       wrapper = createWrapper({
@@ -374,17 +451,16 @@ describe("BuildQueryPage Component", () => {
       });
       await flushPromises();
 
-      // Should emit "initialized" for empty query builder mode (PR #10758)
+      // Should emit "initialized" for empty query builder mode
       const emitted = wrapper.emitted("initialized");
       expect(emitted).toBeTruthy();
       expect(emitted!.length).toBeGreaterThanOrEqual(1);
 
-      // Should NOT attempt to generate/run auto SQL query during initialization
-      // because builder mode with empty query returns early to let user select fields
-      expect(mockMakeAutoSQLQuery).not.toHaveBeenCalled();
+      // PR #11586: Empty query now sets default histogram/count fields and auto-runs
+      expect(mockMakeAutoSQLQuery).toHaveBeenCalled();
     });
 
-    it("should not call makeAutoSQLQuery for empty query without selected stream", async () => {
+    it("should call makeAutoSQLQuery for empty query even without selected stream", async () => {
       mockMakeAutoSQLQuery.mockClear();
 
       wrapper = createWrapper({
@@ -393,8 +469,8 @@ describe("BuildQueryPage Component", () => {
       });
       await flushPromises();
 
-      // Even without a stream, empty query should not trigger auto SQL query
-      expect(mockMakeAutoSQLQuery).not.toHaveBeenCalled();
+      // PR #11586: Empty query sets default fields and calls makeAutoSQLQuery
+      expect(mockMakeAutoSQLQuery).toHaveBeenCalled();
     });
 
     it("should emit 'initialized' for whitespace-only query", async () => {
@@ -412,11 +488,13 @@ describe("BuildQueryPage Component", () => {
   });
 
   describe("Query Parsing", () => {
-    it("should try to parse SQL query when provided", async () => {
+    it("should try to parse SQL query when provided (non-SELECT* query)", async () => {
       const { parseSQL } = await import("@/utils/query/sqlQueryParser");
 
+      // PR #11586: SELECT * queries are treated as empty (default fields).
+      // Use a non-SELECT* query to test parse behavior.
       wrapper = createWrapper({
-        searchQuery: 'SELECT * FROM "test_stream"',
+        searchQuery: 'SELECT count(_timestamp) as "y_axis_1" FROM "test_stream"',
         selectedStream: "test_stream",
       });
       await flushPromises();
@@ -425,12 +503,14 @@ describe("BuildQueryPage Component", () => {
     });
 
     it("should use custom mode for complex queries", async () => {
-      const { shouldUseCustomMode } =
-        await import("@/utils/query/sqlQueryParser");
+      const { shouldUseCustomMode } = await import("@/utils/query/sqlQueryParser");
       (shouldUseCustomMode as any).mockReturnValueOnce(true);
 
+      // PR #11586: SELECT * queries are treated as empty (default fields).
+      // Use a non-SELECT* subquery to test custom mode detection.
       wrapper = createWrapper({
-        searchQuery: 'SELECT * FROM (SELECT * FROM "test_stream")',
+        searchQuery:
+          'SELECT code, cnt FROM (SELECT code, count(*) as cnt FROM "test_stream" GROUP BY code) subq',
         selectedStream: "test_stream",
       });
       await flushPromises();
@@ -458,8 +538,7 @@ describe("BuildQueryPage Component", () => {
       // This tests that the forwarding logic works
       const testQuery = "SELECT * FROM logs";
       // Access the internal handler via the component's setup
-      wrapper.vm.onQueryGenerated?.(testQuery) ||
-        wrapper.vm.$emit("queryGenerated", testQuery); // Fallback
+      wrapper.vm.onQueryGenerated?.(testQuery) || wrapper.vm.$emit("queryGenerated", testQuery); // Fallback
 
       await flushPromises();
 
@@ -515,32 +594,107 @@ describe("BuildQueryPage Component", () => {
   });
 
   describe("Add to Dashboard Dialog", () => {
-    it("should show add to dashboard dialog when triggered", async () => {
+    afterEach(() => {
+      persistReasonMock.value = null;
+    });
+
+    it("G1: is refused with the reason until the Build panel's run completes", async () => {
+      persistReasonMock.value = "Run the query first: this action saves or shares what you ran";
+      wrapper = createWrapper();
+      await flushPromises();
+      wrapper.vm.onAddToDashboard();
+      expect(wrapper.vm.showAddToDashboardDialog).toBe(false);
+      expect(mockShowErrorNotification).toHaveBeenCalledWith(
+        "Run the query first: this action saves or shares what you ran",
+      );
+    });
+
+    it("opens its own panel generation for Build's own runs, not for a Run that passed one", async () => {
+      wrapper = createWrapper();
+      await flushPromises();
+      openPanelRunMock.mockClear();
+      await wrapper.vm.runQuery(false, 7);
+      expect(openPanelRunMock).not.toHaveBeenCalled();
+      await wrapper.vm.runQuery(false);
+      expect(openPanelRunMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("marks the panel run dispatched right after the editor copies its config (F2)", async () => {
+      wrapper = createWrapper();
+      await flushPromises();
+      const order: string[] = [];
+      wrapper.vm.panelEditorRef = { runQuery: vi.fn(() => order.push("run")) };
+      markPanelDispatchedMock.mockImplementation((id: number) => order.push(`mark:${id}`));
+      openPanelRunMock.mockReturnValueOnce(11);
+      await wrapper.vm.runQuery(false, 7);
+      await wrapper.vm.runQuery(false);
+      expect(order).toEqual(["run", "mark:7", "run", "mark:11"]);
+    });
+
+    it("should not show AddToDashboard drawer initially", async () => {
       wrapper = createWrapper();
       await flushPromises();
 
-      // Check initial state
       expect(wrapper.vm.showAddToDashboardDialog).toBe(false);
+    });
 
-      // Trigger the dialog
+    it("should open AddToDashboard drawer when showAddToDashboardDialog is set", async () => {
+      wrapper = createWrapper();
+      await flushPromises();
+
       wrapper.vm.showAddToDashboardDialog = true;
       await nextTick();
 
       expect(wrapper.vm.showAddToDashboardDialog).toBe(true);
     });
 
-    it("should close add to dashboard dialog on addPanelToDashboard", async () => {
+    it("should close drawer via addPanelToDashboard handler (save emit)", async () => {
       wrapper = createWrapper();
       await flushPromises();
 
+      // Open the drawer first
       wrapper.vm.showAddToDashboardDialog = true;
       await nextTick();
+      expect(wrapper.vm.showAddToDashboardDialog).toBe(true);
 
-      // Call the handler
-      wrapper.vm.showAddToDashboardDialog = false;
+      // Simulate AddToDashboard emitting "save" (which is wired to addPanelToDashboard)
+      // The handler sets showAddToDashboardDialog to false
+      wrapper.vm.addPanelToDashboard?.();
       await nextTick();
 
       expect(wrapper.vm.showAddToDashboardDialog).toBe(false);
+    });
+
+    it("should toggle drawer via v-model:open update flow", async () => {
+      wrapper = createWrapper();
+      await flushPromises();
+
+      // Open
+      wrapper.vm.showAddToDashboardDialog = true;
+      await nextTick();
+      expect(wrapper.vm.showAddToDashboardDialog).toBe(true);
+
+      // Close (simulates ODrawer's update:open(false) on cancel/backdrop)
+      wrapper.vm.showAddToDashboardDialog = false;
+      await nextTick();
+      expect(wrapper.vm.showAddToDashboardDialog).toBe(false);
+    });
+
+    it("should open drawer when onAddToDashboard runs with no validation errors", async () => {
+      wrapper = createWrapper();
+      await flushPromises();
+
+      expect(wrapper.vm.showAddToDashboardDialog).toBe(false);
+
+      // Simulate PanelEditor emitting "addToDashboard" which calls onAddToDashboard
+      // (validatePanel mock returns no errors, so dialog should open)
+      wrapper.vm.onAddToDashboard?.();
+      await nextTick();
+
+      // If validatePanel is not mocked to add errors, drawer should open
+      // Note: validatePanel comes from useDashboardPanelData mock which we did not
+      // wire to push errors, so by default errors stays empty and drawer opens
+      expect(wrapper.vm.showAddToDashboardDialog).toBe(true);
     });
   });
 
@@ -563,9 +717,7 @@ describe("BuildQueryPage Component", () => {
 
   describe("Error Handling", () => {
     it("should handle chart API errors gracefully", async () => {
-      const consoleErrorSpy = vi
-        .spyOn(console, "error")
-        .mockImplementation(() => {});
+      const consoleErrorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
 
       wrapper = createWrapper();
       await flushPromises();
@@ -573,10 +725,7 @@ describe("BuildQueryPage Component", () => {
       // Simulate chart API error
       wrapper.vm.handleChartApiError("Test error");
 
-      expect(consoleErrorSpy).toHaveBeenCalledWith(
-        "Chart API error:",
-        "Test error",
-      );
+      expect(consoleErrorSpy).toHaveBeenCalledWith("Chart API error:", "Test error");
 
       consoleErrorSpy.mockRestore();
     });
@@ -585,9 +734,7 @@ describe("BuildQueryPage Component", () => {
       const { parseSQL } = await import("@/utils/query/sqlQueryParser");
       (parseSQL as any).mockRejectedValueOnce(new Error("Parse error"));
 
-      const consoleErrorSpy = vi
-        .spyOn(console, "error")
-        .mockImplementation(() => {});
+      const consoleErrorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
 
       wrapper = createWrapper({
         searchQuery: "INVALID SQL",
@@ -610,17 +757,17 @@ describe("BuildQueryPage Component", () => {
       });
 
       wrapper = createWrapper({
-        searchQuery: 'SELECT * FROM "test_stream"',
+        searchQuery: "SELECT * FROM \"test_stream\" WHERE level = 'error'",
         selectedStream: "test_stream",
       });
       await flushPromises();
 
+      expect(parseSQL).toHaveBeenCalled();
       expect(mockDashboardPanelData.data.queries[0].customQuery).toBe(false);
     });
 
     it("should set table type with dynamic columns for custom mode", async () => {
-      const { shouldUseCustomMode } =
-        await import("@/utils/query/sqlQueryParser");
+      const { shouldUseCustomMode } = await import("@/utils/query/sqlQueryParser");
       (shouldUseCustomMode as any).mockReturnValueOnce(true);
 
       wrapper = createWrapper({
@@ -630,9 +777,130 @@ describe("BuildQueryPage Component", () => {
       await flushPromises();
 
       expect(mockDashboardPanelData.data.type).toBe("table");
-      expect(mockDashboardPanelData.data.config.table_dynamic_columns).toBe(
-        true,
+      expect(mockDashboardPanelData.data.config.table_dynamic_columns).toBe(true);
+    });
+
+    it("should open custom mode with the original SQL when the builder emits a query while parsing", async () => {
+      const { shouldUseCustomMode, parseSQL } = await import("@/utils/query/sqlQueryParser");
+      let resolveParse: (value: ParsedQuery) => void = () => {};
+      vi.mocked(parseSQL).mockReturnValueOnce(new Promise((resolve) => (resolveParse = resolve)));
+      vi.mocked(shouldUseCustomMode).mockReturnValueOnce(false);
+      const query = 'SELECT service, count(*) FROM "test_stream" GROUP BY service LIMIT 2 OFFSET 1';
+
+      wrapper = createWrapper({ searchQuery: query, selectedStream: "test_stream" });
+      await flushPromises();
+      wrapper.vm.onQueryGenerated("");
+      await wrapper.setProps({ searchQuery: "" });
+      resolveParse({
+        customQuery: true,
+        parseError: "Contains OFFSET or a non-numeric LIMIT",
+      } as ParsedQuery);
+      await flushPromises();
+      expect(wrapper.emitted("queryGenerated")?.flat() ?? []).not.toContain("");
+      expect(mockDashboardPanelData.data.queries[0].customQuery).toBe(true);
+      expect(mockDashboardPanelData.data.queries[0].query).toBe(query);
+    });
+
+    it("should drop a parse result that resolves after a newer initialisation", async () => {
+      const { parsedQueryToPanelFields, shouldUseCustomMode, parseSQL } =
+        await import("@/utils/query/sqlQueryParser");
+      let resolveStale: (value: unknown) => void = () => {};
+      vi.mocked(parseSQL)
+        .mockReturnValueOnce(new Promise((resolve) => (resolveStale = resolve)))
+        .mockResolvedValueOnce({ customQuery: true } as Awaited<ReturnType<typeof parseSQL>>);
+      vi.mocked(shouldUseCustomMode).mockReturnValueOnce(false).mockReturnValueOnce(false);
+      const query = 'SELECT service, count(*) FROM "test_stream" GROUP BY service';
+
+      wrapper = createWrapper({ searchQuery: query, selectedStream: "test_stream" });
+      await flushPromises();
+      searchState().searchObj.meta.savedBuildConfig = { config: {} };
+      await flushPromises();
+      resolveStale({ customQuery: false, stream: "test_stream" });
+      await flushPromises();
+
+      expect(parseSQL).toHaveBeenCalledTimes(2);
+      expect(parsedQueryToPanelFields).not.toHaveBeenCalled();
+      expect(mockDashboardPanelData.data.queries[0].customQuery).toBe(true);
+      expect(mockDashboardPanelData.data.queries[0].query).toBe(query);
+    });
+
+    it("should carry the parsed LIMIT into the builder query config", async () => {
+      const { parsedQueryToPanelFields, shouldUseCustomMode, parseSQL } =
+        await import("@/utils/query/sqlQueryParser");
+      vi.mocked(parseSQL).mockResolvedValueOnce({
+        customQuery: false,
+        stream: "test_stream",
+      } as ParsedQuery);
+      vi.mocked(parsedQueryToPanelFields).mockReturnValueOnce({
+        stream: "test_stream",
+        stream_type: "logs",
+        x: [{ column: "service", alias: "x_axis_1" }],
+        y: [{ column: "_timestamp", alias: "y_axis_1", functionName: "count" }],
+        breakdown: [],
+        filter: { filterType: "group", logicalOperator: "AND", conditions: [] },
+        limit: 2,
+      });
+      vi.mocked(shouldUseCustomMode).mockReturnValueOnce(false);
+
+      wrapper = createWrapper({
+        searchQuery: 'SELECT service, count(*) FROM "test_stream" GROUP BY service LIMIT 2',
+        selectedStream: "test_stream",
+      });
+      await vi.waitFor(() =>
+        expect(mockDashboardPanelData.data.queries[0].customQuery).toBe(false),
       );
+      expect(mockDashboardPanelData.data.queries[0].config.limit).toBe(2);
+    });
+
+    it("should restore the LIMIT from a shared link's build_data", async () => {
+      const { decodeBuildConfig } = await import("@/composables/useLogs/logsVisualization");
+      vi.mocked(decodeBuildConfig).mockReturnValueOnce({
+        type: "bar",
+        fields: {
+          stream: "test_stream",
+          x: [{ column: "service", alias: "x_axis_1" }],
+          y: [{ column: "_timestamp", alias: "y_axis_1", functionName: "count" }],
+        },
+        limit: 7,
+        customQuery: false,
+      });
+      mockRouter.currentRoute.value.query = { build_data: "encoded" };
+
+      try {
+        wrapper = createWrapper({ selectedStream: "test_stream" });
+        await flushPromises();
+      } finally {
+        mockRouter.currentRoute.value.query = {};
+      }
+
+      expect(mockDashboardPanelData.data.queries[0].fields.x).toEqual([
+        { column: "service", alias: "x_axis_1" },
+      ]);
+      expect(mockDashboardPanelData.data.queries[0].config.limit).toBe(7);
+    });
+
+    it.each(["NOT (level = 'info')", "status BETWEEN 400 AND 450", "lower(level) = 'info'"])(
+      "runs SQL with an unchartable WHERE (%s) as custom SQL and never emits a generated query",
+      async (where) => {
+        const sql = `SELECT * FROM "qb_logs" WHERE ${where}`;
+        wrapper = createWrapper({ isSqlMode: true, searchQuery: sql, selectedStream: "qb_logs" });
+        await flushPromises();
+
+        expect(mockDashboardPanelData.data.queries[0].customQuery).toBe(true);
+        expect(mockDashboardPanelData.data.queries[0].query).toBe(sql);
+        expect(wrapper.emitted("queryGenerated")).toBeFalsy();
+      },
+    );
+
+    it("charts SQL with a WHERE the builder can hold in builder mode", async () => {
+      wrapper = createWrapper({
+        isSqlMode: true,
+        searchQuery: `SELECT * FROM "qb_logs" WHERE level = 'info'`,
+        selectedStream: "qb_logs",
+      });
+      await flushPromises();
+
+      expect(mockDashboardPanelData.data.queries[0].customQuery).toBe(false);
     });
 
     it("should auto-select metric chart type when only Y-axis fields are present", async () => {
@@ -674,8 +942,7 @@ describe("BuildQueryPage Component", () => {
       (shouldUseCustomMode as any).mockReturnValueOnce(false);
 
       wrapper = createWrapper({
-        searchQuery:
-          'SELECT count(_timestamp) as "y_axis_1" FROM "test_stream"',
+        searchQuery: 'SELECT count(_timestamp) as "y_axis_1" FROM "test_stream"',
         selectedStream: "test_stream",
       });
       await flushPromises();
@@ -692,9 +959,7 @@ describe("BuildQueryPage Component", () => {
       (parseSQL as any).mockResolvedValueOnce({
         stream: "test_stream",
         streamType: "logs",
-        xFields: [
-          { column: "method", alias: "x_axis_1", aggregationFunction: null },
-        ],
+        xFields: [{ column: "method", alias: "x_axis_1", aggregationFunction: null }],
         yFields: [],
         breakdownFields: [],
         filters: {
@@ -806,8 +1071,7 @@ describe("BuildQueryPage Component - Integration Tests", () => {
   });
 
   it("should handle full workflow: select stream, build query, apply", async () => {
-    const { parseSQL, parsedQueryToPanelFields } =
-      await import("@/utils/query/sqlQueryParser");
+    const { parseSQL, parsedQueryToPanelFields } = await import("@/utils/query/sqlQueryParser");
 
     // Mock successful parse
     (parseSQL as any).mockResolvedValueOnce({
@@ -854,5 +1118,239 @@ describe("BuildQueryPage Component - Integration Tests", () => {
     const emitted = wrapper.emitted("queryGenerated");
     expect(emitted).toBeTruthy();
     expect(emitted![emitted!.length - 1]).toEqual([generatedQuery]);
+  });
+});
+
+describe("BuildQueryPage - text search WHERE (AC6.6)", () => {
+  let wrapper: any;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockDashboardPanelData.data.queries[0].fields.filter = [] as any;
+  });
+
+  afterEach(() => wrapper?.unmount());
+
+  const notice = () => wrapper.find('[data-test="logs-build-free-text-notice"]');
+  const incompleteNotice = () => wrapper.find('[data-test="logs-build-incomplete-filter-notice"]');
+  const initialized = () => vi.waitFor(() => expect(wrapper.emitted("initialized")).toBeTruthy());
+
+  it("keeps rendered match_all units as builder conditions and runs", async () => {
+    wrapper = createWrapper({
+      isSqlMode: false,
+      selectedStream: "fts_a",
+      whereClause: "match_all('timeout') AND match_all('error')",
+      freeTextFilter: true,
+    });
+    await initialized();
+    await flushPromises();
+
+    expect(notice().exists()).toBe(false);
+    const filter: any = mockDashboardPanelData.data.queries[0].fields.filter;
+    expect(filter.conditions.map((c: any) => [c.operator, c.value])).toEqual([
+      ["match_all", "timeout"],
+      ["match_all", "error"],
+    ]);
+    expect(mockMakeAutoSQLQuery).toHaveBeenCalled();
+  });
+
+  it("shows the notice and never runs unfiltered when the builder drops a text node", async () => {
+    wrapper = createWrapper({
+      isSqlMode: false,
+      selectedStream: "fts_a",
+      whereClause: "NOT match_all('timeout')",
+      freeTextFilter: true,
+    });
+    await initialized();
+    await flushPromises();
+
+    expect(notice().exists()).toBe(true);
+    expect(notice().text()).toContain("search.freeTextBuildNotice");
+    expect(mockMakeAutoSQLQuery).not.toHaveBeenCalled();
+    expect(wrapper.emitted("initialized")).toBeTruthy();
+  });
+
+  it("shows the not-chartable notice and never applies a partial filter without free text", async () => {
+    wrapper = createWrapper({
+      isSqlMode: false,
+      selectedStream: "fts_a",
+      whereClause: "NOT (level = 'info')",
+      freeTextFilter: false,
+    });
+    await initialized();
+    await flushPromises();
+
+    expect(incompleteNotice().exists()).toBe(true);
+    expect(notice().exists()).toBe(false);
+    expect(incompleteNotice().text()).toContain("search.filterNotChartableNotice");
+    expect(mockMakeAutoSQLQuery).not.toHaveBeenCalled();
+    expect(wrapper.emitted("queryGenerated")).toBeFalsy();
+  });
+
+  it("refuses Run after the notice: no panel run opens and the editor never queries", async () => {
+    wrapper = createWrapper({
+      isSqlMode: false,
+      selectedStream: "fts_a",
+      whereClause: "NOT match_all('timeout')",
+      freeTextFilter: true,
+    });
+    await initialized();
+    await flushPromises();
+    expect(notice().exists()).toBe(true);
+    const editor = { runQuery: vi.fn() };
+    wrapper.vm.panelEditorRef = editor;
+
+    await wrapper.vm.runQuery(false, 7);
+    await wrapper.vm.runQuery();
+
+    expect(wrapper.vm.runBlocked).toBe(true);
+    expect(editor.runQuery).not.toHaveBeenCalled();
+    expect(openPanelRunMock).not.toHaveBeenCalled();
+    expect(markPanelDispatchedMock).not.toHaveBeenCalled();
+    expect(mockMakeAutoSQLQuery).not.toHaveBeenCalled();
+  });
+
+  it("keeps the notice when the search bar text is rewritten while the page initialises", async () => {
+    mockUpdateGroupedFields.mockImplementationOnce(async () => {
+      await Promise.resolve();
+      await wrapper.setProps({ whereClause: "", freeTextFilter: false });
+    });
+    wrapper = createWrapper({
+      isSqlMode: false,
+      selectedStream: "fts_a",
+      whereClause: "NOT match_all('timeout')",
+      freeTextFilter: true,
+    });
+    await initialized();
+    await flushPromises();
+
+    expect(notice().exists()).toBe(true);
+    expect(wrapper.vm.runBlocked).toBe(true);
+    expect(mockMakeAutoSQLQuery).not.toHaveBeenCalled();
+  });
+
+  it("never forwards the editor's unfiltered builder query over a held text search", async () => {
+    const interim = 'SELECT histogram(_timestamp) as "x_axis_1" FROM "fts_a" GROUP BY x_axis_1';
+    wrapper = createWrapper({
+      isSqlMode: false,
+      selectedStream: "fts_a",
+      whereClause: "NOT match_all('timeout')",
+      freeTextFilter: true,
+    });
+    wrapper.vm.onQueryGenerated(interim);
+    await initialized();
+    await flushPromises();
+    wrapper.vm.onQueryGenerated(interim);
+
+    expect(notice().exists()).toBe(true);
+    expect(wrapper.emitted("queryGenerated")).toBeUndefined();
+  });
+
+  it("refuses Run until the search bar's filter is in the builder, then runs it filtered", async () => {
+    let release!: () => void;
+    mockUpdateGroupedFields.mockImplementationOnce(
+      () => new Promise<void>((resolve) => (release = resolve)),
+    );
+    wrapper = createWrapper({
+      isSqlMode: false,
+      selectedStream: "fts_a",
+      whereClause: "match_all('timeout')",
+      freeTextFilter: true,
+    });
+    await flushPromises();
+    const editor = { runQuery: vi.fn() };
+    wrapper.vm.panelEditorRef = editor;
+
+    expect(wrapper.vm.runBlocked).toBe(true);
+    expect(await wrapper.vm.runQuery(false, 7)).toBe(false);
+    expect(await wrapper.vm.runQuery(true)).toBe(false);
+    expect(editor.runQuery).not.toHaveBeenCalled();
+    expect(openPanelRunMock).not.toHaveBeenCalled();
+    expect(mockMakeAutoSQLQuery).not.toHaveBeenCalled();
+
+    release();
+    await initialized();
+    await vi.waitFor(() => expect(editor.runQuery).toHaveBeenCalledTimes(1));
+    const filter: any = mockDashboardPanelData.data.queries[0].fields.filter;
+    expect(filter.conditions.map((c: any) => [c.operator, c.value])).toEqual([
+      ["match_all", "timeout"],
+    ]);
+    expect(wrapper.vm.runBlocked).toBe(false);
+  });
+
+  it("abandons a run when the page re-initialises during the run's own awaits", async () => {
+    wrapper = createWrapper({
+      isSqlMode: false,
+      selectedStream: "fts_a",
+      whereClause: "level = 'x'",
+      freeTextFilter: false,
+    });
+    await initialized();
+    await flushPromises();
+    vi.clearAllMocks();
+    const editor = { runQuery: vi.fn() };
+    wrapper.vm.panelEditorRef = editor;
+    openPanelRunMock.mockReturnValueOnce(41);
+    mockUpdateGroupedFields.mockImplementationOnce(async () => {
+      searchState().searchObj.meta.savedBuildConfig = { config: {} };
+      await nextTick();
+    });
+
+    expect(await wrapper.vm.runQuery()).toBe(false);
+    expect(endPanelRunMock).toHaveBeenCalledWith(false);
+    expect(markPanelDispatchedMock).not.toHaveBeenCalledWith(41);
+
+    await vi.waitFor(() => expect(editor.runQuery).toHaveBeenCalledTimes(1));
+    expect(mockDashboardPanelData.data.queries[0].fields.filter).not.toEqual([]);
+  });
+
+  it("lets a run through once the user switches the builder to a custom query", async () => {
+    wrapper = createWrapper({
+      isSqlMode: false,
+      selectedStream: "fts_a",
+      whereClause: "NOT match_all('timeout')",
+      freeTextFilter: true,
+    });
+    await initialized();
+    await flushPromises();
+    const editor = { runQuery: vi.fn() };
+    wrapper.vm.panelEditorRef = editor;
+
+    mockDashboardPanelData.data.queries[0].customQuery = true;
+    try {
+      await wrapper.vm.runQuery(false, 7);
+      expect(wrapper.vm.runBlocked).toBe(false);
+      expect(editor.runQuery).toHaveBeenCalledWith(false);
+    } finally {
+      mockDashboardPanelData.data.queries[0].customQuery = false;
+    }
+  });
+
+  it("shows the notice when the stream cannot search text at all", async () => {
+    wrapper = createWrapper({
+      isSqlMode: false,
+      selectedStream: "nofts_b",
+      whereClause: "",
+      freeTextFilter: true,
+    });
+    await initialized();
+    await flushPromises();
+
+    expect(notice().exists()).toBe(true);
+    expect(mockMakeAutoSQLQuery).not.toHaveBeenCalled();
+  });
+
+  it("holds back a SQL filter the builder cannot represent", async () => {
+    wrapper = createWrapper({
+      isSqlMode: false,
+      selectedStream: "fts_a",
+      whereClause: "NOT level = 'x'",
+      freeTextFilter: false,
+    });
+    await initialized();
+    await flushPromises();
+
+    expect(incompleteNotice().exists()).toBe(true);
+    expect(mockMakeAutoSQLQuery).not.toHaveBeenCalled();
   });
 });

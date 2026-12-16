@@ -1,23 +1,22 @@
-name: Weekly aggregate deploy
+name: Aggregate build/deploy
 
-# Runs `gitaggregate -c repos.yaml -p` to produce the next `build/deploy`
-# revision: merges `fork main` + `fork ledoent` + `fork mobile-ui-upstream`,
-# force-pushes to `fork build/deploy`. That push triggers `ledoent-build.yml`
-# which produces `v0.70.0-mobile-<shortsha>` in GAR — consumed by the
-# `observe.ledoweb.com` prod deployment (via milestone retag) and by
-# `observe-review.ledoweb.com` (SHA tag).
+# Runs `gitaggregate -c repos.yaml -p`: merges the pinned upstream release,
+# `ledoent` and our fix branches (see repos.yaml) and force-pushes the result to
+# `build/deploy`. That push triggers `ledoent-build.yml`, which builds
+# `<release>-ledo-<shortsha>` into registry.hz.ledoweb.com. Prod moves only when
+# ledoent/infra pins that tag.
 #
-# Scheduled for Monday 07:00 UTC — the day after `sync-upstream.yml`'s
-# daily 06:00 UTC run, so the weekly aggregate picks up a fresh `main`.
+# Runs when repos.yaml changes on `ledoent`, or by hand. No schedule: the base
+# is a pinned release, so a weekly run would rebuild the same tree.
 #
 # Uses `SYNC_UPSTREAM_PAT` because the default `GITHUB_TOKEN` cannot
 # force-update files under `.github/workflows/` on `build/deploy` (the
-# aggregator ends up rewriting workflows when the merge sources change
-# them). Same PAT constraint as `sync-upstream.yml`.
+# aggregator rewrites workflows when the merge sources change them).
 
 on:
-  schedule:
-    - cron: "0 7 * * MON"
+  push:
+    branches: [ledoent]
+    paths: [repos.yaml]
   workflow_dispatch:
 
 permissions:

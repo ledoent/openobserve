@@ -14,7 +14,6 @@
 
 import { describe, expect, it, beforeEach, vi, afterEach } from "vitest";
 import { mount, VueWrapper, flushPromises } from "@vue/test-utils";
-import { Quasar } from "quasar";
 import ColorPaletteDropDown from "./ColorPaletteDropDown.vue";
 import { reactive, nextTick } from "vue";
 
@@ -33,19 +32,22 @@ const createMockDashboardPanelData = () =>
   });
 
 let mockDashboardPanelData = createMockDashboardPanelData();
+const mockPromqlMode = { value: false };
 
 // Mock the useDashboardPanel composable
 vi.mock("@/composables/dashboard/useDashboardPanel", () => ({
   default: () => ({
     dashboardPanelData: mockDashboardPanelData,
-    promqlMode: { value: false },
+    promqlMode: mockPromqlMode,
   }),
 }));
 
 // Mock color palette utility
 const mockColorPalette = ["#ff0000", "#00ff00", "#0000ff", "#ffff00"];
 vi.mock("@/utils/dashboard/colorPalette", () => ({
-  getColorPalette: vi.fn((theme: string) => mockColorPalette),
+  getColorPalette: vi.fn(() => mockColorPalette),
+  CATEGORY10_PALETTE: ["#1f77b4", "#ff7f0e"],
+  TABLEAU10_PALETTE: ["#4e79a7", "#f28e2c"],
 }));
 
 // Mock Vuex store
@@ -59,40 +61,6 @@ vi.mock("vuex", () => ({
   useStore: () => mockStore,
 }));
 
-// Mock vue-i18n
-vi.mock("vue-i18n", () => ({
-  useI18n: () => ({
-    t: (key: string) => {
-      const translations: Record<string, string> = {
-        "dashboard.colorPalette": "Color palette",
-        "dashboard.colorSeriesBy": "Color series by:",
-        "dashboard.colorBySeries": "<b>By Series</b>",
-        "dashboard.colorDefaultPaletteBySeries": "Default Palette (By Series)",
-        "dashboard.colorDefaultPaletteBySeriesSubLabel":
-          "Series with the same name will use the same color",
-        "dashboard.colorPaletteClassic": "Palette-Classic",
-        "dashboard.colorPaletteClassicSubLabel":
-          "A random color will be used for each series, regardless of its name",
-        "dashboard.colorSingleColor": "Single Color",
-        "dashboard.colorSingleColorSubLabel":
-          "Set a specific color to all series",
-        "dashboard.colorShadesOfSpecificColor": "Shades Of Specific Color",
-        "dashboard.colorShadesOfSpecificColorSubLabel":
-          "Different shades of specific color",
-        "dashboard.colorByValue": "<b>By Value</b>",
-        "dashboard.colorGreenYellowRed": "Green-Yellow-Red (By Value)",
-        "dashboard.colorRedYellowGreen": "Red-Yellow-Green (By Value)",
-        "dashboard.colorTemperature": "Temperature (By Value)",
-        "dashboard.colorPositive": "Positive (By Value)",
-        "dashboard.colorNegative": "Negative (By Value)",
-        "dashboard.colorLightToDarkBlue": "Light To Dark Blue (By Value)",
-        "dashboard.colorPaletteClassicBySeries": "Palette-Classic (By Series)",
-      };
-      return translations[key] || key;
-    },
-  }),
-}));
-
 describe("ColorPaletteDropDown", () => {
   let wrapper: VueWrapper;
 
@@ -100,64 +68,37 @@ describe("ColorPaletteDropDown", () => {
     return mount(ColorPaletteDropDown, {
       props,
       global: {
-        plugins: [Quasar],
+        plugins: [],
         provide: {
           dashboardPanelDataPageKey: "dashboard",
         },
         stubs: {
-          "q-select": {
+          OSelect: {
             template: `
-              <div class="q-select" 
-                   :model-value="modelValue" 
-                   data-test="color-palette-select">
-                <slot name="option" v-for="opt in options" :key="opt.value" :opt="opt" :itemProps="{}" />
+              <div class="o-select"
+                   data-test="color-palette-select"
+                   :model-value="modelValue">
+                <slot name="option" v-for="opt in options" :key="opt.value" :opt="opt" />
               </div>
             `,
-            props: [
-              "modelValue",
-              "options",
-              "outlined",
-              "dense",
-              "label",
-              "displayValue",
-            ],
+            props: ["modelValue", "options", "label", "dropdownStyle"],
             emits: ["update:model-value"],
+            inheritAttrs: false,
           },
-          "q-item": {
+          OToggleGroup: {
             template: `
-              <div class="q-item" v-bind="$attrs">
-                <slot />
-              </div>
-            `,
-            inheritAttrs: true,
-          },
-          "q-item-section": {
-            template: `
-              <div class="q-item-section">
-                <slot />
-              </div>
-            `,
-          },
-          "q-item-label": {
-            template: `
-              <div class="q-item-label" :class="{ caption: caption }">
-                <slot />
-              </div>
-            `,
-            props: ["caption"],
-          },
-          "q-btn-toggle": {
-            template: `
-              <div class="q-btn-toggle" 
-                   :model-value="modelValue" 
+              <div class="o-toggle-group"
+                   :model-value="modelValue"
                    data-test="series-by-toggle">
-                <button v-for="opt in options" :key="opt.value" :value="opt.value">
-                  {{ opt.label }}
-                </button>
+                <slot />
               </div>
             `,
-            props: ["modelValue", "options", "push", "toggleColor", "size"],
-            emits: ["update:model-value"],
+            props: ["modelValue", "variant"],
+            emits: ["update:modelValue"],
+          },
+          OToggleGroupItem: {
+            template: `<button data-test="o-toggle-group-item" :value="value"><slot /></button>`,
+            props: ["value", "size", "disabled"],
           },
         },
       },
@@ -169,6 +110,7 @@ describe("ColorPaletteDropDown", () => {
 
     // Reset mock data to default state
     mockDashboardPanelData = createMockDashboardPanelData();
+    mockPromqlMode.value = false;
     mockStore.state.theme = "light";
   });
 
@@ -176,6 +118,65 @@ describe("ColorPaletteDropDown", () => {
     if (wrapper) {
       wrapper.unmount();
     }
+  });
+
+  describe("sankey panels", () => {
+    const mountWithItems = () =>
+      mount(ColorPaletteDropDown, {
+        global: {
+          provide: { dashboardPanelDataPageKey: "dashboard" },
+          stubs: {
+            OSelect: { template: "<div><slot /></div>" },
+            OSelectGroup: {
+              template: '<div data-test="select-group"><slot /></div>',
+              props: ["label"],
+            },
+            OSelectItem: {
+              template: '<div data-test="select-item" :data-value="value"><slot /></div>',
+              props: ["value", "label"],
+            },
+          },
+        },
+      });
+    const itemValues = (w: VueWrapper) =>
+      w.findAll('[data-test="select-item"]').map((item) => item.attributes("data-value"));
+
+    it("offers only the categorical palettes for a sankey panel", () => {
+      (mockDashboardPanelData.data as any).type = "sankey";
+      wrapper = mountWithItems();
+      expect(itemValues(wrapper)).toEqual(["palette-classic-by-series", "palette-classic"]);
+      expect(wrapper.findAll('[data-test="select-group"]')).toHaveLength(1);
+    });
+
+    it("shows a carried-over non-categorical mode as the by-series palette it renders with", () => {
+      (mockDashboardPanelData.data as any).type = "sankey";
+      mockDashboardPanelData.data.config.color.mode = "continuous-temperature";
+      wrapper = createWrapper();
+      expect((wrapper.vm as any).selectedOptionLabel).toBe(
+        (wrapper.vm as any).colorOptions.find((o: any) => o.value === "palette-classic-by-series")
+          .label,
+      );
+      expect((wrapper.vm as any).selectedOptionPalette).toEqual(mockColorPalette);
+      expect(wrapper.find('[data-test="series-by-toggle"]').exists()).toBe(false);
+    });
+
+    it("hides the single-colour picker carried over from another chart type", () => {
+      (mockDashboardPanelData.data as any).type = "sankey";
+      mockDashboardPanelData.data.config.color.mode = "fixed";
+      (mockDashboardPanelData.data.config.color as any).fixedColor = ["#53ca53"];
+      wrapper = createWrapper();
+      expect(
+        wrapper.find('[data-test="dashboard-color-palette-color-input-wrapper"]').exists(),
+      ).toBe(false);
+    });
+
+    it("keeps every palette mode for other chart types", () => {
+      (mockDashboardPanelData.data as any).type = "bar";
+      wrapper = mountWithItems();
+      expect(itemValues(wrapper)).toContain("fixed");
+      expect(itemValues(wrapper)).toContain("continuous-temperature");
+      expect(wrapper.findAll('[data-test="select-group"]')).toHaveLength(2);
+    });
   });
 
   describe("Component Initialization", () => {
@@ -195,9 +196,7 @@ describe("ColorPaletteDropDown", () => {
 
       // onBeforeMount should set default config
       expect(mockDashboardPanelData.data.config.color).toBeDefined();
-      expect(mockDashboardPanelData.data.config.color.mode).toBe(
-        "palette-classic-by-series",
-      );
+      expect(mockDashboardPanelData.data.config.color.mode).toBe("palette-classic-by-series");
       expect(mockDashboardPanelData.data.config.color.fixedColor).toEqual([]);
       expect(mockDashboardPanelData.data.config.color.seriesBy).toBe("last");
     });
@@ -212,29 +211,21 @@ describe("ColorPaletteDropDown", () => {
 
       // Should preserve existing config
       expect(mockDashboardPanelData.data.config.color.mode).toBe("fixed");
-      expect(mockDashboardPanelData.data.config.color.fixedColor).toEqual([
-        "#custom",
-      ]);
+      expect(mockDashboardPanelData.data.config.color.fixedColor).toEqual(["#custom"]);
       expect(mockDashboardPanelData.data.config.color.seriesBy).toBe("max");
     });
 
     it("should use injected dashboardPanelDataPageKey", () => {
       const customWrapper = mount(ColorPaletteDropDown, {
         global: {
-          plugins: [Quasar],
+          plugins: [],
           provide: {
             dashboardPanelDataPageKey: "customKey",
           },
           stubs: {
-            "q-select": { template: "<div class='q-select'></div>" },
-            "q-item": { template: "<div class='q-item'><slot /></div>" },
-            "q-item-section": {
-              template: "<div class='q-item-section'><slot /></div>",
-            },
-            "q-item-label": {
-              template: "<div class='q-item-label'><slot /></div>",
-            },
-            "q-btn-toggle": { template: "<div class='q-btn-toggle'></div>" },
+            OSelect: { template: "<div class='o-select'></div>" },
+            OToggleGroup: { template: "<div class='o-toggle-group'><slot /></div>" },
+            OToggleGroupItem: { template: "<button><slot /></button>" },
           },
         },
       });
@@ -266,30 +257,22 @@ describe("ColorPaletteDropDown", () => {
       expect(colorOptions.length).toBeGreaterThan(10);
 
       // Should have group headers
-      const bySeriesGroup = colorOptions.find(
-        (opt) => opt.label === "<b>By Series</b>",
-      );
+      const bySeriesGroup = colorOptions.find((opt) => opt.label === "By Series");
       expect(bySeriesGroup).toBeDefined();
-      expect(bySeriesGroup.isGroup).toBe(true);
+      expect(bySeriesGroup.header).toBe(true);
 
-      const byValueGroup = colorOptions.find(
-        (opt) => opt.label === "<b>By Value</b>",
-      );
+      const byValueGroup = colorOptions.find((opt) => opt.label === "By Value");
       expect(byValueGroup).toBeDefined();
-      expect(byValueGroup.isGroup).toBe(true);
+      expect(byValueGroup.header).toBe(true);
     });
 
     it("should include palette-classic-by-series option with theme-based colors", () => {
       const colorOptions = wrapper.vm.colorOptions;
-      const defaultOption = colorOptions.find(
-        (opt) => opt.value === "palette-classic-by-series",
-      );
+      const defaultOption = colorOptions.find((opt) => opt.value === "palette-classic-by-series");
 
       expect(defaultOption).toBeDefined();
       expect(defaultOption.label).toBe("Default Palette (By Series)");
-      expect(defaultOption.subLabel).toBe(
-        "Series with the same name will use the same color",
-      );
+      expect(defaultOption.subLabel).toBe("Series with the same name will use the same color");
       expect(defaultOption.colorPalette).toEqual(mockColorPalette);
     });
 
@@ -316,14 +299,12 @@ describe("ColorPaletteDropDown", () => {
 
     it("should have fixed palette colors for palette-classic option", () => {
       const colorOptions = wrapper.vm.colorOptions;
-      const classicOption = colorOptions.find(
-        (opt) => opt.value === "palette-classic",
-      );
+      const classicOption = colorOptions.find((opt) => opt.value === "palette-classic");
 
       expect(classicOption).toBeDefined();
       expect(Array.isArray(classicOption.colorPalette)).toBeTruthy();
       expect(classicOption.colorPalette.length).toBeGreaterThan(10);
-      expect(classicOption.colorPalette[0]).toBe("#5470c6");
+      expect(classicOption.colorPalette[0]).toBe("#5b8ef0");
     });
   });
 
@@ -333,9 +314,7 @@ describe("ColorPaletteDropDown", () => {
     });
 
     it("should return correct label for default mode", () => {
-      expect(wrapper.vm.selectedOptionLabel).toBe(
-        "Default Palette (By Series)",
-      );
+      expect(wrapper.vm.selectedOptionLabel).toBe("Default Palette (By Series)");
     });
 
     it("should return correct label for palette-classic mode", async () => {
@@ -356,9 +335,7 @@ describe("ColorPaletteDropDown", () => {
       mockDashboardPanelData.data.config.color.mode = "unknown-mode";
       await nextTick();
 
-      expect(wrapper.vm.selectedOptionLabel).toBe(
-        "Palette-Classic (By Series)",
-      );
+      expect(wrapper.vm.selectedOptionLabel).toBe("Palette-Classic (By Series)");
     });
 
     it("should handle missing color config gracefully", async () => {
@@ -372,9 +349,7 @@ describe("ColorPaletteDropDown", () => {
       wrapper = createWrapper();
       await nextTick();
 
-      expect(wrapper.vm.selectedOptionLabel).toBe(
-        "Default Palette (By Series)",
-      );
+      expect(wrapper.vm.selectedOptionLabel).toBe("Default Palette (By Series)");
 
       // Restore original color config
       mockDashboardPanelData.data.config.color = originalColor;
@@ -387,77 +362,67 @@ describe("ColorPaletteDropDown", () => {
     });
 
     it("should handle fixed color mode change", async () => {
-      const value = { value: "fixed", colorPalette: [] };
-
-      wrapper.vm.onColorModeChange(value);
+      wrapper.vm.onColorModeChange("fixed");
       await nextTick();
 
       expect(mockDashboardPanelData.data.config.color.mode).toBe("fixed");
-      expect(mockDashboardPanelData.data.config.color.fixedColor).toEqual([
-        "#53ca53",
-      ]);
+      expect(mockDashboardPanelData.data.config.color.fixedColor).toEqual(["#53ca53"]);
       expect(mockDashboardPanelData.data.config.color.seriesBy).toBe("last");
     });
 
     it("should handle shades color mode change", async () => {
-      const value = { value: "shades", colorPalette: [] };
-
-      wrapper.vm.onColorModeChange(value);
+      wrapper.vm.onColorModeChange("shades");
       await nextTick();
 
       expect(mockDashboardPanelData.data.config.color.mode).toBe("shades");
-      expect(mockDashboardPanelData.data.config.color.fixedColor).toEqual([
-        "#53ca53",
-      ]);
+      expect(mockDashboardPanelData.data.config.color.fixedColor).toEqual(["#53ca53"]);
       expect(mockDashboardPanelData.data.config.color.seriesBy).toBe("last");
     });
 
     it("should handle palette-classic-by-series mode change", async () => {
-      const value = {
-        value: "palette-classic-by-series",
-        colorPalette: mockColorPalette,
-      };
-
-      wrapper.vm.onColorModeChange(value);
+      wrapper.vm.onColorModeChange("palette-classic-by-series");
       await nextTick();
 
-      expect(mockDashboardPanelData.data.config.color.mode).toBe(
-        "palette-classic-by-series",
-      );
+      expect(mockDashboardPanelData.data.config.color.mode).toBe("palette-classic-by-series");
       expect(mockDashboardPanelData.data.config.color.fixedColor).toEqual([]);
     });
 
     it("should handle palette-classic mode change", async () => {
-      const value = {
-        value: "palette-classic",
-        colorPalette: ["#color1", "#color2"],
-      };
-
-      wrapper.vm.onColorModeChange(value);
+      wrapper.vm.onColorModeChange("palette-classic");
       await nextTick();
 
-      expect(mockDashboardPanelData.data.config.color.mode).toBe(
-        "palette-classic",
-      );
+      expect(mockDashboardPanelData.data.config.color.mode).toBe("palette-classic");
       expect(mockDashboardPanelData.data.config.color.fixedColor).toEqual([]);
     });
 
-    it("should handle continuous color modes", async () => {
-      const customPalette = ["#red", "#yellow", "#green"];
-      const value = {
-        value: "continuous-red-yellow-green",
-        colorPalette: customPalette,
-      };
+    it.each(["palette-category10", "palette-tableau10", "palette-from-thresholds"])(
+      "stores no fixed colours for %s",
+      async (mode) => {
+        mockDashboardPanelData.data.config.color.fixedColor = ["#53ca53"];
+        wrapper.vm.onColorModeChange(mode);
+        await nextTick();
 
-      wrapper.vm.onColorModeChange(value);
+        expect(mockDashboardPanelData.data.config.color.mode).toBe(mode);
+        expect(mockDashboardPanelData.data.config.color.fixedColor).toEqual([]);
+      },
+    );
+
+    it("lists the categorical palettes by series and From thresholds by value", () => {
+      const groups = (wrapper.vm as any).colorOptionsByGroup;
+      const bySeries = groups.bySeries.map((o: any) => o.value);
+      const byValue = groups.byValue.map((o: any) => o.value);
+      expect(bySeries).toEqual(expect.arrayContaining(["palette-category10", "palette-tableau10"]));
+      expect(byValue).toContain("palette-from-thresholds");
+      expect(bySeries).not.toContain("palette-from-thresholds");
+    });
+
+    it("should handle continuous color modes", async () => {
+      const customPalette = ["red", "yellow", "green"];
+      wrapper.vm.onColorModeChange("continuous-red-yellow-green");
       await nextTick();
 
-      expect(mockDashboardPanelData.data.config.color.mode).toBe(
-        "continuous-red-yellow-green",
-      );
-      expect(mockDashboardPanelData.data.config.color.fixedColor).toEqual(
-        customPalette,
-      );
+      expect(mockDashboardPanelData.data.config.color.mode).toBe("continuous-red-yellow-green");
+      expect(mockDashboardPanelData.data.config.color.fixedColor).toEqual(customPalette);
     });
   });
 
@@ -467,9 +432,7 @@ describe("ColorPaletteDropDown", () => {
       wrapper = createWrapper();
 
       const colorOptions = wrapper.vm.colorOptions;
-      const defaultOption = colorOptions.find(
-        (opt) => opt.value === "palette-classic-by-series",
-      );
+      const defaultOption = colorOptions.find((opt) => opt.value === "palette-classic-by-series");
       expect(defaultOption.colorPalette).toEqual(mockColorPalette);
     });
 
@@ -478,9 +441,7 @@ describe("ColorPaletteDropDown", () => {
       wrapper = createWrapper();
 
       const colorOptions = wrapper.vm.colorOptions;
-      const defaultOption = colorOptions.find(
-        (opt) => opt.value === "palette-classic-by-series",
-      );
+      const defaultOption = colorOptions.find((opt) => opt.value === "palette-classic-by-series");
       expect(defaultOption.colorPalette).toEqual(mockColorPalette);
     });
 
@@ -488,9 +449,7 @@ describe("ColorPaletteDropDown", () => {
       wrapper = createWrapper();
       // Check that the component uses the store theme correctly through colorOptions
       const colorOptions = wrapper.vm.colorOptions;
-      const defaultOption = colorOptions.find(
-        (opt) => opt.value === "palette-classic-by-series",
-      );
+      const defaultOption = colorOptions.find((opt) => opt.value === "palette-classic-by-series");
       expect(defaultOption.colorPalette).toEqual(mockColorPalette);
     });
   });
@@ -501,23 +460,22 @@ describe("ColorPaletteDropDown", () => {
     });
 
     it("should render main container with correct structure", () => {
-      const container = wrapper.find("div");
+      const container = wrapper.find('[data-test="dashboard-color-palette-root"]');
       expect(container.exists()).toBeTruthy();
 
-      const flexContainer = wrapper.find("div[style*='display: flex']");
+      const flexContainer = wrapper.find('[data-test="dashboard-color-palette-flex-container"]');
       expect(flexContainer.exists()).toBeTruthy();
-      expect(flexContainer.attributes("style")).toContain(
-        "align-items: center",
-      );
+      expect(flexContainer.classes()).toContain("flex");
+      expect(flexContainer.classes()).toContain("items-center");
     });
 
-    it("should render q-select with correct props", () => {
+    it("should render the select with correct props", () => {
       const select = wrapper.find("[data-test='color-palette-select']");
       expect(select.exists()).toBeTruthy();
     });
 
     it("should not show color input by default", () => {
-      const colorInput = wrapper.find("input[type='color']");
+      const colorInput = wrapper.find('[data-test="dashboard-color-palette-color-input"]');
       expect(colorInput.exists()).toBeFalsy();
     });
 
@@ -525,7 +483,7 @@ describe("ColorPaletteDropDown", () => {
       mockDashboardPanelData.data.config.color.mode = "fixed";
       await nextTick();
 
-      const colorInput = wrapper.find("input[type='color']");
+      const colorInput = wrapper.find('[data-test="dashboard-color-palette-color-input"]');
       expect(colorInput.exists()).toBeTruthy();
     });
 
@@ -533,7 +491,7 @@ describe("ColorPaletteDropDown", () => {
       mockDashboardPanelData.data.config.color.mode = "shades";
       await nextTick();
 
-      const colorInput = wrapper.find("input[type='color']");
+      const colorInput = wrapper.find('[data-test="dashboard-color-palette-color-input"]');
       expect(colorInput.exists()).toBeTruthy();
     });
 
@@ -541,10 +499,12 @@ describe("ColorPaletteDropDown", () => {
       mockDashboardPanelData.data.config.color.mode = "fixed";
       await nextTick();
 
-      const wrapper_element = wrapper.find(".color-input-wrapper");
+      const wrapper_element = wrapper.find(
+        '[data-test="dashboard-color-palette-color-input-wrapper"]',
+      );
       expect(wrapper_element.exists()).toBeTruthy();
-      expect(wrapper_element.attributes("style")).toContain("margin-top: 30px");
-      expect(wrapper_element.attributes("style")).toContain("margin-left: 5px");
+      expect(wrapper_element.classes()).toContain("inline-flex");
+      expect(wrapper_element.classes()).toContain("items-center");
     });
 
     it("should not show series by toggle by default", () => {
@@ -553,12 +513,18 @@ describe("ColorPaletteDropDown", () => {
     });
 
     it("should show series by toggle for continuous modes", async () => {
-      mockDashboardPanelData.data.config.color.mode =
-        "continuous-green-yellow-red";
+      mockDashboardPanelData.data.config.color.mode = "continuous-green-yellow-red";
       await nextTick();
 
       const toggle = wrapper.find("[data-test='series-by-toggle']");
       expect(toggle.exists()).toBeTruthy();
+    });
+
+    it("shows the series by toggle for From thresholds", async () => {
+      mockDashboardPanelData.data.config.color.mode = "palette-from-thresholds";
+      await nextTick();
+
+      expect(wrapper.find("[data-test='series-by-toggle']").exists()).toBeTruthy();
     });
 
     it("should render series by toggle with correct options", async () => {
@@ -568,7 +534,7 @@ describe("ColorPaletteDropDown", () => {
       const toggle = wrapper.find("[data-test='series-by-toggle']");
       expect(toggle.exists()).toBeTruthy();
 
-      const buttons = toggle.findAll("button");
+      const buttons = toggle.findAll('[data-test="o-toggle-group-item"]');
       expect(buttons).toHaveLength(3);
       expect(buttons[0].text()).toBe("Last");
       expect(buttons[1].text()).toBe("Min");
@@ -583,9 +549,7 @@ describe("ColorPaletteDropDown", () => {
 
     it("should render option template for regular options", () => {
       const colorOptions = wrapper.vm.colorOptions;
-      const regularOption = colorOptions.find(
-        (opt) => !opt.isGroup && opt.value,
-      );
+      const regularOption = colorOptions.find((opt) => !opt.header && opt.value);
 
       expect(regularOption).toBeDefined();
       expect(regularOption.label).toBeDefined();
@@ -593,10 +557,10 @@ describe("ColorPaletteDropDown", () => {
 
     it("should render option template for group headers", () => {
       const colorOptions = wrapper.vm.colorOptions;
-      const groupOption = colorOptions.find((opt) => opt.isGroup);
+      const groupOption = colorOptions.find((opt) => opt.header);
 
       expect(groupOption).toBeDefined();
-      expect(groupOption.label).toContain("<b>");
+      expect(groupOption.label).toBe("By Series");
     });
 
     it("should handle options with colorPalette arrays", () => {
@@ -624,9 +588,7 @@ describe("ColorPaletteDropDown", () => {
     });
 
     it("should update model value when color mode changes", async () => {
-      const newValue = { value: "fixed", colorPalette: [] };
-
-      wrapper.vm.onColorModeChange(newValue);
+      wrapper.vm.onColorModeChange("fixed");
       await flushPromises();
 
       expect(mockDashboardPanelData.data.config.color.mode).toBe("fixed");
@@ -637,7 +599,7 @@ describe("ColorPaletteDropDown", () => {
       mockDashboardPanelData.data.config.color.fixedColor = ["#ff0000"];
       await nextTick();
 
-      const colorInput = wrapper.find("input[type='color']");
+      const colorInput = wrapper.find('[data-test="dashboard-color-palette-color-input"]');
       expect(colorInput.exists()).toBeTruthy();
     });
 
@@ -703,9 +665,7 @@ describe("ColorPaletteDropDown", () => {
       wrapper = createWrapper();
       await nextTick();
 
-      expect(wrapper.vm.selectedOptionLabel).toBe(
-        "Default Palette (By Series)",
-      );
+      expect(wrapper.vm.selectedOptionLabel).toBe("Default Palette (By Series)");
 
       // Restore original color config
       mockDashboardPanelData.data.config.color = originalColor;
@@ -714,43 +674,32 @@ describe("ColorPaletteDropDown", () => {
     it("should handle undefined mode in selectedOptionLabel", async () => {
       // Save original mode
       const originalMode = mockDashboardPanelData.data.config.color.mode;
-      mockDashboardPanelData.data.config.color.mode =
-        "palette-classic-by-series";
+      mockDashboardPanelData.data.config.color.mode = "palette-classic-by-series";
       wrapper = createWrapper();
       await nextTick();
 
-      expect(wrapper.vm.selectedOptionLabel).toBe(
-        "Default Palette (By Series)",
-      );
+      expect(wrapper.vm.selectedOptionLabel).toBe("Default Palette (By Series)");
 
       // Restore original mode
       mockDashboardPanelData.data.config.color.mode = originalMode;
     });
 
     it("should handle onColorModeChange with missing colorPalette", async () => {
-      const value = { value: "continuous-test" };
-
       expect(() => {
-        wrapper.vm.onColorModeChange(value);
+        wrapper.vm.onColorModeChange("continuous-test");
       }).not.toThrow();
     });
 
     it("should handle invalid color modes", async () => {
-      const value = { value: "invalid-mode", colorPalette: ["#test"] };
-
       // Ensure the component is properly initialized
       wrapper = createWrapper();
       await nextTick();
 
-      wrapper.vm.onColorModeChange(value);
+      wrapper.vm.onColorModeChange("invalid-mode");
       await nextTick();
 
-      expect(mockDashboardPanelData.data.config.color.mode).toBe(
-        "invalid-mode",
-      );
-      expect(mockDashboardPanelData.data.config.color.fixedColor).toEqual([
-        "#test",
-      ]);
+      expect(mockDashboardPanelData.data.config.color.mode).toBe("invalid-mode");
+      expect(mockDashboardPanelData.data.config.color.fixedColor).toEqual([]);
     });
   });
 
@@ -768,7 +717,6 @@ describe("ColorPaletteDropDown", () => {
     it("should maintain reactivity throughout lifecycle", async () => {
       wrapper = createWrapper();
 
-      const initialMode = mockDashboardPanelData.data.config.color.mode;
       mockDashboardPanelData.data.config.color.mode = "fixed";
       await nextTick();
 
@@ -791,9 +739,7 @@ describe("ColorPaletteDropDown", () => {
       wrapper = createWrapper();
 
       let colorOptions = wrapper.vm.colorOptions;
-      let defaultOption = colorOptions.find(
-        (opt) => opt.value === "palette-classic-by-series",
-      );
+      let defaultOption = colorOptions.find((opt) => opt.value === "palette-classic-by-series");
       expect(defaultOption.colorPalette).toEqual(mockColorPalette);
 
       wrapper.unmount();
@@ -803,9 +749,7 @@ describe("ColorPaletteDropDown", () => {
       wrapper = createWrapper();
 
       colorOptions = wrapper.vm.colorOptions;
-      defaultOption = colorOptions.find(
-        (opt) => opt.value === "palette-classic-by-series",
-      );
+      defaultOption = colorOptions.find((opt) => opt.value === "palette-classic-by-series");
       expect(defaultOption.colorPalette).toEqual(mockColorPalette);
     });
 
@@ -813,22 +757,17 @@ describe("ColorPaletteDropDown", () => {
       wrapper = createWrapper();
 
       // Change to fixed mode
-      wrapper.vm.onColorModeChange({ value: "fixed" });
+      wrapper.vm.onColorModeChange("fixed");
       await nextTick();
 
       expect(mockDashboardPanelData.data.config.color.mode).toBe("fixed");
       expect(wrapper.vm.selectedOptionLabel).toBe("Single Color");
 
       // Change to continuous mode
-      wrapper.vm.onColorModeChange({
-        value: "continuous-temperature",
-        colorPalette: ["#F6EADB", "#FBDBA2", "#FFC86D", "#FC8585"],
-      });
+      wrapper.vm.onColorModeChange("continuous-temperature");
       await nextTick();
 
-      expect(mockDashboardPanelData.data.config.color.mode).toBe(
-        "continuous-temperature",
-      );
+      expect(mockDashboardPanelData.data.config.color.mode).toBe("continuous-temperature");
       expect(wrapper.vm.selectedOptionLabel).toBe("Temperature (By Value)");
     });
 
@@ -836,19 +775,15 @@ describe("ColorPaletteDropDown", () => {
       wrapper = createWrapper();
 
       // Start with default
-      expect(mockDashboardPanelData.data.config.color.mode).toBe(
-        "palette-classic-by-series",
-      );
+      expect(mockDashboardPanelData.data.config.color.mode).toBe("palette-classic-by-series");
 
       // Change to fixed
-      wrapper.vm.onColorModeChange({ value: "fixed" });
+      wrapper.vm.onColorModeChange("fixed");
       await nextTick();
-      expect(mockDashboardPanelData.data.config.color.fixedColor).toEqual([
-        "#53ca53",
-      ]);
+      expect(mockDashboardPanelData.data.config.color.fixedColor).toEqual(["#53ca53"]);
 
       // Change to palette-classic (should clear fixedColor)
-      wrapper.vm.onColorModeChange({ value: "palette-classic" });
+      wrapper.vm.onColorModeChange("palette-classic");
       await nextTick();
       expect(mockDashboardPanelData.data.config.color.fixedColor).toEqual([]);
     });
@@ -858,7 +793,7 @@ describe("ColorPaletteDropDown", () => {
     it("should apply correct CSS classes", () => {
       wrapper = createWrapper();
 
-      const container = wrapper.find("div");
+      const container = wrapper.find('[data-test="dashboard-color-palette-root"]');
       expect(container.exists()).toBeTruthy();
     });
 
@@ -867,8 +802,37 @@ describe("ColorPaletteDropDown", () => {
       wrapper = createWrapper();
       await nextTick();
 
-      const colorWrapper = wrapper.find(".color-input-wrapper");
+      const colorWrapper = wrapper.find(
+        '[data-test="dashboard-color-palette-color-input-wrapper"]',
+      );
       expect(colorWrapper.exists()).toBeTruthy();
+    });
+  });
+
+  describe("Color series by", () => {
+    const seriesBy = () => wrapper.find("[data-test='series-by-toggle']");
+
+    it("hides the toggle for a PromQL h-bar, which is coloured by its reduced value", async () => {
+      Object.assign(mockDashboardPanelData.data, { type: "h-bar" });
+      mockDashboardPanelData.data.config.color.mode = "continuous-positive";
+      mockPromqlMode.value = true;
+      wrapper = createWrapper();
+      await nextTick();
+      expect(seriesBy().exists()).toBe(false);
+    });
+
+    it("keeps the toggle for a SQL h-bar and for other PromQL charts", async () => {
+      Object.assign(mockDashboardPanelData.data, { type: "h-bar" });
+      mockDashboardPanelData.data.config.color.mode = "continuous-positive";
+      wrapper = createWrapper();
+      await nextTick();
+      expect(seriesBy().exists()).toBe(true);
+
+      Object.assign(mockDashboardPanelData.data, { type: "bar" });
+      mockPromqlMode.value = true;
+      wrapper = createWrapper();
+      await nextTick();
+      expect(seriesBy().exists()).toBe(true);
     });
   });
 });

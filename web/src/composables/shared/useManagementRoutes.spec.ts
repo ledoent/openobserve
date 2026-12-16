@@ -17,7 +17,18 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import useManagementRoutes from "./useManagementRoutes";
 import config from "@/aws-exports";
 import { routeGuard } from "@/utils/zincutils";
-import store from "../../test/unit/helpers/store";
+import enLocale from "@/locales/languages/en-US.json";
+import store from "@/stores";
+
+/** Every `meta.titleKey` in a route tree, children included. */
+const collectTitleKeys = (routes: any[]): string[] =>
+  routes.flatMap((route) => [
+    ...(route?.meta?.titleKey ? [route.meta.titleKey] : []),
+    ...collectTitleKeys(route?.children ?? []),
+  ]);
+
+const enMessage = (key: string) =>
+  key.split(".").reduce<any>((node, part) => node?.[part], enLocale);
 
 // Mock the config module
 vi.mock("@/aws-exports", () => ({
@@ -25,6 +36,10 @@ vi.mock("@/aws-exports", () => ({
     isEnterprise: "false",
     isCloud: "false",
   },
+}));
+
+vi.mock("@/stores", () => ({
+  default: { state: { zoConfig: {} as Record<string, unknown> } },
 }));
 
 // Mock the routeGuard function
@@ -67,9 +82,11 @@ describe("useManagementRoutes", () => {
       expect(Array.isArray(routes)).toBe(true);
     });
 
-    it("should return exactly one main route when no enterprise/cloud config", () => {
+    // Settings + the shared locked-feature redirect target + the Enterprise
+    // Features page (all always registered — see the tests below).
+    it("should return exactly three top-level routes", () => {
       const routes = useManagementRoutes();
-      expect(routes).toHaveLength(1);
+      expect(routes).toHaveLength(3);
     });
 
     it("should return routes with settings as the main route", () => {
@@ -80,7 +97,7 @@ describe("useManagementRoutes", () => {
 
     it("should have settings route with correct meta properties", () => {
       const routes = useManagementRoutes();
-      expect(routes[0].meta).toEqual({ keepAlive: true, title: "Settings" });
+      expect(routes[0].meta).toEqual({ keepAlive: true, titleKey: "menu.settings" });
     });
 
     it("should have settings route with component defined", () => {
@@ -112,11 +129,20 @@ describe("useManagementRoutes", () => {
       const routes = useManagementRoutes();
       expect(routes[0].children.length).toBeGreaterThanOrEqual(4);
     });
+
+    // Bare /settings never lands; the record redirects to general and the query must survive the hop.
+    it("should redirect settings to general, preserving the query", () => {
+      const routes = useManagementRoutes();
+      expect(routes[0].redirect({ query: { org_identifier: "o" } })).toEqual({
+        name: "general",
+        query: { org_identifier: "o" },
+      });
+    });
   });
 
   describe("Base Children Routes", () => {
     let routes: any;
-    
+
     beforeEach(() => {
       routes = useManagementRoutes();
     });
@@ -127,22 +153,131 @@ describe("useManagementRoutes", () => {
       expect(generalRoute.path).toBe("general");
     });
 
+    // General hosts the Danger Zone; an admin must reach it to delete an empty org.
+    it("should flag the general route as allowOnEmptyData", () => {
+      const generalRoute = routes[0].children.find((child: any) => child.name === "general");
+      expect(generalRoute.meta?.allowOnEmptyData).toBe(true);
+    });
+
     it("should have organizationSettings route", () => {
-      const orgRoute = routes[0].children.find((child: any) => child.name === "organizationSettings");
+      const orgRoute = routes[0].children.find(
+        (child: any) => child.name === "organizationSettings",
+      );
       expect(orgRoute).toBeDefined();
       expect(orgRoute.path).toBe("organization");
     });
 
-    it("should have alertDestinations route", () => {
-      const alertDestRoute = routes[0].children.find((child: any) => child.name === "alertDestinations");
+    // Notification Destinations and Templates moved to /alert-* (Reliability).
+    // What is left here is a bare redirect, so old bookmarks still resolve.
+    it("should redirect alert_destinations to alertDestinations, preserving the query", () => {
+      const alertDestRoute = routes[0].children.find(
+        (child: any) => child.path === "alert_destinations",
+      );
       expect(alertDestRoute).toBeDefined();
-      expect(alertDestRoute.path).toBe("alert_destinations");
+      expect(alertDestRoute.name).toBeUndefined();
+      // `action=import` opens the import view — dropping the query would break
+      // every existing deep link into it.
+      expect(alertDestRoute.redirect({ query: { org_identifier: "o", action: "import" } })).toEqual(
+        {
+          name: "alertDestinations",
+          query: { org_identifier: "o", action: "import" },
+        },
+      );
     });
 
-    it("should have alertTemplates route", () => {
-      const templateRoute = routes[0].children.find((child: any) => child.name === "alertTemplates");
+    it("should redirect templates to alertTemplates, preserving the query", () => {
+      const templateRoute = routes[0].children.find((child: any) => child.path === "templates");
       expect(templateRoute).toBeDefined();
-      expect(templateRoute.path).toBe("templates");
+      expect(templateRoute.name).toBeUndefined();
+      expect(templateRoute.redirect({ query: { org_identifier: "o", action: "import" } })).toEqual({
+        name: "alertTemplates",
+        query: { org_identifier: "o", action: "import" },
+      });
+    });
+
+    // Always registered now (nav + direct URL stay reachable); its
+    // beforeEnter redirects to the shared locked page in OSS instead of
+    // letting navigation reach the real page — see `withFeatureGate` /
+    // utils/enterpriseFeatures.ts.
+    it("should have llmProviders route in OSS builds too, and redirect when locked", () => {
+      const llmRoute = routes[0].children.find((child: any) => child.name === "llmProviders");
+      expect(llmRoute).toBeDefined();
+      const mockNext = vi.fn();
+      llmRoute.beforeEnter({ query: {} }, {}, mockNext);
+      expect(mockNext).toHaveBeenCalledWith({
+        name: "enterpriseFeatureLocked",
+        query: { feature: "llmProviders" },
+      });
+    });
+
+    // `/providers` exists only with online evaluations on, so the shell reads this meta.
+    it("marks llmProviders as needing online evaluations", () => {
+      const llmRoute = routes[0].children.find((child: any) => child.name === "llmProviders");
+      expect(llmRoute.meta.requiresOnlineEvals).toBe(true);
+    });
+
+    it("should have genAiAgentMapping route in OSS builds too, and redirect when locked", () => {
+      const genAiRoute = routes[0].children.find(
+        (child: any) => child.name === "genAiAgentMapping",
+      );
+      expect(genAiRoute).toBeDefined();
+      const mockNext = vi.fn();
+      genAiRoute.beforeEnter({ query: {} }, {}, mockNext);
+      expect(mockNext).toHaveBeenCalledWith({
+        name: "enterpriseFeatureLocked",
+        query: { feature: "genAiAgentMapping" },
+      });
+    });
+
+    it.each([
+      ["llmProviders", "ai_observability"],
+      ["genAiAgentMapping", "ai_observability"],
+      ["aiToolsets", "ai_toolsets"],
+      ["query_management", "query_management"],
+      ["storageSettings", "byob"],
+      ["syntheticsLocations", "synthetics"],
+    ])("tags %s with license feature %s", (name, key) => {
+      const route = routes[0].children.find((child: any) => child.name === name);
+      expect(route.meta.licenseFeature).toBe(key);
+    });
+
+    it.each([
+      "pipelineDestinations",
+      "correlationSettings",
+      "nodes",
+      "modelPricing",
+      "modelPricingGaps",
+      "modelPricingEditor",
+    ])("leaves %s untagged", (name) => {
+      const route = routes[0].children.find((child: any) => child.name === name);
+      expect(route.meta?.licenseFeature).toBeUndefined();
+    });
+
+    it("AC-1.10 registers slack in OSS builds and sends it to General, never the locked page", () => {
+      const slackRoute = routes[0].children.find((child: any) => child.name === "slack");
+      expect(slackRoute).toBeDefined();
+      expect(slackRoute.path).toBe("slack");
+      const mockNext = vi.fn();
+      slackRoute.beforeEnter({ query: { org_identifier: "default" } }, {}, mockNext);
+      expect(mockNext).toHaveBeenCalledWith({
+        name: "general",
+        query: { org_identifier: "default" },
+      });
+    });
+
+    it("should have an enterpriseFeatureLocked route registered", () => {
+      const lockedRoute = routes.find((r: any) => r.name === "enterpriseFeatureLocked");
+      expect(lockedRoute).toBeDefined();
+      expect(lockedRoute.path).toBe("enterprise-locked");
+      expect(lockedRoute.component).toBeDefined();
+    });
+
+    it("should have an enterpriseFeatures route registered", () => {
+      const featuresRoute = routes.find((r: any) => r.name === "enterpriseFeatures");
+      expect(featuresRoute).toBeDefined();
+      expect(featuresRoute.path).toBe("enterprise-features");
+      expect(featuresRoute.component).toBeDefined();
+      expect(typeof featuresRoute.beforeEnter).toBe("function");
     });
 
     it("should have beforeEnter hook for general route", () => {
@@ -151,19 +286,14 @@ describe("useManagementRoutes", () => {
     });
 
     it("should have beforeEnter hook for organizationSettings route", () => {
-      const orgRoute = routes[0].children.find((child: any) => child.name === "organizationSettings");
+      const orgRoute = routes[0].children.find(
+        (child: any) => child.name === "organizationSettings",
+      );
       expect(typeof orgRoute.beforeEnter).toBe("function");
     });
 
-    it("should have beforeEnter hook for alertDestinations route", () => {
-      const alertDestRoute = routes[0].children.find((child: any) => child.name === "alertDestinations");
-      expect(typeof alertDestRoute.beforeEnter).toBe("function");
-    });
-
-    it("should have beforeEnter hook for alertTemplates route", () => {
-      const templateRoute = routes[0].children.find((child: any) => child.name === "alertTemplates");
-      expect(typeof templateRoute.beforeEnter).toBe("function");
-    });
+    // The two alerting redirects carry no guard by design: they resolve to
+    // /alerts/* routes, which run routeGuard themselves.
 
     it("should call routeGuard in general route beforeEnter", () => {
       const generalRoute = routes[0].children.find((child: any) => child.name === "general");
@@ -176,7 +306,9 @@ describe("useManagementRoutes", () => {
     });
 
     it("should call routeGuard in organizationSettings route beforeEnter", () => {
-      const orgRoute = routes[0].children.find((child: any) => child.name === "organizationSettings");
+      const orgRoute = routes[0].children.find(
+        (child: any) => child.name === "organizationSettings",
+      );
       const mockTo = { path: "/settings/organization" };
       const mockFrom = { path: "/settings" };
       const mockNext = vi.fn();
@@ -185,40 +317,49 @@ describe("useManagementRoutes", () => {
       expect(routeGuard).toHaveBeenCalledWith(mockTo, mockFrom, mockNext);
     });
 
-    it("should call routeGuard in alertDestinations route beforeEnter", () => {
-      const alertDestRoute = routes[0].children.find((child: any) => child.name === "alertDestinations");
-      const mockTo = { path: "/settings/alert_destinations" };
-      const mockFrom = { path: "/settings" };
-      const mockNext = vi.fn();
-
-      alertDestRoute.beforeEnter(mockTo, mockFrom, mockNext);
-      expect(routeGuard).toHaveBeenCalledWith(mockTo, mockFrom, mockNext);
-    });
-
-    it("should call routeGuard in alertTemplates route beforeEnter", () => {
-      const templateRoute = routes[0].children.find((child: any) => child.name === "alertTemplates");
-      const mockTo = { path: "/settings/templates" };
-      const mockFrom = { path: "/settings" };
-      const mockNext = vi.fn();
-
-      templateRoute.beforeEnter(mockTo, mockFrom, mockNext);
-      expect(routeGuard).toHaveBeenCalledWith(mockTo, mockFrom, mockNext);
-    });
-
-    it("should have component defined for each base child route", () => {
-      routes[0].children.forEach((child: any) => {
-        expect(child.component).toBeDefined();
-      });
+    it("should have component defined for each non-redirect base child route", () => {
+      routes[0].children
+        .filter((child: any) => !child.redirect)
+        .forEach((child: any) => {
+          expect(child.component).toBeDefined();
+        });
     });
 
     it("should have correct path for each base child route", () => {
-      const expectedPaths = ["general", "organization", "alert_destinations", "model_pricing", "model_pricing/edit", "templates"];
-      const actualPaths = routes[0].children.slice(0, 6).map((child: any) => child.path);
+      // model_pricing / model_pricing/edit are no longer base children — they moved
+      // into the enterprise/cloud block (Model Pricing is enterprise/cloud-only).
+      const expectedPaths = [
+        "general",
+        "organization",
+        "alert_destinations",
+        "templates",
+        "alert_sources",
+      ];
+      const actualPaths = routes[0].children.slice(0, 5).map((child: any) => child.path);
       expect(actualPaths).toEqual(expectedPaths);
     });
 
-    it("should have unique names for each base child route", () => {
-      const names = routes[0].children.slice(0, 6).map((child: any) => child.name);
+    it.each(["modelPricing", "modelPricingGaps", "modelPricingEditor"])(
+      "lets an OSS build into %s instead of the locked page",
+      (name) => {
+        const route = routes[0].children.find((child: any) => child.name === name);
+        const to = { query: {} };
+        const mockNext = vi.fn();
+        route.beforeEnter(to, {}, mockNext);
+        expect(routeGuard).toHaveBeenCalledWith(to, {}, mockNext);
+        expect(mockNext).not.toHaveBeenCalledWith(
+          expect.objectContaining({ name: "enterpriseFeatureLocked" }),
+        );
+      },
+    );
+
+    it("should have unique names for each named base child route", () => {
+      // Redirect-only children are deliberately unnamed — their name belongs to
+      // the /alerts/* route they point at.
+      const names = routes[0].children
+        .slice(0, 5)
+        .filter((child: any) => !child.redirect)
+        .map((child: any) => child.name);
       const uniqueNames = [...new Set(names)];
       expect(names).toHaveLength(uniqueNames.length);
     });
@@ -237,7 +378,9 @@ describe("useManagementRoutes", () => {
 
     it("should have query_management route when enterprise", () => {
       const routes = useManagementRoutes();
-      const queryMgmtRoute = routes[0].children.find((child: any) => child.name === "query_management");
+      const queryMgmtRoute = routes[0].children.find(
+        (child: any) => child.name === "query_management",
+      );
       expect(queryMgmtRoute).toBeDefined();
       expect(queryMgmtRoute.path).toBe("query_management");
     });
@@ -249,9 +392,33 @@ describe("useManagementRoutes", () => {
       expect(cipherRoute.path).toBe("cipher_keys");
     });
 
+    it("should have modelPricing route (+ editor) when enterprise", () => {
+      const routes = useManagementRoutes();
+      const modelPricingRoute = routes[0].children.find(
+        (child: any) => child.name === "modelPricing",
+      );
+      expect(modelPricingRoute).toBeDefined();
+      expect(modelPricingRoute.path).toBe("model_pricing");
+      const modelPricingEditor = routes[0].children.find(
+        (child: any) => child.name === "modelPricingEditor",
+      );
+      expect(modelPricingEditor).toBeDefined();
+      expect(modelPricingEditor.path).toBe("model_pricing/edit");
+    });
+
+    it.each(["modelPricing", "modelPricingGaps", "modelPricingEditor"])(
+      "tags %s with the ai_observability license feature when enterprise",
+      (name) => {
+        const route = useManagementRoutes()[0].children.find((child: any) => child.name === name);
+        expect(route.meta.licenseFeature).toBe("ai_observability");
+      },
+    );
+
     it("should have pipelineDestinations route when enterprise", () => {
       const routes = useManagementRoutes();
-      const pipelineRoute = routes[0].children.find((child: any) => child.name === "pipelineDestinations");
+      const pipelineRoute = routes[0].children.find(
+        (child: any) => child.name === "pipelineDestinations",
+      );
       expect(pipelineRoute).toBeDefined();
       expect(pipelineRoute.path).toBe("pipeline_destinations");
     });
@@ -265,7 +432,9 @@ describe("useManagementRoutes", () => {
 
     it("should have domainManagement route when enterprise", () => {
       const routes = useManagementRoutes();
-      const domainRoute = routes[0].children.find((child: any) => child.name === "domainManagement");
+      const domainRoute = routes[0].children.find(
+        (child: any) => child.name === "domainManagement",
+      );
       expect(domainRoute).toBeDefined();
       expect(domainRoute.path).toBe("domain_management");
     });
@@ -279,48 +448,144 @@ describe("useManagementRoutes", () => {
 
     it("should have correct meta properties for query_management route", () => {
       const routes = useManagementRoutes();
-      const queryMgmtRoute = routes[0].children.find((child: any) => child.name === "query_management");
-      expect(queryMgmtRoute.meta).toEqual({ keepAlive: true, title: "Query Management" });
+      const queryMgmtRoute = routes[0].children.find(
+        (child: any) => child.name === "query_management",
+      );
+      expect(queryMgmtRoute.meta).toEqual({
+        keepAlive: true,
+        titleKey: "settings.queryManagement",
+        licenseFeature: "query_management",
+      });
     });
 
     it("should have correct meta properties for cipherKeys route", () => {
       const routes = useManagementRoutes();
       const cipherRoute = routes[0].children.find((child: any) => child.name === "cipherKeys");
-      expect(cipherRoute.meta).toEqual({ keepAlive: true, title: "Cipher Keys" });
+      expect(cipherRoute.meta).toEqual({
+        keepAlive: true,
+        titleKey: "settings.cipherKeys",
+      });
     });
 
     it("should have correct meta properties for nodes route", () => {
       const routes = useManagementRoutes();
       const nodesRoute = routes[0].children.find((child: any) => child.name === "nodes");
-      expect(nodesRoute.meta).toEqual({ keepAlive: true, title: "Nodes" });
+      expect(nodesRoute.meta).toEqual({
+        keepAlive: true,
+        titleKey: "settings.nodes",
+      });
     });
 
     it("should have correct meta properties for domainManagement route", () => {
       const routes = useManagementRoutes();
-      const domainRoute = routes[0].children.find((child: any) => child.name === "domainManagement");
-      expect(domainRoute.meta).toEqual({ keepAlive: true, title: "Domain Management" });
+      const domainRoute = routes[0].children.find(
+        (child: any) => child.name === "domainManagement",
+      );
+      expect(domainRoute.meta).toEqual({
+        keepAlive: true,
+        titleKey: "routeTitles.domainManagement",
+      });
     });
 
     it("should have correct meta properties for regexPatterns route", () => {
       const routes = useManagementRoutes();
       const regexRoute = routes[0].children.find((child: any) => child.name === "regexPatterns");
-      expect(regexRoute.meta).toEqual({ keepAlive: true, title: "Regex Patterns" });
+      expect(regexRoute.meta).toEqual({
+        keepAlive: true,
+        titleKey: "routeTitles.regexPatterns",
+      });
     });
 
     it("should have correct meta properties for pipelineDestinations route", () => {
       const routes = useManagementRoutes();
-      const pipelineRoute = routes[0].children.find((child: any) => child.name === "pipelineDestinations");
-      expect(pipelineRoute.meta).toEqual({ title: "Pipeline Destinations" });
+      const pipelineRoute = routes[0].children.find(
+        (child: any) => child.name === "pipelineDestinations",
+      );
+      expect(pipelineRoute.meta).toEqual({
+        titleKey: "pipeline_destinations.header",
+      });
+    });
+
+    it("should have syntheticsLocations route when enterprise", () => {
+      const routes = useManagementRoutes();
+      const synthRoute = routes[0].children.find(
+        (child: any) => child.name === "syntheticsLocations",
+      );
+      expect(synthRoute).toBeDefined();
+      expect(synthRoute.path).toBe("synthetics_locations");
+      expect(synthRoute.meta).toEqual({
+        keepAlive: true,
+        titleKey: "routeTitles.syntheticsLocations",
+        allowOnEmptyData: true,
+        licenseFeature: "synthetics",
+      });
+    });
+
+    // Locations are a prerequisite of the first check, so the empty-data gate must not block them.
+    it("should flag the syntheticsLocations route as allowOnEmptyData", () => {
+      const routes = useManagementRoutes();
+      const synthRoute = routes[0].children.find(
+        (child: any) => child.name === "syntheticsLocations",
+      );
+      expect(synthRoute.meta?.allowOnEmptyData).toBe(true);
+    });
+
+    // Synthetics ships in OSS, so the route registers in every build — the
+    // feature gate is the backend `/config` flag, not the build type.
+    it("should have syntheticsLocations route in an OSS build", () => {
+      config.isEnterprise = "false";
+      config.isCloud = "false";
+      const routes = useManagementRoutes();
+      const synthRoute = routes[0].children.find(
+        (child: any) => child.name === "syntheticsLocations",
+      );
+      expect(synthRoute).toBeDefined();
+      expect(synthRoute.path).toBe("synthetics_locations");
+    });
+
+    it("should have beforeEnter hook for syntheticsLocations route", () => {
+      const routes = useManagementRoutes();
+      const synthRoute = routes[0].children.find(
+        (child: any) => child.name === "syntheticsLocations",
+      );
+      expect(typeof synthRoute.beforeEnter).toBe("function");
+    });
+
+    it("should call routeGuard in syntheticsLocations beforeEnter hook", () => {
+      const routes = useManagementRoutes();
+      const synthRoute = routes[0].children.find(
+        (child: any) => child.name === "syntheticsLocations",
+      );
+      const mockTo = { path: "/settings/synthetics_locations" };
+      const mockFrom = { path: "/settings" };
+      const mockNext = vi.fn();
+
+      synthRoute.beforeEnter(mockTo, mockFrom, mockNext);
+      expect(routeGuard).toHaveBeenCalledWith(mockTo, mockFrom, mockNext);
+    });
+
+    it("should have component defined for syntheticsLocations route", () => {
+      const routes = useManagementRoutes();
+      const synthRoute = routes[0].children.find(
+        (child: any) => child.name === "syntheticsLocations",
+      );
+      expect(synthRoute.component).toBeDefined();
     });
 
     it("should have beforeEnter hooks for all enterprise routes", () => {
       const routes = useManagementRoutes();
       const enterpriseRoutes = [
-        "query_management", "cipherKeys", "pipelineDestinations", 
-        "nodes", "domainManagement", "regexPatterns"
+        "query_management",
+        "cipherKeys",
+        "pipelineDestinations",
+        "llmProviders",
+        "nodes",
+        "domainManagement",
+        "regexPatterns",
+        "syntheticsLocations",
       ];
-      
-      enterpriseRoutes.forEach(routeName => {
+
+      enterpriseRoutes.forEach((routeName) => {
         const route = routes[0].children.find((child: any) => child.name === routeName);
         expect(typeof route.beforeEnter).toBe("function");
       });
@@ -328,7 +593,9 @@ describe("useManagementRoutes", () => {
 
     it("should call routeGuard in enterprise route beforeEnter hooks", () => {
       const routes = useManagementRoutes();
-      const queryMgmtRoute = routes[0].children.find((child: any) => child.name === "query_management");
+      const queryMgmtRoute = routes[0].children.find(
+        (child: any) => child.name === "query_management",
+      );
       const mockTo = { path: "/settings/query_management" };
       const mockFrom = { path: "/settings" };
       const mockNext = vi.fn();
@@ -340,19 +607,32 @@ describe("useManagementRoutes", () => {
     it("should have components defined for all enterprise routes", () => {
       const routes = useManagementRoutes();
       const enterpriseRoutes = [
-        "query_management", "cipherKeys", "pipelineDestinations", 
-        "nodes", "domainManagement", "regexPatterns"
+        "query_management",
+        "cipherKeys",
+        "pipelineDestinations",
+        "llmProviders",
+        "nodes",
+        "domainManagement",
+        "regexPatterns",
+        "syntheticsLocations",
       ];
-      
-      enterpriseRoutes.forEach(routeName => {
+
+      enterpriseRoutes.forEach((routeName) => {
         const route = routes[0].children.find((child: any) => child.name === routeName);
         expect(route.component).toBeDefined();
       });
     });
 
-    it("should have exactly 15 children routes when enterprise is enabled", () => {
+    it("should have exactly 26 children routes when enterprise is enabled", () => {
       const routes = useManagementRoutes();
-      expect(routes[0].children).toHaveLength(15); // 6 base + 9 enterprise (query_management, cipherKeys, aiToolsets, pipelineDestinations, nodes, domainManagement, regexPatterns, correlationSettings, license)
+      expect(routes[0].children).toHaveLength(26); // 5 base (incl. alert_sources redirect) + syntheticsLocations + modelPricing (+ editor, gaps) + llmProviders + genAiAgentMapping + slack + 14 enterprise (incl. passwordPolicy, announcements + editor, telephonySettings)
+    });
+
+    it("should have the announcement banner list and editor routes when enterprise", () => {
+      const names = useManagementRoutes()[0].children.map((child: any) => child.name);
+      expect(names).toEqual(
+        expect.arrayContaining(["announcementBanners", "announcementBannerEditor"]),
+      );
     });
   });
 
@@ -369,26 +649,37 @@ describe("useManagementRoutes", () => {
 
     it("should have orgnizationManagement route when cloud", () => {
       const routes = useManagementRoutes();
-      const orgMgmtRoute = routes[0].children.find((child: any) => child.name === "orgnizationManagement");
+      const orgMgmtRoute = routes[0].children.find(
+        (child: any) => child.name === "orgnizationManagement",
+      );
       expect(orgMgmtRoute).toBeDefined();
       expect(orgMgmtRoute.path).toBe("organization_management");
     });
 
     it("should have correct meta properties for orgnizationManagement route", () => {
       const routes = useManagementRoutes();
-      const orgMgmtRoute = routes[0].children.find((child: any) => child.name === "orgnizationManagement");
-      expect(orgMgmtRoute.meta).toEqual({ keepAlive: true, title: "Organization Management" });
+      const orgMgmtRoute = routes[0].children.find(
+        (child: any) => child.name === "orgnizationManagement",
+      );
+      expect(orgMgmtRoute.meta).toEqual({
+        keepAlive: true,
+        titleKey: "settings.organizationManagement",
+      });
     });
 
     it("should have beforeEnter hook for orgnizationManagement route", () => {
       const routes = useManagementRoutes();
-      const orgMgmtRoute = routes[0].children.find((child: any) => child.name === "orgnizationManagement");
+      const orgMgmtRoute = routes[0].children.find(
+        (child: any) => child.name === "orgnizationManagement",
+      );
       expect(typeof orgMgmtRoute.beforeEnter).toBe("function");
     });
 
     it("should call routeGuard in orgnizationManagement beforeEnter hook", () => {
       const routes = useManagementRoutes();
-      const orgMgmtRoute = routes[0].children.find((child: any) => child.name === "orgnizationManagement");
+      const orgMgmtRoute = routes[0].children.find(
+        (child: any) => child.name === "orgnizationManagement",
+      );
       const mockTo = { path: "/settings/organization_management" };
       const mockFrom = { path: "/settings" };
       const mockNext = vi.fn();
@@ -399,13 +690,15 @@ describe("useManagementRoutes", () => {
 
     it("should have component defined for orgnizationManagement route", () => {
       const routes = useManagementRoutes();
-      const orgMgmtRoute = routes[0].children.find((child: any) => child.name === "orgnizationManagement");
+      const orgMgmtRoute = routes[0].children.find(
+        (child: any) => child.name === "orgnizationManagement",
+      );
       expect(orgMgmtRoute.component).toBeDefined();
     });
 
-    it("should have exactly 7 children routes when cloud is enabled", () => {
+    it("should have exactly 14 children routes when cloud is enabled", () => {
       const routes = useManagementRoutes();
-      expect(routes[0].children).toHaveLength(7); // 6 base + 1 cloud
+      expect(routes[0].children).toHaveLength(14); // 5 base (incl. alert_sources redirect) + syntheticsLocations + modelPricing (+ editor, gaps) + llmProviders + genAiAgentMapping + slack + 2 cloud
     });
   });
 
@@ -420,19 +713,25 @@ describe("useManagementRoutes", () => {
       expect(routes[0].children.length).toBeGreaterThan(10);
     });
 
-    it("should have exactly 16 children routes when both enterprise and cloud are enabled", () => {
+    it("should have exactly 28 children routes when both enterprise and cloud are enabled", () => {
       const routes = useManagementRoutes();
-      expect(routes[0].children).toHaveLength(16); // 6 base + 9 enterprise + 1 cloud
+      expect(routes[0].children).toHaveLength(28); // 5 base (incl. alert_sources redirect) + syntheticsLocations + modelPricing (+ editor, gaps) + llmProviders + genAiAgentMapping + slack + 14 enterprise (incl. passwordPolicy, announcements + editor, telephonySettings) + 2 cloud
     });
 
     it("should have all enterprise routes when both are enabled", () => {
       const routes = useManagementRoutes();
       const enterpriseRoutes = [
-        "query_management", "cipherKeys", "pipelineDestinations", 
-        "nodes", "domainManagement", "regexPatterns"
+        "query_management",
+        "cipherKeys",
+        "pipelineDestinations",
+        "llmProviders",
+        "nodes",
+        "domainManagement",
+        "regexPatterns",
+        "syntheticsLocations",
       ];
-      
-      enterpriseRoutes.forEach(routeName => {
+
+      enterpriseRoutes.forEach((routeName) => {
         const route = routes[0].children.find((child: any) => child.name === routeName);
         expect(route).toBeDefined();
       });
@@ -440,17 +739,23 @@ describe("useManagementRoutes", () => {
 
     it("should have cloud route when both are enabled", () => {
       const routes = useManagementRoutes();
-      const orgMgmtRoute = routes[0].children.find((child: any) => child.name === "orgnizationManagement");
+      const orgMgmtRoute = routes[0].children.find(
+        (child: any) => child.name === "orgnizationManagement",
+      );
       expect(orgMgmtRoute).toBeDefined();
     });
   });
 
   describe("Route Configuration Validation", () => {
-    it("should have unique route names across all children", () => {
+    it("should have unique route names across all named children", () => {
       config.isEnterprise = "true";
       config.isCloud = "true";
       const routes = useManagementRoutes();
-      const names = routes[0].children.map((child: any) => child.name);
+      // Redirect-only children are unnamed by design (their name lives on the
+      // /alerts/* target), so they cannot participate in a uniqueness check.
+      const names = routes[0].children
+        .filter((child: any) => !child.redirect)
+        .map((child: any) => child.name);
       const uniqueNames = [...new Set(names)];
       expect(names).toHaveLength(uniqueNames.length);
     });
@@ -468,11 +773,15 @@ describe("useManagementRoutes", () => {
       config.isEnterprise = "true";
       config.isCloud = "true";
       const routes = useManagementRoutes();
-      routes[0].children.forEach((child: any) => {
-        expect(child.name).toBeDefined();
-        expect(child.name).not.toBe("");
-        expect(typeof child.name).toBe("string");
-      });
+      // Redirect-only children are unnamed on purpose; every other child must
+      // carry a real name.
+      routes[0].children
+        .filter((child: any) => !child.redirect)
+        .forEach((child: any) => {
+          expect(child.name).toBeDefined();
+          expect(child.name).not.toBe("");
+          expect(typeof child.name).toBe("string");
+        });
     });
 
     it("should not have empty or undefined route paths", () => {
@@ -486,14 +795,109 @@ describe("useManagementRoutes", () => {
       });
     });
 
-    it("should have valid component imports for all routes", () => {
+    it("should have valid component imports for all non-redirect routes", () => {
       config.isEnterprise = "true";
       config.isCloud = "true";
       const routes = useManagementRoutes();
-      routes[0].children.forEach((child: any) => {
-        expect(child.component).toBeDefined();
-        expect(typeof child.component === "function" || typeof child.component === "object").toBe(true);
+      routes[0].children
+        .filter((child: any) => !child.redirect)
+        .forEach((child: any) => {
+          expect(child.component).toBeDefined();
+          expect(typeof child.component === "function" || typeof child.component === "object").toBe(
+            true,
+          );
+        });
+    });
+  });
+
+  describe("passwordPolicy route", () => {
+    const findRoute = (routes: any) =>
+      routes[0].children.find((child: any) => child.name === "passwordPolicy");
+
+    it("is registered in an enterprise build", () => {
+      config.isEnterprise = "true";
+      config.isCloud = "false";
+
+      expect(findRoute(useManagementRoutes())).toBeDefined();
+    });
+
+    // Registered (redirects to the locked page) rather than absent now, so
+    // the route exists and shows why instead of 404ing — see
+    // utils/enterpriseFeatures.ts.
+    it("is registered, and redirects to the locked page, in an OSS build", () => {
+      config.isEnterprise = "false";
+      config.isCloud = "false";
+
+      const route = findRoute(useManagementRoutes());
+      expect(route).toBeDefined();
+      const mockNext = vi.fn();
+      route.beforeEnter({ query: {} }, {}, mockNext);
+      expect(mockNext).toHaveBeenCalledWith({
+        name: "enterpriseFeatureLocked",
+        query: { feature: "passwordPolicy" },
       });
+    });
+
+    // This whole batch is self-hosted-only — Cloud never gets it, not even
+    // locked: a cloud customer can't "upgrade" into managing a password policy
+    // the way a self-hosted admin would.
+    it("is absent in a pure cloud build (no enterprise flag)", () => {
+      config.isEnterprise = "false";
+      config.isCloud = "true";
+
+      expect(findRoute(useManagementRoutes())).toBeUndefined();
+    });
+
+    it("is registered in enterprise and cloud builds too", () => {
+      config.isEnterprise = "true";
+      config.isCloud = "true";
+
+      expect(findRoute(useManagementRoutes())).toBeDefined();
+    });
+
+    it("uses the settings path the shell maps to its section key", () => {
+      config.isEnterprise = "true";
+      config.isCloud = "false";
+
+      expect(findRoute(useManagementRoutes()).path).toBe("password_policy");
+    });
+  });
+
+  describe("telephonySettings route", () => {
+    const children = () => useManagementRoutes()[0].children;
+    const findRoute = () => children().find((child: any) => child.name === "telephonySettings");
+
+    it("is an enterprise route beside pipeline destinations that lazy-loads the page", () => {
+      config.isEnterprise = "true";
+      const names = children().map((child: any) => child.name);
+      expect(names.indexOf("telephonySettings")).toBe(names.indexOf("pipelineDestinations") + 1);
+      expect(findRoute().path).toBe("telephony");
+      expect(findRoute().meta).toEqual({ titleKey: "telephony.title", licenseFeature: "oncall" });
+      expect(typeof findRoute().component).toBe("function");
+    });
+
+    it("is registered in an OSS build but sends the reader to the locked-feature page", () => {
+      config.isEnterprise = "false";
+      config.isCloud = "false";
+      const next = vi.fn();
+      findRoute().beforeEnter({ query: {}, fullPath: "/settings/telephony" }, {}, next);
+      expect(next).toHaveBeenCalledWith(
+        expect.objectContaining({ name: "enterpriseFeatureLocked" }),
+      );
+      expect(vi.mocked(routeGuard)).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      [false, true],
+      [true, false],
+      [undefined, false],
+    ])("with oncall_enabled %s, redirects home: %s", (enabled, redirected) => {
+      config.isEnterprise = "true";
+      store.state.zoConfig = { oncall_enabled: enabled };
+      const next = vi.fn();
+      findRoute().beforeEnter({}, {}, next);
+      expect(next.mock.calls.some(([to]) => to === "/")).toBe(redirected);
+      expect(vi.mocked(routeGuard).mock.calls.length).toBe(redirected ? 0 : 1);
     });
   });
 
@@ -502,63 +906,63 @@ describe("useManagementRoutes", () => {
       config.isEnterprise = "false";
       config.isCloud = "false";
       const routes = useManagementRoutes();
-      expect(routes[0].children).toHaveLength(6); // Only base routes
+      expect(routes[0].children).toHaveLength(24); // 5 base (incl. alert_sources redirect) + syntheticsLocations + modelPricing (+ editor, gaps) + llmProviders + genAiAgentMapping + slack + 12 enterprise-only-but-locked (incl. passwordPolicy, telephonySettings) — all always registered outside pure cloud
     });
 
     it("should handle isCloud as string 'false'", () => {
       config.isEnterprise = "false";
       config.isCloud = "false";
       const routes = useManagementRoutes();
-      expect(routes[0].children).toHaveLength(6); // Only base routes
+      expect(routes[0].children).toHaveLength(24); // 5 base (incl. alert_sources redirect) + syntheticsLocations + modelPricing (+ editor, gaps) + llmProviders + genAiAgentMapping + slack + 12 enterprise-only-but-locked (incl. passwordPolicy, telephonySettings) — all always registered outside pure cloud
     });
 
     it("should handle isEnterprise as undefined", () => {
       (config as any).isEnterprise = undefined;
       config.isCloud = "false";
       const routes = useManagementRoutes();
-      expect(routes[0].children).toHaveLength(6); // Only base routes
+      expect(routes[0].children).toHaveLength(24); // 5 base (incl. alert_sources redirect) + syntheticsLocations + modelPricing (+ editor, gaps) + llmProviders + genAiAgentMapping + slack + 12 enterprise-only-but-locked (incl. passwordPolicy, telephonySettings) — all always registered outside pure cloud
     });
 
     it("should handle isCloud as undefined", () => {
       config.isEnterprise = "false";
       (config as any).isCloud = undefined;
       const routes = useManagementRoutes();
-      expect(routes[0].children).toHaveLength(6); // Only base routes
+      expect(routes[0].children).toHaveLength(24); // 5 base (incl. alert_sources redirect) + syntheticsLocations + modelPricing (+ editor, gaps) + llmProviders + genAiAgentMapping + slack + 12 enterprise-only-but-locked (incl. passwordPolicy, telephonySettings) — all always registered outside pure cloud
     });
 
     it("should handle both config values as undefined", () => {
       (config as any).isEnterprise = undefined;
       (config as any).isCloud = undefined;
       const routes = useManagementRoutes();
-      expect(routes[0].children).toHaveLength(6); // Only base routes
+      expect(routes[0].children).toHaveLength(24); // 5 base (incl. alert_sources redirect) + syntheticsLocations + modelPricing (+ editor, gaps) + llmProviders + genAiAgentMapping + slack + 12 enterprise-only-but-locked (incl. passwordPolicy, telephonySettings) — all always registered outside pure cloud
     });
 
     it("should handle isEnterprise as non-string truthy value", () => {
       (config as any).isEnterprise = true;
       config.isCloud = "false";
       const routes = useManagementRoutes();
-      expect(routes[0].children).toHaveLength(6); // Only base routes, since config comparison is strict "true"
+      expect(routes[0].children).toHaveLength(24); // 5 base (incl. alert_sources redirect) + syntheticsLocations + modelPricing (+ editor, gaps) + llmProviders + genAiAgentMapping + slack + 12 enterprise-only-but-locked (incl. passwordPolicy, telephonySettings) — all always registered outside pure cloud, since config comparison is strict
     });
 
     it("should handle isCloud as non-string truthy value", () => {
       config.isEnterprise = "false";
       (config as any).isCloud = true;
       const routes = useManagementRoutes();
-      expect(routes[0].children).toHaveLength(6); // Only base routes, since config comparison is strict "true"
+      expect(routes[0].children).toHaveLength(24); // 5 base (incl. alert_sources redirect) + syntheticsLocations + modelPricing (+ editor, gaps) + llmProviders + genAiAgentMapping + slack + 12 enterprise-only-but-locked (incl. passwordPolicy, telephonySettings) — all always registered outside pure cloud, since config comparison is strict
     });
 
     it("should handle empty string for isEnterprise", () => {
       config.isEnterprise = "";
       config.isCloud = "false";
       const routes = useManagementRoutes();
-      expect(routes[0].children).toHaveLength(6); // Only base routes
+      expect(routes[0].children).toHaveLength(24); // 5 base (incl. alert_sources redirect) + syntheticsLocations + modelPricing (+ editor, gaps) + llmProviders + genAiAgentMapping + slack + 12 enterprise-only-but-locked (incl. passwordPolicy, telephonySettings) — all always registered outside pure cloud
     });
 
     it("should handle empty string for isCloud", () => {
       config.isEnterprise = "false";
       config.isCloud = "";
       const routes = useManagementRoutes();
-      expect(routes[0].children).toHaveLength(6); // Only base routes
+      expect(routes[0].children).toHaveLength(24); // 5 base (incl. alert_sources redirect) + syntheticsLocations + modelPricing (+ editor, gaps) + llmProviders + genAiAgentMapping + slack + 12 enterprise-only-but-locked (incl. passwordPolicy, telephonySettings) — all always registered outside pure cloud
     });
 
     it("should return the same structure on multiple calls", () => {
@@ -566,13 +970,13 @@ describe("useManagementRoutes", () => {
       config.isCloud = "true";
       const routes1 = useManagementRoutes();
       const routes2 = useManagementRoutes();
-      
+
       // Compare the structure rather than object references
       expect(routes1.length).toBe(routes2.length);
       expect(routes1[0].path).toBe(routes2[0].path);
       expect(routes1[0].name).toBe(routes2[0].name);
       expect(routes1[0].children.length).toBe(routes2[0].children.length);
-      
+
       // Compare child routes structure
       routes1[0].children.forEach((child1: any, index: number) => {
         const child2 = routes2[0].children[index];
@@ -585,24 +989,41 @@ describe("useManagementRoutes", () => {
       config.isEnterprise = "false";
       config.isCloud = "false";
       const routes1 = useManagementRoutes();
-      
+
       config.isEnterprise = "true";
       config.isCloud = "true";
       const routes2 = useManagementRoutes();
-      
+
       expect(routes1[0].children.length).toBeLessThan(routes2[0].children.length);
     });
 
     it("should maintain immutability of the returned routes array", () => {
       const routes = useManagementRoutes();
       const originalLength = routes[0].children.length;
-      
+
       // Attempt to modify the returned array
       routes[0].children.push({ name: "test", path: "test" });
-      
+
       // Get new routes and verify original structure is maintained
       const newRoutes = useManagementRoutes();
       expect(newRoutes[0].children.length).toBe(originalLength);
+    });
+  });
+
+  // Route meta is untyped (`routes: any`), so a typo in a titleKey cannot be
+  // caught by the compiler — this is the gate instead. An unresolvable key would
+  // put the raw key in the browser tab.
+  describe("meta.titleKey", () => {
+    it("should only use i18n keys that exist in en-US.json", () => {
+      config.isEnterprise = "true";
+      config.isCloud = "true";
+
+      const titleKeys = collectTitleKeys(useManagementRoutes());
+      expect(titleKeys.length).toBeGreaterThan(0);
+
+      for (const titleKey of titleKeys) {
+        expect(enMessage(titleKey), `no en-US message for "${titleKey}"`).toBeTypeOf("string");
+      }
     });
   });
 });

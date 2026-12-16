@@ -14,16 +14,22 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 import http from "./http";
+import analytics from "./product_analytics";
 
 const settings = {
-  createLogo: (org_identifier: string, formData: any, theme: string = 'light') => {
+  createLogo: (org_identifier: string, formData: any, theme: string = "light") => {
     const url: string = `/api/${org_identifier}/settings/logo?theme=${theme}`;
     const headers = {
       "Content-Type": "multipart/form-data",
     };
-    return http(headers).post(url, formData);
+    return http(headers)
+      .post(url, formData)
+      .then((res) => {
+        analytics.track("org_logo_uploaded", { theme });
+        return res;
+      });
   },
-  deleteLogo: (org_identifier: string, theme: string = 'light') => {
+  deleteLogo: (org_identifier: string, theme: string = "light") => {
     return http().delete(`/api/${org_identifier}/settings/logo?theme=${theme}`);
   },
   updateCustomText: (org_identifier: string, key: string, value: string) => {
@@ -48,37 +54,54 @@ const settings = {
    */
   listSettings: (org_identifier: string, user_id?: string, category?: string) => {
     const params = new URLSearchParams();
-    if (user_id) params.append('user_id', user_id);
-    if (category) params.append('category', category);
+    if (user_id) params.append("user_id", user_id);
+    if (category) params.append("category", category);
     const queryString = params.toString();
-    const url = `/api/${org_identifier}/settings/v2${queryString ? '?' + queryString : ''}`;
+    const url = `/api/${org_identifier}/settings/v2${queryString ? "?" + queryString : ""}`;
     return http().get(url);
   },
 
   /**
    * Set an org-level setting
    */
-  setOrgSetting: (org_identifier: string, setting_key: string, setting_value: any, setting_category?: string, description?: string) => {
+  setOrgSetting: (
+    org_identifier: string,
+    setting_key: string,
+    setting_value: any,
+    setting_category?: string,
+    description?: string,
+    options?: { silentForbidden?: boolean },
+  ) => {
     const payload: any = {
       setting_key,
       setting_value,
     };
     if (setting_category) payload.setting_category = setting_category;
     if (description) payload.description = description;
-    return http().post(`/api/${org_identifier}/settings/v2`, payload);
+    return http().post(`/api/${org_identifier}/settings/v2`, payload, options);
   },
 
   /**
    * Set a user-level setting
    */
-  setUserSetting: (org_identifier: string, user_id: string, setting_key: string, setting_value: any, setting_category?: string, description?: string) => {
+  setUserSetting: (
+    org_identifier: string,
+    user_id: string,
+    setting_key: string,
+    setting_value: any,
+    setting_category?: string,
+    description?: string,
+  ) => {
     const payload: any = {
       setting_key,
       setting_value,
     };
     if (setting_category) payload.setting_category = setting_category;
     if (description) payload.description = description;
-    return http().post(`/api/${org_identifier}/settings/v2/user/${encodeURIComponent(user_id)}`, payload);
+    return http().post(
+      `/api/${org_identifier}/settings/v2/user/${encodeURIComponent(user_id)}`,
+      payload,
+    );
   },
 
   /**
@@ -92,7 +115,9 @@ const settings = {
    * Delete a user-level setting
    */
   deleteUserSetting: (org_identifier: string, user_id: string, key: string) => {
-    return http().delete(`/api/${org_identifier}/settings/v2/user/${encodeURIComponent(user_id)}/${key}`);
+    return http().delete(
+      `/api/${org_identifier}/settings/v2/user/${encodeURIComponent(user_id)}/${key}`,
+    );
   },
 };
 

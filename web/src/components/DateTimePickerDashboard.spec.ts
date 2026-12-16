@@ -14,14 +14,14 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 import { describe, expect, it, beforeEach, vi, afterEach } from "vitest";
-import { ref } from "vue";
-import { shallowMount, flushPromises, mount } from "@vue/test-utils";
-import { installQuasar } from "@/test/unit/helpers/install-quasar-plugin";
+import { defineComponent, ref } from "vue";
+import { mount, shallowMount, flushPromises } from "@vue/test-utils";
 import DateTimePickerDashboard from "@/components/DateTimePickerDashboard.vue";
 import DateTime from "@/components/DateTime.vue";
-
-
-installQuasar();
+import { useDashboardTimeGate } from "@/composables/dashboard/useDashboardTimeGate";
+import { toPickerSavedDate } from "@/utils/dashboard/panelTimeUtils";
+import i18n from "@/locales";
+import store from "@/test/unit/helpers/store";
 
 describe("DateTimePickerDashboard", () => {
   let wrapper: any;
@@ -31,11 +31,11 @@ describe("DateTimePickerDashboard", () => {
       startTime: 1672531200000,
       endTime: 1672617600000,
       relativeTimePeriod: "15m",
-      valueType: "relative"
+      valueType: "relative",
     },
     initialTimezone: "UTC",
     disable: false,
-    autoApplyDashboard: false
+    autoApplyDashboard: false,
   };
 
   beforeEach(() => {
@@ -52,7 +52,7 @@ describe("DateTimePickerDashboard", () => {
     return shallowMount(DateTimePickerDashboard, {
       props: {
         ...defaultProps,
-        ...props
+        ...props,
       },
       global: {
         stubs: {
@@ -63,22 +63,23 @@ describe("DateTimePickerDashboard", () => {
               "default-type": String,
               "default-absolute-time": Object,
               "default-relative-time": String,
-              "initialTimezone": [String, null],
-              "disable": Boolean,
+              initialTimezone: [String, null],
+              disable: Boolean,
+              calendarPresets: Boolean,
             },
             methods: {
               refresh: vi.fn(),
               setCustomDate: vi.fn(),
               getConsumableDateTime: vi.fn().mockReturnValue({
-                startTime: '2023-01-01T00:00:00Z',
-                endTime: '2023-01-02T00:00:00Z',
-                relativeTimePeriod: '15m',
-                valueType: 'relative'
-              })
-            }
-          }
-        }
-      }
+                startTime: "2023-01-01T00:00:00Z",
+                endTime: "2023-01-02T00:00:00Z",
+                relativeTimePeriod: "15m",
+                valueType: "relative",
+              }),
+            },
+          },
+        },
+      },
     });
   };
 
@@ -92,7 +93,7 @@ describe("DateTimePickerDashboard", () => {
     it("should mount successfully", async () => {
       wrapper = createWrapper();
       await flushPromises();
-      
+
       expect(wrapper.exists()).toBe(true);
       expect(wrapper.vm).toBeDefined();
     });
@@ -112,9 +113,9 @@ describe("DateTimePickerDashboard", () => {
   describe("Props Handling", () => {
     it("should handle default modelValue prop", () => {
       wrapper = createWrapper({
-        modelValue: undefined
+        modelValue: undefined,
       });
-      
+
       // Component should handle undefined modelValue gracefully
       expect(wrapper.exists()).toBe(true);
     });
@@ -124,16 +125,16 @@ describe("DateTimePickerDashboard", () => {
         startTime: 1672531200000,
         endTime: 1672617600000,
         relativeTimePeriod: "30m",
-        valueType: "absolute"
+        valueType: "absolute",
       };
 
       wrapper = createWrapper({
-        modelValue: testModelValue
+        modelValue: testModelValue,
       });
 
       const dateTimeComponent = wrapper.findComponent('[data-test="datetime-component"]');
       expect(dateTimeComponent.exists()).toBe(true);
-      
+
       // Test that the component receives the correct props through template binding
       const html = wrapper.html();
       expect(html).toContain('data-test="datetime-component"');
@@ -141,7 +142,7 @@ describe("DateTimePickerDashboard", () => {
 
     it("should pass initialTimezone prop correctly", () => {
       wrapper = createWrapper({
-        initialTimezone: "America/New_York"
+        initialTimezone: "America/New_York",
       });
 
       const dateTimeComponent = wrapper.findComponent('[data-test="datetime-component"]');
@@ -152,7 +153,7 @@ describe("DateTimePickerDashboard", () => {
 
     it("should pass disable prop correctly", () => {
       wrapper = createWrapper({
-        disable: true
+        disable: true,
       });
 
       const dateTimeComponent = wrapper.findComponent('[data-test="datetime-component"]');
@@ -162,7 +163,7 @@ describe("DateTimePickerDashboard", () => {
 
     it("should pass autoApplyDashboard prop correctly", () => {
       wrapper = createWrapper({
-        autoApplyDashboard: true
+        autoApplyDashboard: true,
       });
 
       const dateTimeComponent = wrapper.findComponent('[data-test="datetime-component"]');
@@ -172,12 +173,43 @@ describe("DateTimePickerDashboard", () => {
 
     it("should handle null initialTimezone", () => {
       wrapper = createWrapper({
-        initialTimezone: null
+        initialTimezone: null,
       });
 
       const dateTimeComponent = wrapper.findComponent('[data-test="datetime-component"]');
       expect(dateTimeComponent.exists()).toBe(true);
       expect(wrapper.vm.initialTimezone).toBeNull();
+    });
+  });
+
+  describe("Calendar presets", () => {
+    it("keeps calendar presets off by default so non-dashboard pickers are unchanged", () => {
+      wrapper = createWrapper();
+      const dateTimeComponent = wrapper.findComponent('[data-test="datetime-component"]');
+      expect(dateTimeComponent.props("calendarPresets")).toBe(false);
+    });
+
+    it("passes calendarPresets through to DateTime", () => {
+      wrapper = createWrapper({ calendarPresets: true });
+      const dateTimeComponent = wrapper.findComponent('[data-test="datetime-component"]');
+      expect(dateTimeComponent.props("calendarPresets")).toBe(true);
+    });
+
+    it("forwards a calendar token as a relative period", async () => {
+      wrapper = createWrapper({ calendarPresets: true });
+      const dateTimeComponent = wrapper.findComponent('[data-test="datetime-component"]');
+      await dateTimeComponent.vm.$emit("on:date-change", {
+        startTime: 1,
+        endTime: 2,
+        relativeTimePeriod: "calendar:month:0",
+        valueType: "relative",
+      });
+      expect(wrapper.emitted("update:modelValue")[0][0]).toEqual({
+        startTime: 1,
+        endTime: 2,
+        relativeTimePeriod: "calendar:month:0",
+        valueType: "relative",
+      });
     });
   });
 
@@ -189,7 +221,7 @@ describe("DateTimePickerDashboard", () => {
         startTime: 1672531200000,
         endTime: 1672617600000,
         relativeTimePeriod: "1h",
-        valueType: "relative"
+        valueType: "relative",
       };
 
       await wrapper.vm.updateDateTime(mockDate);
@@ -199,7 +231,7 @@ describe("DateTimePickerDashboard", () => {
         startTime: 1672531200000,
         endTime: 1672617600000,
         relativeTimePeriod: "1h",
-        valueType: "relative"
+        valueType: "relative",
       });
     });
 
@@ -210,7 +242,7 @@ describe("DateTimePickerDashboard", () => {
         startTime: 1672531200000,
         endTime: 1672617600000,
         relativeTimePeriod: "custom",
-        valueType: "relative-custom"
+        valueType: "relative-custom",
       };
 
       await wrapper.vm.updateDateTime(mockDate);
@@ -225,7 +257,7 @@ describe("DateTimePickerDashboard", () => {
         startTime: 1672531200000,
         endTime: 1672617600000,
         relativeTimePeriod: "15m",
-        valueType: "absolute"
+        valueType: "absolute",
       };
 
       await wrapper.vm.updateDateTime(mockDate);
@@ -276,7 +308,7 @@ describe("DateTimePickerDashboard", () => {
         startTime: 1672531200000,
         endTime: 1672617600000,
         relativeTimePeriod: "2h",
-        valueType: "relative"
+        valueType: "relative",
       };
 
       const dateTimeComponent = wrapper.findComponent(DateTime);
@@ -287,7 +319,7 @@ describe("DateTimePickerDashboard", () => {
         startTime: 1672531200000,
         endTime: 1672617600000,
         relativeTimePeriod: "2h",
-        valueType: "relative"
+        valueType: "relative",
       });
     });
   });
@@ -332,8 +364,8 @@ describe("DateTimePickerDashboard", () => {
 
     it("should call dateTimePicker.getConsumableDateTime when getConsumableDateTime is called", async () => {
       const mockGetConsumableDateTime = vi.fn().mockReturnValue({
-        startTime: '2023-01-01T00:00:00Z',
-        endTime: '2023-01-02T00:00:00Z'
+        startTime: "2023-01-01T00:00:00Z",
+        endTime: "2023-01-02T00:00:00Z",
       });
       wrapper.vm.dateTimePicker = { getConsumableDateTime: mockGetConsumableDateTime };
 
@@ -341,8 +373,8 @@ describe("DateTimePickerDashboard", () => {
 
       expect(mockGetConsumableDateTime).toHaveBeenCalled();
       expect(result).toEqual({
-        startTime: '2023-01-01T00:00:00Z',
-        endTime: '2023-01-02T00:00:00Z'
+        startTime: "2023-01-01T00:00:00Z",
+        endTime: "2023-01-02T00:00:00Z",
       });
     });
 
@@ -365,10 +397,10 @@ describe("DateTimePickerDashboard", () => {
 
     it("should cleanup dateTimePicker on unmount", async () => {
       wrapper = createWrapper();
-      
+
       // Mock dateTimePicker with a truthy value
       wrapper.vm.dateTimePicker = { mockRef: true };
-      
+
       wrapper.unmount();
 
       expect(wrapper.vm.dateTimePicker).toBeNull();
@@ -376,23 +408,23 @@ describe("DateTimePickerDashboard", () => {
 
     it("should cleanup dateTimePicker reference when it has a value during unmount", async () => {
       wrapper = createWrapper();
-      
+
       // Simulate a real Vue ref object that would exist
-      const mockRef = ref({ 
+      const mockRef = ref({
         refresh: vi.fn(),
         setCustomDate: vi.fn(),
-        getConsumableDateTime: vi.fn()
+        getConsumableDateTime: vi.fn(),
       });
-      
+
       // Manually set the ref value to simulate the actual mounted state
       wrapper.vm.dateTimePicker = mockRef.value;
-      
+
       // Verify the ref has a truthy value
       expect(wrapper.vm.dateTimePicker).toBeTruthy();
-      
+
       // Unmount the component which should trigger the cleanup
       wrapper.unmount();
-      
+
       // Verify cleanup occurred
       expect(wrapper.vm.dateTimePicker).toBeNull();
     });
@@ -417,7 +449,7 @@ describe("DateTimePickerDashboard", () => {
           startTime: undefined,
           endTime: undefined,
           relativeTimePeriod: undefined,
-          valueType: undefined
+          valueType: undefined,
         });
       }).not.toThrow();
     });
@@ -427,7 +459,7 @@ describe("DateTimePickerDashboard", () => {
         modelValue: {},
         initialTimezone: "",
         disable: null,
-        autoApplyDashboard: null
+        autoApplyDashboard: null,
       });
 
       expect(wrapper.exists()).toBe(true);
@@ -442,7 +474,7 @@ describe("DateTimePickerDashboard", () => {
         { valueType: "absolute", expected: "absolute" },
         { valueType: "custom", expected: "absolute" },
         { valueType: "", expected: "absolute" },
-        { valueType: null, expected: "absolute" }
+        { valueType: null, expected: "absolute" },
       ];
 
       for (const testCase of testCases) {
@@ -450,14 +482,14 @@ describe("DateTimePickerDashboard", () => {
           startTime: 1672531200000,
           endTime: 1672617600000,
           relativeTimePeriod: "15m",
-          valueType: testCase.valueType
+          valueType: testCase.valueType,
         };
 
         await wrapper.vm.updateDateTime(mockDate);
 
         const emittedEvents = wrapper.emitted("update:modelValue");
         const lastEmittedValue = emittedEvents[emittedEvents.length - 1][0];
-        
+
         expect(lastEmittedValue.valueType).toBe(testCase.expected);
       }
     });
@@ -470,16 +502,16 @@ describe("DateTimePickerDashboard", () => {
           startTime: 1672531200000,
           endTime: 1672617600000,
           relativeTimePeriod: "1d",
-          valueType: "absolute"
+          valueType: "absolute",
         },
         initialTimezone: "Europe/London",
         disable: true,
-        autoApplyDashboard: true
+        autoApplyDashboard: true,
       });
 
       const dateTimeComponent = wrapper.findComponent('[data-test="datetime-component"]');
       expect(dateTimeComponent.exists()).toBe(true);
-      
+
       // Verify that all props are correctly set on the component instance
       expect(wrapper.vm.modelValue.valueType).toBe("absolute");
       expect(wrapper.vm.modelValue.relativeTimePeriod).toBe("1d");
@@ -490,9 +522,110 @@ describe("DateTimePickerDashboard", () => {
 
     it("should have correct ref attribute", () => {
       wrapper = createWrapper();
-      
-      const dateTimeComponent = wrapper.findComponent(DateTime);
+
       expect(wrapper.vm.dateTimePicker).toBeDefined();
+    });
+
+    it("forwards a time zone change so a dashboard can apply it at once", () => {
+      wrapper = createWrapper();
+
+      wrapper.findComponent('[data-test="datetime-component"]').vm.$emit("on:timezone-change");
+
+      expect(wrapper.emitted("timezone-change")).toHaveLength(1);
+    });
+  });
+
+  describe("with the real picker behind a dashboard time gate", () => {
+    const Host = defineComponent({
+      components: { DateTimePickerDashboard },
+      props: {
+        autoApply: { type: Boolean, default: true },
+        initial: {
+          type: Object,
+          default: () => ({ valueType: "relative", relativeTimePeriod: "15m" }),
+        },
+      },
+      setup() {
+        const pickerRef = ref<any>(null);
+        const gate = useDashboardTimeGate({
+          isAutoRunOn: () => false,
+          showInPicker: (value) => pickerRef.value?.setSavedDate(toPickerSavedDate(value, "UTC")),
+        });
+        return { gate, pickerRef };
+      },
+      template: `<DateTimePickerDashboard
+        ref="pickerRef"
+        :model-value="gate.picked.value ?? initial"
+        :auto-apply-dashboard="autoApply"
+        @update:model-value="gate.onPick"
+        @show="gate.onShow"
+        @hide="gate.onHide"
+      />`,
+    });
+
+    const openPicker = async (host: any) => {
+      host.findComponent(DateTime).vm.menuOpen = true;
+      await flushPromises();
+    };
+    const inMenu = (dataTest: string) =>
+      document.body.querySelector<HTMLElement>(`[data-test="${dataTest}"]`);
+
+    beforeEach(() => {
+      store.state.timezone = "UTC";
+    });
+
+    it("has no Apply button, and a preset stays picked until it is applied", async () => {
+      wrapper = mount(Host, { attachTo: document.body, global: { plugins: [i18n, store] } });
+      await flushPromises();
+      const gate = (wrapper.vm as any).gate;
+      expect(gate.applied.value.relativeTimePeriod).toBe("15m");
+
+      await openPicker(wrapper);
+      expect(inMenu("date-time-apply-btn")).toBeNull();
+      inMenu("date-time-relative-1-h-btn")!.click();
+      await flushPromises();
+
+      expect(gate.picked.value.relativeTimePeriod).toBe("1h");
+      expect(gate.applied.value.relativeTimePeriod).toBe("15m");
+      expect(gate.needsRefresh.value).toBe(true);
+      expect(wrapper.find('[data-test="date-time-btn"]').text()).toContain("Past 1 Hour");
+    });
+
+    it("shows the applied range again after closing on a range that ends before it starts", async () => {
+      const start = Date.UTC(2026, 9, 13, 10, 0, 0) * 1000;
+      wrapper = mount(Host, {
+        props: { initial: { valueType: "absolute", startTime: start, endTime: start + 30 * 60e6 } },
+        attachTo: document.body,
+        global: { plugins: [i18n, store] },
+      });
+      await flushPromises();
+      const label = () => wrapper.find('[data-test="date-time-btn"]').text();
+      const realPicker = wrapper.findComponent(DateTime);
+      expect(label()).toContain("2026/10/13 10:00:00 - 2026/10/13 10:30:00");
+
+      realPicker.vm.onMenuOpenChange(true);
+      realPicker.vm.selectedTime = { startTime: "18:50:30", endTime: "18:25:22" };
+      await flushPromises();
+      expect(label()).toContain("2026/10/13 18:50:30 - 2026/10/13 18:25:22");
+
+      realPicker.vm.onMenuOpenChange(false);
+      await flushPromises();
+
+      expect(label()).toContain("2026/10/13 10:00:00 - 2026/10/13 10:30:00");
+      expect((wrapper.vm as any).gate.needsRefresh.value).toBe(false);
+    });
+
+    it("keeps the Apply button on a page that does not opt in", async () => {
+      wrapper = mount(Host, {
+        props: { autoApply: false },
+        attachTo: document.body,
+        global: { plugins: [i18n, store] },
+      });
+      await flushPromises();
+
+      await openPicker(wrapper);
+
+      expect(inMenu("date-time-apply-btn")).not.toBeNull();
     });
   });
 });

@@ -14,6 +14,37 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 import { createStore } from "vuex";
+import type { TraceTimeRange } from "@/ts/interfaces/traces/traceTimeRange.types";
+
+// Mirror of the initial organizationData below; used by resetOrganizationData.
+const organizationObj = {
+  organizationPasscode: "",
+  organizationPasscodeForbidden: false,
+  orgTokens: [] as Array<{ name: string; token: string; enabled: boolean }>,
+  allDashboardList: {},
+  rumToken: {
+    rum_token: "",
+  },
+  rumTokenForbidden: false,
+  // Mirror of the production organizationObj — see src/stores/index.ts.
+  correlatedTracesStreams: {
+    byTraceId: {} as Record<string, { stream: string; range?: TraceTimeRange }>,
+    knownStreams: [] as string[],
+  },
+  quotaThresholdMsg: "",
+  functions: [],
+  streams: {},
+  folders: [],
+  organizationSettings: {
+    scrape_interval: 15,
+    trace_id_field_name: "trace_id",
+    span_id_field_name: "span_id",
+  },
+  isDataIngested: false,
+  allDashboardData: {},
+  foldersByType: [],
+  allReportsListByFolderId: {},
+};
 
 const store = createStore({
   state: {
@@ -22,6 +53,20 @@ const store = createStore({
 
     theme: "dark",
     timezone: "UTC",
+    loggedIn: false,
+    organizations: [] as unknown[],
+    searchCollapsibleSection: 20,
+    printMode: false,
+    kioskMode: false,
+    themeOverride: null as string | null,
+    savedViewFlag: false,
+    savedFunctionDialog: false,
+    hiddenMenus: [] as unknown[],
+    allApiLimitsByOrgId: {} as Record<string, unknown>,
+    allRoleLimitsByOrgIdByRole: {} as Record<string, unknown>,
+    modulesToDisplay: {} as Record<string, unknown>,
+    currentChatTimestamp: null as number | null,
+    chatUpdated: false,
     selectedOrganization: {
       label: "default Organization",
       id: 159,
@@ -46,11 +91,18 @@ const store = createStore({
       iat: 1678689753,
       family_name: "example",
       email: "example@gmail.com",
-    },
+    } as Record<string, unknown>,
     savedViewDialog: false,
     regionInfo: [],
     zoConfig: {
+      query_history_enabled: true,
       service_account_enabled: true,
+      // Enterprise-shaped by default, which is what the synthetics specs were
+      // written against. The specs that cover the OSS shape set it to false
+      // themselves.
+      synthetics_private_locations_enabled: true,
+      // The server's configurable step cap; specs covering an override set it themselves.
+      synthetics_browser_max_steps: 50,
       sql_mode: false,
       sql_reserved_keywords: [
         "all",
@@ -117,13 +169,16 @@ const store = createStore({
     },
     organizationData: {
       organizationPasscode: "",
+      organizationPasscodeForbidden: false,
+      orgTokens: [] as Array<{ name: string; token: string; enabled: boolean }>,
       allDashboardList: {},
       rumToken: {
         rum_token: "",
       },
+      rumTokenForbidden: false,
       quotaThresholdMsg: "",
       functions: [],
-      streams: {},
+      streams: {} as Record<string, unknown>,
       folders: [],
       organizationSettings: {
         scrape_interval: 15,
@@ -132,13 +187,26 @@ const store = createStore({
       },
       isDataIngested: false,
       allDashboardData: {},
+      allDashboardListHash: {},
       foldersByType: [],
       allReportsListByFolderId: {},
+      allAlertsListByFolderId: {},
+      allAlertsListByNames: {},
     },
-    alertListFilters: {
-      searchQuery: "",
-      filterQuery: "",
-      searchAcrossFolders: false,
+    githubDashboardGallery: {
+      dashboards: [] as any[],
+      lastFetched: null as number | null,
+      cacheExpiry: 300000,
+      dashboardJsonCache: {} as Record<string, any>,
+    },
+    // Mirrors the real store's alertLibrary block. Present here so that any
+    // component reading the library cache gets a defined shape in unit tests
+    // instead of dereferencing undefined.
+    alertLibrary: {
+      manifest: null as any,
+      lastFetched: null as number | null,
+      cacheExpiry: 10 * 60 * 1000,
+      fileCache: {} as Record<string, any>,
     },
   },
   mutations: {
@@ -176,11 +244,29 @@ const store = createStore({
     setOrganizationPasscode(state, payload) {
       state.organizationData.organizationPasscode = payload;
     },
-    resetOrganizationData(state, payload) {
+    setOrganizationPasscodeForbidden(state, payload) {
+      state.organizationData.organizationPasscodeForbidden = payload;
+    },
+    setOrgTokens(state, payload) {
+      state.organizationData.orgTokens = payload;
+    },
+    resetOrganizationData(state) {
       state.organizationData = JSON.parse(JSON.stringify(organizationObj));
     },
     setRUMToken(state, payload) {
       state.organizationData.rumToken = payload;
+    },
+    setRUMTokenForbidden(state, payload) {
+      state.organizationData.rumTokenForbidden = payload;
+    },
+    setCorrelatedTracesStream(
+      state,
+      payload: { traceId: string; stream: string; range?: TraceTimeRange },
+    ) {
+      const cache = state.organizationData.correlatedTracesStreams;
+      if (Object.keys(cache.byTraceId).length >= 1000) cache.byTraceId = {};
+      cache.byTraceId[payload.traceId] = { stream: payload.stream, range: payload.range };
+      if (!cache.knownStreams.includes(payload.stream)) cache.knownStreams.push(payload.stream);
     },
     // setAllCurrentDashboards(state, payload) {
     //   state.allCurrentDashboards = payload;
@@ -212,9 +298,6 @@ const store = createStore({
     setFunctions(state, payload) {
       state.organizationData.functions = payload;
     },
-    setActions(state, payload) {
-      state.organizationData.actions = payload;
-    },
     setStreams(state, payload) {
       state.organizationData.streams[payload.name] = payload;
     },
@@ -240,13 +323,23 @@ const store = createStore({
       state.organizationData.folders = payload;
     },
     setFoldersByType(state, payload) {
-      state.organizationData.foldersByType = payload;
+      // Mirrors the real store: merge so one type's fetch cannot drop the others.
+      state.organizationData.foldersByType = {
+        ...state.organizationData.foldersByType,
+        ...payload,
+      };
     },
     appTheme(state, payload) {
       state.theme = payload;
     },
     setPrintMode(state, payload) {
       state.printMode = payload;
+    },
+    setKioskMode(state, payload) {
+      state.kioskMode = payload;
+    },
+    setThemeOverride(state, payload) {
+      state.themeOverride = payload;
     },
     setTimezone(state, payload) {
       state.timezone = payload;
@@ -290,11 +383,34 @@ const store = createStore({
     setChatUpdated(state, payload) {
       state.chatUpdated = payload;
     },
-    clearPendingShortURL(state) {
+    clearPendingShortURL() {
       // Mock mutation for tests - clears pending short URL state
     },
-    setAlertListFilters(state, payload) {
-      state.alertListFilters = { ...state.alertListFilters, ...payload };
+    setAlertLibraryManifest(state, payload) {
+      state.alertLibrary.manifest = payload;
+      state.alertLibrary.lastFetched = Date.now();
+    },
+    setAlertLibraryFile(state, payload) {
+      state.alertLibrary.fileCache[payload.id] = payload.file;
+    },
+    // In place, leaving cacheExpiry alone — same contract as the real store.
+    clearAlertLibrary(state) {
+      state.alertLibrary.manifest = null;
+      state.alertLibrary.lastFetched = null;
+      state.alertLibrary.fileCache = {};
+    },
+    setGithubDashboardGallery(state, payload) {
+      state.githubDashboardGallery = {
+        ...state.githubDashboardGallery,
+        dashboards: payload,
+        lastFetched: Date.now(),
+      };
+    },
+    setDashboardJsonCache(state, payload) {
+      state.githubDashboardGallery.dashboardJsonCache = {
+        ...state.githubDashboardGallery.dashboardJsonCache,
+        [payload.key]: payload.json,
+      };
     },
   },
   modules: {
@@ -310,7 +426,7 @@ const store = createStore({
         },
       },
       actions: {
-        setStreams(context: any, payload: any) {
+        setStreams() {
           // Mock action for setting streams
         },
       },
@@ -320,7 +436,7 @@ const store = createStore({
       state: {
         incidents: {},
         pageBeforeSearch: 1,
-        isInitialized: false
+        isInitialized: false,
       },
       getters: {
         getIncidents(state: any) {
@@ -351,16 +467,16 @@ const store = createStore({
       },
       actions: {
         setIncidents(context: any, incidents: any) {
-          context.commit('setIncidents', incidents);
+          context.commit("setIncidents", incidents);
         },
         setPageBeforeSearch(context: any, page: number) {
-          context.commit('setPageBeforeSearch', page);
+          context.commit("setPageBeforeSearch", page);
         },
         setIsInitialized(context: any, isInitialized: boolean) {
-          context.commit('setIsInitialized', isInitialized);
+          context.commit("setIsInitialized", isInitialized);
         },
         resetIncidents(context: any) {
-          context.commit('resetIncidents');
+          context.commit("resetIncidents");
         },
       },
     },
@@ -396,11 +512,20 @@ const store = createStore({
     setOrganizationPasscode(context, payload) {
       context.commit("setOrganizationPasscode", payload);
     },
+    setOrganizationPasscodeForbidden(context, payload) {
+      context.commit("setOrganizationPasscodeForbidden", payload);
+    },
+    setOrgTokens(context, payload) {
+      context.commit("setOrgTokens", payload);
+    },
     resetOrganizationData(context, payload) {
       context.commit("resetOrganizationData", payload);
     },
     setRUMToken(context, payload) {
       context.commit("setRUMToken", payload);
+    },
+    setRUMTokenForbidden(context, payload) {
+      context.commit("setRUMTokenForbidden", payload);
     },
     // setAllCurrentDashboards(context, payload) {
     //   context.commit('setAllCurrentDashboards', payload);
@@ -438,9 +563,6 @@ const store = createStore({
     setFunctions(context, payload) {
       context.commit("setFunctions", payload);
     },
-    setActions(context, payload) {
-      context.commit("setActions", payload);
-    },
     setStreams(context, payload) {
       context.commit("setStreams", payload);
     },
@@ -467,6 +589,9 @@ const store = createStore({
     },
     setPrintMode(context, payload) {
       context.commit("setPrintMode", payload);
+    },
+    setKioskMode(context, payload) {
+      context.commit("setKioskMode", payload);
     },
     setTimezone(context, payload) {
       context.commit("setTimezone", payload);

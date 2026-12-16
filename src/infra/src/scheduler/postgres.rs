@@ -14,22 +14,194 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 use async_trait::async_trait;
-use bytes::Bytes;
 use chrono::Duration;
 use config::{
+    meta::triggers::SlackSyncFinish,
     metrics::DB_QUERY_NUMS,
     utils::{hash::Sum64, time::now_micros},
 };
-use sqlx::Row;
+use sqlx::{Pool, Postgres, Row};
 
-use super::{TRIGGERS_KEY, Trigger, TriggerModule, TriggerStatus, get_scheduler_max_retries};
+use super::{TRIGGERS_KEY, Trigger, TriggerModule, TriggerStatus};
 use crate::{
     db::{
         self, IndexStatement,
-        postgres::{CLIENT, CLIENT_DDL, CLIENT_RO, add_column, create_index, drop_column},
+        postgres::{CLIENT_DDL, CLIENT_RO, CLIENT_RW, add_column, create_index, drop_column},
     },
     errors::{DbError, Error, Result},
 };
+
+const PULL_QUERY: &str = r#"
+WITH jobs_to_pull AS (
+    SELECT id
+    FROM scheduled_jobs
+    WHERE status = $6 AND next_run_at <= $7 AND NOT (is_realtime = $8 AND is_silenced = $9)
+    ORDER BY next_run_at, id
+    LIMIT $10
+    FOR UPDATE SKIP LOCKED
+)
+UPDATE scheduled_jobs AS jobs
+SET status = $1, start_time = $2,
+    claim_epoch = claim_epoch + 1,
+    end_time = CASE
+        WHEN jobs.module = $3 THEN $4
+        ELSE $5
+    END
+FROM jobs_to_pull
+WHERE jobs.id = jobs_to_pull.id
+RETURNING jobs.*;
+"#;
+
+const PULL_QUERY_BY_MODULE: &str = r#"
+WITH jobs_to_pull AS (
+    SELECT id
+    FROM scheduled_jobs
+    WHERE status = $6 AND next_run_at <= $7 AND NOT (is_realtime = $8 AND is_silenced = $9)
+      AND module = $10
+    ORDER BY next_run_at, id
+    LIMIT $11
+    FOR UPDATE SKIP LOCKED
+)
+UPDATE scheduled_jobs AS jobs
+SET status = $1, start_time = $2,
+    claim_epoch = claim_epoch + 1,
+    end_time = CASE
+        WHEN jobs.module = $3 THEN $4
+        ELSE $5
+    END
+FROM jobs_to_pull
+WHERE jobs.id = jobs_to_pull.id
+RETURNING jobs.*;
+"#;
+
+const WATCH_TIMEOUT_QUERY: &str = r#"
+WITH timed_out_jobs AS (
+    SELECT id
+    FROM scheduled_jobs
+    WHERE status = $2 AND end_time <= $3
+    ORDER BY id
+    FOR UPDATE SKIP LOCKED
+)
+UPDATE scheduled_jobs AS jobs
+SET status = $1, retries = jobs.retries + 1
+FROM timed_out_jobs
+WHERE jobs.id = timed_out_jobs.id;
+"#;
+
+const KEEP_ALIVE_CLAIM_QUERY: &str = r#"UPDATE scheduled_jobs
+SET end_time = CASE WHEN module = $1 THEN $2 ELSE $3 END
+WHERE id = $4 AND claim_epoch = $5 AND status = $6;"#;
+
+const COMPLETE_CLAIM_QUERY: &str = r#"UPDATE scheduled_jobs
+SET status = $1, retries = $2, next_run_at = $3,
+    is_realtime = $4, is_silenced = $5, end_time = $6, data = $7
+WHERE id = $8 AND claim_epoch = $9 AND status = $10;"#;
+
+/// The scheduler table; `armed_for` is only written by the `OncallSlackSync` statements (SY-2).
+const CREATE_TABLE_QUERY: &str = r#"
+CREATE TABLE IF NOT EXISTS scheduled_jobs
+(
+    id           BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    org          VARCHAR(100) not null,
+    module       INT not null,
+    module_key   VARCHAR(256) not null,
+    is_realtime  BOOLEAN default false not null,
+    is_silenced  BOOLEAN default false not null,
+    status       INT not null,
+    start_time   BIGINT,
+    end_time     BIGINT,
+    retries      INT not null,
+    next_run_at  BIGINT not null,
+    data         TEXT not null,
+    claim_epoch  BIGINT default 0 not null,
+    armed_for    BIGINT
+);"#;
+
+/// Moves only a Waiting row: `$5` is Waiting, so a running job keeps its key until it ends.
+const RENAME_KEY_QUERY: &str = r#"UPDATE scheduled_jobs SET module_key = $1
+    WHERE org = $2 AND module = $3 AND module_key = $4 AND status = $5
+    RETURNING *;"#;
+
+/// SY-2.2 arm: insert at `$5`; a Waiting row moves no later, a Completed one waits again, and a
+/// row a pass holds only notes the earliest asked-for time. `$4` Waiting, `$6` Processing.
+const ARM_SLACK_SYNC_QUERY: &str = r#"INSERT INTO scheduled_jobs
+    (org, module, module_key, is_realtime, is_silenced, status, retries, next_run_at, data)
+VALUES ($1, $2, $3, false, false, $4, 0, $5, '')
+ON CONFLICT (org, module, module_key) DO UPDATE SET
+    status = CASE WHEN scheduled_jobs.status = $6 THEN scheduled_jobs.status ELSE $4 END,
+    next_run_at = CASE
+        WHEN scheduled_jobs.status = $6 THEN scheduled_jobs.next_run_at
+        WHEN scheduled_jobs.status = $4 THEN LEAST(scheduled_jobs.next_run_at, $5)
+        ELSE $5 END,
+    armed_for = CASE
+        WHEN scheduled_jobs.status = $6 THEN LEAST(COALESCE(scheduled_jobs.armed_for, $5), $5)
+        ELSE scheduled_jobs.armed_for END;"#;
+
+/// SY-2.3 finish: the pass's `$1`/`$3`, or Waiting (`$2`) at the arm's time but not before the
+/// pass's new backoff `$4`; fenced on id, claim epoch and Processing (`$8`).
+const FINISH_SLACK_SYNC_QUERY: &str = r#"UPDATE scheduled_jobs SET
+    status = CASE WHEN armed_for IS NULL THEN $1 ELSE $2 END,
+    next_run_at = CASE WHEN armed_for IS NULL THEN $3 ELSE GREATEST(armed_for, $4) END,
+    data = $5,
+    armed_for = NULL
+WHERE id = $6 AND claim_epoch = $7 AND status = $8;"#;
+
+/// [`super::Scheduler::rename_key`] on `pool`.
+async fn rename_key_in(
+    pool: &Pool<Postgres>,
+    org: &str,
+    module: TriggerModule,
+    key: &str,
+    new_key: &str,
+) -> Result<Option<Trigger>> {
+    Ok(sqlx::query_as::<_, Trigger>(RENAME_KEY_QUERY)
+        .bind(new_key)
+        .bind(org)
+        .bind(module)
+        .bind(key)
+        .bind(TriggerStatus::Waiting)
+        .fetch_optional(pool)
+        .await?)
+}
+
+/// [`super::Scheduler::arm_slack_sync`] on `pool`.
+async fn arm_slack_sync_in(
+    pool: &Pool<Postgres>,
+    org: &str,
+    response_id: &str,
+    t: i64,
+) -> Result<()> {
+    sqlx::query(ARM_SLACK_SYNC_QUERY)
+        .bind(org)
+        .bind(TriggerModule::OncallSlackSync)
+        .bind(response_id)
+        .bind(TriggerStatus::Waiting)
+        .bind(t)
+        .bind(TriggerStatus::Processing)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// [`super::Scheduler::finish_slack_sync`] on `pool`.
+async fn finish_slack_sync_in(
+    pool: &Pool<Postgres>,
+    claim: &Trigger,
+    finish: &SlackSyncFinish,
+) -> Result<bool> {
+    let result = sqlx::query(FINISH_SLACK_SYNC_QUERY)
+        .bind(&finish.status)
+        .bind(TriggerStatus::Waiting)
+        .bind(finish.next_run_at)
+        .bind(finish.data.not_before)
+        .bind(config::utils::json::to_string(&finish.data)?)
+        .bind(claim.id)
+        .bind(claim.claim_epoch)
+        .bind(TriggerStatus::Processing)
+        .execute(pool)
+        .await?;
+    Ok(result.rows_affected() == 1)
+}
 
 pub struct PostgresScheduler {}
 
@@ -53,33 +225,28 @@ impl super::Scheduler for PostgresScheduler {
         DB_QUERY_NUMS
             .with_label_values(&["create", "scheduled_jobs"])
             .inc();
-        sqlx::query(
-            r#"
-CREATE TABLE IF NOT EXISTS scheduled_jobs
-(
-    id           BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    org          VARCHAR(100) not null,
-    module       INT not null,
-    module_key   VARCHAR(256) not null,
-    is_realtime  BOOLEAN default false not null,
-    is_silenced  BOOLEAN default false not null,
-    status       INT not null,
-    start_time   BIGINT,
-    end_time     BIGINT,
-    retries      INT not null,
-    next_run_at  BIGINT not null,
-    data         TEXT not null
-);
-            "#,
-        )
-        .execute(&pool)
-        .await?;
+        sqlx::query(CREATE_TABLE_QUERY).execute(&pool).await?;
 
         // create data column for old version <= 0.10.9
         add_column("scheduled_jobs", "data", "TEXT NOT NULL DEFAULT ''").await?;
+        add_column("scheduled_jobs", "claim_epoch", "BIGINT NOT NULL DEFAULT 0").await?;
+        add_column("scheduled_jobs", "armed_for", "BIGINT").await?;
 
         // drop created_at column for old version <= 0.40.0
         drop_column("scheduled_jobs", "created_at").await?;
+
+        // `scheduled_jobs` is a high-churn table: every job cycle issues several UPDATEs to the
+        // same row (pull -> Processing, keep_alive, completion, timeout). Lowering fillfactor
+        // leaves free space in each heap page so updates that don't touch an indexed column can be
+        // applied HOT (Heap-Only Tuple) — no new index entries, on-page dead-tuple pruning —
+        // cutting index/MVCC bloat from the churn. This pays off only because the pull index is
+        // keyed on `next_run_at` alone (see create_table_index): pull, keep_alive, watch_timeout
+        // and status-only completion updates all stay HOT; just the reschedule path (which
+        // rewrites the indexed `next_run_at`) drops out, which is irreducible. Idempotent metadata
+        // change; it governs future page writes and does not rewrite existing pages.
+        sqlx::query("ALTER TABLE scheduled_jobs SET (fillfactor = 80);")
+            .execute(&pool)
+            .await?;
 
         Ok(())
     }
@@ -105,6 +272,31 @@ CREATE TABLE IF NOT EXISTS scheduled_jobs
             true,
             &["org", "module", "module_key"],
         ))
+        .await?;
+
+        // Index for the hot pull predicate: `WHERE status = Waiting AND next_run_at <= now
+        // ORDER BY next_run_at`. Without it the puller does a seq scan + sort that grows with the
+        // table (and with multi-tenancy), and every autovacuum has more to do.
+        //
+        // Keyed on `next_run_at` ALONE (no `status`), deliberately:
+        //   * `status` is non-selective here — between runs a job sits in Waiting, so Waiting is
+        //     the dominant state; a partial `WHERE status = 0` index would be ~the same size as
+        //     this one while buying nothing.
+        //   * Leaving `status` out of the key/predicate/INCLUDE keeps HOT updates alive (see the
+        //     fillfactor note in create_table). The pull, watch_timeout and status-only completion
+        //     updates flip `status` but NOT `next_run_at`, so they stay HOT. Only the reschedule
+        //     path (which rewrites `next_run_at`) drops HOT — unavoidable, since the pull needs
+        //     `next_run_at` indexed. Putting `status` in the index (key, partial predicate, or
+        //     INCLUDE) would block HOT on every status flip and defeat the fillfactor change.
+        //
+        // The pull pays a few extra heap visits to filter `status` (bounded by the due +
+        // Processing set) — cheap next to the seq-scan + sort it replaces. Raw SQL since
+        // `create_index` can't emit it; `IF NOT EXISTS` keeps it idempotent across restarts.
+        let pool = CLIENT_DDL.clone();
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS scheduled_jobs_pull_idx ON scheduled_jobs (next_run_at);",
+        )
+        .execute(&pool)
         .await?;
 
         Ok(())
@@ -139,7 +331,7 @@ SELECT COUNT(*)::BIGINT AS num FROM scheduled_jobs WHERE module = $1;"#,
     /// Pushes a Trigger job into the queue
     async fn push(&self, trigger: Trigger) -> Result<()> {
         // let db = db::get_db().await;
-        let pool = CLIENT.clone();
+        let pool = CLIENT_RW.clone();
         let mut tx = pool.begin().await?;
         DB_QUERY_NUMS
             .with_label_values(&["insert", "scheduled_jobs"])
@@ -176,23 +368,13 @@ INSERT INTO scheduled_jobs (org, module, module_key, is_realtime, is_silenced, s
             return Err(e.into());
         }
 
-        // For now, only send realtime alert triggers
-        if trigger.module == TriggerModule::Alert && trigger.is_realtime {
-            let key = format!(
-                "{TRIGGERS_KEY}{}/{}/{}",
-                trigger.module, &trigger.org, &trigger.module_key
-            );
-            let cluster_coordinator = db::get_coordinator().await;
-            cluster_coordinator
-                .put(&key, Bytes::from(""), true, None)
-                .await?;
-        }
+        super::emit_realtime_trigger_event(&trigger).await?;
         Ok(())
     }
 
     /// Deletes the Trigger job matching the given parameters
     async fn delete(&self, org: &str, module: TriggerModule, key: &str) -> Result<()> {
-        let pool = CLIENT.clone();
+        let pool = CLIENT_RW.clone();
         log::debug!("Deleting scheduled job for org: {org}, module: {module}, key: {key}",);
         DB_QUERY_NUMS
             .with_label_values(&["delete", "scheduled_jobs"])
@@ -228,7 +410,7 @@ INSERT INTO scheduled_jobs (org, module, module_key, is_realtime, is_silenced, s
         retries: i32,
         data: Option<&str>,
     ) -> Result<()> {
-        let pool = CLIENT.clone();
+        let pool = CLIENT_RW.clone();
         DB_QUERY_NUMS
             .with_label_values(&["update", "scheduled_jobs"])
             .inc();
@@ -264,7 +446,7 @@ INSERT INTO scheduled_jobs (org, module, module_key, is_realtime, is_silenced, s
     }
 
     async fn update_trigger(&self, trigger: Trigger, clone: bool) -> Result<()> {
-        let pool = CLIENT.clone();
+        let pool = CLIENT_RW.clone();
         DB_QUERY_NUMS
             .with_label_values(&["update", "scheduled_jobs"])
             .inc();
@@ -274,7 +456,7 @@ INSERT INTO scheduled_jobs (org, module, module_key, is_realtime, is_silenced, s
     SET status = $1, start_time = $2, end_time = $3, retries = $4, next_run_at = $5, is_realtime = $6, is_silenced = $7, data = $8
     WHERE org = $9 AND module_key = $10 AND module = $11;"#,
             )
-            .bind(trigger.status)
+            .bind(&trigger.status)
             .bind(trigger.start_time)
             .bind(trigger.end_time)
             .bind(trigger.retries)
@@ -291,7 +473,7 @@ INSERT INTO scheduled_jobs (org, module, module_key, is_realtime, is_silenced, s
     SET status = $1, retries = $2, next_run_at = $3, is_realtime = $4, is_silenced = $5, data = $6
     WHERE org = $7 AND module_key = $8 AND module = $9;"#,
             )
-            .bind(trigger.status)
+            .bind(&trigger.status)
             .bind(trigger.retries)
             .bind(trigger.next_run_at)
             .bind(trigger.is_realtime)
@@ -304,17 +486,7 @@ INSERT INTO scheduled_jobs (org, module, module_key, is_realtime, is_silenced, s
 
         query.execute(&pool).await?;
 
-        // For now, only send realtime alert triggers
-        if trigger.module == TriggerModule::Alert && trigger.is_realtime {
-            let key = format!(
-                "{TRIGGERS_KEY}{}/{}/{}",
-                trigger.module, &trigger.org, &trigger.module_key
-            );
-            let cluster_coordinator = db::get_coordinator().await;
-            cluster_coordinator
-                .put(&key, Bytes::from(""), true, None)
-                .await?;
-        }
+        super::emit_realtime_trigger_event(&trigger).await?;
         Ok(())
     }
 
@@ -323,7 +495,7 @@ INSERT INTO scheduled_jobs (org, module, module_key, is_realtime, is_silenced, s
             return Ok(());
         }
 
-        let pool = CLIENT.clone();
+        let pool = CLIENT_RW.clone();
 
         // Build bulk update query using UNNEST
         let query_builder = String::from(
@@ -382,31 +554,18 @@ INSERT INTO scheduled_jobs (org, module, module_key, is_realtime, is_silenced, s
                     .inc();
                 // Handle cluster coordinator for realtime alerts
                 for trigger in &triggers {
-                    if trigger.module == TriggerModule::Alert && trigger.is_realtime {
-                        let key = format!(
-                            "{TRIGGERS_KEY}{}/{}/{}",
-                            trigger.module, &trigger.org, &trigger.module_key
+                    if let Err(e) = super::emit_realtime_trigger_event(trigger).await {
+                        log::error!(
+                            "Error updating cluster coordinator for trigger {}/{}: {e}",
+                            trigger.org,
+                            trigger.module_key
                         );
-                        let cluster_coordinator = db::get_coordinator().await;
-                        if let Err(e) = cluster_coordinator
-                            .put(&key, Bytes::from(""), true, None)
-                            .await
-                        {
-                            log::error!(
-                                "Error updating cluster coordinator for trigger {}: {}",
-                                key,
-                                e
-                            );
-                        }
                     }
                 }
                 Ok(())
             }
             Err(e) => {
-                log::warn!(
-                    "Bulk update failed, falling back to individual updates: {}",
-                    e
-                );
+                log::warn!("Bulk update failed, falling back to individual updates: {e}");
                 // Fallback to individual updates
                 for trigger in triggers {
                     self.update_trigger(trigger, false).await?;
@@ -431,7 +590,7 @@ INSERT INTO scheduled_jobs (org, module, module_key, is_realtime, is_silenced, s
             return Ok(());
         }
 
-        let pool = CLIENT.clone();
+        let pool = CLIENT_RW.clone();
 
         // Separate updates with and without data
         let mut updates_with_data = Vec::new();
@@ -483,8 +642,7 @@ INSERT INTO scheduled_jobs (org, module, module_key, is_realtime, is_silenced, s
 
             if let Err(e) = query.execute(&pool).await {
                 log::warn!(
-                    "Bulk status update with data failed, falling back to individual updates: {}",
-                    e
+                    "Bulk status update with data failed, falling back to individual updates: {e}"
                 );
                 for (org, module, module_key, status, retries, data) in updates_with_data {
                     self.update_status(&org, module, &module_key, status, retries, data.as_deref())
@@ -569,7 +727,7 @@ INSERT INTO scheduled_jobs (org, module, module_key, is_realtime, is_silenced, s
                 .collect::<Vec<_>>()
                 .join(",")
         );
-        let pool = CLIENT.clone();
+        let pool = CLIENT_RW.clone();
         sqlx::query(&sql)
             .bind(TriggerModule::Report)
             .bind(report_max_time)
@@ -580,21 +738,101 @@ INSERT INTO scheduled_jobs (org, module, module_key, is_realtime, is_silenced, s
         Ok(())
     }
 
+    async fn keep_alive_claim(
+        &self,
+        claim: &Trigger,
+        alert_timeout: i64,
+        report_timeout: i64,
+    ) -> Result<bool> {
+        let now = now_micros();
+        let report_max_time = now
+            + Duration::try_seconds(report_timeout)
+                .ok_or_else(|| Error::Message("invalid report timeout".into()))?
+                .num_microseconds()
+                .ok_or_else(|| Error::Message("report timeout overflow".into()))?;
+        let alert_max_time = now
+            + Duration::try_seconds(alert_timeout)
+                .ok_or_else(|| Error::Message("invalid alert timeout".into()))?
+                .num_microseconds()
+                .ok_or_else(|| Error::Message("alert timeout overflow".into()))?;
+        let result = sqlx::query(KEEP_ALIVE_CLAIM_QUERY)
+            .bind(TriggerModule::Report)
+            .bind(report_max_time)
+            .bind(alert_max_time)
+            .bind(claim.id)
+            .bind(claim.claim_epoch)
+            .bind(TriggerStatus::Processing)
+            .execute(&CLIENT_RW.clone())
+            .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    async fn rename_key(
+        &self,
+        org: &str,
+        module: TriggerModule,
+        key: &str,
+        new_key: &str,
+    ) -> Result<Option<Trigger>> {
+        DB_QUERY_NUMS
+            .with_label_values(&["update", "scheduled_jobs"])
+            .inc();
+        rename_key_in(&CLIENT_RW.clone(), org, module, key, new_key).await
+    }
+
+    async fn arm_slack_sync(&self, org: &str, response_id: &str, t: i64) -> Result<()> {
+        arm_slack_sync_in(&CLIENT_RW.clone(), org, response_id, t).await
+    }
+
+    async fn finish_slack_sync(&self, claim: &Trigger, finish: &SlackSyncFinish) -> Result<bool> {
+        finish_slack_sync_in(&CLIENT_RW.clone(), claim, finish).await
+    }
+
+    async fn complete_claim(&self, trigger: Trigger) -> Result<bool> {
+        let result = sqlx::query(COMPLETE_CLAIM_QUERY)
+            .bind(&trigger.status)
+            .bind(trigger.retries)
+            .bind(trigger.next_run_at)
+            .bind(trigger.is_realtime)
+            .bind(trigger.is_silenced)
+            .bind(trigger.end_time)
+            .bind(&trigger.data)
+            .bind(trigger.id)
+            .bind(trigger.claim_epoch)
+            .bind(TriggerStatus::Processing)
+            .execute(&CLIENT_RW.clone())
+            .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
     /// Returns the Trigger jobs with "Waiting" status.
     /// Steps:
-    /// - Read the records with status "Waiting", oldest createdAt, next_run_at <= now and limit =
-    ///   `concurrency`
-    /// - Skip locked rows and lock the read rows with "FOR UPDATE SKIP LOCKED"
+    /// - Take a global `pg_advisory_xact_lock` so only one puller across all nodes claims jobs at a
+    ///   time. This serializes the pull cluster-wide.
+    /// - Read the records with status "Waiting", next_run_at <= now, ordered by next_run_at and id,
+    ///   locking candidates with `FOR UPDATE SKIP LOCKED` and limiting to `concurrency`
     /// - Changes their statuses from "Waiting" to "Processing"
     /// - Commits as a single transaction
     /// - Returns the Trigger jobs
+    ///
+    /// Lock semantics: `pg_advisory_xact_lock` is **transaction-scoped** — it is released
+    /// automatically on COMMIT/ROLLBACK, never outliving the transaction. This is the safe variant
+    /// on pooled sqlx connections; a session-scoped lock (`pg_advisory_lock`) could leak onto a
+    /// connection returned to the pool and is deliberately avoided here.
+    ///
+    /// When `module` is `Some(m)` (per-module pullers, A3), the pull is filtered to that module
+    /// and the advisory lock key becomes `scheduler_pull_lock:{module}` (strategy C3). Different
+    /// modules hash to different lock ids, so their pullers run concurrently instead of
+    /// serializing behind one global lock; within a module the lock still gives per-module FIFO.
+    /// When `module` is `None`, the legacy global key + unfiltered pull are used unchanged.
     async fn pull(
         &self,
         concurrency: i64,
         alert_timeout: i64,
         report_timeout: i64,
+        module: Option<TriggerModule>,
     ) -> Result<Vec<Trigger>> {
-        let pool = CLIENT.clone();
+        let pool = CLIENT_RW.clone();
 
         let now = now_micros();
         let report_max_time = now
@@ -607,26 +845,22 @@ INSERT INTO scheduled_jobs (org, module, module_key, is_realtime, is_silenced, s
                 .unwrap()
                 .num_microseconds()
                 .unwrap();
-        let query = r#"UPDATE scheduled_jobs
-SET status = $1, start_time = $2,
-    end_time = CASE
-        WHEN module = $3 THEN $4
-        ELSE $5
-    END
-WHERE id IN (
-    SELECT id
-    FROM scheduled_jobs
-    WHERE status = $6 AND next_run_at <= $7 AND NOT (is_realtime = $8 AND is_silenced = $9)
-    ORDER BY next_run_at
-    LIMIT $10
-)
-RETURNING *;"#;
+        let query = if module.is_some() {
+            PULL_QUERY_BY_MODULE
+        } else {
+            PULL_QUERY
+        };
 
         let mut tx = pool.begin().await?;
 
-        // Lock the table for the duration of the transaction
-        let lock_key = "scheduler_pull_lock";
-        let lock_id = config::utils::hash::gxhash::new().sum64(lock_key);
+        // Take a transaction-scoped advisory lock (not a table lock) for the duration of the
+        // transaction; auto-released on commit/rollback. Per-module key (C3) when filtering by
+        // module so modules don't serialize against each other; global key otherwise.
+        let lock_key = match &module {
+            Some(m) => format!("scheduler_pull_lock:{m}"),
+            None => "scheduler_pull_lock".to_string(),
+        };
+        let lock_id = config::utils::hash::gxhash::new().sum64(&lock_key);
         let lock_id = if lock_id > i64::MAX as u64 {
             (lock_id >> 1) as i64
         } else {
@@ -646,7 +880,7 @@ RETURNING *;"#;
         DB_QUERY_NUMS
             .with_label_values(&["update", "scheduled_jobs"])
             .inc();
-        let jobs: Vec<Trigger> = match sqlx::query_as::<_, Trigger>(query)
+        let mut q = sqlx::query_as::<_, Trigger>(query)
             .bind(TriggerStatus::Processing)
             .bind(now)
             .bind(TriggerModule::Report)
@@ -655,11 +889,12 @@ RETURNING *;"#;
             .bind(TriggerStatus::Waiting)
             .bind(now)
             .bind(true)
-            .bind(false)
-            .bind(concurrency)
-            .fetch_all(&mut *tx)
-            .await
-        {
+            .bind(false);
+        if let Some(m) = module {
+            q = q.bind(m);
+        }
+        q = q.bind(concurrency);
+        let jobs: Vec<Trigger> = match q.fetch_all(&mut *tx).await {
             Ok(jobs) => jobs,
             Err(e) => {
                 if let Err(e) = tx.rollback().await {
@@ -743,53 +978,83 @@ WHERE org = $1 AND module = $2 AND module_key = $3;"#;
         Ok(jobs)
     }
 
-    /// Background job that frequently (30 secs interval) cleans "Completed" jobs or jobs with
-    /// retries >= threshold set through environment
-    async fn clean_complete(&self) -> Result<()> {
-        let pool = CLIENT.clone();
-        log::debug!("[SCHEDULER] cleaning completed jobs");
-        let (include_max, mut max_retries) = get_scheduler_max_retries();
-        if include_max {
-            max_retries += 1;
-        }
+    async fn delete_by_org(&self, org: &str) -> Result<Vec<(TriggerModule, String)>> {
+        let pool = CLIENT_RW.clone();
         DB_QUERY_NUMS
             .with_label_values(&["delete", "scheduled_jobs"])
             .inc();
-        // Since alert scheduled_jobs contain last_satisfied_at field, we should not delete them
-        sqlx::query(
-            r#"DELETE FROM scheduled_jobs WHERE (status = $1 OR retries >= $2) AND module != $3;"#,
+        let deleted: Vec<(TriggerModule, String)> = sqlx::query_as(
+            r#"DELETE FROM scheduled_jobs WHERE org = $1 RETURNING module, module_key;"#,
         )
-        .bind(TriggerStatus::Completed)
-        .bind(max_retries)
-        .bind(TriggerModule::Alert)
+        .bind(org)
+        .fetch_all(&pool)
+        .await?;
+        let cluster_coordinator = db::get_coordinator().await;
+        for (module, key) in &deleted {
+            if *module == TriggerModule::Alert {
+                let key = format!("{TRIGGERS_KEY}{module}/{org}/{key}");
+                cluster_coordinator.delete(&key, false, true, None).await?;
+            }
+        }
+        Ok(deleted)
+    }
+
+    async fn release_parked(&self, org: &str, deleted_at: i64, park: i64, now: i64) -> Result<u64> {
+        let pool = CLIENT_RW.clone();
+        DB_QUERY_NUMS
+            .with_label_values(&["update", "scheduled_jobs"])
+            .inc();
+        let released = sqlx::query(
+            r#"UPDATE scheduled_jobs SET next_run_at = $4
+WHERE org = $1 AND next_run_at > $4 AND next_run_at > $2 AND (next_run_at - $2) % $3 = 0;"#,
+        )
+        .bind(org)
+        .bind(deleted_at)
+        .bind(park)
+        .bind(now)
         .execute(&pool)
         .await?;
-        Ok(())
+        Ok(released.rows_affected())
+    }
+
+    async fn release_if_org_active(&self, parked: &Trigger, now: i64) -> Result<bool> {
+        let pool = CLIENT_RW.clone();
+        DB_QUERY_NUMS
+            .with_label_values(&["update", "scheduled_jobs"])
+            .inc();
+        let released = sqlx::query(
+            r#"UPDATE scheduled_jobs SET next_run_at = $5
+WHERE org = $1 AND module = $2 AND module_key = $3 AND next_run_at = $4
+AND EXISTS (SELECT 1 FROM organizations WHERE identifier = $1 AND status = 'active');"#,
+        )
+        .bind(&parked.org)
+        .bind(&parked.module)
+        .bind(&parked.module_key)
+        .bind(parked.next_run_at)
+        .bind(now)
+        .execute(&pool)
+        .await?;
+        let emit = |due: Trigger| async move { super::emit_realtime_trigger_event(&due).await };
+        Ok(super::finish_release(parked, now, released.rows_affected(), emit).await)
     }
 
     /// Background job that watches for timeout of a job
     /// Steps:
-    /// - Select all the records with status = "Processing"
-    /// - calculate the current timestamp and difference from `start_time` of each record
-    /// - Get the record ids with difference more than the given timeout
+    /// - Select records with status = "Processing" whose `end_time` has passed
+    /// - Lock candidates in id order, skipping rows being handled by another transaction
     /// - Update their status back to "Waiting" and increase their "retries" by 1
     async fn watch_timeout(&self) -> Result<()> {
-        let pool = CLIENT.clone();
+        let pool = CLIENT_RW.clone();
         DB_QUERY_NUMS
             .with_label_values(&["update", "scheduled_jobs"])
             .inc();
         let now = now_micros();
-        let res = sqlx::query(
-            r#"UPDATE scheduled_jobs
-SET status = $1, retries = retries + 1
-WHERE status = $2 AND end_time <= $3;
-                "#,
-        )
-        .bind(TriggerStatus::Waiting)
-        .bind(TriggerStatus::Processing)
-        .bind(now)
-        .execute(&pool)
-        .await?;
+        let res = sqlx::query(WATCH_TIMEOUT_QUERY)
+            .bind(TriggerStatus::Waiting)
+            .bind(TriggerStatus::Processing)
+            .bind(now)
+            .execute(&pool)
+            .await?;
         log::debug!(
             "[SCHEDULER] watch_timeout for scheduler updated {} rows",
             res.rows_affected()
@@ -826,7 +1091,7 @@ SELECT COUNT(*)::BIGINT AS num FROM scheduled_jobs;"#,
     }
 
     async fn clear(&self) -> Result<()> {
-        let pool = CLIENT.clone();
+        let pool = CLIENT_RW.clone();
         log::debug!("[SCHEDULER] clearing scheduled_jobs table");
         DB_QUERY_NUMS
             .with_label_values(&["delete", "scheduled_jobs"])
@@ -845,17 +1110,250 @@ SELECT COUNT(*)::BIGINT AS num FROM scheduled_jobs;"#,
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+
+    use sqlx::{Pool, Postgres};
+
+    use super::{
+        ARM_SLACK_SYNC_QUERY, CREATE_TABLE_QUERY, FINISH_SLACK_SYNC_QUERY, SlackSyncFinish,
+        Trigger, TriggerModule, TriggerStatus, arm_slack_sync_in, finish_slack_sync_in,
+        rename_key_in,
+    };
+    use crate::scheduler::slack_sync_tests::{self as cases, KEY, ORG, SyncDb};
+
+    struct PostgresDb(Pool<Postgres>);
+
+    /// The production table plus its unique key, which the arm's upsert needs.
+    async fn with_table(pool: Pool<Postgres>) -> Pool<Postgres> {
+        sqlx::query(CREATE_TABLE_QUERY)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE UNIQUE INDEX scheduled_jobs_org_module_key_idx \
+             ON scheduled_jobs (org, module, module_key)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool
+    }
+
+    impl SyncDb for PostgresDb {
+        async fn rename(&self, module: TriggerModule, key: &str, new_key: &str) -> bool {
+            rename_key_in(&self.0, ORG, module, key, new_key)
+                .await
+                .unwrap()
+                .is_some()
+        }
+
+        async fn row_at(&self, module: TriggerModule, key: &str) -> Option<Trigger> {
+            sqlx::query_as::<_, Trigger>(
+                "SELECT * FROM scheduled_jobs WHERE module_key = $1 AND module = $2",
+            )
+            .bind(key)
+            .bind(module)
+            .fetch_optional(&self.0)
+            .await
+            .unwrap()
+        }
+
+        async fn set_data(&self, data: &str) {
+            sqlx::query("UPDATE scheduled_jobs SET data = $1")
+                .bind(data)
+                .execute(&self.0)
+                .await
+                .unwrap();
+        }
+
+        async fn fresh() -> Option<Self> {
+            // The postgres CI job sets this; elsewhere the case is skipped, saying so.
+            let Some(url) = std::env::var("ZO_META_POSTGRES_DSN")
+                .ok()
+                .filter(|u| !u.trim().is_empty())
+            else {
+                eprintln!("skipped: needs a postgres at ZO_META_POSTGRES_DSN");
+                return None;
+            };
+            let schema = format!("s{}", config::ider::uuid().to_lowercase());
+            let admin = sqlx::PgPool::connect(&url).await.unwrap();
+            sqlx::query(&format!("CREATE SCHEMA {schema}"))
+                .execute(&admin)
+                .await
+                .unwrap();
+            let options: sqlx::postgres::PgConnectOptions = url.parse().unwrap();
+            let pool = sqlx::postgres::PgPoolOptions::new()
+                .max_connections(2)
+                .connect_with(options.options([("search_path", schema.as_str())]))
+                .await
+                .unwrap();
+            Some(Self(with_table(pool).await))
+        }
+
+        async fn arm(&self, t: i64) {
+            arm_slack_sync_in(&self.0, ORG, KEY, t).await.unwrap();
+        }
+
+        async fn finish(&self, claim: &Trigger, finish: &SlackSyncFinish) -> bool {
+            finish_slack_sync_in(&self.0, claim, finish).await.unwrap()
+        }
+
+        async fn claim(&self, now: i64) -> Vec<Trigger> {
+            sqlx::query_as::<_, Trigger>(PULL_QUERY_BY_MODULE)
+                .bind(TriggerStatus::Processing)
+                .bind(now)
+                .bind(TriggerModule::Report)
+                .bind(now + 90_000_000)
+                .bind(now + 90_000_000)
+                .bind(TriggerStatus::Waiting)
+                .bind(now)
+                .bind(true)
+                .bind(false)
+                .bind(TriggerModule::OncallSlackSync)
+                .bind(10_i64)
+                .fetch_all(&self.0)
+                .await
+                .unwrap()
+        }
+
+        async fn set(&self, status: TriggerStatus, next_run_at: i64) {
+            sqlx::query(
+                "UPDATE scheduled_jobs SET status = $1, next_run_at = $2 WHERE module = $3",
+            )
+            .bind(status)
+            .bind(next_run_at)
+            .bind(TriggerModule::OncallSlackSync)
+            .execute(&self.0)
+            .await
+            .unwrap();
+        }
+
+        async fn row_of(&self, module: TriggerModule) -> (Trigger, Option<i64>) {
+            let row = sqlx::query_as::<_, Trigger>(
+                "SELECT * FROM scheduled_jobs WHERE module_key = $1 AND module = $2",
+            )
+            .bind(KEY)
+            .bind(module.clone())
+            .fetch_one(&self.0)
+            .await
+            .unwrap();
+            let armed: (Option<i64>,) = sqlx::query_as(
+                "SELECT armed_for FROM scheduled_jobs WHERE module_key = $1 AND module = $2",
+            )
+            .bind(KEY)
+            .bind(module)
+            .fetch_one(&self.0)
+            .await
+            .unwrap();
+            (row, armed.0)
+        }
+
+        async fn insert(&self, module: TriggerModule, next_run_at: i64) {
+            sqlx::query(
+                "INSERT INTO scheduled_jobs (org, module, module_key, status, retries, next_run_at, data) \
+                 VALUES ($1, $2, $3, $4, 0, $5, '')",
+            )
+            .bind(ORG)
+            .bind(module)
+            .bind(KEY)
+            .bind(TriggerStatus::Waiting)
+            .bind(next_run_at)
+            .execute(&self.0)
+            .await
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rename_moves_only_a_waiting_row() {
+        cases::a_rename_moves_only_a_waiting_row::<PostgresDb>().await;
+    }
+
+    #[tokio::test]
+    async fn an_arm_follows_sy2_on_every_row_state() {
+        cases::an_arm_follows_sy2_on_every_row_state::<PostgresDb>().await;
+    }
+
+    #[tokio::test]
+    async fn arms_during_a_pass_keep_the_earliest() {
+        cases::arms_during_a_pass_keep_the_earliest::<PostgresDb>().await;
+    }
+
+    #[tokio::test]
+    async fn a_finish_applies_the_pass_unless_an_arm_came_in() {
+        cases::a_finish_applies_the_pass_unless_an_arm_came_in::<PostgresDb>().await;
+    }
+
+    #[tokio::test]
+    async fn a_finish_of_a_reclaimed_row_changes_nothing() {
+        cases::a_finish_of_a_reclaimed_row_changes_nothing::<PostgresDb>().await;
+    }
+
+    #[tokio::test]
+    async fn another_modules_row_is_untouched() {
+        cases::another_modules_row_is_untouched::<PostgresDb>().await;
+    }
+
+    /// SY-2: no JSON operator in the sync statements (openobserve AGENTS.md).
+    #[test]
+    fn the_sync_statements_read_no_json() {
+        for q in [ARM_SLACK_SYNC_QUERY, FINISH_SLACK_SYNC_QUERY] {
+            for op in ["->", "json", "jsonb"] {
+                assert!(!q.contains(op), "{op} in {q}");
+            }
+        }
+    }
+    use super::{
+        COMPLETE_CLAIM_QUERY, KEEP_ALIVE_CLAIM_QUERY, PULL_QUERY, PULL_QUERY_BY_MODULE,
+        PostgresScheduler, WATCH_TIMEOUT_QUERY,
+    };
 
     #[test]
     fn test_postgres_scheduler_new() {
-        let s = PostgresScheduler::new();
-        drop(s);
+        let _scheduler = PostgresScheduler::new();
     }
 
     #[test]
     fn test_postgres_scheduler_default() {
-        let s = PostgresScheduler::default();
-        drop(s);
+        let _scheduler = PostgresScheduler::default();
+    }
+
+    #[test]
+    fn scheduler_updates_lock_candidates_in_a_stable_order() {
+        assert!(PULL_QUERY.contains("ORDER BY next_run_at, id"));
+        assert!(PULL_QUERY.contains("FOR UPDATE SKIP LOCKED"));
+        assert!(PULL_QUERY_BY_MODULE.contains("ORDER BY next_run_at, id"));
+        assert!(PULL_QUERY_BY_MODULE.contains("FOR UPDATE SKIP LOCKED"));
+        assert!(WATCH_TIMEOUT_QUERY.contains("ORDER BY id"));
+        assert!(WATCH_TIMEOUT_QUERY.contains("FOR UPDATE SKIP LOCKED"));
+    }
+
+    #[test]
+    fn postgres_claim_epoch_is_created_incremented_and_returned_by_claim() {
+        assert!(PULL_QUERY.contains("claim_epoch = claim_epoch + 1"));
+        assert!(PULL_QUERY_BY_MODULE.contains("claim_epoch = claim_epoch + 1"));
+        assert!(PULL_QUERY.contains("RETURNING"));
+        assert!(PULL_QUERY_BY_MODULE.contains("RETURNING"));
+    }
+
+    #[test]
+    fn postgres_composite_keepalive_and_completion_are_epoch_fenced() {
+        for (operation, query) in [
+            ("keep alive", KEEP_ALIVE_CLAIM_QUERY),
+            ("completion", COMPLETE_CLAIM_QUERY),
+        ] {
+            let compact = query.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(
+                compact.contains("id = $"),
+                "{operation} must match the job ID"
+            );
+            assert!(
+                compact.contains("claim_epoch = $"),
+                "{operation} must match the captured epoch"
+            );
+            assert!(
+                compact.contains("status = $"),
+                "{operation} must require Processing status"
+            );
+        }
     }
 }

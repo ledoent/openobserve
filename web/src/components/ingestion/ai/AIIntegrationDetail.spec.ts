@@ -1,16 +1,51 @@
 // Copyright 2026 OpenObserve Inc.
 
-import { mount, VueWrapper } from "@vue/test-utils";
+import { flushPromises, mount, VueWrapper } from "@vue/test-utils";
 import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
-import { installQuasar } from "@/test/unit/helpers/install-quasar-plugin";
-
-installQuasar();
 
 vi.mock("@/composables/useIngestion", () => ({
-  default: () => ({ aiContent: "mock-ai-content" }),
+  default: () => ({
+    aiContent: "mock-ai-content",
+    endpoint: { value: { url: "https://api.example.com" } },
+  }),
 }));
 
+// Empty placement manifest → categories stay as defined in data.ts for these tests.
+vi.mock("@/components/ingestion/ai/content/manifest", () => ({
+  manifestIntegrations: [],
+  manifestCategories: [],
+}));
+
+// Content is fetched at build time (no committed snapshot), so stub it here.
+vi.mock("./content", () => ({
+  getAICardRaw: (slug: string) => {
+    if (slug === "langchain") return "# LangChain\n\nbody";
+    if (slug === "openai")
+      return "# OpenAI — Data Sources UI panel content\n\n## Card metadata\n\n| Field | Value |\n|---|---|\n| Display name | OpenAI |\n";
+    return undefined;
+  },
+}));
+
+import { createMemoryHistory, createRouter } from "vue-router";
 import AIIntegrationDetail from "./AIIntegrationDetail.vue";
+import store from "@/test/unit/helpers/store";
+import { INSTRUMENT_SKILL_URL } from "./codingAgentPrompt";
+
+const router = createRouter({
+  history: createMemoryHistory(),
+  routes: [{ path: "/", component: { template: "<div />" } }],
+});
+
+const CARD_STUB = {
+  name: "AIIntegrationCard",
+  template: '<div data-test="ai-integration-card-stub" />',
+  props: ["content", "docUrl"],
+};
+const COPY_STUB = {
+  name: "CredentialCodeBlock",
+  template: '<div data-test="ai-integration-detail-copy-content"><slot /></div>',
+  props: ["content"],
+};
 
 describe("AIIntegrationDetail", () => {
   let wrapper: VueWrapper;
@@ -20,23 +55,17 @@ describe("AIIntegrationDetail", () => {
       categorySlug: "frameworks",
       integrationSlug: "agno",
     },
-  ) => {
-    return mount(AIIntegrationDetail, {
+  ) =>
+    mount(AIIntegrationDetail, {
       props,
       global: {
-        stubs: {
-          CopyContent: {
-            template:
-              '<div data-test="ai-integration-detail-copy-content"><slot /></div>',
-            props: ["content"],
-          },
-        },
+        plugins: [store, router],
+        stubs: { AIIntegrationCard: CARD_STUB, CredentialCodeBlock: COPY_STUB },
       },
     });
-  };
 
-  beforeEach(() => {
-    wrapper = mountDetail();
+  beforeEach(async () => {
+    await router.push({ path: "/", query: {} });
   });
 
   afterEach(() => {
@@ -44,22 +73,25 @@ describe("AIIntegrationDetail", () => {
     vi.clearAllMocks();
   });
 
-  describe("initial render", () => {
-    it("should mount successfully", () => {
+  describe("legacy fallback (integration without rich content)", () => {
+    beforeEach(() => {
+      wrapper = mountDetail({
+        categorySlug: "frameworks",
+        integrationSlug: "agno",
+      });
+    });
+
+    it("mounts successfully", () => {
       expect(wrapper.exists()).toBe(true);
     });
 
-    it("should render copy content when integration found", () => {
-      expect(
-        wrapper
-          .find('[data-test="ai-integration-detail-copy-content"]')
-          .exists(),
-      ).toBe(true);
+    it("renders the legacy CredentialCodeBlock snippet", () => {
+      expect(wrapper.find('[data-test="ai-integration-detail-copy-content"]').exists()).toBe(true);
+      expect(wrapper.find('[data-test="ai-integration-card-stub"]').exists()).toBe(false);
     });
 
-    it("should render documentation link", () => {
+    it("renders the documentation link", () => {
       const link = wrapper.find("a");
-      expect(link.exists()).toBe(true);
       expect(link.attributes("href")).toBe(
         "https://openobserve.ai/docs/integration/ai/frameworks/agno/",
       );
@@ -67,58 +99,73 @@ describe("AIIntegrationDetail", () => {
     });
   });
 
-  describe("when integration is not found", () => {
-    it("should show select prompt for invalid category", () => {
-      const emptyWrapper = mountDetail({
-        categorySlug: "nonexistent",
-        integrationSlug: "nonexistent",
-      });
-
-      expect(emptyWrapper.find("a").exists()).toBe(false);
-      expect(emptyWrapper.text()).toContain(
-        "Select an integration to view details.",
-      );
-      emptyWrapper.unmount();
-    });
-  });
-
-  describe("display name", () => {
-    it("should fall back to integrationSlug when integration not found", () => {
-      const emptyWrapper = mountDetail({
+  describe("rich card (integration with bundled content)", () => {
+    it("renders AIIntegrationCard for a direct-slug match (langchain)", () => {
+      wrapper = mountDetail({
         categorySlug: "frameworks",
-        integrationSlug: "unknown-integration",
+        integrationSlug: "langchain",
       });
-
-      expect(emptyWrapper.vm.displayName).toBe("unknown-integration");
-      emptyWrapper.unmount();
+      expect(wrapper.find('[data-test="ai-integration-card-stub"]').exists()).toBe(true);
+      expect(wrapper.find('[data-test="ai-integration-detail-copy-content"]').exists()).toBe(false);
     });
-  });
 
-  describe("with different integrations", () => {
-    it("should render correct doc URL for model provider", () => {
-      const providerWrapper = mountDetail({
+    it("resolves content via contentSlug alias (openai-python → openai)", () => {
+      wrapper = mountDetail({
         categorySlug: "model-providers",
         integrationSlug: "openai-python",
       });
+      const card = wrapper.findComponent(CARD_STUB);
+      expect(card.exists()).toBe(true);
+      expect(card.props("content")).toContain("OpenAI");
+    });
+  });
 
-      const link = providerWrapper.find("a");
-      expect(link.attributes("href")).toBe(
-        "https://openobserve.ai/docs/integration/ai/providers/openai/",
-      );
-      providerWrapper.unmount();
+  describe("when integration is not found", () => {
+    it("shows the select prompt", () => {
+      wrapper = mountDetail({
+        categorySlug: "nonexistent",
+        integrationSlug: "nonexistent",
+      });
+      expect(wrapper.find("a").exists()).toBe(false);
+      expect(wrapper.text()).toContain("Select an integration to view details.");
+    });
+  });
+
+  describe("setup tabs", () => {
+    const agentTab = '[data-test="ai-integration-tab-coding-agent"]';
+    const agentPanel = '[data-test="ai-coding-agent-setup"]';
+
+    it("opens on the step-by-step card by default", () => {
+      wrapper = mountDetail({ categorySlug: "frameworks", integrationSlug: "langchain" });
+      expect(wrapper.find('[data-test="ai-integration-card-stub"]').exists()).toBe(true);
+      expect(wrapper.find(agentPanel).exists()).toBe(false);
     });
 
-    it("should render correct doc URL for gateway", () => {
-      const gatewayWrapper = mountDetail({
-        categorySlug: "gateways",
-        integrationSlug: "litellm-proxy",
-      });
+    it("switches to the coding-agent prompt when its tab is clicked", async () => {
+      wrapper = mountDetail({ categorySlug: "frameworks", integrationSlug: "langchain" });
+      await wrapper.find(agentTab).trigger("mousedown", { button: 0 });
+      await wrapper.find(agentTab).trigger("click");
+      await flushPromises();
+      expect(wrapper.find(agentPanel).exists()).toBe(true);
+      expect(wrapper.find('[data-test="ai-integration-card-stub"]').exists()).toBe(false);
+    });
 
-      const link = gatewayWrapper.find("a");
-      expect(link.attributes("href")).toBe(
-        "https://openobserve.ai/docs/integration/ai/gateways/litellm-proxy/",
-      );
-      gatewayWrapper.unmount();
+    it("preselects the coding-agent tab from ?tab=agent and names the org and stream", async () => {
+      await router.push({ path: "/", query: { tab: "agent" } });
+      wrapper = mountDetail({ categorySlug: "frameworks", integrationSlug: "langchain" });
+      await flushPromises();
+      const prompt = wrapper.findComponent({ name: "OCodeBlock" }).props("code") as string;
+      const org = store.state.selectedOrganization.identifier;
+      expect(prompt).toContain(INSTRUMENT_SKILL_URL);
+      expect(prompt).toContain(`org ${org}, stream default.`);
+    });
+
+    it("follows a later ?tab change on the same integration", async () => {
+      wrapper = mountDetail({ categorySlug: "frameworks", integrationSlug: "langchain" });
+      expect(wrapper.find(agentPanel).exists()).toBe(false);
+      await router.push({ path: "/", query: { tab: "agent" } });
+      await flushPromises();
+      expect(wrapper.find(agentPanel).exists()).toBe(true);
     });
   });
 });

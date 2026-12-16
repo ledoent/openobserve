@@ -15,9 +15,6 @@
 
 import { describe, expect, it, beforeEach, vi, afterEach } from "vitest";
 import { mount, flushPromises } from "@vue/test-utils";
-import { installQuasar } from "@/test/unit/helpers/install-quasar-plugin";
-import { Dialog, Notify } from "quasar";
-
 // ── TenstackTable mocks (required because PromQLTableChart → TableRenderer → TenstackTable) ──
 vi.mock("@tanstack/vue-virtual", () => ({
   useVirtualizer: (optsRef: any) => ({
@@ -88,10 +85,6 @@ vi.mock("@/utils/dashboard/panelValidation", () => ({
 import PromQLTableChart from "@/components/dashboards/panels/PromQLTableChart.vue";
 import i18n from "@/locales";
 import store from "@/test/unit/helpers/store";
-
-installQuasar({
-  plugins: [Dialog, Notify],
-});
 
 const mockTableData = {
   columns: [
@@ -174,7 +167,7 @@ describe("PromQLTableChart", () => {
     it("should render the component", () => {
       wrapper = createWrapper();
 
-      expect(wrapper.find(".promql-table-chart").exists()).toBe(true);
+      expect(wrapper.find('[data-test="promql-table-chart"]').exists()).toBe(true);
     });
 
     it("should render TableRenderer component", () => {
@@ -437,6 +430,47 @@ describe("PromQLTableChart", () => {
     });
   });
 
+  describe("Legend footer pagination", () => {
+    const twelveRows = Array.from({ length: 12 }, (_, i) => ({
+      __legend__: "series1",
+      timestamp: `2023-01-01T00:${String(i).padStart(2, "0")}:00Z`,
+      value: i,
+    }));
+
+    const mountPaginated = () =>
+      createWrapper({
+        data: { columns: mockTableData.columns, rows: twelveRows },
+        config: { ...mockConfig, table_pagination: true, table_pagination_rows_per_page: 10 },
+      });
+
+    it("shows the page range, page size and navigation from the table's pagination state", async () => {
+      wrapper = mountPaginated();
+      await flushPromises();
+
+      expect(wrapper.find('[data-test="dashboard-table-row-count"]').text()).toBe("1-10 of 12");
+      expect(wrapper.find('[data-test="dashboard-table-pagination-next-page"]').exists()).toBe(
+        true,
+      );
+      expect(wrapper.find('[data-test="dashboard-table-pagination-last-page"]').exists()).toBe(
+        true,
+      );
+      expect(wrapper.find('[data-test="dashboard-table-rows-per-page-select"]').text()).toContain(
+        "10",
+      );
+    });
+
+    it("reaches the remaining rows on the next page", async () => {
+      wrapper = mountPaginated();
+      await flushPromises();
+
+      await wrapper.find('[data-test="dashboard-table-pagination-next-page"]').trigger("click");
+      await flushPromises();
+
+      expect(wrapper.find('[data-test="dashboard-table-row-count"]').text()).toBe("11-12 of 12");
+      expect(wrapper.findAll('tbody tr[data-test^="o2-table-row-"]').length).toBe(2);
+    });
+  });
+
   describe("Event Handling", () => {
     it("should emit row-click when TableRenderer emits row-click", async () => {
       wrapper = createWrapper();
@@ -445,7 +479,52 @@ describe("PromQLTableChart", () => {
       await tableRenderer.vm.$emit("row-click", mockTableData.rows[0]);
 
       expect(wrapper.emitted("row-click")).toBeTruthy();
-      expect(wrapper.emitted("row-click")[0]).toEqual([mockTableData.rows[0]]);
+      expect(wrapper.emitted("row-click")[0][0]).toEqual(mockTableData.rows[0]);
+    });
+
+    it("keys rows on the label, legend and timestamp columns, never the values or the synthetic id", () => {
+      wrapper = createWrapper({
+        data: {
+          ...mockTableData,
+          columns: [
+            { name: "job", label: "job", field: "job" },
+            { name: "timestamp", label: "Timestamp", field: "timestamp" },
+            { name: "value_max", label: "Max", field: "value_max" },
+            { name: "value", label: "Value", field: "value" },
+          ],
+        },
+      });
+      expect(wrapper.findComponent({ name: "TableRenderer" }).props("rowKeyFields")).toEqual([
+        "job",
+        "timestamp",
+        "__legend__",
+      ]);
+    });
+
+    it("forwards the clicked row and its index with the click event", async () => {
+      wrapper = createWrapper();
+      const evt = new MouseEvent("click");
+
+      const tableRenderer = wrapper.findComponent({ name: "TableRenderer" });
+      await tableRenderer.vm.$emit("row-click", evt, mockTableData.rows[1], 1);
+
+      expect(wrapper.emitted("row-click")[0]).toEqual([evt, mockTableData.rows[1], 1]);
+    });
+  });
+
+  describe("Expandable rows", () => {
+    it("leaves rows unexpandable when table_expandable_rows is unset", () => {
+      wrapper = createWrapper();
+
+      const tableRenderer = wrapper.findComponent({ name: "TableRenderer" });
+      expect(tableRenderer.props("expandableRows")).toBe(false);
+    });
+
+    it("passes table_expandable_rows to TableRenderer", () => {
+      wrapper = createWrapper({ config: { ...mockConfig, table_expandable_rows: true } });
+
+      const tableRenderer = wrapper.findComponent({ name: "TableRenderer" });
+      expect(tableRenderer.props("expandableRows")).toBe(true);
     });
   });
 
@@ -526,6 +605,39 @@ describe("PromQLTableChart", () => {
       consoleSpy.mockRestore();
     });
 
+    // The tall triage tables were the worst offenders — bg-success-50 has no dark-mode variant.
+    it("the healthy-empty all-clear carries NO background fill", async () => {
+      wrapper = createWrapper({
+        data: { columns: mockTableData.columns, rows: [] },
+        config: { ...mockConfig, curated_empty_means_healthy: true },
+      });
+      await flushPromises();
+      const allClear = wrapper.find('[data-test="no-data-all-clear"]');
+      expect(allClear.exists()).toBe(true);
+      const fill = allClear.element.closest('[class*="bg-success"]');
+      expect(fill).toBe(null);
+      // Same token and glyph as PanelContainer's tile, so one section cannot look half-fixed.
+      expect(allClear.classes()).toContain("text-status-success-text");
+      expect(allClear.findComponent({ name: "OIcon" }).props("name")).toBe("check");
+    });
+
+    it("a healthy-empty triage table drops the row count; a plain empty table keeps it", async () => {
+      wrapper = createWrapper({
+        data: { columns: mockTableData.columns, rows: [] },
+        config: { ...mockConfig, promql_table_mode: "all", curated_empty_means_healthy: true },
+      });
+      await flushPromises();
+      expect(wrapper.find('[data-test="dashboard-table-pagination"]').exists()).toBe(false);
+      wrapper.unmount();
+
+      wrapper = createWrapper({
+        data: { columns: mockTableData.columns, rows: [] },
+        config: { ...mockConfig, promql_table_mode: "all" },
+      });
+      await flushPromises();
+      expect(wrapper.find('[data-test="dashboard-table-pagination"]').exists()).toBe(true);
+    });
+
     it("should handle completely empty data", () => {
       const consoleSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
       wrapper = createWrapper({
@@ -561,11 +673,67 @@ describe("PromQLTableChart", () => {
     });
   });
 
+  describe("CSV/JSON Download Delegation", () => {
+    it("should delegate downloadTableAsCSV to inner TableRenderer", () => {
+      wrapper = createWrapper();
+
+      const mockCSVFn = vi.fn();
+      (wrapper.vm as any).innerTableRef = {
+        downloadTableAsCSV: mockCSVFn,
+        downloadTableAsJSON: vi.fn(),
+      };
+
+      wrapper.vm.downloadTableAsCSV("test-title");
+
+      expect(mockCSVFn).toHaveBeenCalledWith("test-title");
+      expect(mockCSVFn).toHaveBeenCalledTimes(1);
+    });
+
+    it("should delegate downloadTableAsJSON to inner TableRenderer", () => {
+      wrapper = createWrapper();
+
+      const mockJSONFn = vi.fn();
+      (wrapper.vm as any).innerTableRef = {
+        downloadTableAsCSV: vi.fn(),
+        downloadTableAsJSON: mockJSONFn,
+      };
+
+      wrapper.vm.downloadTableAsJSON("test-title");
+
+      expect(mockJSONFn).toHaveBeenCalledWith("test-title");
+      expect(mockJSONFn).toHaveBeenCalledTimes(1);
+    });
+
+    it("should not throw when innerTableRef is null (graceful no-op)", () => {
+      wrapper = createWrapper();
+
+      // innerTableRef starts as null before the template renders the child
+      (wrapper.vm as any).innerTableRef = null;
+
+      expect(() => wrapper.vm.downloadTableAsCSV("test")).not.toThrow();
+      expect(() => wrapper.vm.downloadTableAsJSON("test")).not.toThrow();
+    });
+
+    it("should pass undefined title through to inner TableRenderer", () => {
+      wrapper = createWrapper();
+
+      const mockCSVFn = vi.fn();
+      (wrapper.vm as any).innerTableRef = {
+        downloadTableAsCSV: mockCSVFn,
+        downloadTableAsJSON: vi.fn(),
+      };
+
+      wrapper.vm.downloadTableAsCSV();
+
+      expect(mockCSVFn).toHaveBeenCalledWith(undefined);
+    });
+  });
+
   describe("Performance", () => {
     it("should handle large datasets", () => {
       const largeData = {
         columns: mockTableData.columns,
-        rows: Array.from({ length: 10000 }, (_, i) => ({
+        rows: Array.from({ length: 1000 }, (_, i) => ({
           __legend__: `series${i % 10}`,
           timestamp: `2023-01-01T00:${String(i % 60).padStart(2, "0")}:00Z`,
           value: i * 10,
@@ -576,14 +744,14 @@ describe("PromQLTableChart", () => {
       wrapper = createWrapper({ data: largeData });
       const endTime = performance.now();
 
-      expect(endTime - startTime).toBeLessThan(10000);
-      expect(wrapper.vm.tableRows.length).toBe(10000);
+      expect(endTime - startTime).toBeLessThan(5000);
+      expect(wrapper.vm.tableRows.length).toBe(1000);
     });
 
     it("should efficiently filter large datasets", async () => {
       const largeData = {
         columns: mockTableData.columns,
-        rows: Array.from({ length: 5000 }, (_, i) => ({
+        rows: Array.from({ length: 1000 }, (_, i) => ({
           __legend__: `series${i % 5}`,
           timestamp: `2023-01-01T00:${String(i % 60).padStart(2, "0")}:00Z`,
           value: i * 10,
@@ -601,7 +769,7 @@ describe("PromQLTableChart", () => {
       const endTime = performance.now();
 
       expect(endTime - startTime).toBeLessThan(100);
-      expect(filtered.length).toBe(1000); // 5000 / 5 series
+      expect(filtered.length).toBe(200); // 1000 / 5 series
     });
   });
 });

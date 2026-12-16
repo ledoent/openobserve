@@ -15,70 +15,89 @@
 
 import { describe, expect, it, beforeEach, vi, afterEach } from "vitest";
 import { mount, flushPromises } from "@vue/test-utils";
-import { installQuasar } from "@/test/unit/helpers/install-quasar-plugin";
-import { Dialog, Notify } from "quasar";
 import Ingestion from "@/views/Ingestion.vue";
 import i18n from "@/locales";
 import store from "@/test/unit/helpers/store";
 import router from "@/test/unit/helpers/router";
 import organizationsService from "@/services/organizations";
 import apiKeysService from "@/services/api_keys";
-import segment from "@/services/segment_analytics";
-
-// Install Quasar plugins
-installQuasar({
-  plugins: [Dialog, Notify],
-});
+import analytics from "@/services/product_analytics";
+import { queryClient } from "@/composables/query/queryClient";
+import { rumTokensQuery } from "@/services/api_keys.queries";
+import { createMemoryHistory, createRouter } from "vue-router";
 
 // Mock services with default resolved values
-vi.mock("@/services/organizations", () => ({
-  default: {
-    get_organization_passcode: vi.fn(() => Promise.resolve({
-      data: { 
-        data: { 
-          token: "default-token", 
-          passcode: "default-passcode" 
-        } 
-      }
-    })),
-    update_organization_passcode: vi.fn(() => Promise.resolve({
-      data: { 
-        data: { 
-          token: "updated-token", 
-          passcode: "updated-passcode" 
-        } 
-      }
-    })),
-  }
-}));
+vi.mock("@/services/organizations", async (importOriginal) => {
+  const { overlayServiceMock } = await import("@/test/unit/helpers/mockService");
+  return overlayServiceMock(await importOriginal(), {
+    default: {
+      get_organization_passcode: vi.fn(() =>
+        Promise.resolve({
+          data: {
+            data: {
+              token: "default-token",
+              passcode: "default-passcode",
+            },
+          },
+        }),
+      ),
+      update_organization_passcode: vi.fn(() =>
+        Promise.resolve({
+          data: {
+            data: {
+              token: "updated-token",
+              passcode: "updated-passcode",
+            },
+          },
+        }),
+      ),
+      list_org_ingestion_tokens: vi.fn(() =>
+        Promise.resolve({
+          data: {
+            data: [],
+          },
+        }),
+      ),
+    },
+  });
+});
 
-vi.mock("@/services/api_keys", () => ({
-  default: {
-    createRUMToken: vi.fn(() => Promise.resolve({
-      data: { 
-        data: { 
-          new_key: "default-rum-token" 
-        } 
-      }
-    })),
-    updateRUMToken: vi.fn(() => Promise.resolve({
-      data: { success: true }
-    })),
-    listRUMTokens: vi.fn(() => Promise.resolve({
-      data: { 
-        data: { 
-          rum_token: "default-rum-token",
-          id: "default-rum-id"
-        } 
-      }
-    })),
-  }
-}));
+vi.mock("@/services/api_keys", async (importOriginal) => {
+  const { overlayServiceMock } = await import("@/test/unit/helpers/mockService");
+  return overlayServiceMock(await importOriginal(), {
+    default: {
+      createRUMToken: vi.fn(() =>
+        Promise.resolve({
+          data: {
+            data: {
+              new_key: "default-rum-token",
+            },
+          },
+        }),
+      ),
+      updateRUMToken: vi.fn(() =>
+        Promise.resolve({
+          data: { success: true },
+        }),
+      ),
+      listRUMTokens: vi.fn(() =>
+        Promise.resolve({
+          data: {
+            data: {
+              rum_token: "default-rum-token",
+              id: "default-rum-id",
+            },
+          },
+        }),
+      ),
+    },
+  });
+});
 
-vi.mock("@/services/segment_analytics", () => ({
+vi.mock("@/services/product_analytics", () => ({
   default: {
     track: vi.fn(),
-  }
+  },
 }));
 
 vi.mock("@/utils/zincutils", async (importOriginal) => {
@@ -98,30 +117,33 @@ vi.mock("@/aws-exports", () => ({
   default: {
     aws_project_region: "us-east-1",
     aws_cognito_region: "us-east-1",
-  }
+  },
 }));
 
-// Mock Quasar's copyToClipboard and useQuasar
+// Mock clipboard and toast
 const mockNotify = vi.fn();
-const mockQ = {
-  notify: mockNotify,
-};
 
-vi.mock("quasar", async (importOriginal) => {
-  const actual = await importOriginal();
-  return {
-    ...actual,
-    copyToClipboard: vi.fn(),
-    useQuasar: () => mockQ,
-  };
-});
+vi.mock("@/utils/clipboard", () => ({
+  copyToClipboard: vi.fn(),
+}));
+
+vi.mock("@/lib/feedback/Toast/useToast", () => ({
+  toast: (...args: any[]) => mockNotify(...args),
+}));
 
 describe("Ingestion", () => {
   let wrapper: any;
 
   beforeEach(async () => {
     vi.clearAllMocks();
-    
+    // clearAllMocks keeps a previous test's mockRejectedValue, which onBeforeMount would settle into
+    queryClient.clear();
+    organizationsService.get_organization_passcode.mockResolvedValue({
+      data: { data: { token: "default-token", passcode: "default-passcode" } },
+    });
+    store.state.organizationData.organizationPasscodeForbidden = false;
+    store.state.organizationData.rumTokenForbidden = false;
+
     try {
       wrapper = mount(Ingestion, {
         global: {
@@ -131,31 +153,36 @@ describe("Ingestion", () => {
           plugins: [i18n, router],
           stubs: {
             ConfirmDialog: {
-              name: 'ConfirmDialog',
+              name: "ConfirmDialog",
               template: '<div class="mock-confirm-dialog"><slot /></div>',
-              props: ['title', 'message', 'modelValue'],
-              emits: ['update:ok', 'update:cancel']
+              props: ["title", "message", "modelValue"],
+              emits: ["update:ok", "update:cancel"],
             },
-            'q-page': { template: '<div class="q-page"><slot /></div>' },
-            'q-btn': { template: '<button class="q-btn" @click="$emit(\'click\')"><slot /></button>', emits: ['click'] },
-            'q-tabs': { template: '<div class="q-tabs"><slot /></div>' },
-            'q-route-tab': { template: '<div class="q-route-tab"><slot /></div>' },
-            'q-separator': { template: '<div class="q-separator"></div>' },
-            'router-view': { 
-              template: '<div class="router-view" @copy-to-clipboard-fn="$emit(\'copy-to-clipboard-fn\', $event)"><slot /></div>', 
-              emits: ['copy-to-clipboard-fn']
+            OButton: {
+              template: '<button class="o-button-stub" @click="$emit(\'click\')"><slot /></button>',
+              props: ["variant", "size", "disabled", "icon", "title", "data-test", "class"],
+              emits: ["click"],
             },
-          }
-        }
+            OTabs: {
+              template: '<div class="o-tabs-stub"><slot /></div>',
+              props: ["modelValue", "horizontal", "align"],
+              emits: ["update:modelValue"],
+            },
+            ORouteTab: {
+              template: '<div class="o-route-tab-stub"><slot /></div>',
+              props: ["name", "to", "label", "icon"],
+            },
+            "router-view": {
+              template:
+                '<div class="router-view" @copy-to-clipboard-fn="$emit(\'copy-to-clipboard-fn\', $event)"><slot /></div>',
+              emits: ["copy-to-clipboard-fn"],
+            },
+          },
+        },
       });
       await flushPromises();
-      
-      // Ensure the component has access to our mocked q
-      if (wrapper && wrapper.vm) {
-        wrapper.vm.q = mockQ;
-      }
     } catch (error) {
-      console.error('Error mounting component:', error);
+      console.error("Error mounting component:", error);
       wrapper = null;
     }
   });
@@ -174,7 +201,7 @@ describe("Ingestion", () => {
         return;
       }
       expect(wrapper.exists()).toBe(true);
-      expect(wrapper.find(".q-page").exists()).toBe(true);
+      expect(wrapper.find(".ingestionPage").exists()).toBe(true);
     });
 
     it("should have correct component name", () => {
@@ -214,7 +241,15 @@ describe("Ingestion", () => {
         return;
       }
       expect(wrapper.vm.rumRoutes).toEqual(["frontendMonitoring"]);
-      expect(wrapper.vm.metricRoutes).toEqual(["prometheus", "otelCollector", "telegraf", "cloudwatchMetrics"]);
+      expect(wrapper.vm.metricRoutes).toEqual([
+        "prometheus",
+        "vmagent",
+        "nightingale",
+        "categraf",
+        "otelCollector",
+        "telegraf",
+        "cloudwatchMetrics",
+      ]);
       expect(wrapper.vm.traceRoutes).toEqual(["tracesOTLP"]);
     });
   });
@@ -229,14 +264,14 @@ describe("Ingestion", () => {
       const mockResponse = {
         data: {
           data: {
-            new_key: "test-rum-token-123"
-          }
-        }
+            new_key: "test-rum-token-123",
+          },
+        },
       };
 
       apiKeysService.createRUMToken.mockResolvedValue(mockResponse);
       apiKeysService.listRUMTokens.mockResolvedValue({
-        data: { data: { rum_token: "test-rum-token-123" } }
+        data: { data: { rum_token: "test-rum-token-123" } },
       });
 
       const dispatchSpy = vi.spyOn(wrapper.vm.store, "dispatch");
@@ -246,14 +281,13 @@ describe("Ingestion", () => {
       expect(apiKeysService.createRUMToken).toHaveBeenCalledWith("default");
       expect(dispatchSpy).toHaveBeenCalledWith("setRUMToken", { rum_token: "test-rum-token-123" });
       expect(mockNotify).toHaveBeenCalledWith({
-        type: "positive",
+        variant: "success",
         message: "RUM Token generated successfully.",
         timeout: 5000,
       });
-      expect(segment.track).toHaveBeenCalledWith("Button Click", {
+      expect(analytics.track).toHaveBeenCalledWith("Button Click", {
         button: "Generate RUM Token",
         user_org: "default",
-        user_id: "example@gmail.com",
         page: "Ingestion",
       });
     });
@@ -267,18 +301,18 @@ describe("Ingestion", () => {
       const mockError = {
         response: {
           status: 500,
-          data: { message: "Internal server error" }
-        }
+          data: { message: "Internal server error" },
+        },
       };
 
       apiKeysService.createRUMToken.mockRejectedValue(mockError);
 
       // Test that the function executes without throwing an error
       expect(() => wrapper.vm.generateRUMToken()).not.toThrow();
-      
+
       // Wait a bit for async operations
-      await new Promise(resolve => setTimeout(resolve, 10));
-      
+      await new Promise((resolve) => setTimeout(resolve, 10));
+
       // Verify that the service was called
       expect(apiKeysService.createRUMToken).toHaveBeenCalledWith("default");
     });
@@ -292,8 +326,8 @@ describe("Ingestion", () => {
       const mockError = {
         response: {
           status: 403,
-          data: { message: "Forbidden" }
-        }
+          data: { message: "Forbidden" },
+        },
       };
 
       apiKeysService.createRUMToken.mockRejectedValue(mockError);
@@ -312,18 +346,18 @@ describe("Ingestion", () => {
       const mockError = {
         response: {
           status: 500,
-          data: {}
-        }
+          data: {},
+        },
       };
 
       apiKeysService.createRUMToken.mockRejectedValue(mockError);
 
       // Test that the function executes without throwing an error
       expect(() => wrapper.vm.generateRUMToken()).not.toThrow();
-      
+
       // Wait a bit for async operations
-      await new Promise(resolve => setTimeout(resolve, 10));
-      
+      await new Promise((resolve) => setTimeout(resolve, 10));
+
       // Verify that the service was called
       expect(apiKeysService.createRUMToken).toHaveBeenCalledWith("default");
     });
@@ -345,24 +379,20 @@ describe("Ingestion", () => {
       const mockResponse = { data: { success: true } };
       apiKeysService.updateRUMToken.mockResolvedValue(mockResponse);
       apiKeysService.listRUMTokens.mockResolvedValue({
-        data: { data: { rum_token: "updated-rum-token" } }
+        data: { data: { rum_token: "updated-rum-token" } },
       });
 
       await wrapper.vm.updateRUMToken();
 
-      expect(apiKeysService.updateRUMToken).toHaveBeenCalledWith(
-        "default",
-        "rum-token-id-123"
-      );
+      expect(apiKeysService.updateRUMToken).toHaveBeenCalledWith("default", "rum-token-id-123");
       expect(mockNotify).toHaveBeenCalledWith({
-        type: "positive",
+        variant: "success",
         message: "RUM Token updated successfully.",
         timeout: 5000,
       });
-      expect(segment.track).toHaveBeenCalledWith("Button Click", {
+      expect(analytics.track).toHaveBeenCalledWith("Button Click", {
         button: "Update RUM Token",
         user_org: "default",
-        user_id: "example@gmail.com",
         page: "Ingestion",
       });
     });
@@ -376,18 +406,18 @@ describe("Ingestion", () => {
       const mockError = {
         response: {
           status: 500,
-          data: { message: "Server error" }
-        }
+          data: { message: "Server error" },
+        },
       };
 
       apiKeysService.updateRUMToken.mockRejectedValue(mockError);
 
       // Test that the function executes without throwing an error
       expect(() => wrapper.vm.updateRUMToken()).not.toThrow();
-      
+
       // Wait a bit for async operations
-      await new Promise(resolve => setTimeout(resolve, 10));
-      
+      await new Promise((resolve) => setTimeout(resolve, 10));
+
       // Verify that the service was called
       expect(apiKeysService.updateRUMToken).toHaveBeenCalled();
     });
@@ -401,8 +431,8 @@ describe("Ingestion", () => {
       const mockError = {
         response: {
           status: 403,
-          data: { message: "Forbidden" }
-        }
+          data: { message: "Forbidden" },
+        },
       };
 
       apiKeysService.updateRUMToken.mockRejectedValue(mockError);
@@ -421,20 +451,279 @@ describe("Ingestion", () => {
       const mockError = {
         response: {
           status: 500,
-          data: {}
-        }
+          data: {},
+        },
       };
 
       apiKeysService.updateRUMToken.mockRejectedValue(mockError);
 
       // Test that the function executes without throwing an error
       expect(() => wrapper.vm.updateRUMToken()).not.toThrow();
-      
+
       // Wait a bit for async operations
-      await new Promise(resolve => setTimeout(resolve, 10));
-      
+      await new Promise((resolve) => setTimeout(resolve, 10));
+
       // Verify that the service was called
       expect(apiKeysService.updateRUMToken).toHaveBeenCalled();
+    });
+  });
+
+  // mounts the component so the lifecycle wiring itself is under test, not just the method
+  describe("passcode 403 via the real mount path", () => {
+    const mountIngestion = async () => {
+      const w = mount(Ingestion, {
+        global: {
+          provide: { store },
+          plugins: [i18n, router],
+          stubs: {
+            ConfirmDialog: { template: "<div />" },
+            OButton: { template: "<button><slot /></button>" },
+            OTabs: { template: "<div><slot /></div>" },
+            ORouteTab: { template: "<div class='route-tab-stub'><slot /></div>" },
+            "router-view": { template: "<div />" },
+          },
+        },
+      });
+      await flushPromises();
+      return w;
+    };
+
+    beforeEach(() => {
+      queryClient.clear();
+      store.state.organizationData.organizationPasscodeForbidden = false;
+    });
+
+    it("sets organizationPasscodeForbidden on mount when /passcode returns 403", async () => {
+      organizationsService.get_organization_passcode.mockRejectedValue({
+        response: { status: 403 },
+      });
+
+      const w = await mountIngestion();
+
+      expect(store.state.organizationData.organizationPasscodeForbidden).toBe(true);
+      expect(store.state.organizationData.organizationPasscode).not.toBe("");
+      w.unmount();
+    });
+
+    it("leaves organizationPasscodeForbidden false on mount for a non-403 failure", async () => {
+      organizationsService.get_organization_passcode.mockRejectedValue({
+        response: { status: 500 },
+      });
+
+      const w = await mountIngestion();
+
+      expect(store.state.organizationData.organizationPasscodeForbidden).toBe(false);
+      w.unmount();
+    });
+
+    it("leaves organizationPasscodeForbidden false on mount when the passcode loads", async () => {
+      organizationsService.get_organization_passcode.mockResolvedValue({
+        data: { data: { passcode: "live-passcode", user: "a@b.c" } },
+      });
+
+      const w = await mountIngestion();
+
+      expect(store.state.organizationData.organizationPasscodeForbidden).toBe(false);
+      expect(store.state.organizationData.organizationPasscode).toBe("live-passcode");
+      w.unmount();
+    });
+  });
+
+  // assertions read `w.vm.store`: the `store` helper this file provides is not the one the component writes to
+  describe("passcode 403 is authoritative over a concurrent /ingestion-tokens", () => {
+    const ORG_TOKEN = "o2oi_orgwide_token_value";
+
+    const mountIngestion = async () => {
+      const w = mount(Ingestion, {
+        global: {
+          provide: { store },
+          plugins: [i18n, router],
+          stubs: {
+            ConfirmDialog: { template: "<div />" },
+            OButton: { template: "<button><slot /></button>" },
+            OTabs: { template: "<div><slot /></div>" },
+            ORouteTab: { template: "<div class='route-tab-stub'><slot /></div>" },
+            "router-view": { template: "<div />" },
+          },
+        },
+      });
+      await flushPromises();
+      return w;
+    };
+
+    const orgData = (w: any) => w.vm.store.state.organizationData;
+
+    const tokenRow = {
+      name: "default",
+      token: ORG_TOKEN,
+      enabled: true,
+      is_default: true,
+      description: "",
+      created_by: "a@b.c",
+      created_at: 0,
+    };
+
+    const stubNonEmptyTokens = () => {
+      // fetchOrgTokens dispatches `.data` of the body, so the array sits one level deeper
+      organizationsService.list_org_ingestion_tokens.mockResolvedValue({
+        data: { data: [tokenRow] },
+      });
+    };
+
+    beforeEach(() => {
+      queryClient.clear();
+      organizationsService.list_org_ingestion_tokens.mockResolvedValue({ data: { data: [] } });
+    });
+
+    afterEach(() => {
+      organizationsService.list_org_ingestion_tokens.mockResolvedValue({ data: { data: [] } });
+    });
+
+    it("keeps the banner when /ingestion-tokens succeeds and /passcode 403s", async () => {
+      stubNonEmptyTokens();
+      organizationsService.get_organization_passcode.mockRejectedValue({
+        response: { status: 403 },
+      });
+
+      const w = await mountIngestion();
+
+      // without this the test would re-prove the empty-list case, not the race
+      expect(orgData(w).orgTokens).toHaveLength(1);
+      expect(orgData(w).organizationPasscodeForbidden).toBe(true);
+      expect(orgData(w).organizationPasscode).not.toBe(ORG_TOKEN);
+      w.unmount();
+    });
+
+    it("keeps the banner when the tokens response lands AFTER the 403", async () => {
+      // the opposite interleaving: passcode rejects first, tokens resolve on a later macrotask
+      organizationsService.get_organization_passcode.mockRejectedValue({
+        response: { status: 403 },
+      });
+      organizationsService.list_org_ingestion_tokens.mockImplementation(
+        () =>
+          new Promise((resolve) => setTimeout(() => resolve({ data: { data: [tokenRow] } }), 0)),
+      );
+
+      const w = await mountIngestion();
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      await flushPromises();
+
+      expect(orgData(w).orgTokens).toHaveLength(1);
+      expect(orgData(w).organizationPasscodeForbidden).toBe(true);
+      expect(orgData(w).organizationPasscode).not.toBe(ORG_TOKEN);
+      w.unmount();
+    });
+
+    it("does not let picking a token from the dropdown clear an observed 403", async () => {
+      stubNonEmptyTokens();
+      organizationsService.get_organization_passcode.mockRejectedValue({
+        response: { status: 403 },
+      });
+
+      const w = await mountIngestion();
+      expect(orgData(w).organizationPasscodeForbidden).toBe(true);
+
+      w.vm.onTokenSelected("default");
+      await flushPromises();
+
+      expect(orgData(w).organizationPasscodeForbidden).toBe(true);
+      expect(orgData(w).organizationPasscode).not.toBe(ORG_TOKEN);
+      w.unmount();
+    });
+
+    it("still shows tokens to a caller the passcode endpoint allows", async () => {
+      stubNonEmptyTokens();
+      organizationsService.get_organization_passcode.mockResolvedValue({
+        data: { data: { passcode: "allowed-passcode", user: "a@b.c" } },
+      });
+
+      const w = await mountIngestion();
+
+      expect(orgData(w).organizationPasscodeForbidden).toBe(false);
+      expect(orgData(w).orgTokens).toHaveLength(1);
+
+      w.vm.onTokenSelected("default");
+      await flushPromises();
+
+      expect(orgData(w).organizationPasscode).toBe(ORG_TOKEN);
+      expect(orgData(w).organizationPasscodeForbidden).toBe(false);
+      w.unmount();
+    });
+
+    it("keeps the picked org token when /passcode answers after /ingestion-tokens", async () => {
+      stubNonEmptyTokens();
+      organizationsService.get_organization_passcode.mockImplementation(
+        () =>
+          new Promise((resolve) =>
+            setTimeout(
+              () => resolve({ data: { data: { passcode: "user-passcode", user: "a@b.c" } } }),
+              0,
+            ),
+          ),
+      );
+
+      const w = await mountIngestion();
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      await flushPromises();
+
+      expect(orgData(w).organizationPasscode).toBe(ORG_TOKEN);
+      expect(w.vm.selectedTokenName).toBe("default");
+      w.unmount();
+    });
+
+    it("keeps a token picked on the page over a later /passcode answer", async () => {
+      const second = { ...tokenRow, name: "second", token: "o2oi_second_token", is_default: false };
+      organizationsService.list_org_ingestion_tokens.mockResolvedValue({
+        data: { data: [tokenRow, second] },
+      });
+      organizationsService.get_organization_passcode.mockResolvedValue({
+        data: { data: { passcode: "user-passcode", user: "a@b.c" } },
+      });
+
+      const w = await mountIngestion();
+      w.vm.onTokenSelected("second");
+      queryClient.clear();
+      await w.vm.getOrganizationPasscode();
+      await flushPromises();
+
+      expect(orgData(w).organizationPasscode).toBe("o2oi_second_token");
+      w.unmount();
+    });
+
+    it("re-evaluates after an org switch instead of latching forever", async () => {
+      stubNonEmptyTokens();
+      organizationsService.get_organization_passcode.mockRejectedValue({
+        response: { status: 403 },
+      });
+
+      const w = await mountIngestion();
+      expect(orgData(w).organizationPasscodeForbidden).toBe(true);
+
+      // MainLayout wipes organizationData on an org switch, so the new read decides afresh
+      const componentStore = w.vm.store;
+      const previous = componentStore.state.selectedOrganization.identifier;
+      componentStore.state.selectedOrganization = {
+        ...componentStore.state.selectedOrganization,
+        identifier: `${previous}-other`,
+      };
+      componentStore.dispatch("setOrganizationPasscodeForbidden", false);
+      await flushPromises();
+
+      organizationsService.get_organization_passcode.mockResolvedValue({
+        data: { data: { passcode: "other-org-passcode", user: "a@b.c" } },
+      });
+      queryClient.clear();
+      await w.vm.getOrganizationPasscode();
+      await flushPromises();
+
+      expect(orgData(w).organizationPasscodeForbidden).toBe(false);
+      expect(orgData(w).organizationPasscode).toBe(ORG_TOKEN);
+
+      componentStore.state.selectedOrganization = {
+        ...componentStore.state.selectedOrganization,
+        identifier: previous,
+      };
+      w.unmount();
     });
   });
 
@@ -449,14 +738,16 @@ describe("Ingestion", () => {
         data: {
           data: {
             token: "test-token",
-            passcode: "test-passcode-123"
-          }
-        }
+            passcode: "test-passcode-123",
+          },
+        },
       };
 
       organizationsService.get_organization_passcode.mockResolvedValue(mockResponse);
       const dispatchSpy = vi.spyOn(wrapper.vm.store, "dispatch");
 
+      // onBeforeMount already cached this read, so the call under test would not reach the mock
+      queryClient.clear();
       await wrapper.vm.getOrganizationPasscode();
 
       expect(organizationsService.get_organization_passcode).toHaveBeenCalledWith("default");
@@ -474,20 +765,57 @@ describe("Ingestion", () => {
         data: {
           data: {
             token: "",
-            passcode: "test-passcode"
-          }
-        }
+            passcode: "",
+          },
+        },
       };
 
       organizationsService.get_organization_passcode.mockResolvedValue(mockResponse);
 
+      queryClient.clear();
       await wrapper.vm.getOrganizationPasscode();
 
       expect(mockNotify).toHaveBeenCalledWith({
-        type: "negative",
-        message: "API Key not found.",
+        variant: "error",
+        message: "Passcode not found.",
         timeout: 5000,
       });
+    });
+
+    it("should flag passcode as forbidden on 403 so snippets are withheld", async () => {
+      if (!wrapper) {
+        expect.fail("Component failed to mount");
+        return;
+      }
+
+      organizationsService.get_organization_passcode.mockRejectedValue({
+        response: { status: 403 },
+      });
+      const dispatchSpy = vi.spyOn(wrapper.vm.store, "dispatch");
+
+      queryClient.clear();
+      await wrapper.vm.getOrganizationPasscode();
+
+      expect(dispatchSpy).toHaveBeenCalledWith("setOrganizationPasscodeForbidden", true);
+      expect(dispatchSpy).not.toHaveBeenCalledWith("setOrganizationPasscode", "");
+    });
+
+    it("should stay silent and not flag forbidden on a non-403 error", async () => {
+      if (!wrapper) {
+        expect.fail("Component failed to mount");
+        return;
+      }
+
+      organizationsService.get_organization_passcode.mockRejectedValue({
+        response: { status: 500 },
+      });
+      const dispatchSpy = vi.spyOn(wrapper.vm.store, "dispatch");
+
+      queryClient.clear();
+      await wrapper.vm.getOrganizationPasscode();
+
+      expect(dispatchSpy).not.toHaveBeenCalledWith("setOrganizationPasscodeForbidden", true);
+      expect(mockNotify).not.toHaveBeenCalled();
     });
   });
 
@@ -502,18 +830,44 @@ describe("Ingestion", () => {
         data: {
           data: {
             rum_token: "retrieved-rum-token",
-            id: "token-id-123"
-          }
-        }
+            id: "token-id-123",
+          },
+        },
       };
 
       apiKeysService.listRUMTokens.mockResolvedValue(mockResponse);
       const dispatchSpy = vi.spyOn(wrapper.vm.store, "dispatch");
 
+      // mounting already cached this read, so the call under test would not reach the mock
+      queryClient.clear();
       await wrapper.vm.getRUMToken();
 
       expect(apiKeysService.listRUMTokens).toHaveBeenCalledWith("default");
       expect(dispatchSpy).toHaveBeenCalledWith("setRUMToken", mockResponse.data.data);
+    });
+
+    it("drops a token read earlier once a later read is forbidden", async () => {
+      if (!wrapper) {
+        expect.fail("Component failed to mount");
+        return;
+      }
+      const orgData = wrapper.vm.store.state.organizationData;
+
+      apiKeysService.listRUMTokens.mockResolvedValue({ data: { data: { rum_token: "rum-old" } } });
+      queryClient.clear();
+      await wrapper.vm.getRUMToken();
+      expect(orgData.rumToken.rum_token).toBe("rum-old");
+
+      // the success above is still cached: the 403 is reached only if the read bypasses the cache
+      apiKeysService.listRUMTokens.mockRejectedValue({ response: { status: 403 } });
+      await wrapper.vm.getRUMToken();
+      expect(wrapper.vm.rumTokenForbidden).toBe(true);
+      expect(wrapper.vm.store.state.organizationData.rumToken.rum_token).toBe("");
+      expect(queryClient.getQueryData(rumTokensQuery("default").queryKey)).toBeUndefined();
+
+      apiKeysService.listRUMTokens.mockRejectedValue({ response: { status: 500 } });
+      await wrapper.vm.getRUMToken();
+      expect(wrapper.vm.rumTokenForbidden).toBe(false);
     });
   });
 
@@ -528,9 +882,9 @@ describe("Ingestion", () => {
         data: {
           data: {
             token: "new-token",
-            passcode: "new-passcode-123"
-          }
-        }
+            passcode: "new-passcode-123",
+          },
+        },
       };
 
       organizationsService.update_organization_passcode.mockResolvedValue(mockResponse);
@@ -541,14 +895,13 @@ describe("Ingestion", () => {
       expect(organizationsService.update_organization_passcode).toHaveBeenCalledWith("default");
       expect(dispatchSpy).toHaveBeenCalledWith("setOrganizationPasscode", "new-passcode-123");
       expect(mockNotify).toHaveBeenCalledWith({
-        type: "positive",
+        variant: "success",
         message: "Token reset successfully.",
         timeout: 5000,
       });
-      expect(segment.track).toHaveBeenCalledWith("Button Click", {
+      expect(analytics.track).toHaveBeenCalledWith("Button Click", {
         button: "Update Passcode",
         user_org: "default",
-        user_id: "example@gmail.com",
         page: "Ingestion",
       });
     });
@@ -563,9 +916,9 @@ describe("Ingestion", () => {
         data: {
           data: {
             token: "",
-            passcode: "new-passcode"
-          }
-        }
+            passcode: "",
+          },
+        },
       };
 
       organizationsService.update_organization_passcode.mockResolvedValue(mockResponse);
@@ -573,8 +926,8 @@ describe("Ingestion", () => {
       await wrapper.vm.updatePasscode();
 
       expect(mockNotify).toHaveBeenCalledWith({
-        type: "negative",
-        message: "API Key not found.",
+        variant: "error",
+        message: "Passcode not found.",
         timeout: 5000,
       });
     });
@@ -589,17 +942,17 @@ describe("Ingestion", () => {
         response: {
           status: 500,
         },
-        error: "Network error"
+        error: "Network error",
       };
 
       organizationsService.update_organization_passcode.mockRejectedValue(mockError);
 
       // Test that the function executes without throwing an error
       expect(() => wrapper.vm.updatePasscode()).not.toThrow();
-      
+
       // Wait a bit for async operations
-      await new Promise(resolve => setTimeout(resolve, 10));
-      
+      await new Promise((resolve) => setTimeout(resolve, 10));
+
       // Verify that the service was called
       expect(organizationsService.update_organization_passcode).toHaveBeenCalledWith("default");
     });
@@ -614,7 +967,7 @@ describe("Ingestion", () => {
         response: {
           status: 403,
         },
-        error: "Forbidden"
+        error: "Forbidden",
       };
 
       organizationsService.update_organization_passcode.mockRejectedValue(mockError);
@@ -626,23 +979,12 @@ describe("Ingestion", () => {
   });
 
   describe("Simple Function Tests", () => {
-    it("should set confirmUpdate to true via showUpdateDialogFn", () => {
-      if (!wrapper) {
-        expect.fail("Component failed to mount");
-        return;
-      }
-      
-      expect(wrapper.vm.confirmUpdate).toBe(false);
-      wrapper.vm.showUpdateDialogFn();
-      expect(wrapper.vm.confirmUpdate).toBe(true);
-    });
-
     it("should set confirmRUMUpdate to true via showRUMUpdateDialogFn", () => {
       if (!wrapper) {
         expect.fail("Component failed to mount");
         return;
       }
-      
+
       expect(wrapper.vm.confirmRUMUpdate).toBe(false);
       wrapper.vm.showRUMUpdateDialogFn();
       expect(wrapper.vm.confirmRUMUpdate).toBe(true);
@@ -655,18 +997,18 @@ describe("Ingestion", () => {
       }
 
       const mockContent = {
-        innerText: "test content to copy"
+        innerText: "test content to copy",
       };
 
-      const { copyToClipboard } = await import("quasar");
+      const { copyToClipboard } = await import("@/utils/clipboard");
       copyToClipboard.mockResolvedValue(true);
 
       await wrapper.vm.copyToClipboardFn(mockContent);
+      await flushPromises();
 
-      expect(copyToClipboard).toHaveBeenCalledWith("test content to copy");
-      expect(mockNotify).toHaveBeenCalledWith({
-        type: "positive",
-        message: "Content Copied Successfully!",
+      expect(copyToClipboard).toHaveBeenCalledWith("test content to copy", expect.any(Function), {
+        successMessage: "Content Copied Successfully!",
+        errorMessage: "Error while copy content.",
         timeout: 5000,
       });
     });
@@ -678,20 +1020,23 @@ describe("Ingestion", () => {
       }
 
       const mockContent = {
-        innerText: "test content to copy"
+        innerText: "test content to copy",
       };
 
-      const { copyToClipboard } = await import("quasar");
+      const { copyToClipboard } = await import("@/utils/clipboard");
       copyToClipboard.mockRejectedValue(new Error("Copy failed"));
 
       // Test that the function executes without throwing an error
       expect(() => wrapper.vm.copyToClipboardFn(mockContent)).not.toThrow();
-      
-      // Wait a bit for async operations
-      await new Promise(resolve => setTimeout(resolve, 10));
-      
+
+      await flushPromises();
+
       // Verify that copyToClipboard was called
-      expect(copyToClipboard).toHaveBeenCalledWith("test content to copy");
+      expect(copyToClipboard).toHaveBeenCalledWith("test content to copy", expect.any(Function), {
+        successMessage: "Content Copied Successfully!",
+        errorMessage: "Error while copy content.",
+        timeout: 5000,
+      });
     });
   });
 
@@ -701,8 +1046,8 @@ describe("Ingestion", () => {
         expect.fail("Component failed to mount");
         return;
       }
-      
-      const tabs = wrapper.find(".q-tabs");
+
+      const tabs = wrapper.find(".o-tabs-stub");
       expect(tabs.exists()).toBe(true);
     });
 
@@ -711,8 +1056,8 @@ describe("Ingestion", () => {
         expect.fail("Component failed to mount");
         return;
       }
-      
-      const routeTabs = wrapper.findAll(".q-route-tab");
+
+      const routeTabs = wrapper.findAll(".o-route-tab-stub");
       expect(routeTabs.length).toBeGreaterThan(0);
     });
 
@@ -721,9 +1066,9 @@ describe("Ingestion", () => {
         expect.fail("Component failed to mount");
         return;
       }
-      
+
       const confirmDialogs = wrapper.findAll(".mock-confirm-dialog");
-      expect(confirmDialogs).toHaveLength(2);
+      expect(confirmDialogs).toHaveLength(1);
     });
 
     it("should render router-view", () => {
@@ -731,9 +1076,94 @@ describe("Ingestion", () => {
         expect.fail("Component failed to mount");
         return;
       }
-      
+
       const routerView = wrapper.find(".router-view");
       expect(routerView.exists()).toBe(true);
+    });
+  });
+
+  describe("RUM license lock", () => {
+    const mountLocked = async () => {
+      const w = mount(Ingestion, {
+        global: {
+          provide: { store },
+          plugins: [i18n, router],
+          stubs: {
+            ConfirmDialog: true,
+            OTooltip: { template: "<span><slot /></span>" },
+            OButton: {
+              name: "OButton",
+              template: "<button @click=\"$emit('click')\"><slot /></button>",
+              props: { variant: String, size: String, disabled: Boolean, iconLeft: String },
+              emits: ["click"],
+            },
+            OTabs: { template: "<div><slot /></div>" },
+            ORouteTab: { template: "<div class='route-tab-stub'><slot /></div>" },
+            "router-view": { template: "<div />" },
+          },
+        },
+      });
+      await flushPromises();
+      return w;
+    };
+
+    afterEach(() => {
+      store.state.zoConfig.features = {};
+    });
+
+    it("never requests the RUM token when rum is locked", async () => {
+      store.state.zoConfig.features = { rum: "locked" };
+      queryClient.clear();
+      apiKeysService.listRUMTokens.mockClear();
+
+      const w = await mountLocked();
+      await w.vm.getRUMToken();
+
+      expect(apiKeysService.listRUMTokens).not.toHaveBeenCalled();
+      w.unmount();
+    });
+
+    it("leaves the lock to the page on the RUM token button when rum is locked", async () => {
+      store.state.zoConfig.features = { rum: "locked" };
+      if (!router.hasRoute("frontendMonitoring")) {
+        router.addRoute({
+          name: "frontendMonitoring",
+          path: "/rum-lock-test",
+          component: { template: "<div />" },
+        });
+      }
+      const before = router.currentRoute.value.fullPath;
+      await router.push({ name: "frontendMonitoring" });
+      const w = await mountLocked();
+
+      const btn = w
+        .findAllComponents({ name: "OButton" })
+        .find((b: any) => b.attributes("data-test") === "ingestion-reset-token-btn");
+      expect(btn?.exists()).toBe(true);
+      expect(btn?.props("iconLeft")).not.toBe("lock");
+      w.unmount();
+      await router.push(before);
+    });
+
+    it("keeps the section tabs, search and Manage Tokens live on a locked page", async () => {
+      const w = await mountLocked();
+      const exempt = w.findAll("[data-feature-lock-exempt]");
+      const inExempt = (selector: string) => exempt.some((e: any) => e.find(selector).exists());
+      expect(inExempt('[data-test="recommended-list-search-input"]')).toBe(true);
+      expect(inExempt('[data-test="ingestion-manage-tokens-btn"]')).toBe(true);
+      expect(inExempt(".route-tab-stub")).toBe(true);
+      w.unmount();
+    });
+
+    it("requests the RUM token when rum is enabled", async () => {
+      store.state.zoConfig.features = { rum: "enabled" };
+      queryClient.clear();
+      apiKeysService.listRUMTokens.mockClear();
+
+      const w = await mountLocked();
+
+      expect(apiKeysService.listRUMTokens).toHaveBeenCalled();
+      w.unmount();
     });
   });
 
@@ -743,14 +1173,15 @@ describe("Ingestion", () => {
         expect.fail("Component failed to mount");
         return;
       }
-      
+
       wrapper.vm.store.state.organizationData.rumToken.rum_token = "existing-token";
       wrapper.vm.router.currentRoute.value.name = "frontendMonitoring";
       await wrapper.vm.$nextTick();
 
-      const shouldShowResetRUM = wrapper.vm.rumRoutes.indexOf(wrapper.vm.router.currentRoute.value.name) > -1 &&
-        wrapper.vm.store.state.organizationData.rumToken.rum_token !== '';
-      
+      const shouldShowResetRUM =
+        wrapper.vm.rumRoutes.indexOf(wrapper.vm.router.currentRoute.value.name) > -1 &&
+        wrapper.vm.store.state.organizationData.rumToken.rum_token !== "";
+
       expect(shouldShowResetRUM).toBe(true);
     });
 
@@ -759,14 +1190,15 @@ describe("Ingestion", () => {
         expect.fail("Component failed to mount");
         return;
       }
-      
+
       wrapper.vm.store.state.organizationData.rumToken.rum_token = "";
       wrapper.vm.router.currentRoute.value.name = "frontendMonitoring";
       await wrapper.vm.$nextTick();
 
-      const shouldShowGenerateRUM = wrapper.vm.rumRoutes.indexOf(wrapper.vm.router.currentRoute.value.name) > -1 &&
-        wrapper.vm.store.state.organizationData.rumToken.rum_token === '';
-      
+      const shouldShowGenerateRUM =
+        wrapper.vm.rumRoutes.indexOf(wrapper.vm.router.currentRoute.value.name) > -1 &&
+        wrapper.vm.store.state.organizationData.rumToken.rum_token === "";
+
       expect(shouldShowGenerateRUM).toBe(true);
     });
 
@@ -775,48 +1207,30 @@ describe("Ingestion", () => {
         expect.fail("Component failed to mount");
         return;
       }
-      
+
       wrapper.vm.router.currentRoute.value.name = "logs";
       await wrapper.vm.$nextTick();
 
-      const isRumRoute = wrapper.vm.rumRoutes.indexOf(wrapper.vm.router.currentRoute.value.name) > -1;
+      const isRumRoute =
+        wrapper.vm.rumRoutes.indexOf(wrapper.vm.router.currentRoute.value.name) > -1;
       expect(isRumRoute).toBe(false);
     });
   });
 
-  describe("Warning Message Display Logic", () => {
-    it("should show warning message when restricted routes condition is met", async () => {
+  describe("Empty-data redirection banner", () => {
+    it("is gone with the flag on and no data ingested", async () => {
       if (!wrapper) {
         expect.fail("Component failed to mount");
         return;
       }
-      
+
       wrapper.vm.store.state.zoConfig.restricted_routes_on_empty_data = true;
       wrapper.vm.store.state.organizationData.isDataIngested = false;
       await wrapper.vm.$nextTick();
 
-      const shouldShowWarning = wrapper.vm.store.state.zoConfig.hasOwnProperty('restricted_routes_on_empty_data') &&
-        wrapper.vm.store.state.zoConfig.restricted_routes_on_empty_data === true &&
-        wrapper.vm.store.state.organizationData.isDataIngested === false;
-      
-      expect(shouldShowWarning).toBe(true);
-    });
-
-    it("should not show warning message when data is ingested", async () => {
-      if (!wrapper) {
-        expect.fail("Component failed to mount");
-        return;
-      }
-      
-      wrapper.vm.store.state.zoConfig.restricted_routes_on_empty_data = true;
-      wrapper.vm.store.state.organizationData.isDataIngested = true;
-      await wrapper.vm.$nextTick();
-
-      const shouldShowWarning = wrapper.vm.store.state.zoConfig.hasOwnProperty('restricted_routes_on_empty_data') &&
-        wrapper.vm.store.state.zoConfig.restricted_routes_on_empty_data === true &&
-        wrapper.vm.store.state.organizationData.isDataIngested === false;
-      
-      expect(shouldShowWarning).toBe(false);
+      expect(wrapper.text()).not.toContain(
+        "data ingestion must be initiated within the current organization",
+      );
     });
   });
 
@@ -826,7 +1240,7 @@ describe("Ingestion", () => {
         expect.fail("Component failed to mount");
         return;
       }
-      
+
       expect(wrapper.vm.splitterModel).toBe(200);
     });
 
@@ -835,7 +1249,7 @@ describe("Ingestion", () => {
         expect.fail("Component failed to mount");
         return;
       }
-      
+
       expect(wrapper.vm.currentUserEmail).toBe("example@gmail.com");
     });
 
@@ -844,7 +1258,7 @@ describe("Ingestion", () => {
         expect.fail("Component failed to mount");
         return;
       }
-      
+
       expect(wrapper.vm.config).toBeDefined();
     });
 
@@ -853,7 +1267,7 @@ describe("Ingestion", () => {
         expect.fail("Component failed to mount");
         return;
       }
-      
+
       expect(wrapper.vm.getImageURL).toBeDefined();
       expect(typeof wrapper.vm.getImageURL).toBe("function");
     });
@@ -863,7 +1277,7 @@ describe("Ingestion", () => {
         expect.fail("Component failed to mount");
         return;
       }
-      
+
       expect(wrapper.vm.router).toBeDefined();
     });
 
@@ -872,7 +1286,7 @@ describe("Ingestion", () => {
         expect.fail("Component failed to mount");
         return;
       }
-      
+
       expect(wrapper.vm.store).toBeDefined();
     });
   });
@@ -883,13 +1297,14 @@ describe("Ingestion", () => {
         expect.fail("Component failed to mount");
         return;
       }
-      
+
       wrapper.vm.store.state.organizationData.organizationPasscode = "";
       wrapper.vm.store.state.organizationData.rumToken.rum_token = "";
       wrapper.vm.store.state.selectedOrganization.identifier = "test-org";
 
-      const shouldCallServices = (!wrapper.vm.store.state.organizationData.organizationPasscode ||
-        !wrapper.vm.store.state.organizationData.rumToken.rum_token) && 
+      const shouldCallServices =
+        (!wrapper.vm.store.state.organizationData.organizationPasscode ||
+          !wrapper.vm.store.state.organizationData.rumToken.rum_token) &&
         wrapper.vm.store.state.selectedOrganization.identifier !== undefined;
 
       expect(shouldCallServices).toBe(true);
@@ -900,11 +1315,12 @@ describe("Ingestion", () => {
         expect.fail("Component failed to mount");
         return;
       }
-      
+
       wrapper.vm.store.state.selectedOrganization.identifier = undefined;
-      
-      const shouldCallServices = (!wrapper.vm.store.state.organizationData.organizationPasscode ||
-        !wrapper.vm.store.state.organizationData.rumToken.rum_token) && 
+
+      const shouldCallServices =
+        (!wrapper.vm.store.state.organizationData.organizationPasscode ||
+          !wrapper.vm.store.state.organizationData.rumToken.rum_token) &&
         wrapper.vm.store.state.selectedOrganization.identifier !== undefined;
 
       expect(shouldCallServices).toBe(false);
@@ -915,14 +1331,14 @@ describe("Ingestion", () => {
         expect.fail("Component failed to mount");
         return;
       }
-      
+
       // Ensure organization identifier is set
       wrapper.vm.store.state.selectedOrganization.identifier = "default";
-      
+
       const mockPush = vi.fn();
-      wrapper.vm.router = { 
+      wrapper.vm.router = {
         currentRoute: { value: { name: "ingestion" } },
-        push: mockPush 
+        push: mockPush,
       };
 
       if (wrapper.vm.router.currentRoute.value.name === "ingestion") {
@@ -949,7 +1365,7 @@ describe("Ingestion", () => {
         expect.fail("Component failed to mount");
         return;
       }
-      
+
       // Ensure organization identifier is set
       wrapper.vm.store.state.selectedOrganization.identifier = "default";
       wrapper.vm.store.state.organizationData.rumToken.id = undefined;
@@ -959,10 +1375,7 @@ describe("Ingestion", () => {
 
       await wrapper.vm.updateRUMToken();
 
-      expect(apiKeysService.updateRUMToken).toHaveBeenCalledWith(
-        "default",
-        undefined
-      );
+      expect(apiKeysService.updateRUMToken).toHaveBeenCalledWith("default", undefined);
     });
 
     it("should handle generateRUMToken tracking with different organization", async () => {
@@ -970,29 +1383,28 @@ describe("Ingestion", () => {
         expect.fail("Component failed to mount");
         return;
       }
-      
+
       wrapper.vm.store.state.selectedOrganization.identifier = "test-org";
       wrapper.vm.store.state.userInfo.email = "test@example.com";
 
       const mockResponse = {
         data: {
           data: {
-            new_key: "test-token"
-          }
-        }
+            new_key: "test-token",
+          },
+        },
       };
 
       apiKeysService.createRUMToken.mockResolvedValue(mockResponse);
       apiKeysService.listRUMTokens.mockResolvedValue({
-        data: { data: { rum_token: "test-token" } }
+        data: { data: { rum_token: "test-token" } },
       });
 
       await wrapper.vm.generateRUMToken();
 
-      expect(segment.track).toHaveBeenCalledWith("Button Click", {
+      expect(analytics.track).toHaveBeenCalledWith("Button Click", {
         button: "Generate RUM Token",
         user_org: "test-org",
-        user_id: "test@example.com",
         page: "Ingestion",
       });
     });
@@ -1002,25 +1414,80 @@ describe("Ingestion", () => {
         expect.fail("Component failed to mount");
         return;
       }
-      
+
       // Reset to default user state
       wrapper.vm.store.state.selectedOrganization.identifier = "default";
       wrapper.vm.store.state.userInfo.email = "example@gmail.com";
       wrapper.vm.router.currentRoute.value.name = "custom";
-      
+
       const mockContent = { innerText: "test content" };
-      const { copyToClipboard } = await import("quasar");
+      const { copyToClipboard } = await import("@/utils/clipboard");
       copyToClipboard.mockResolvedValue(true);
 
       await wrapper.vm.copyToClipboardFn(mockContent);
+      await flushPromises();
 
-      expect(segment.track).toHaveBeenCalledWith("Button Click", {
+      expect(analytics.track).toHaveBeenCalledWith("Button Click", {
         button: "Copy to Clipboard",
         ingestion: "custom",
         user_org: "default",
-        user_id: "example@gmail.com",
         page: "Ingestion",
       });
     });
+  });
+  describe("Global search over AWS integrations", () => {
+    it("matches an AWS service by its translated description", async () => {
+      const replace = vi.spyOn(router, "replace").mockResolvedValue(undefined as any);
+
+      wrapper.vm.globalSearchQuery = "account activity";
+      await flushPromises();
+
+      expect(replace).toHaveBeenCalledWith(
+        expect.objectContaining({
+          name: "AWSConfig",
+          query: expect.objectContaining({ search: "account activity" }),
+        }),
+      );
+      replace.mockRestore();
+    });
+  });
+});
+
+describe("Ingestion default child", () => {
+  it("replaces the bare section URL with Recommended, so Back skips it", async () => {
+    const Stub = { template: "<div />" };
+    const sectionRouter = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { path: "/ingestion", name: "ingestion", component: Stub },
+        { path: "/ingestion/recommended", name: "recommended", component: Stub },
+      ],
+    });
+    await sectionRouter.push({
+      name: "ingestion",
+      query: { org_identifier: "default", ref: "nav" },
+    });
+    const push = vi.spyOn(sectionRouter, "push");
+    const replace = vi.spyOn(sectionRouter, "replace");
+    const w = mount(Ingestion, {
+      global: {
+        provide: { store },
+        plugins: [i18n, sectionRouter],
+        stubs: {
+          ConfirmDialog: { template: "<div />" },
+          OButton: { template: "<button><slot /></button>" },
+          OTabs: { template: "<div><slot /></div>" },
+          ORouteTab: { template: "<div><slot /></div>" },
+          "router-view": { template: "<div />" },
+        },
+      },
+    });
+    await flushPromises();
+    expect(replace).toHaveBeenCalledWith({
+      name: "recommended",
+      query: { org_identifier: store.state.selectedOrganization.identifier },
+    });
+    expect(push).not.toHaveBeenCalled();
+    w.unmount();
   });
 });

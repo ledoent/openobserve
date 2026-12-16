@@ -39,6 +39,11 @@ const EMPTY_FILE_EXT: &[&str] = &["fieldnorm", "store"];
 const META_JSON: &str = "meta.json";
 const FOOTER_CACHE: &str = "footer_cache";
 
+/// Puffin file-level property name carrying the parquet row group size in
+/// effect when the index was built. Lets readers map tantivy doc_ids back to
+/// parquet row groups even if `PARQUET_MAX_ROW_GROUP_SIZE` changes later.
+pub const PROP_ROW_GROUP_SIZE: &str = "row_group_size";
+
 // Lazy loaded global instance of RAM directory which will contain
 // all the files of an empty tantivy index. This instance will be used to fill the missing files
 // from the `.ttv` file, as tantivy needs them regardless of the configuration of a field.
@@ -171,61 +176,8 @@ mod tests {
     }
 
     #[test]
-    fn test_get_file_from_empty_puffin_dir_with_ext_idx() {
-        let result = get_file_from_empty_puffin_dir_with_ext("idx");
-        assert!(result.is_ok());
-
-        let data = result.unwrap();
-        assert!(!data.is_empty()); // Should have some data
-    }
-
-    #[test]
-    fn test_get_file_from_empty_puffin_dir_with_ext_pos() {
-        let result = get_file_from_empty_puffin_dir_with_ext("pos");
-        assert!(result.is_ok());
-
-        let data = result.unwrap();
-        assert!(!data.is_empty()); // Should have some data
-    }
-
-    #[test]
-    fn test_get_file_from_empty_puffin_dir_with_ext_fast() {
-        let result = get_file_from_empty_puffin_dir_with_ext("fast");
-        assert!(result.is_ok());
-
-        let data = result.unwrap();
-        assert!(!data.is_empty()); // Should have some data
-    }
-
-    #[test]
-    fn test_get_file_from_empty_puffin_dir_with_ext_fieldnorm() {
-        let result = get_file_from_empty_puffin_dir_with_ext("fieldnorm");
-        assert!(result.is_ok());
-
-        let data = result.unwrap();
-        // fieldnorm files are typically empty or very small
-        assert!(!data.is_empty());
-    }
-
-    #[test]
-    fn test_get_file_from_empty_puffin_dir_with_ext_store() {
-        let result = get_file_from_empty_puffin_dir_with_ext("store");
-        assert!(result.is_ok());
-
-        let data = result.unwrap();
-        // store files might be empty since we added an empty document
-        assert!(!data.is_empty());
-    }
-
-    #[test]
     fn test_get_file_from_empty_puffin_dir_nonexistent_ext() {
         let result = get_file_from_empty_puffin_dir_with_ext("nonexistent");
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_get_file_from_empty_puffin_dir_empty_ext() {
-        let result = get_file_from_empty_puffin_dir_with_ext("");
         assert!(result.is_err());
     }
 

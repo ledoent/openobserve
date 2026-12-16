@@ -17,68 +17,125 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 <!-- eslint-disable vue/v-on-event-hyphenation -->
 <!-- eslint-disable vue/attribute-hyphenation -->
 <template>
-  <div :key="store.state.selectedOrganization.identifier">
-    <div class="tw:pb-[0.625rem] tw:px-[0.625rem]">
-      <div class="card-container">
-        <div class="flex justify-between items-center q-py-sm q-px-md">
-          <div class="performance_title">
-            {{ t("rum.performanceSummaryLabel") }}
-          </div>
-          <div class="flex items-center">
-            <DateTimePickerDashboard
-              class="q-ml-sm rum-date-time-picker"
-              ref="dateTimePicker"
-              v-model="selectedDate"
-            />
-            <AutoRefreshInterval
-              v-model="refreshInterval"
-              :min-refresh-interval="
-                store.state?.zoConfig?.min_auto_refresh_interval || 5
-              "
-              trigger
-              class="app-performance-auto-refresh-interval tw:ml-[0.5rem]! tw:pl-0! tw:overflow-hidden!"
-              @trigger="refreshData"
-            />
-            <q-btn
-              :outline="isVariablesChanged ? false : true"
-              class="q-ml-sm tw:border! tw:border-solid! tw:h-[2rem] tw:px-[0.325rem]!"
-              :class="
-                !isVariablesChanged
-                  ? 'hover:tw:bg-[var(--o2-hover-accent)]!'
-                  : ''
-              "
+  <OPageLayout
+    :key="store.state.selectedOrganization.identifier"
+    data-test="rum-performance-page"
+    bleed
+  >
+    <div
+      class="px-page-edge border-border-default flex shrink-0 items-center gap-2 border-b py-2 max-md:flex-wrap"
+      data-test="rum-performance-toolbar"
+    >
+      <FeatureLockExempt class="contents">
+        <OToggleGroup
+          v-model="activePerformanceTab"
+          mobile-dropdown
+          class="shrink-0"
+          data-test="rum-performance-tabs"
+        >
+          <OToggleGroupItem
+            v-for="tab in tabs"
+            :key="tab.value"
+            :value="tab.value"
+            :icon-left="tab.icon"
+            size="sm"
+            :data-test="`rum-performance-tab-${tab.value}`"
+          >
+            {{ tab.label }}
+          </OToggleGroupItem>
+        </OToggleGroup>
+      </FeatureLockExempt>
+      <div
+        class="ms-auto flex shrink-0 items-center gap-2 max-md:max-w-full max-md:shrink max-md:flex-wrap max-md:justify-end max-md:[&_.date-time-label]:hidden"
+      >
+        <DateTimePickerDashboard
+          class="rum-date-time-picker"
+          ref="dateTimePicker"
+          v-model="selectedDate"
+          menu-align="end"
+        />
+        <AutoRefreshInterval
+          v-model="refreshInterval"
+          :min-refresh-interval="store.state?.zoConfig?.min_auto_refresh_interval || 5"
+          trigger
+          :is-compact="isMobile"
+          class="app-performance-auto-refresh-interval"
+          @trigger="refreshData"
+        />
+        <OButtonGroup>
+          <!-- Wrapper mode: a child-mode tooltip would hover-bind only the icon, not the labelled button. -->
+          <OTooltip
+            :content="
+              isAutoRunOn
+                ? t('search.autoRunEnabled')
+                : isVariablesChanged
+                  ? t('dashboard.refreshToApplyVariableChanges')
+                  : t('dashboard.refresh')
+            "
+            :disabled="!isMobile && !isAutoRunOn && !isVariablesChanged"
+          >
+            <OButton
+              :icon-left="isAutoRunOn ? 'autorenew' : 'refresh'"
+              :variant="isVariablesChanged ? 'warning' : 'primary'"
+              :size="isMobile ? 'icon-toolbar' : 'sm-toolbar'"
+              :aria-label="t('dashboard.refresh')"
               data-test="rum-performance-refresh"
-              padding="xs"
-              no-caps
-              icon="refresh"
               @click="refreshData"
-              :color="isVariablesChanged ? 'warning' : ''"
-              :text-color="store.state.theme == 'dark' ? 'white' : 'dark'"
             >
-              <q-tooltip>
-                {{
-                  isVariablesChanged
-                    ? t("dashboard.refreshToApplyVariableChanges")
-                    : t("dashboard.refresh")
-                }}
-              </q-tooltip>
-            </q-btn>
-          </div>
-        </div>
-        <AppTabs
-          class="q-px-md"
-          :tabs="tabs"
-          v-model:active-tab="activePerformanceTab"
+              <template v-if="!isMobile">{{ t("dashboard.refresh") }}</template>
+            </OButton>
+          </OTooltip>
+          <ODropdown v-if="isAutoRunAvailable" align="end" side="bottom">
+            <template #trigger>
+              <OButton
+                :variant="isVariablesChanged ? 'warning' : 'primary'"
+                size="icon-toolbar"
+                class="w-5"
+                :aria-label="t('dashboard.viewDashboard.moreRefreshOptions')"
+                data-test="rum-performance-refresh-options-btn"
+                icon-left="arrow-drop-down"
+              />
+            </template>
+            <ODropdownItem
+              data-test="rum-performance-refresh-item"
+              icon-left="refresh"
+              @select="refreshData"
+            >
+              {{ t("dashboard.refresh") }}
+            </ODropdownItem>
+            <ODropdownSeparator />
+            <ODropdownItem data-test="rum-performance-auto-run-toggle-btn" @select="toggleAutoRun">
+              <template #icon-left>
+                <OIcon
+                  :name="isAutoRunOn ? 'autorenew' : 'sync-disabled'"
+                  size="sm"
+                  :class="isAutoRunOn ? 'text-accent' : ''"
+                />
+              </template>
+              <span>
+                <div class="font-medium">
+                  {{ isAutoRunOn ? t("search.turnOffLiveMode") : t("search.turnOnLiveMode") }}
+                </div>
+                <div class="text-text-secondary text-xs">
+                  {{ t("search.liveModeTooltip") }}
+                </div>
+              </span>
+            </ODropdownItem>
+          </ODropdown>
+        </OButtonGroup>
+        <ShareButton
+          data-test="rum-performance-share-link-btn"
+          :url="shareUrl"
+          variant="outline"
+          size="icon-toolbar"
         />
       </div>
     </div>
 
     <router-view v-slot="{ Component }">
       <keep-alive>
-        <div class="tw:pb-[0.375rem] tw:px-[0.625rem] tw:h-[calc(100%-101px)]!">
-          <div
-            class="card-container tw:py-[0.625rem] tw:h-full tw:overflow-hidden"
-          >
+        <div class="min-h-0 flex-1">
+          <div class="bg-card-glass-bg h-full overflow-hidden">
             <component
               :is="Component"
               :date-time="currentTimeObj"
@@ -91,7 +148,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
         </div>
       </keep-alive>
     </router-view>
-  </div>
+  </OPageLayout>
 </template>
 
 <script lang="ts">
@@ -104,44 +161,80 @@ import {
   nextTick,
   computed,
   onActivated,
+  provide,
 } from "vue";
 import { useStore } from "vuex";
-import { useI18n } from "vue-i18n";
+import { useI18nTyped } from "@/types/i18n";
 import { useRouter } from "vue-router";
-import { getConsumableDateTime, getDashboard } from "@/utils/commons.ts";
+import { getDashboard } from "@/utils/commons.ts";
 import { parseDuration, generateDurationLabel } from "@/utils/date";
+import { overviewStateOnly } from "@/utils/rum/performanceOverview";
 import { reactive } from "vue";
 import { useRoute } from "vue-router";
 import AutoRefreshInterval from "@/components/AutoRefreshInterval.vue";
 import overviewDashboard from "@/utils/rum/overview.json";
-import AppTabs from "@/components/common/AppTabs.vue";
+import OToggleGroup from "@/lib/core/ToggleGroup/OToggleGroup.vue";
+import FeatureLockExempt from "@/components/common/FeatureLockExempt.vue";
+import OToggleGroupItem from "@/lib/core/ToggleGroup/OToggleGroupItem.vue";
 import DateTimePickerDashboard from "@/components/DateTimePickerDashboard.vue";
 import usePerformance from "@/composables/rum/usePerformance";
 import useRum from "@/composables/rum/useRum";
+import OButton from "@/lib/core/Button/OButton.vue";
+import OButtonGroup from "@/lib/core/Button/OButtonGroup.vue";
+import ODropdown from "@/lib/overlay/Dropdown/ODropdown.vue";
+import ODropdownItem from "@/lib/overlay/Dropdown/ODropdownItem.vue";
+import ODropdownSeparator from "@/lib/overlay/Dropdown/ODropdownSeparator.vue";
+import OIcon from "@/lib/core/Icon/OIcon.vue";
+import { useAutoRunToggle } from "@/composables/dashboard/useAutoRunToggle";
+import {
+  DASHBOARD_FRESH_PANEL_TIME,
+  freshTimeFromAppliedRange,
+} from "@/composables/dashboard/dashboardFreshPanelTime";
+import OTooltip from "@/lib/overlay/Tooltip/OTooltip.vue";
+import OPageLayout from "@/lib/core/PageLayout/OPageLayout.vue";
+import ShareButton from "@/components/common/ShareButton.vue";
+import useBreakpoint from "@/composables/useBreakpoint";
 
 export default defineComponent({
   name: "AppPerformance",
   components: {
     AutoRefreshInterval,
-    AppTabs,
+    FeatureLockExempt,
+    OToggleGroup,
+    OToggleGroupItem,
     DateTimePickerDashboard,
+    OButton,
+    OButtonGroup,
+    ODropdown,
+    ODropdownItem,
+    ODropdownSeparator,
+    OIcon,
+    OTooltip,
+    OPageLayout,
+    ShareButton,
   },
   setup() {
-    const { t } = useI18n();
+    const { t } = useI18nTyped();
+    const { isMobile } = useBreakpoint();
 
     const activePerformanceTab = ref("overview");
     const activePerformanceComponent = ref(null);
     const { performanceState } = usePerformance();
-    const { rumState } = useRum();
+    const { shareUrl } = useRum();
 
     // Variables manager will be initialized by RenderDashboardCharts in child components
     const variablesManager = ref(null);
+
+    const { isAutoRunAvailable, isAutoRunOn, toggleAutoRun } = useAutoRunToggle();
+    provide("dashboardAutoRun", isAutoRunOn);
 
     // Track if there are uncommitted variable changes
     const isVariablesChanged = computed(() => {
       // If using variables manager, access hasUncommittedChanges directly from the manager
       // Explicitly dereference to ensure Vue tracks the dependency
       const manager = variablesManager.value;
+
+      if (isAutoRunOn.value) return false;
 
       if (manager && "hasUncommittedChanges" in manager) {
         // Access the value (Vue auto-unwraps computed refs in composable returns)
@@ -163,42 +256,12 @@ export default defineComponent({
     });
 
     const tabs = [
-      {
-        label: t("rum.overview"),
-        value: "overview",
-        style: {
-          width: "fit-content",
-          padding: "0.5rem 0.75rem",
-          margin: "0 0.25rem",
-        },
-      },
-      {
-        label: t("rum.webVitals"),
-        value: "web_vitals",
-        style: {
-          width: "fit-content",
-          padding: "0.5rem 0.75rem",
-          margin: "0 0.25rem",
-        },
-      },
-      {
-        label: t("rum.errors"),
-        value: "errors",
-        style: {
-          width: "fit-content",
-          padding: "0.5rem 0.75rem",
-          margin: "0 0.25rem",
-        },
-      },
-      {
-        label: t("rum.api"),
-        value: "api",
-        style: {
-          width: "fit-content",
-          padding: "0.5rem 0.75rem",
-          margin: "0 0.25rem",
-        },
-      },
+      { label: t("rum.overview"), value: "overview", icon: "dashboard" },
+      // Adaptive Vitals tab: browser Web Vitals or (Phase 2) Mobile Vitals, chosen by the
+      // platform whose data the stream holds. See docs/designs/MOBILE_RUM_ADAPTIVE_UI_DESIGN.md.
+      { label: t("rum.vitals"), value: "web_vitals", icon: "speed" },
+      { label: t("rum.errors"), value: "errors", icon: "error-outline" },
+      { label: t("rum.api"), value: "api", icon: "network-check" },
     ];
 
     const routeName = computed(() => router.currentRoute.value.name);
@@ -215,8 +278,7 @@ export default defineComponent({
       };
 
       if (routeNameMapping[router.currentRoute.value.name]) {
-        activePerformanceTab.value =
-          routeNameMapping[router.currentRoute.value.name];
+        activePerformanceTab.value = routeNameMapping[router.currentRoute.value.name];
       } else {
         activePerformanceTab.value = "overview";
       }
@@ -232,12 +294,9 @@ export default defineComponent({
       currentDashboardData.data = overviewDashboard;
 
       // if variables data is null, set it to empty list
-      if (
-        !(
-          currentDashboardData.data?.variables &&
-          currentDashboardData.data?.variables?.list.length
-        )
-      ) {
+      if (!(
+        currentDashboardData.data?.variables && currentDashboardData.data?.variables?.list.length
+      )) {
         variablesData.isVariablesLoading = false;
         variablesData.values = [];
       }
@@ -273,6 +332,7 @@ export default defineComponent({
           org_identifier: store.state.selectedOrganization.identifier,
           refresh: generateDurationLabel(refreshInterval.value),
           ...getQueryParamsForDuration(selectedDate.value),
+          ...(activePerformanceTab.value === "overview" ? overviewStateOnly(route.query) : {}),
         },
       });
     };
@@ -290,10 +350,7 @@ export default defineComponent({
         rumPerformanceApis: "api",
       };
 
-      const tab =
-        routeNameMapping[
-          router.currentRoute.value.name?.toString() || "placeholder"
-        ];
+      const tab = routeNameMapping[router.currentRoute.value.name?.toString() || "placeholder"];
       if (tab !== activePerformanceTab.value && tab !== undefined) {
         activePerformanceTab.value = tab;
       }
@@ -317,11 +374,7 @@ export default defineComponent({
      * Retrieves the selected date from the query parameters.
      */
     const getSelectedDateFromQueryParams = (params) => ({
-      valueType: params.period
-        ? "relative"
-        : params.from && params.to
-          ? "absolute"
-          : "relative",
+      valueType: params.period ? "relative" : params.from && params.to ? "absolute" : "relative",
       startTime: params.from ? params.from : null,
       endTime: params.to ? params.to : null,
       relativeTimePeriod: params.period ? params.period : null,
@@ -331,6 +384,14 @@ export default defineComponent({
 
     // holds the date picker v-modal
     const selectedDate = ref(getSelectedDateFromQueryParams(route.query));
+
+    provide(
+      DASHBOARD_FRESH_PANEL_TIME,
+      freshTimeFromAppliedRange(
+        () => isAutoRunOn.value,
+        () => selectedDate.value,
+      ),
+    );
 
     // holds the current time for the dashboard
     const currentTimeObj = ref({});
@@ -424,17 +485,13 @@ export default defineComponent({
           folder: route.query.folder,
           refresh: generateDurationLabel(refreshInterval.value),
           ...getQueryParamsForDuration(selectedDate.value),
+          ...overviewStateOnly(route.query),
         },
       });
     });
 
     const onDeletePanel = async (panelId: any) => {
-      await deletePanel(
-        store,
-        route.query.dashboard,
-        panelId,
-        route.query.folder ?? "default",
-      );
+      await deletePanel(store, route.query.dashboard, panelId, route.query.folder ?? "default");
       await loadDashboard();
     };
 
@@ -461,56 +518,12 @@ export default defineComponent({
       activePerformanceTab,
       activePerformanceComponent,
       isVariablesChanged,
+      isAutoRunAvailable,
+      isAutoRunOn,
+      toggleAutoRun,
+      shareUrl,
+      isMobile,
     };
   },
 });
 </script>
-
-<style lang="scss" scoped>
-.performance_title {
-  font-size: 1.5rem;
-}
-.q-table {
-  &__top {
-    border-bottom: 1px solid $border-color;
-    justify-content: flex-end;
-  }
-}
-
-.performance-dashboard {
-  :deep(.card-container) {
-    box-shadow: none !important;
-    &:first-child {
-      padding: 0 !important;
-    }
-  }
-}
-
-:deep(.app-performance-auto-refresh-interval) {
-  .q-btn {
-    height: 1.9rem !important;
-    min-height: 1.9rem !important;
-    border-radius: 0.375rem !important;
-    padding: 0.125rem 0.25rem !important;
-
-    &:hover {
-      background-color: var(--o2-hover-accent);
-    }
-  }
-}
-</style>
-
-<style lang="scss">
-.performance-dashboard {
-  min-height: auto !important;
-  max-height: calc(100vh - 12.5rem);
-  overflow-y: auto;
-
-  .card-container {
-    box-shadow: none !important;
-    &:only-child {
-      padding: 0 !important;
-    }
-  }
-}
-</style>

@@ -131,6 +131,20 @@ describe("useDashboardPanel", () => {
     });
   });
 
+  // ── The four PromQL-label tests that were here ─────────────────────────────
+  // They drove fetchPromQLLabels through /prometheus/api/v1/series: two on the
+  // call itself, one on the time range it was given, one on its failure path.
+  // Labels now come from the stream SCHEMA and values one label at a time, so
+  // asserting the series call asserts the bug. Their subjects live in
+  // useDashboardPanel.promqlLabels.spec.ts, against the sources that serve them.
+  //
+  // One BEHAVIOUR CHANGE those tests were protecting, recorded rather than
+  // dropped: the label list no longer follows the panel's time range, because a
+  // schema has no time range. A label whose series went quiet inside the
+  // selected window is still offered. For a picker that is the better error —
+  // the alternative hides a label the metric really has — and it is why the two
+  // range tests could not simply be retargeted.
+
   it("adds and removes query entries", () => {
     const panel = useDashboardPanelData("dashboard-panel-test-1");
 
@@ -140,16 +154,24 @@ describe("useDashboardPanel", () => {
     panel.addQuery();
     expect(panel.dashboardPanelData.data.queries).toHaveLength(2);
     expect(panel.dashboardPanelData.data.queries[1].fields.stream).toBe("stream-a");
+    // New query is seeded synchronously with default builder fields so the tab
+    // is ready the moment it activates (no async race with stream selection).
+    expect(panel.dashboardPanelData.data.queries[1].fields.y).toHaveLength(1);
+    expect(panel.dashboardPanelData.data.queries[1].fields.y[0].functionName).toBe("count");
 
     panel.removeQuery(1);
     expect(panel.dashboardPanelData.data.queries).toHaveLength(1);
   });
 
-  it("resets panel data and adds default timestamp field", () => {
+  it("resets panel data and seeds default histogram x + count y fields", () => {
     const panel = useDashboardPanelData("dashboard-panel-test-2");
     panel.resetDashboardPanelDataAndAddTimeField();
 
-    expect(addXAxisItemMock).toHaveBeenCalledWith({ name: "_ts" });
+    const fields = panel.dashboardPanelData.data.queries[0].fields;
+    expect(fields.x).toHaveLength(1);
+    expect(fields.x[0].functionName).toBe("histogram");
+    expect(fields.y).toHaveLength(1);
+    expect(fields.y[0].functionName).toBe("count");
   });
 
   it("turns off VRL toggle when query type changes to promql", async () => {
@@ -162,6 +184,128 @@ describe("useDashboardPanel", () => {
     expect(panel.dashboardPanelData.layout.vrlFunctionToggle).toBe(false);
   });
 
+  it("drops formulas when the panel leaves PromQL", async () => {
+    const panel = useDashboardPanelData("dashboard-panel-test-formula");
+    panel.dashboardPanelData.data.queryType = "promql";
+    panel.addQuery();
+    panel.dashboardPanelData.data.queries[1].config.formula = "A * 2";
+    await nextTick();
+
+    panel.dashboardPanelData.data.queryType = "sql";
+    await nextTick();
+
+    expect(panel.dashboardPanelData.data.queries[1].config).not.toHaveProperty("formula");
+  });
+
+  it("rebuilds every other builder tab of a heatmap with its y bucketing, leaving custom SQL alone", () => {
+    const panel = useDashboardPanelData("dashboard-panel-test-heatmap-tabs");
+    const data = panel.dashboardPanelData;
+    data.data.type = "heatmap";
+    data.data.queryType = "sql";
+    data.data.config.heatmap_y_bucket = { mode: "size", size: 10 };
+    data.meta.streamFields.groupedFields = [
+      { name: "logs", stream_alias: null, schema: [{ name: "took", type: "Int64" }] },
+    ];
+    const builderQuery = () => ({
+      customQuery: false,
+      query: "stale",
+      joins: [],
+      fields: {
+        stream: "logs",
+        stream_type: "logs",
+        x: [],
+        y: [{ alias: "y_axis_1", args: [{ type: "field", value: { field: "took" } }] }],
+        z: [],
+        breakdown: [],
+        filter: { filterType: "group", logicalOperator: "AND", conditions: [] },
+      },
+      config: {},
+    });
+    data.data.queries = [builderQuery(), builderQuery(), { ...builderQuery(), customQuery: true }];
+    data.layout.currentQueryIndex = 0;
+
+    panel.regenerateOtherBuilderQueries();
+
+    expect(data.data.queries[0].query).toBe("stale");
+    expect(data.data.queries[1].query).toContain("floor(CAST(took AS DOUBLE) / 10) * 10");
+    expect(data.data.queries[2].query).toBe("stale");
+  });
+
+  it("regenerates the other builder tabs of a box plot as raw values", () => {
+    const panel = useDashboardPanelData("dashboard-panel-test-boxplot");
+    const data = panel.dashboardPanelData;
+    data.meta.streamFields.groupedFields = [{ name: "logs", schema: [{ name: "took" }] }];
+    data.data.type = "boxplot";
+    const builderQuery = () => ({
+      query: "stale",
+      customQuery: false,
+      fields: {
+        stream: "logs",
+        stream_type: "logs",
+        x: [],
+        y: [
+          {
+            alias: "y_axis_1",
+            functionName: null,
+            args: [{ type: "field", value: { field: "took" } }],
+          },
+        ],
+        z: [],
+        breakdown: [],
+        filter: { filterType: "group", logicalOperator: "AND", conditions: [] },
+      },
+      config: {},
+    });
+    data.data.queries = [builderQuery(), builderQuery()];
+    data.layout.currentQueryIndex = 1;
+
+    panel.regenerateOtherBuilderQueries();
+
+    expect(data.data.queries[0].query).toContain("y_axis_1_q1");
+    expect(data.data.queries[1].query).toBe("stale");
+  });
+
+  it("escapes stored identifiers, allows only ASC or DESC and caps a box plot's rows", () => {
+    const panel = useDashboardPanelData("dashboard-panel-test-boxplot-sql");
+    const data = panel.dashboardPanelData;
+    data.meta.streamFields.groupedFields = [{ name: "logs", schema: [{ name: "took" }] }];
+    data.data.type = "boxplot";
+    const fieldOf = (alias: string, column: string, extra = {}) => ({
+      alias,
+      column,
+      functionName: null,
+      args: [{ type: "field", value: { field: column } }],
+      ...extra,
+    });
+    const builderQuery = (sortBy: string, limit?: number) => ({
+      query: "stale",
+      customQuery: false,
+      fields: {
+        stream: 'lo"gs',
+        stream_type: "logs",
+        x: [fieldOf('x"; DROP', "host", { sortBy })],
+        y: [fieldOf('y"', "took")],
+        z: [],
+        breakdown: [],
+        filter: { filterType: "group", logicalOperator: "AND", conditions: [] },
+      },
+      config: { limit },
+    });
+    data.data.queries = [builderQuery("ASC; DROP"), builderQuery("desc", 5), builderQuery("asc")];
+    data.layout.currentQueryIndex = 2;
+
+    panel.regenerateOtherBuilderQueries();
+
+    const [injected, limited] = data.data.queries;
+    expect(injected.query).toContain('FROM "lo""gs"');
+    expect(injected.query).toContain('GROUP BY "x""; DROP"');
+    expect(injected.query).toContain('as "y""_q1"');
+    expect(injected.query).not.toContain("ORDER BY");
+    expect(injected.query).toMatch(/LIMIT 10000$/);
+    expect(limited.query).toContain('ORDER BY "x""; DROP" DESC');
+    expect(limited.query).toMatch(/LIMIT 5$/);
+  });
+
   it("uses user defined schema when enabled", () => {
     const panel = useDashboardPanelData("dashboard-panel-test-4");
 
@@ -169,9 +313,7 @@ describe("useDashboardPanel", () => {
     panel.dashboardPanelData.meta.stream.selectedStreamFields = [{ name: "fallback" }];
     panel.dashboardPanelData.meta.stream.useUserDefinedSchemas = "user_defined_schema";
 
-    expect(panel.selectedStreamFieldsBasedOnUserDefinedSchema.value).toEqual([
-      { name: "field_1" },
-    ]);
+    expect(panel.selectedStreamFieldsBasedOnUserDefinedSchema.value).toEqual([{ name: "field_1" }]);
   });
 
   it("updates grouped fields for SQL mode with joins", async () => {
@@ -195,33 +337,5 @@ describe("useDashboardPanel", () => {
       { name: "main_stream", schema: [], settings: {}, stream_alias: undefined },
       { name: "joined_stream", schema: [], settings: {}, stream_alias: "j1" },
     ]);
-  });
-
-  it("fetches and normalizes PromQL labels", async () => {
-    const panel = useDashboardPanelData("dashboard-panel-test-6");
-
-    await panel.fetchPromQLLabels("cpu_usage");
-
-    expect(getPromSeriesMock).toHaveBeenCalledTimes(1);
-    expect(panel.dashboardPanelData.meta.promql.availableLabels).toEqual([
-      "pod",
-      "region",
-    ]);
-    expect(panel.dashboardPanelData.meta.promql.labelValuesMap.get("pod")).toEqual([
-      "pod-a",
-      "pod-b",
-    ]);
-    expect(panel.dashboardPanelData.meta.promql.loadingLabels).toBe(false);
-  });
-
-  it("clears PromQL labels on fetch failure", async () => {
-    const panel = useDashboardPanelData("dashboard-panel-test-7");
-    getPromSeriesMock.mockRejectedValueOnce(new Error("network"));
-
-    await panel.fetchPromQLLabels("cpu_usage");
-
-    expect(panel.dashboardPanelData.meta.promql.availableLabels).toEqual([]);
-    expect(panel.dashboardPanelData.meta.promql.labelValuesMap.size).toBe(0);
-    expect(panel.dashboardPanelData.meta.promql.loadingLabels).toBe(false);
   });
 });

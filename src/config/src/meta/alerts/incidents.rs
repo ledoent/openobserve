@@ -18,6 +18,8 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
+use super::rca_steering::SteerKind;
+
 /// Incident status lifecycle: Open → Acknowledged → Resolved
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "lowercase")]
@@ -111,10 +113,10 @@ impl std::fmt::Display for CorrelationReason {
     }
 }
 
-impl TryFrom<&str> for CorrelationReason {
-    type Error = String;
+impl std::str::FromStr for CorrelationReason {
+    type Err = String;
 
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value.to_lowercase().as_str() {
             "service_discovery" => Ok(Self::ServiceDiscovery),
             "primary_match" => Ok(Self::PrimaryMatch),
@@ -257,8 +259,6 @@ pub struct IncidentTopology {
     pub edges: Vec<AlertEdge>,
     /// Related incident IDs (for cross-incident correlation)
     pub related_incident_ids: Vec<String>,
-    /// AI-generated root cause analysis (markdown)
-    pub suggested_root_cause: Option<String>,
 }
 
 /// Node in the alert flow graph
@@ -321,6 +321,10 @@ pub struct Incident {
     pub title: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub assigned_to: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acknowledged_by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acknowledged_at: Option<i64>,
 
     pub created_at: i64,
     pub updated_at: i64,
@@ -332,6 +336,31 @@ pub struct Incident {
 
     #[serde(skip_serializing_if = "Option::is_none")]
     pub topology_context: Option<IncidentTopology>,
+
+    /// Set while a downtime mutes this incident (D3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub muted_by_downtime_id: Option<String>,
+
+    /// Latest run summary, `null` when never analyzed; the detail response fills its detail
+    /// fields.
+    #[serde(default)]
+    pub rca: Option<super::rca_runs::RcaSummary>,
+    /// Why automatic analysis runs never start for this incident (`l0_off`).
+    #[serde(default)]
+    pub rca_off_reason: Option<String>,
+
+    /// Every alert that fired into the incident and how often, most-fired first; list only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alert_groups: Option<Vec<IncidentAlertGroup>>,
+}
+
+/// One alert's firings within an incident, for the list row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct IncidentAlertGroup {
+    pub alert_id: String,
+    pub alert_name: String,
+    /// Times this alert fired into the incident
+    pub count: i32,
 }
 
 /// Alert info within an incident (junction table representation)
@@ -340,9 +369,29 @@ pub struct IncidentAlert {
     pub incident_id: String,
     pub alert_id: String,
     pub alert_name: String,
+    #[serde(default)]
+    pub alert_kind: AlertKind,
     pub alert_fired_at: i64,
     pub correlation_reason: CorrelationReason,
     pub created_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub labels: Option<std::collections::HashMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_source: Option<String>,
+}
+
+/// A composite alert's light summary, for the incident's live-definition list.
+/// Composites have no `alerts` row, so they cannot be a [`super::alert::Alert`];
+/// this carries the fields the topology/detail surface needs.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CompositeAlertSummary {
+    pub id: String,
+    pub name: String,
+    pub alert_type: String,
+    pub enabled: bool,
+    pub folder_id: String,
 }
 
 /// Incident with its alerts (for detail view)
@@ -354,75 +403,9 @@ pub struct IncidentWithAlerts {
     pub triggers: Vec<IncidentAlert>,
     /// Unique alerts with full details
     pub alerts: Vec<super::alert::Alert>,
-}
-
-/// Organization-level incident correlation configuration
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct IncidentCorrelationConfig {
-    /// Enable incident correlation for this org
+    /// Live composite definitions for incident members (`alert_type="composite"`).
     #[serde(default)]
-    pub enabled: bool,
-
-    /// Time window for correlating alerts to same incident (minutes)
-    #[serde(default = "default_time_window")]
-    pub time_window_minutes: u64,
-
-    /// Minimum alerts to create an incident
-    #[serde(default = "default_min_alerts")]
-    pub min_alerts_for_incident: u32,
-
-    /// When to send notifications
-    #[serde(default)]
-    pub notification_strategy: NotificationStrategy,
-
-    /// Enable Service Graph topology enrichment
-    #[serde(default = "default_true")]
-    pub use_service_graph: bool,
-
-    /// Enable root cause inference
-    #[serde(default = "default_true")]
-    pub root_cause_detection: bool,
-
-    /// Auto-resolve after N minutes of no new alerts (None = use global default, 0 = disabled)
-    #[serde(default)]
-    pub auto_resolve_after_minutes: Option<i64>,
-
-    /// Time window for hierarchical incident upgrade (minutes)
-    #[serde(default = "default_upgrade_window")]
-    pub upgrade_window_minutes: u64,
-
-    /// Default severity for new incidents
-    #[serde(default)]
-    pub default_severity: IncidentSeverity,
-}
-
-impl Default for IncidentCorrelationConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            time_window_minutes: default_time_window(),
-            min_alerts_for_incident: default_min_alerts(),
-            notification_strategy: NotificationStrategy::default(),
-            use_service_graph: true,
-            root_cause_detection: true,
-            auto_resolve_after_minutes: None,
-            upgrade_window_minutes: default_upgrade_window(),
-            default_severity: IncidentSeverity::default(),
-        }
-    }
-}
-
-/// Notification strategy for incidents
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum NotificationStrategy {
-    /// Only notify when a new incident is created
-    #[default]
-    NewIncidentOnly,
-    /// Notify on all updates (new alerts added, status changes)
-    AllUpdates,
-    /// No notifications
-    None,
+    pub composite_alerts: Vec<CompositeAlertSummary>,
 }
 
 /// Outcome of correlating an alert to an incident.
@@ -449,6 +432,13 @@ pub enum IncidentCorrelationOutcome {
         incident_id: String,
         service_name: String,
     },
+    /// The alert re-fired at a HIGHER severity than the incident currently
+    /// carries (Warning→Critical, T-8). The incident's severity was upgraded
+    /// and a notification must be sent — an escalation is never a repeat.
+    SeverityEscalated {
+        incident_id: String,
+        service_name: String,
+    },
 }
 
 impl IncidentCorrelationOutcome {
@@ -456,7 +446,8 @@ impl IncidentCorrelationOutcome {
         match self {
             Self::NewIncidentCreated { incident_id, .. }
             | Self::NewAlertTypeJoined { incident_id, .. }
-            | Self::ExistingAlertRepeated { incident_id, .. } => incident_id,
+            | Self::ExistingAlertRepeated { incident_id, .. }
+            | Self::SeverityEscalated { incident_id, .. } => incident_id,
         }
     }
 
@@ -464,25 +455,86 @@ impl IncidentCorrelationOutcome {
         match self {
             Self::NewIncidentCreated { service_name, .. }
             | Self::NewAlertTypeJoined { service_name, .. }
-            | Self::ExistingAlertRepeated { service_name, .. } => service_name,
+            | Self::ExistingAlertRepeated { service_name, .. }
+            | Self::SeverityEscalated { service_name, .. } => service_name,
+        }
+    }
+
+    /// The incident a NEW alert just joined; `None` for a new incident or a member firing again.
+    pub fn joined_by_new_alert(&self) -> Option<&str> {
+        match self {
+            Self::NewAlertTypeJoined { incident_id, .. } => Some(incident_id),
+            Self::NewIncidentCreated { .. }
+            | Self::ExistingAlertRepeated { .. }
+            | Self::SeverityEscalated { .. } => None,
         }
     }
 }
 
-fn default_time_window() -> u64 {
-    60
+/// Whether an incident's member alert is an OpenObserve alert or an
+/// externally-ingested one (External Alert Sources feature).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AlertKind {
+    #[default]
+    Internal,
+    External,
 }
 
-fn default_min_alerts() -> u32 {
-    1
+impl AlertKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AlertKind::Internal => "internal",
+            AlertKind::External => "external",
+        }
+    }
+
+    pub fn from_stored(s: &str) -> Self {
+        match s {
+            "external" => AlertKind::External,
+            _ => AlertKind::Internal,
+        }
+    }
 }
 
-fn default_upgrade_window() -> u64 {
-    30
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ExternalAlertStatus {
+    #[default]
+    Firing,
+    Resolved,
 }
 
-fn default_true() -> bool {
-    true
+/// One normalized alert event from an external source (Grafana, Alertmanager,
+/// generic JSON). Produced by the normalizers, consumed by persistence +
+/// correlation. Self-contained: `raw` keeps the per-alert slice of the
+/// original payload.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ExternalAlertEvent {
+    pub status: ExternalAlertStatus,
+    pub dedup_key: String,
+    pub title: String,
+    pub severity: IncidentSeverity,
+    pub labels: HashMap<String, String>,
+    /// Source event time (startsAt/endsAt) in epoch micros — NOT receipt time.
+    pub event_ts: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_url: Option<String>,
+    #[serde(default)]
+    pub raw: serde_json::Value,
+}
+
+/// Built-in default severity mapping (spec §4.9: "no JSON for humans").
+/// critical→P1, error/major→P2, warning/minor→P3, info→P4, P1..P4 passthrough,
+/// anything else → P3.
+pub fn map_external_severity(s: &str) -> IncidentSeverity {
+    match s.to_ascii_lowercase().as_str() {
+        "critical" | "crit" | "fatal" | "p1" => IncidentSeverity::P1,
+        "error" | "major" | "high" | "p2" => IncidentSeverity::P2,
+        "warning" | "warn" | "minor" | "p3" => IncidentSeverity::P3,
+        "info" | "low" | "ok" | "p4" => IncidentSeverity::P4,
+        _ => IncidentSeverity::P3,
+    }
 }
 
 /// Statistics for incidents dashboard
@@ -515,6 +567,17 @@ pub enum AnalysisTriggerType {
     Manual,
     /// Triggered automatically when incident is reopened
     AutomaticReopened,
+}
+
+impl std::fmt::Display for AnalysisTriggerType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AutomaticNewIncident => write!(f, "automatic_new_incident"),
+            Self::AutomaticReanalysis => write!(f, "automatic_reanalysis"),
+            Self::Manual => write!(f, "manual"),
+            Self::AutomaticReopened => write!(f, "automatic_reopened"),
+        }
+    }
 }
 
 /// A single event in an incident's lifecycle timeline
@@ -575,6 +638,11 @@ pub enum IncidentEventType {
         reason: String,
     },
 
+    /// A person resolved one of the incident's pages, which ended its acknowledgement.
+    AckEndedByPageResolve {
+        user_id: String,
+    },
+
     DimensionsUpgraded {
         from_key: String,
         to_key: String,
@@ -618,6 +686,96 @@ pub enum IncidentEventType {
         /// Optional error details for debugging
         error_details: Option<String>,
     },
+
+    /// AI/RCA analysis cancelled by a user.
+    /// Terminal, like Complete/Failed: clears the in-flight guard immediately so a
+    /// retry can start without waiting for the stale threshold.
+    #[serde(rename = "ai_analysis_cancelled")]
+    AIAnalysisCancelled {
+        /// User who cancelled the run. `None` when cancelled by the system.
+        user_id: Option<String>,
+    },
+
+    /// A responder's steering message reached the live run. Never starts a reanalysis.
+    #[serde(rename = "ai_analysis_steered")]
+    AiAnalysisSteered {
+        run_id: String,
+        /// `stg_` + KSUID.
+        steer_id: String,
+        /// The responder who sent the message.
+        user_id: String,
+        /// `message` | `answer` | `hypothesis_action` | `guidance`.
+        kind: String,
+    },
+
+    /// The run asked the responders a question and paused. Never starts a reanalysis.
+    #[serde(rename = "ai_analysis_needs_input")]
+    AiAnalysisNeedsInput {
+        run_id: String,
+        /// `callID` of the `ask_responders` call.
+        question_id: String,
+        need: String,
+        question: String,
+        /// Answer deadline, µs.
+        deadline_at: i64,
+    },
+
+    /// Forward-compatibility catch-all for event types this binary does not know.
+    ///
+    /// During a rolling deploy an old node reads rows written by a newer node. Without
+    /// this variant a single unrecognized `type` tag fails the whole `Vec<IncidentEvent>`
+    /// parse; combined with `unwrap_or_default()` on the read path that silently yields an
+    /// empty timeline, which the next `append` then writes back — destroying every prior
+    /// event. Capturing unknown events verbatim keeps them intact across the round-trip.
+    ///
+    /// CAUTION: this variant absorbs MORE than genuinely-unknown event types. Because
+    /// serde falls back to it whenever the tagged variants fail, a *known* tag carrying a
+    /// malformed payload (e.g. `{"type":"Comment","data":{"user_id":5}}` — `user_id` must
+    /// be a string) also lands here rather than raising a decode error. Preserving the row
+    /// is still the right trade, but it means an unknown-variant count is NOT a schema-drift
+    /// alarm on its own. Use [`IncidentEventType::is_known_tag`] to tell the two apart.
+    ///
+    /// Must stay LAST: `#[serde(untagged)]` variants are only tried after all tagged ones.
+    #[serde(untagged)]
+    Unknown(serde_json::Value),
+}
+
+impl IncidentEventType {
+    /// Every `type` tag this binary can decode, in serialized form.
+    ///
+    /// Kept next to the enum so a new variant that omits its tag here is easy to spot in
+    /// review; `test_known_tags_matches_variants` fails if the two drift apart.
+    pub const KNOWN_TAGS: &'static [&'static str] = &[
+        "Created",
+        "Alert",
+        "SeverityUpgrade",
+        "SeverityOverride",
+        "Acknowledged",
+        "Resolved",
+        "Reopened",
+        "AckEndedByPageResolve",
+        "DimensionsUpgraded",
+        "TitleChanged",
+        "AssignmentChanged",
+        "Comment",
+        "ai_analysis_begin",
+        "ai_analysis_complete",
+        "ai_analysis_failed",
+        "ai_analysis_cancelled",
+        "ai_analysis_steered",
+        "ai_analysis_needs_input",
+    ];
+
+    /// True when `raw` carries a `type` tag this binary recognizes.
+    ///
+    /// Distinguishes the two populations that both decode to [`Self::Unknown`]:
+    /// a tag from a newer node (benign, expected during a rolling deploy) versus a known
+    /// tag whose payload failed to parse (a real schema bug worth alerting on).
+    pub fn is_known_tag(raw: &serde_json::Value) -> bool {
+        raw.get("type")
+            .and_then(|t| t.as_str())
+            .is_some_and(|tag| Self::KNOWN_TAGS.contains(&tag))
+    }
 }
 
 impl IncidentEvent {
@@ -680,6 +838,12 @@ impl IncidentEvent {
         Self::now(IncidentEventType::Resolved { user_id })
     }
 
+    pub fn ack_ended_by_page_resolve(user_id: impl Into<String>) -> Self {
+        Self::now(IncidentEventType::AckEndedByPageResolve {
+            user_id: user_id.into(),
+        })
+    }
+
     pub fn reopened(user_id: impl Into<String>, reason: impl Into<String>) -> Self {
         Self::now(IncidentEventType::Reopened {
             user_id: user_id.into(),
@@ -733,6 +897,40 @@ impl IncidentEvent {
         })
     }
 
+    pub fn ai_analysis_cancelled(user_id: Option<String>) -> Self {
+        Self::now(IncidentEventType::AIAnalysisCancelled { user_id })
+    }
+
+    pub fn ai_analysis_steered(
+        run_id: impl Into<String>,
+        steer_id: impl Into<String>,
+        user_id: impl Into<String>,
+        kind: SteerKind,
+    ) -> Self {
+        Self::now(IncidentEventType::AiAnalysisSteered {
+            run_id: run_id.into(),
+            steer_id: steer_id.into(),
+            user_id: user_id.into(),
+            kind: kind.as_str().to_string(),
+        })
+    }
+
+    pub fn ai_analysis_needs_input(
+        run_id: impl Into<String>,
+        question_id: impl Into<String>,
+        need: impl Into<String>,
+        question: impl Into<String>,
+        deadline_at: i64,
+    ) -> Self {
+        Self::now(IncidentEventType::AiAnalysisNeedsInput {
+            run_id: run_id.into(),
+            question_id: question_id.into(),
+            need: need.into(),
+            question: question.into(),
+            deadline_at,
+        })
+    }
+
     /// Increment alert count if this is an Alert event for the given alert_id.
     /// No-op if not an Alert or different alert_id.
     pub fn increment_alert(&mut self, alert_id: &str, triggered_at: i64) -> bool {
@@ -770,6 +968,259 @@ impl IncidentEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only a new alert joining counts; the same alert firing again never re-pages.
+    #[test]
+    fn test_only_a_new_alert_joining_names_the_incident() {
+        let (id, svc) = (|| "inc_1".to_string(), || "checkout".to_string());
+        let cases = [
+            (
+                IncidentCorrelationOutcome::NewAlertTypeJoined {
+                    incident_id: id(),
+                    service_name: svc(),
+                },
+                Some("inc_1"),
+            ),
+            (
+                IncidentCorrelationOutcome::ExistingAlertRepeated {
+                    incident_id: id(),
+                    service_name: svc(),
+                },
+                None,
+            ),
+            (
+                IncidentCorrelationOutcome::SeverityEscalated {
+                    incident_id: id(),
+                    service_name: svc(),
+                },
+                None,
+            ),
+            (
+                IncidentCorrelationOutcome::NewIncidentCreated {
+                    incident_id: id(),
+                    service_name: svc(),
+                },
+                None,
+            ),
+        ];
+        for (outcome, want) in cases {
+            assert_eq!(outcome.joined_by_new_alert(), want, "{outcome:?}");
+        }
+    }
+
+    /// A node that predates an event type must still recover the whole timeline.
+    ///
+    /// Without the `Unknown` catch-all the array parse fails on the first unrecognized
+    /// tag, and callers that decode-then-write persist the truncated result — silently
+    /// destroying every prior event during a rolling deploy.
+    #[test]
+    fn test_unknown_event_type_preserves_timeline() {
+        let stored = serde_json::json!([
+            {"timestamp": 1, "type": "Created"},
+            {"timestamp": 2, "type": "some_future_event", "data": {"foo": "bar"}},
+            {"timestamp": 3, "type": "ai_analysis_complete"},
+        ]);
+
+        let events: Vec<IncidentEvent> = serde_json::from_value(stored.clone()).unwrap();
+        assert_eq!(events.len(), 3, "unknown tag must not discard other events");
+        assert!(matches!(
+            events[1].event_type,
+            IncidentEventType::Unknown(_)
+        ));
+
+        // The unknown event must survive a read/write cycle byte-for-byte, otherwise an
+        // old node rewriting the row would strip data a newer node depends on.
+        let rewritten = serde_json::to_value(&events).unwrap();
+        assert_eq!(rewritten, stored, "unknown events must round-trip verbatim");
+    }
+
+    /// A known tag with a malformed payload is absorbed by `Unknown` rather than erroring.
+    ///
+    /// This is the wide net documented on the variant: it preserves the row, but it means
+    /// an `Unknown` count alone cannot be read as "events from a newer node". `is_known_tag`
+    /// is what separates the two, and the read path logs them at different levels.
+    #[test]
+    fn test_malformed_known_event_is_absorbed_but_detectable() {
+        // `user_id` must be a string; a number makes the tagged variant fail to decode.
+        let raw = serde_json::json!({
+            "timestamp": 9,
+            "type": "Comment",
+            "data": {"user_id": 5, "comment": "hi"},
+        });
+
+        let event: IncidentEvent = serde_json::from_value(raw).unwrap();
+        let IncidentEventType::Unknown(inner) = &event.event_type else {
+            panic!("malformed known event should fall through to Unknown");
+        };
+
+        // The distinguishing signal: the tag is one we own, so this is schema drift, not
+        // a forward-compatible event from a newer binary.
+        assert!(
+            IncidentEventType::is_known_tag(inner),
+            "known tag must be detectable inside Unknown"
+        );
+
+        // A genuinely unknown type must NOT be flagged as drift.
+        let future = serde_json::json!({"timestamp": 1, "type": "some_future_event"});
+        let future_event: IncidentEvent = serde_json::from_value(future).unwrap();
+        let IncidentEventType::Unknown(future_inner) = &future_event.event_type else {
+            panic!("unknown type should decode to Unknown");
+        };
+        assert!(!IncidentEventType::is_known_tag(future_inner));
+    }
+
+    /// `KNOWN_TAGS` must list exactly the tags the enum actually serializes.
+    ///
+    /// Guards the hand-maintained list: a new variant whose tag is not added here would
+    /// make its malformed payloads look like benign forward-compat events.
+    #[test]
+    fn test_known_tags_matches_variants() {
+        // One representative value per variant; the payloads are irrelevant, only the tag.
+        let variants = vec![
+            IncidentEventType::Created,
+            IncidentEventType::Alert {
+                alert_id: "a".into(),
+                alert_name: "n".into(),
+                count: 1,
+                first_at: 1,
+                last_at: 1,
+            },
+            IncidentEventType::SeverityUpgrade {
+                from: IncidentSeverity::P3,
+                to: IncidentSeverity::P1,
+                reason: "r".into(),
+            },
+            IncidentEventType::SeverityOverride {
+                from: IncidentSeverity::P3,
+                to: IncidentSeverity::P1,
+                user_id: "u".into(),
+            },
+            IncidentEventType::Acknowledged {
+                user_id: "u".into(),
+            },
+            IncidentEventType::Resolved { user_id: None },
+            IncidentEventType::Reopened {
+                user_id: "u".into(),
+                reason: "r".into(),
+            },
+            IncidentEventType::AckEndedByPageResolve {
+                user_id: "u".into(),
+            },
+            IncidentEventType::DimensionsUpgraded {
+                from_key: "a".into(),
+                to_key: "b".into(),
+            },
+            IncidentEventType::TitleChanged {
+                from: "a".into(),
+                to: "b".into(),
+                user_id: "u".into(),
+            },
+            IncidentEventType::AssignmentChanged {
+                from: None,
+                to: None,
+            },
+            IncidentEventType::Comment {
+                user_id: "u".into(),
+                comment: "c".into(),
+            },
+            IncidentEventType::AIAnalysisBegin,
+            IncidentEventType::AIAnalysisComplete,
+            IncidentEventType::AIAnalysisFailed {
+                reason: "r".into(),
+                trigger_type: AnalysisTriggerType::Manual,
+                error_details: None,
+            },
+            IncidentEventType::AIAnalysisCancelled { user_id: None },
+            IncidentEventType::AiAnalysisSteered {
+                run_id: "r".into(),
+                steer_id: "s".into(),
+                user_id: "u".into(),
+                kind: "message".into(),
+            },
+            IncidentEventType::AiAnalysisNeedsInput {
+                run_id: "r".into(),
+                question_id: "q".into(),
+                need: "n".into(),
+                question: "?".into(),
+                deadline_at: 1,
+            },
+        ];
+
+        let mut actual: Vec<String> = variants
+            .iter()
+            .map(|v| {
+                serde_json::to_value(v).unwrap()["type"]
+                    .as_str()
+                    .expect("every known variant serializes a string tag")
+                    .to_string()
+            })
+            .collect();
+        let mut expected: Vec<String> = IncidentEventType::KNOWN_TAGS
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        actual.sort();
+        expected.sort();
+        assert_eq!(
+            actual, expected,
+            "KNOWN_TAGS is out of sync with the enum variants"
+        );
+    }
+
+    /// Steering and question events serialize with their tag and round-trip to their own variant.
+    #[test]
+    fn sg5_sg42_steering_events_round_trip() {
+        use crate::meta::alerts::rca_steering::SteerKind;
+        let steered =
+            IncidentEvent::ai_analysis_steered("r1", "stg_x", "a.rao@acme.io", SteerKind::Answer);
+        let v = serde_json::to_value(&steered).unwrap();
+        assert_eq!(v["type"], "ai_analysis_steered");
+        assert_eq!(
+            v["data"],
+            serde_json::json!({"run_id": "r1", "steer_id": "stg_x",
+                               "user_id": "a.rao@acme.io", "kind": "answer"})
+        );
+        assert!(IncidentEventType::is_known_tag(&v));
+        let back: IncidentEvent = serde_json::from_value(v.clone()).unwrap();
+        assert!(matches!(
+            back.event_type,
+            IncidentEventType::AiAnalysisSteered { .. }
+        ));
+        assert_eq!(serde_json::to_value(&back).unwrap(), v);
+
+        let asked = IncidentEvent::ai_analysis_needs_input("r1", "call_7f", "pool size", "q?", 42);
+        let v = serde_json::to_value(&asked).unwrap();
+        assert_eq!(v["type"], "ai_analysis_needs_input");
+        assert_eq!(
+            v["data"],
+            serde_json::json!({"run_id": "r1", "question_id": "call_7f", "need": "pool size",
+                               "question": "q?", "deadline_at": 42})
+        );
+        assert!(IncidentEventType::is_known_tag(&v));
+        let back: IncidentEvent = serde_json::from_value(v.clone()).unwrap();
+        assert!(matches!(
+            back.event_type,
+            IncidentEventType::AiAnalysisNeedsInput { .. }
+        ));
+        assert_eq!(serde_json::to_value(&back).unwrap(), v);
+    }
+
+    /// Known variants must still win over the untagged catch-all.
+    #[test]
+    fn test_known_event_types_not_captured_as_unknown() {
+        let event = IncidentEvent {
+            timestamp: 5,
+            event_type: IncidentEventType::AIAnalysisCancelled {
+                user_id: Some("bob".into()),
+            },
+        };
+        let json = serde_json::to_value(&event).unwrap();
+        let roundtrip: IncidentEvent = serde_json::from_value(json).unwrap();
+        assert!(matches!(
+            roundtrip.event_type,
+            IncidentEventType::AIAnalysisCancelled { .. }
+        ));
+    }
 
     #[test]
     fn test_incident_event_serde_created() {
@@ -881,16 +1332,6 @@ mod tests {
     }
 
     #[test]
-    fn test_default_config() {
-        let config = IncidentCorrelationConfig::default();
-        assert!(!config.enabled);
-        assert_eq!(config.time_window_minutes, 60);
-        assert_eq!(config.min_alerts_for_incident, 1);
-        assert!(config.use_service_graph);
-        assert!(config.root_cause_detection);
-    }
-
-    #[test]
     fn test_incident_status_from_str_case_insensitive() {
         assert_eq!(
             "OPEN".parse::<IncidentStatus>().unwrap(),
@@ -984,7 +1425,6 @@ mod tests {
         assert!(topology.nodes.is_empty());
         assert!(topology.edges.is_empty());
         assert!(topology.related_incident_ids.is_empty());
-        assert!(topology.suggested_root_cause.is_none());
     }
 
     #[test]
@@ -1048,7 +1488,6 @@ mod tests {
             nodes: vec![node1, node2],
             edges: vec![edge],
             related_incident_ids: vec!["incident-1".to_string()],
-            suggested_root_cause: Some("High memory usage".to_string()),
         };
 
         assert_eq!(topology.nodes.len(), 2);
@@ -1056,7 +1495,6 @@ mod tests {
         assert_eq!(topology.nodes[0].alert_id, "alert_cpu_high");
         assert_eq!(topology.nodes[1].service_name, "database");
         assert_eq!(topology.related_incident_ids.len(), 1);
-        assert!(topology.suggested_root_cause.is_some());
     }
 
     #[test]
@@ -1099,48 +1537,6 @@ mod tests {
         assert_eq!(KeyType::from_stored("Secondary"), KeyType::Secondary);
         assert_eq!(KeyType::from_stored("AlertId"), KeyType::AlertId);
         assert_eq!(KeyType::from_stored("unknown"), KeyType::AlertId);
-    }
-
-    #[test]
-    fn test_key_type_can_upgrade_alert_id_to_secondary() {
-        assert!(KeyType::AlertId.can_upgrade_to(KeyType::Secondary));
-    }
-
-    #[test]
-    fn test_key_type_can_upgrade_alert_id_to_primary() {
-        assert!(KeyType::AlertId.can_upgrade_to(KeyType::Primary));
-    }
-
-    #[test]
-    fn test_key_type_can_upgrade_secondary_to_primary() {
-        assert!(KeyType::Secondary.can_upgrade_to(KeyType::Primary));
-    }
-
-    #[test]
-    fn test_key_type_can_upgrade_same_level_secondary() {
-        // Same level upgrades allowed (dimension refinement)
-        assert!(KeyType::Secondary.can_upgrade_to(KeyType::Secondary));
-    }
-
-    #[test]
-    fn test_key_type_can_upgrade_same_level_primary() {
-        // Same level upgrades allowed (dimension refinement)
-        assert!(KeyType::Primary.can_upgrade_to(KeyType::Primary));
-    }
-
-    #[test]
-    fn test_key_type_cannot_downgrade_primary_to_secondary() {
-        assert!(!KeyType::Primary.can_upgrade_to(KeyType::Secondary));
-    }
-
-    #[test]
-    fn test_key_type_cannot_downgrade_primary_to_alert_id() {
-        assert!(!KeyType::Primary.can_upgrade_to(KeyType::AlertId));
-    }
-
-    #[test]
-    fn test_key_type_cannot_downgrade_secondary_to_alert_id() {
-        assert!(!KeyType::Secondary.can_upgrade_to(KeyType::AlertId));
     }
 
     // ========== DimensionRelationship Tests ==========
@@ -1391,14 +1787,14 @@ mod tests {
     #[test]
     fn test_correlation_reason_try_from() {
         assert_eq!(
-            CorrelationReason::try_from("service_discovery").unwrap(),
+            "service_discovery".parse::<CorrelationReason>().unwrap(),
             CorrelationReason::ServiceDiscovery
         );
         assert_eq!(
-            CorrelationReason::try_from("PRIMARY_MATCH").unwrap(),
+            "PRIMARY_MATCH".parse::<CorrelationReason>().unwrap(),
             CorrelationReason::PrimaryMatch
         );
-        assert!(CorrelationReason::try_from("bad_value").is_err());
+        assert!("bad_value".parse::<CorrelationReason>().is_err());
     }
 
     // ── KeyType ───────────────────────────────────────────────────────────────
@@ -1476,11 +1872,17 @@ mod tests {
             alert_count: 1,
             title,
             assigned_to,
+            acknowledged_by: None,
+            acknowledged_at: None,
             created_at: 1000,
             updated_at: 2000,
             group_values: serde_json::Value::Null,
             key_type: KeyType::default(),
             topology_context,
+            muted_by_downtime_id: None,
+            rca: None,
+            rca_off_reason: None,
+            alert_groups: None,
         }
     }
 
@@ -1493,6 +1895,21 @@ mod tests {
         assert!(!obj.contains_key("title"));
         assert!(!obj.contains_key("assigned_to"));
         assert!(!obj.contains_key("topology_context"));
+        assert!(!obj.contains_key("acknowledged_by"));
+        assert!(!obj.contains_key("acknowledged_at"));
+        assert!(!obj.contains_key("muted_by_downtime_id"));
+    }
+
+    #[test]
+    fn a_muted_incident_names_its_downtime_and_old_rows_read_unmuted() {
+        let mut incident = make_incident(None, None, None, None);
+        incident.muted_by_downtime_id = Some("2f9K".to_string());
+        let json = serde_json::to_value(&incident).unwrap();
+        assert_eq!(json["muted_by_downtime_id"], "2f9K");
+        let mut old = json.as_object().unwrap().clone();
+        old.remove("muted_by_downtime_id");
+        let back: Incident = serde_json::from_value(serde_json::Value::Object(old)).unwrap();
+        assert_eq!(back.muted_by_downtime_id, None);
     }
 
     #[test]
@@ -1510,6 +1927,20 @@ mod tests {
         assert!(obj.contains_key("title"));
         assert_eq!(obj["title"], serde_json::json!("High CPU"));
         assert!(obj.contains_key("assigned_to"));
+    }
+
+    #[test]
+    fn test_incident_acknowledged_by_at_present_in_json() {
+        let mut incident = make_incident(None, None, None, None);
+        incident.acknowledged_by = Some("user@example.com".to_string());
+        incident.acknowledged_at = Some(1500);
+        let json = serde_json::to_value(&incident).unwrap();
+        let obj = json.as_object().unwrap();
+        assert_eq!(
+            obj["acknowledged_by"],
+            serde_json::json!("user@example.com")
+        );
+        assert_eq!(obj["acknowledged_at"], serde_json::json!(1500_i64));
     }
 
     #[test]
@@ -1699,26 +2130,6 @@ mod tests {
     }
 
     #[test]
-    fn test_default_time_window() {
-        assert_eq!(default_time_window(), 60);
-    }
-
-    #[test]
-    fn test_default_min_alerts() {
-        assert_eq!(default_min_alerts(), 1);
-    }
-
-    #[test]
-    fn test_default_upgrade_window() {
-        assert_eq!(default_upgrade_window(), 30);
-    }
-
-    #[test]
-    fn test_default_true() {
-        assert!(default_true());
-    }
-
-    #[test]
     fn test_incident_event_factory_resolved_with_user() {
         let event = IncidentEvent::resolved(Some("user@test.com".to_string()));
         assert!(event.timestamp > 0);
@@ -1735,6 +2146,19 @@ mod tests {
             event.event_type,
             IncidentEventType::Resolved { user_id: None }
         ));
+    }
+
+    #[test]
+    fn test_topology_with_pre_run_report_keys_decodes_without_owning_them() {
+        // `update_topology` carries the pre-run report keys over; the struct never writes them.
+        let json = r#"{"nodes":[],"edges":[],"related_incident_ids":[],
+            "suggested_root_cause":"legacy report",
+            "previous_analyses":[{"content":"older","archived_at":1}]}"#;
+        let t: IncidentTopology = serde_json::from_str(json).unwrap();
+        assert!(t.nodes.is_empty());
+        let back = serde_json::to_value(&t).unwrap();
+        assert!(back.get("suggested_root_cause").is_none());
+        assert!(back.get("previous_analyses").is_none());
     }
 
     #[test]
@@ -1755,5 +2179,112 @@ mod tests {
             event.event_type,
             IncidentEventType::AIAnalysisComplete
         ));
+    }
+
+    #[test]
+    fn test_alert_kind_serde_and_stored() {
+        assert_eq!(
+            serde_json::to_string(&AlertKind::External).unwrap(),
+            "\"external\""
+        );
+        assert_eq!(AlertKind::from_stored("external"), AlertKind::External);
+        assert_eq!(AlertKind::from_stored("internal"), AlertKind::Internal);
+        assert_eq!(AlertKind::from_stored("garbage"), AlertKind::Internal); // safe default
+        assert_eq!(AlertKind::External.as_str(), "external");
+    }
+
+    #[test]
+    fn test_incident_alert_external_fields_serde() {
+        let alert = IncidentAlert {
+            incident_id: "inc1".to_string(),
+            alert_id: "ext1".to_string(),
+            alert_name: "External Alert".to_string(),
+            alert_kind: AlertKind::External,
+            alert_fired_at: 1000,
+            correlation_reason: CorrelationReason::AlertId,
+            created_at: 1000,
+            source_url: Some("https://example.com/alert/1".to_string()),
+            labels: Some(std::collections::HashMap::from([(
+                "service".to_string(),
+                "checkout".to_string(),
+            )])),
+            detected_source: Some("pagerduty".to_string()),
+        };
+
+        let json = serde_json::to_value(&alert).unwrap();
+        assert_eq!(json["alert_kind"], "external");
+        assert_eq!(json["source_url"], "https://example.com/alert/1");
+        assert_eq!(json["detected_source"], "pagerduty");
+
+        let round_tripped: IncidentAlert = serde_json::from_value(json).unwrap();
+        assert_eq!(round_tripped.alert_kind, AlertKind::External);
+        assert_eq!(
+            round_tripped.source_url,
+            Some("https://example.com/alert/1".to_string())
+        );
+    }
+
+    #[test]
+    fn test_incident_alert_legacy_json_defaults_to_internal() {
+        // Legacy stored/older payloads have no alert_kind or external fields at all.
+        let legacy_json = serde_json::json!({
+            "incident_id": "inc1",
+            "alert_id": "alert1",
+            "alert_name": "My Alert",
+            "alert_fired_at": 1000,
+            "correlation_reason": "alert_id",
+            "created_at": 1000,
+        });
+
+        let alert: IncidentAlert = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(alert.alert_kind, AlertKind::Internal);
+        assert_eq!(alert.source_url, None);
+        assert_eq!(alert.labels, None);
+        assert_eq!(alert.detected_source, None);
+    }
+
+    #[test]
+    fn test_external_alert_status_serde() {
+        assert_eq!(
+            serde_json::to_string(&ExternalAlertStatus::Firing).unwrap(),
+            "\"firing\""
+        );
+        let s: ExternalAlertStatus = serde_json::from_str("\"resolved\"").unwrap();
+        assert_eq!(s, ExternalAlertStatus::Resolved);
+    }
+
+    #[test]
+    fn test_map_external_severity() {
+        assert_eq!(map_external_severity("critical"), IncidentSeverity::P1);
+        assert_eq!(map_external_severity("CRITICAL"), IncidentSeverity::P1);
+        assert_eq!(map_external_severity("error"), IncidentSeverity::P2);
+        assert_eq!(map_external_severity("warning"), IncidentSeverity::P3);
+        assert_eq!(map_external_severity("info"), IncidentSeverity::P4);
+        assert_eq!(map_external_severity("p2"), IncidentSeverity::P2);
+        assert_eq!(
+            map_external_severity("unknown-things"),
+            IncidentSeverity::P3
+        ); // default
+    }
+
+    #[test]
+    fn test_external_alert_event_serde_roundtrip() {
+        let ev = ExternalAlertEvent {
+            status: ExternalAlertStatus::Firing,
+            dedup_key: "abc123".into(),
+            title: "High CPU".into(),
+            severity: IncidentSeverity::P1,
+            labels: std::collections::HashMap::from([(
+                "namespace".to_string(),
+                "prod".to_string(),
+            )]),
+            event_ts: 1_722_300_000_000_000,
+            source_url: Some("https://grafana.example/alerting/x".into()),
+            raw: serde_json::json!({"k": "v"}),
+        };
+        let json = serde_json::to_string(&ev).unwrap();
+        let back: ExternalAlertEvent = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.dedup_key, "abc123");
+        assert_eq!(back.severity, IncidentSeverity::P1);
     }
 }

@@ -1,6 +1,11 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import i18nInstance from "@/locales";
 import { ref, reactive, nextTick } from "vue";
 import { usePanelEditor } from "./usePanelEditor";
+import {
+  LIVE_PREVIEW_DEBOUNCE_MS,
+  usePanelLivePreview,
+} from "@/composables/dashboard/usePanelLivePreview";
 
 // Mock vuex store
 vi.mock("vuex", () => ({
@@ -18,7 +23,7 @@ vi.mock("@/utils/dashboard/checkConfigChangeApiCall", () => ({
   checkIfConfigChangeRequiredApiCallOrNot: vi.fn().mockReturnValue(false),
 }));
 
-vi.mock("@/utils/zincutils", () => ({
+vi.mock("@/utils/queryUtils", () => ({
   processQueryMetadataErrors: vi.fn().mockReturnValue(""),
 }));
 
@@ -46,6 +51,7 @@ describe("usePanelEditor", () => {
         queries: [
           {
             query: "SELECT * FROM logs",
+            vrlFunctionFieldList: [],
             customQuery: false,
             fields: {
               stream: "logs",
@@ -73,6 +79,10 @@ describe("usePanelEditor", () => {
         isConfigPanelOpen: false,
       },
       meta: {
+        queryFields: {} as Record<
+          number,
+          { customQueryFields: any[]; vrlFunctionFieldList: any[] }
+        >,
         dateTime: {
           start_time: new Date("2024-01-01T00:00:00Z"),
           end_time: new Date("2024-01-02T00:00:00Z"),
@@ -89,6 +99,7 @@ describe("usePanelEditor", () => {
 
     options = {
       pageType: "dashboard" as const,
+      t: (i18nInstance.global as any).t,
       config: {
         showQueryEditor: true,
         showQueryBuilder: true,
@@ -386,12 +397,8 @@ describe("usePanelEditor", () => {
   describe("updateVrlFunctionFieldList", () => {
     it("should filter out alias fields and update vrlFunctionFieldList", () => {
       // Setup with x and y fields that have aliases
-      dashboardPanelData.data.queries[0].fields.x = [
-        { alias: "timestamp", isDerived: false },
-      ];
-      dashboardPanelData.data.queries[0].fields.y = [
-        { alias: "count", isDerived: false },
-      ];
+      dashboardPanelData.data.queries[0].fields.x = [{ alias: "timestamp", isDerived: false }];
+      dashboardPanelData.data.queries[0].fields.y = [{ alias: "count", isDerived: false }];
       dashboardPanelData.data.queries[0].customQuery = false;
 
       const { updateVrlFunctionFieldList } = usePanelEditor(options);
@@ -405,8 +412,50 @@ describe("usePanelEditor", () => {
       ]);
     });
 
+    it("does not list a removed axis field as a function field when results arrive late", async () => {
+      dashboardPanelData.data.queries[0].fields.x = [{ alias: "x_axis_1", isDerived: false }];
+      dashboardPanelData.data.queries[0].fields.y = [{ alias: "y_axis_1", isDerived: false }];
+      const { updateVrlFunctionFieldList, initChartData } = usePanelEditor(options);
+      initChartData();
+      await nextTick();
+
+      dashboardPanelData.data.queries[0].fields.y = [];
+      updateVrlFunctionFieldList(["x_axis_1", "y_axis_1", "vrlField"]);
+
+      expect(dashboardPanelData.meta.stream.vrlFunctionFieldList).toEqual([
+        { name: "vrlField", type: "Utf8" },
+      ]);
+    });
+
+    it("does not list a builder box plot's statistic columns as function fields", () => {
+      dashboardPanelData.data.type = "boxplot";
+      dashboardPanelData.data.queries[0].customQuery = false;
+      dashboardPanelData.data.queries[0].fields.x = [{ alias: "x_axis_1", isDerived: false }];
+      dashboardPanelData.data.queries[0].fields.y = [{ alias: "y_axis_1", isDerived: false }];
+
+      const { updateVrlFunctionFieldList } = usePanelEditor(options);
+      updateVrlFunctionFieldList([
+        "x_axis_1",
+        "y_axis_1_min",
+        "y_axis_1_q1",
+        "y_axis_1_median",
+        "y_axis_1_q3",
+        "y_axis_1_max",
+        "y_axis_1_count",
+        "vrlField",
+      ]);
+
+      expect(dashboardPanelData.meta.stream.vrlFunctionFieldList).toEqual([
+        { name: "vrlField", type: "Utf8" },
+      ]);
+    });
+
     it("should filter out customQueryFields", () => {
-      dashboardPanelData.meta.stream.customQueryFields = [{ name: "customField" }];
+      // customQueryFields are read from the per-query cache (meta.queryFields)
+      dashboardPanelData.meta.queryFields[0] = {
+        customQueryFields: [{ name: "customField" }],
+        vrlFunctionFieldList: [],
+      };
       dashboardPanelData.data.queries[0].customQuery = true;
 
       const { updateVrlFunctionFieldList } = usePanelEditor(options);
@@ -428,9 +477,7 @@ describe("usePanelEditor", () => {
     });
 
     it("should be case insensitive when filtering aliases", () => {
-      dashboardPanelData.data.queries[0].fields.x = [
-        { alias: "Timestamp", isDerived: false },
-      ];
+      dashboardPanelData.data.queries[0].fields.x = [{ alias: "Timestamp", isDerived: false }];
       dashboardPanelData.data.queries[0].customQuery = false;
 
       const { updateVrlFunctionFieldList } = usePanelEditor(options);
@@ -516,12 +563,8 @@ describe("usePanelEditor", () => {
     });
 
     it("should NOT filter out derived fields (isDerived: true)", () => {
-      dashboardPanelData.data.queries[0].fields.x = [
-        { alias: "derivedField", isDerived: true },
-      ];
-      dashboardPanelData.data.queries[0].fields.y = [
-        { alias: "normalField", isDerived: false },
-      ];
+      dashboardPanelData.data.queries[0].fields.x = [{ alias: "derivedField", isDerived: true }];
+      dashboardPanelData.data.queries[0].fields.y = [{ alias: "normalField", isDerived: false }];
       dashboardPanelData.data.queries[0].customQuery = false;
 
       const { updateVrlFunctionFieldList } = usePanelEditor(options);
@@ -554,9 +597,7 @@ describe("usePanelEditor", () => {
     });
 
     it("should filter out z-axis fields", () => {
-      dashboardPanelData.data.queries[0].fields.z = [
-        { alias: "z_value", isDerived: false },
-      ];
+      dashboardPanelData.data.queries[0].fields.z = [{ alias: "z_value", isDerived: false }];
       dashboardPanelData.data.queries[0].customQuery = false;
 
       const { updateVrlFunctionFieldList } = usePanelEditor(options);
@@ -589,23 +630,96 @@ describe("usePanelEditor", () => {
       ]);
     });
 
-    it("should skip filtering when customQuery is true", () => {
-      // With customQuery=true, x/y/z/breakdown aliases should NOT be filtered
-      dashboardPanelData.data.queries[0].fields.x = [
-        { alias: "timestamp", isDerived: false },
-      ];
+    it("should filter axis aliases even when customQuery is true", () => {
+      // Axis field aliases (x/y/z/breakdown) are always filtered, in both
+      // builder and custom mode.
+      dashboardPanelData.data.queries[0].fields.x = [{ alias: "timestamp", isDerived: false }];
       dashboardPanelData.data.queries[0].customQuery = true;
-      dashboardPanelData.meta.stream.customQueryFields = [];
+      dashboardPanelData.meta.queryFields[0] = {
+        customQueryFields: [],
+        vrlFunctionFieldList: [],
+      };
 
       const { updateVrlFunctionFieldList } = usePanelEditor(options);
 
       const fieldList = ["timestamp", "otherField"];
       updateVrlFunctionFieldList(fieldList);
 
-      // Both fields should remain since customQuery is true
+      // The axis alias "timestamp" is filtered out; only "otherField" remains.
       expect(dashboardPanelData.meta.stream.vrlFunctionFieldList).toEqual([
-        { name: "timestamp", type: "Utf8" },
         { name: "otherField", type: "Utf8" },
+      ]);
+    });
+
+    it("should accept per-query field payload and store per-query VRL fields", () => {
+      dashboardPanelData.data.queries.push({
+        query: "SELECT * FROM logs_2",
+        vrlFunctionFieldList: [],
+        customQuery: false,
+        fields: {
+          stream: "logs",
+          stream_type: "logs",
+          x: [{ alias: "x_alias_q2", isDerived: false }],
+          y: [],
+          z: [],
+          breakdown: [],
+          filter: { conditions: [] },
+        },
+      });
+
+      dashboardPanelData.data.queries[0].fields.x = [{ alias: "x_alias_q1", isDerived: false }];
+
+      const { updateVrlFunctionFieldList } = usePanelEditor(options);
+
+      updateVrlFunctionFieldList([
+        ["x_alias_q1", "q1_vrl"],
+        ["x_alias_q2", "q2_vrl"],
+      ]);
+
+      // Per-query VRL fields are stored in the meta.queryFields cache.
+      expect(dashboardPanelData.meta.queryFields[0].vrlFunctionFieldList).toEqual([
+        { name: "q1_vrl", type: "Utf8" },
+      ]);
+      expect(dashboardPanelData.meta.queryFields[1].vrlFunctionFieldList).toEqual([
+        { name: "q2_vrl", type: "Utf8" },
+      ]);
+      expect(dashboardPanelData.meta.stream.vrlFunctionFieldList).toEqual([
+        { name: "q1_vrl", type: "Utf8" },
+      ]);
+    });
+
+    it("should sync meta VRL fields when current query tab changes", async () => {
+      // The currentQueryIndex watcher restores the active query's VRL field
+      // list from data.queries[index].vrlFunctionFieldList into meta.stream.
+      dashboardPanelData.data.queries.push({
+        query: "SELECT * FROM logs_2",
+        vrlFunctionFieldList: [{ name: "q2_vrl", type: "Utf8" }],
+        customQuery: false,
+        fields: {
+          stream: "logs",
+          stream_type: "logs",
+          x: [],
+          y: [],
+          z: [],
+          breakdown: [],
+          filter: { conditions: [] },
+        },
+      });
+      dashboardPanelData.data.queries[0].vrlFunctionFieldList = [{ name: "q1_vrl", type: "Utf8" }];
+
+      const { updateVrlFunctionFieldList } = usePanelEditor(options);
+
+      updateVrlFunctionFieldList([["q1_vrl"], ["q2_vrl"]]);
+
+      expect(dashboardPanelData.meta.stream.vrlFunctionFieldList).toEqual([
+        { name: "q1_vrl", type: "Utf8" },
+      ]);
+
+      dashboardPanelData.layout.currentQueryIndex = 1;
+      await nextTick();
+
+      expect(dashboardPanelData.meta.stream.vrlFunctionFieldList).toEqual([
+        { name: "q2_vrl", type: "Utf8" },
       ]);
     });
   });
@@ -625,6 +739,121 @@ describe("usePanelEditor", () => {
       const { isOutDated } = usePanelEditor(options);
 
       expect(isOutDated.value).toBe(false);
+    });
+  });
+
+  describe("reportValidationErrors", () => {
+    it("lists the errors without touching the chart", () => {
+      const { reportValidationErrors, errorData, chartData } = usePanelEditor(options);
+      reportValidationErrors(["Filter on level needs a value"]);
+      expect(errorData.errors).toEqual(["Filter on level needs a value"]);
+      expect(chartData.value).toBeUndefined();
+    });
+  });
+
+  describe("held queries (typed text waiting for Apply)", () => {
+    const typeIntoQuery = () => {
+      dashboardPanelData.data.queries[0].customQuery = true;
+      dashboardPanelData.data.queries[0].query = "SELECT * FROM logs WHERE";
+    };
+
+    it("initChartData keeps the last-run queries when asked", async () => {
+      const { chartData, initChartData } = usePanelEditor(options);
+      initChartData();
+      await nextTick();
+      typeIntoQuery();
+      dashboardPanelData.data.description = "edited";
+
+      initChartData(undefined, { keepQueries: true });
+      await nextTick();
+
+      expect(chartData.value?.queries[0].query).toBe("SELECT * FROM logs");
+      expect(chartData.value?.description).toBe("edited");
+    });
+
+    it("a chart type change keeps the last-run queries while holdQueries is on", async () => {
+      const { chartData, initChartData } = usePanelEditor({ ...options, holdQueries: () => true });
+      initChartData();
+      await nextTick();
+      typeIntoQuery();
+
+      dashboardPanelData.data.type = "bar";
+      await nextTick();
+      await nextTick();
+
+      expect(chartData.value?.type).toBe("bar");
+      expect(chartData.value?.queries[0].query).toBe("SELECT * FROM logs");
+    });
+
+    it("a chart type change takes the current queries when nothing is held", async () => {
+      const { chartData, initChartData } = usePanelEditor(options);
+      initChartData();
+      await nextTick();
+      dashboardPanelData.data.queries[0].query = "SELECT count(*) FROM logs";
+
+      dashboardPanelData.data.type = "bar";
+      await nextTick();
+      await nextTick();
+
+      expect(chartData.value?.queries[0].query).toBe("SELECT count(*) FROM logs");
+    });
+  });
+
+  describe("with the dashboard live preview", () => {
+    const setupLive = () => {
+      const editor = usePanelEditor({ ...options, holdQueries: () => live.isTypedPending.value });
+      const live = usePanelLivePreview({
+        panel: () => dashboardPanelData.data,
+        applied: () => editor.chartData.value,
+        liveVariables: () => [],
+        committedVariables: () => [],
+        isBuilderValid: () => true,
+        isLoading: ref(false),
+        run: () => editor.initChartData(),
+        isOverlayOpen: () => false,
+      });
+      return { editor, live };
+    };
+
+    beforeEach(() => {
+      vi.useFakeTimers();
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it("pushes a builder edit to the chart after the debounce", async () => {
+      const { editor, live } = setupLive();
+      editor.initChartData();
+      await nextTick();
+      live.arm();
+
+      dashboardPanelData.data.queries[0].query = "SELECT count(*) FROM logs";
+      await nextTick();
+      expect(editor.chartData.value?.queries[0].query).toBe("SELECT * FROM logs");
+      vi.advanceTimersByTime(LIVE_PREVIEW_DEBOUNCE_MS);
+      expect(editor.chartData.value?.queries[0].query).toBe("SELECT count(*) FROM logs");
+    });
+
+    it("never sends another tab's typed text with a builder edit", async () => {
+      dashboardPanelData.data.queries.push({
+        ...JSON.parse(JSON.stringify(dashboardPanelData.data.queries[0])),
+        customQuery: true,
+        query: "SELECT 1",
+      });
+      const { editor, live } = setupLive();
+      editor.initChartData();
+      await nextTick();
+      live.arm();
+
+      dashboardPanelData.data.queries[1].query = "SELECT * FROM logs WHERE";
+      dashboardPanelData.data.queries[0].query = "SELECT count(*) FROM logs";
+      await nextTick();
+      vi.advanceTimersByTime(LIVE_PREVIEW_DEBOUNCE_MS * 2);
+
+      expect(editor.chartData.value?.queries[1].query).toBe("SELECT 1");
+      expect(live.isPending.value).toBe(true);
     });
   });
 
@@ -662,6 +891,17 @@ describe("usePanelEditor", () => {
       runQuery();
 
       expect(mockUpdateCommittedVariables).toHaveBeenCalled();
+    });
+
+    it("reports a turned-on sparkline as pending until the panel runs", () => {
+      const { runQuery, sparklinePendingApply } = usePanelEditor(options);
+      expect(sparklinePendingApply.value).toBe(false);
+
+      dashboardPanelData.data.config.sparkline = { enabled: true };
+      expect(sparklinePendingApply.value).toBe(true);
+
+      runQuery();
+      expect(sparklinePendingApply.value).toBe(false);
     });
   });
 
@@ -723,7 +963,7 @@ describe("usePanelEditor", () => {
   describe("handleResultMetadataUpdate", () => {
     it("should process metadata and update maxQueryRangeWarning", async () => {
       const { handleResultMetadataUpdate, maxQueryRangeWarning } = usePanelEditor(options);
-      const { processQueryMetadataErrors } = await import("@/utils/zincutils");
+      const { processQueryMetadataErrors } = await import("@/utils/queryUtils");
 
       (processQueryMetadataErrors as any).mockReturnValue("Max query range warning");
 
@@ -814,12 +1054,8 @@ describe("usePanelEditor", () => {
 
       updateDateTime(newDateTime);
 
-      expect(dashboardPanelData.meta.dateTime.start_time).toEqual(
-        new Date("2024-02-01T00:00:00Z")
-      );
-      expect(dashboardPanelData.meta.dateTime.end_time).toEqual(
-        new Date("2024-02-02T00:00:00Z")
-      );
+      expect(dashboardPanelData.meta.dateTime.start_time).toEqual(new Date("2024-02-01T00:00:00Z"));
+      expect(dashboardPanelData.meta.dateTime.end_time).toEqual(new Date("2024-02-02T00:00:00Z"));
     });
 
     it("should handle string timestamps", () => {
@@ -923,8 +1159,7 @@ describe("usePanelEditor", () => {
     });
 
     it("should handle runQuery followed by error handling", () => {
-      const { runQuery, handleChartApiError, chartData, errorMessage } =
-        usePanelEditor(options);
+      const { runQuery, handleChartApiError, chartData, errorMessage } = usePanelEditor(options);
 
       // Run query
       runQuery();
@@ -1066,9 +1301,7 @@ describe("usePanelEditor", () => {
       const { runQuery } = usePanelEditor(options);
       runQuery();
 
-      expect(dashboardPanelData.meta.dateTime.start_time).toEqual(
-        new Date("2024-03-01")
-      );
+      expect(dashboardPanelData.meta.dateTime.start_time).toEqual(new Date("2024-03-01"));
     });
   });
 

@@ -18,16 +18,16 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 <!-- eslint-disable vue/attribute-hyphenation -->
 <template>
   <div
+    class="h-full w-full"
     data-test="chart-renderer"
     ref="chartRef"
     id="chart"
     @mouseover="handleMouseOver"
     @mouseleave="handleMouseLeave"
-    style="height: 100%; width: 100%"
   ></div>
 </template>
 
-<script>
+<script lang="ts">
 import {
   defineComponent,
   ref,
@@ -36,8 +36,11 @@ import {
   onUnmounted,
   nextTick,
   inject,
+  type PropType,
+  type Ref,
 } from "vue";
 import * as echarts from "echarts";
+import { useI18nTyped } from "@/types/i18n";
 
 // Import all components and renderers once for generic usage
 import {
@@ -51,8 +54,15 @@ import {
 import { CanvasRenderer, SVGRenderer } from "echarts/renderers";
 
 import DOMPurify from "dompurify";
+import { withChartFont } from "@/utils/fonts";
+import { useTheme } from "@/composables/useTheme";
+import { getColorPalette } from "@/utils/dashboard/colorPalette";
 
-// Register necessary components
+// Register necessary components.
+// echarts' subpath type decls (echarts/components, echarts/renderers) resolve to
+// a separate copy of EChartsExtensionInstaller than the full "echarts" package,
+// so these installers are structurally incompatible only at the type level —
+// cast at this 3rd-party boundary to the exact param type of echarts.use.
 echarts.use([
   TitleComponent,
   TooltipComponent,
@@ -62,7 +72,19 @@ echarts.use([
   DataZoomComponent,
   CanvasRenderer,
   SVGRenderer,
-]);
+] as unknown as Parameters<typeof echarts.use>[0]);
+
+// Custom-chart option object. It is user-authored ECharts config that may carry
+// callbacks and an `o2_events` map, so its shape is intentionally open.
+type CustomChartData = Record<string, unknown> & {
+  extras?: { panelId?: string | number };
+  o2_events?: Record<string, (params: echarts.ECElementEvent, chart: echarts.EChartsType) => void>;
+};
+
+// Injected cross-panel hover state (provided by the dashboard grid).
+interface HoveredSeriesState {
+  panelId: string | number | undefined;
+}
 
 export default defineComponent({
   name: "CustomChartRenderer",
@@ -70,7 +92,7 @@ export default defineComponent({
   props: {
     data: {
       required: true,
-      type: Object,
+      type: Object as PropType<CustomChartData>,
       default: () => ({}),
     },
     renderType: {
@@ -83,39 +105,19 @@ export default defineComponent({
     },
   },
   setup(props, { emit }) {
-    const chartRef = ref(null);
-    let chart = null;
+    // The declared events are string-named, but existing runtime call sites emit
+    // an error-payload object as the first arg (a long-standing shape this typing
+    // conversion must preserve). Cast the payload to emit's event-name param type.
+    type EmitEvent = Parameters<typeof emit>[0];
 
-    const hoveredSeriesState = inject("hoveredSeriesState", null);
-    const convertStringToFunction = (obj) => {
-      if (typeof obj === "string" && obj.startsWith("function")) {
-        try {
-          return new Function(`return ${obj}`)(); // Convert string to function
-        } catch (error) {
-          emit({
-            message: `Error while executing the code: ${error.message}`,
-            code: "",
-          });
-        }
-      }
+    const { t } = useI18nTyped();
+    const chartRef: Ref<HTMLElement | null> = ref(null);
+    let chart: echarts.EChartsType | null = null;
+    let chartDark: boolean | null = null;
+    const { isDark } = useTheme();
 
-      if (Array.isArray(obj)) {
-        return obj.map((item) => convertStringToFunction(item)); // Recursively handle arrays
-      }
-
-      if (typeof obj === "object" && obj !== null) {
-        const result = {};
-        for (const key in obj) {
-          if (obj.hasOwnProperty(key)) {
-            result[key] = convertStringToFunction(obj[key]); // Recursively handle object properties
-          }
-        }
-        return result;
-      }
-
-      return obj; // If it's not a function string or an object, return it as is
-    };
-    function deepSanitize(obj) {
+    const hoveredSeriesState = inject<HoveredSeriesState | null>("hoveredSeriesState", null);
+    function deepSanitize(obj: unknown): unknown {
       if (typeof obj === "string") {
         return DOMPurify.sanitize(obj);
       } else if (Array.isArray(obj)) {
@@ -131,39 +133,79 @@ export default defineComponent({
     const initChart = async () => {
       if (!chartRef.value) return;
 
-      const echartsGL = await import("echarts-gl");
+      await import("echarts-gl");
+      // The component can unmount while echarts-gl loads, nulling the ref.
+      if (!chartRef.value) return;
 
-      // Initialize chart if it doesn't exist, otherwise reuse existing instance
+      const dark = isDark.value;
+      // ECharts fixes the theme at init, so a theme change needs a fresh instance.
+      if (chart && chartDark !== dark) {
+        chart.dispose();
+        chart = null;
+      }
       if (!chart) {
-        chart = echarts.init(chartRef.value, undefined, {
+        chart = echarts.init(chartRef.value, dark ? "dark" : undefined, {
           renderer: "canvas",
         });
+        chartDark = dark;
+        if (chartRef.value.clientWidth === 0 || chartRef.value.clientHeight === 0) {
+          reinitWhenSized();
+        }
       } else {
         // Clear previous chart data to prevent overlay of old and new charts
         chart.clear();
       }
 
       try {
-        const convertedData = convertStringToFunction(props.data);
-        const safeChartOptions = deepSanitize(convertedData);
-        chart.setOption(safeChartOptions);
+        const safeChartOptions = deepSanitize(props.data) as CustomChartData;
+        const unset = (key: string) =>
+          safeChartOptions[key] === null || safeChartOptions[key] === undefined;
+        // ECharts' dark theme brings an opaque background and its own series palette; use the panel's instead.
+        const themedOptions = dark
+          ? {
+              ...safeChartOptions,
+              ...(unset("backgroundColor") && { backgroundColor: "transparent" }),
+              ...(unset("color") && { color: getColorPalette() }),
+            }
+          : safeChartOptions;
+        chart.setOption(withChartFont(themedOptions));
 
-        if (convertedData.o2_events) {
+        const o2Events = props.data.o2_events;
+        if (o2Events) {
+          const boundChart = chart;
           // Add event listeners for custom interactions
-          for (const event in convertedData.o2_events) {
+          for (const event in o2Events) {
+            if (typeof o2Events[event] !== "function") continue;
             chart.off(event);
             chart.on(event, (params) =>
-              convertedData.o2_events[event](params, chart),
+              o2Events[event](params as echarts.ECElementEvent, boundChart),
             );
           }
         }
       } catch (e) {
         emit({
-          message: "Error while executing the code",
+          message: t("dashboard.customChartRenderer.errorExecutingCode"),
           code: "",
-        });
+        } as unknown as EmitEvent);
       }
     };
+
+    // An instance created at zero size keeps zero-width canvases that resize() cannot repair.
+    let zeroSizeReinitObserver: ResizeObserver | null = null;
+    function reinitWhenSized() {
+      if (!chartRef.value || zeroSizeReinitObserver) return;
+      zeroSizeReinitObserver = new ResizeObserver(() => {
+        const el = chartRef.value;
+        if (el && (el.clientWidth === 0 || el.clientHeight === 0)) return;
+        zeroSizeReinitObserver?.disconnect();
+        zeroSizeReinitObserver = null;
+        if (!el) return;
+        chart?.dispose();
+        chart = null;
+        initChart();
+      });
+      zeroSizeReinitObserver.observe(chartRef.value);
+    }
 
     const handleResize = async () => {
       await nextTick();
@@ -171,8 +213,7 @@ export default defineComponent({
     };
 
     const handleMouseOver = () => {
-      if (hoveredSeriesState)
-        hoveredSeriesState.panelId = props.data.extras?.panelId;
+      if (hoveredSeriesState) hoveredSeriesState.panelId = props.data.extras?.panelId;
     };
 
     const handleMouseLeave = () => {
@@ -192,9 +233,13 @@ export default defineComponent({
       },
       { deep: true },
     );
+    watch(isDark, () => initChart());
 
     onUnmounted(() => {
+      zeroSizeReinitObserver?.disconnect();
+      zeroSizeReinitObserver = null;
       chart?.dispose();
+      chart = null;
       window.removeEventListener("resize", handleResize);
     });
 

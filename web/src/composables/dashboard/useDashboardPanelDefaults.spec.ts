@@ -63,12 +63,22 @@ describe("getDefaultDashboardPanelData", () => {
       expect(fields.z).toEqual([]);
       expect(fields.breakdown).toEqual([]);
     });
+
+    it("initializes per-query vrlFunctionFieldList as empty array", () => {
+      const { data } = getDefaultDashboardPanelData(makeStore());
+      expect(data.queries[0].vrlFunctionFieldList).toEqual([]);
+    });
   });
 
   describe("config section", () => {
     it("sets table_pagination to false", () => {
       const { data } = getDefaultDashboardPanelData(makeStore());
       expect(data.config.table_pagination).toBe(false);
+    });
+
+    it("sets table_expandable_rows to false", () => {
+      const { data } = getDefaultDashboardPanelData(makeStore());
+      expect(data.config.table_expandable_rows).toBe(false);
     });
 
     it("sets table_pagination_rows_per_page to null", () => {

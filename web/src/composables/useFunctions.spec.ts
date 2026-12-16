@@ -29,15 +29,14 @@ vi.mock("vuex", () => ({
   useStore: () => mockStore,
 }));
 
-vi.mock("quasar", () => ({
-  useQuasar: vi.fn(() => ({})),
-}));
-
-vi.mock("@/services/jstransform", () => ({
-  default: {
-    list: vi.fn(),
-  },
-}));
+vi.mock("@/services/jstransform", async (importOriginal) => {
+  const { overlayServiceMock } = await import("@/test/unit/helpers/mockService");
+  return overlayServiceMock(await importOriginal(), {
+    default: {
+      list: vi.fn(),
+    },
+  });
+});
 
 import useFunctions from "./useFunctions";
 import TransformService from "@/services/jstransform";
@@ -73,14 +72,7 @@ describe("useFunctions", () => {
       await getAllFunctions();
 
       expect(TransformService.list).toHaveBeenCalledOnce();
-      expect(TransformService.list).toHaveBeenCalledWith(
-        1,
-        100000,
-        "name",
-        false,
-        "",
-        "test-org"
-      );
+      expect(TransformService.list).toHaveBeenCalledWith(1, 100000, "name", false, "", "test-org");
     });
 
     it("dispatches setFunctions with the list from the response", async () => {
@@ -119,9 +111,7 @@ describe("useFunctions", () => {
     });
 
     it("throws an Error when TransformService.list rejects", async () => {
-      vi.mocked(TransformService.list).mockRejectedValueOnce(
-        new Error("Service unavailable")
-      );
+      vi.mocked(TransformService.list).mockRejectedValueOnce(new Error("Service unavailable"));
 
       const { getAllFunctions } = useFunctions();
       await expect(getAllFunctions()).rejects.toThrow("Service unavailable");
@@ -129,18 +119,14 @@ describe("useFunctions", () => {
 
     it("propagates the error message correctly on rejection", async () => {
       const errorMessage = "Network timeout";
-      vi.mocked(TransformService.list).mockRejectedValueOnce(
-        new Error(errorMessage)
-      );
+      vi.mocked(TransformService.list).mockRejectedValueOnce(new Error(errorMessage));
 
       const { getAllFunctions } = useFunctions();
       await expect(getAllFunctions()).rejects.toThrow(errorMessage);
     });
 
     it("does not dispatch setFunctions when the service call fails", async () => {
-      vi.mocked(TransformService.list).mockRejectedValueOnce(
-        new Error("fail")
-      );
+      vi.mocked(TransformService.list).mockRejectedValueOnce(new Error("fail"));
 
       const { getAllFunctions } = useFunctions();
       try {
@@ -170,7 +156,7 @@ describe("useFunctions", () => {
         "name",
         false,
         "",
-        "another-org"
+        "another-org",
       );
 
       // Restore
@@ -187,14 +173,12 @@ describe("useFunctions", () => {
       return returnValue;
     });
 
-    it("wraps inner catch errors and re-throws as Error instances", async () => {
-      // The source uses a double try/catch; both convert to `new Error(e.message)`
-      vi.mocked(TransformService.list).mockRejectedValueOnce({
-        message: "Custom error object",
-      });
+    it("re-throws the original rejection so callers can read its HTTP status", async () => {
+      const denied = { message: "Forbidden", response: { status: 403 } };
+      vi.mocked(TransformService.list).mockRejectedValueOnce(denied);
 
       const { getAllFunctions } = useFunctions();
-      await expect(getAllFunctions()).rejects.toThrow("Custom error object");
+      await expect(getAllFunctions()).rejects.toBe(denied);
     });
   });
 });

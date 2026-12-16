@@ -14,13 +14,9 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 import { describe, expect, it, vi } from "vitest";
-import { mount, flushPromises } from "@vue/test-utils";
-import { installQuasar } from "@/test/unit/helpers/install-quasar-plugin";
-import { Dialog, Notify } from "quasar";
+import { mount } from "@vue/test-utils";
 import i18n from "@/locales";
 import store from "@/test/unit/helpers/store";
-
-installQuasar({ plugins: [Dialog, Notify] });
 
 vi.mock("vue-router", () => ({
   useRouter: () => ({
@@ -80,53 +76,46 @@ describe("AnomalyAlerting - rendering", () => {
     expect(w.text()).toContain("_anomalies");
   });
 
-  it("shows required field error when alert_enabled and no destination", async () => {
+  it("notes that no destination is notified when alerting is on with none", async () => {
     const w = await mountComp({
       config: makeConfig({ alert_enabled: true, alert_destination_ids: [] }),
     });
-    expect(w.text()).toContain("At least one destination is required!");
+    expect(w.find('[data-test="anomaly-destination-note"]').exists()).toBe(true);
+    expect(w.text()).not.toContain("*");
   });
 
-  it("does not show required field error when destination is selected", async () => {
+  it("swaps the note for where it sends once a destination is selected", async () => {
     const w = await mountComp({
       config: makeConfig({ alert_enabled: true, alert_destination_ids: ["slack-dest"] }),
     });
-    expect(w.text()).not.toContain("At least one destination is required!");
+    expect(w.find('[data-test="anomaly-destination-note"]').exists()).toBe(false);
+    expect(w.find('[data-test="anomaly-destination-status"]').text()).toContain("slack-dest");
   });
 });
 
 describe("AnomalyAlerting - destinations", () => {
-  it("initializes filteredDestinations from props", async () => {
+  it("receives destinations as prop", async () => {
     const w = await mountComp();
-    expect((w.vm as any).filteredDestinations).toHaveLength(2);
+    expect(w.props("destinations")).toHaveLength(2);
   });
 
-  it("syncs filteredDestinations when destinations prop changes", async () => {
-    const w = await mountComp({ destinations: [] });
-    await flushPromises();
-    expect((w.vm as any).filteredDestinations).toHaveLength(0);
-    await w.setProps({ destinations: makeDestinations() });
-    await flushPromises();
-    expect((w.vm as any).filteredDestinations).toHaveLength(2);
+  it("renders destination options from props", async () => {
+    const w = await mountComp({ config: makeConfig({ alert_enabled: true }) });
+    const selectEl = w.find('[data-test="anomaly-destination"]');
+    expect(selectEl.exists()).toBe(true);
   });
 
-  it("filterDestinations filters by keyword", async () => {
-    const w = await mountComp();
-    (w.vm as any).filterDestinations("slack", (cb: () => void) => cb());
-    expect((w.vm as any).filteredDestinations).toHaveLength(1);
-    expect((w.vm as any).filteredDestinations[0].name).toBe("slack-dest");
-  });
-
-  it("filterDestinations returns all when empty query", async () => {
-    const w = await mountComp();
-    (w.vm as any).filterDestinations("", (cb: () => void) => cb());
-    expect((w.vm as any).filteredDestinations).toHaveLength(2);
-  });
-
-  it("filterDestinations is case-insensitive", async () => {
-    const w = await mountComp();
-    (w.vm as any).filterDestinations("SLACK", (cb: () => void) => cb());
-    expect((w.vm as any).filteredDestinations).toHaveLength(1);
+  it("leaves Jira destinations out of the options", async () => {
+    const w = await mountComp({
+      destinations: [...makeDestinations(), { name: "jira-ops", destination_type_name: "jira" }],
+    });
+    const select = w
+      .findAllComponents({ name: "OSelect" })
+      .find((c) => c.attributes("data-test") === "anomaly-destination");
+    expect(select?.props("options").map((d: { name: string }) => d.name)).toEqual([
+      "slack-dest",
+      "pagerduty-dest",
+    ]);
   });
 });
 
@@ -149,5 +138,61 @@ describe("AnomalyAlerting - openAddDestination", () => {
     (w.vm as any).openAddDestination();
     expect(openSpy).toHaveBeenCalled();
     openSpy.mockRestore();
+  });
+});
+
+describe("AnomalyAlerting - direction and window share", () => {
+  const t = (key: string, named: Record<string, unknown> = {}) => i18n.global.t(key, named);
+
+  it("shows an unset direction as both, since NULL on the wire means both", async () => {
+    const w = await mountComp({ config: makeConfig({ alert_direction: null }) });
+    expect((w.vm as any).directionModel).toBe("both");
+  });
+
+  it("writes the chosen direction back into the config", async () => {
+    const config = makeConfig({ alert_direction: "both" });
+    const w = await mountComp({ config });
+    (w.vm as any).directionModel = "above";
+    expect(config.alert_direction).toBe("above");
+  });
+
+  it("states the rule with the server defaults filled in for blank inputs", async () => {
+    const w = await mountComp({
+      config: makeConfig({
+        alert_window_buckets: 5,
+        alert_window_fire_pct: 80,
+        alert_window_recover_pct: null,
+      }),
+    });
+    expect(w.find('[data-test="anomaly-window-share-hint"]').text()).toBe(
+      t("alerts.anomaly.windowShareHint", { buckets: 5, fire: 80, recover: 80 }),
+    );
+  });
+
+  it("flags a recover share above the fire share instead of stating the rule", async () => {
+    const w = await mountComp({
+      config: makeConfig({ alert_window_fire_pct: 50, alert_window_recover_pct: 60 }),
+    });
+    const errors = w.findAll('[data-test="anomaly-window-share-error"]');
+    expect(errors.map((e) => e.text())).toEqual([t("alerts.anomaly.windowRecoverRange")]);
+    expect(w.find('[data-test="anomaly-window-share-hint"]').exists()).toBe(false);
+  });
+
+  it("flags a bucket count below 1", async () => {
+    const w = await mountComp({ config: makeConfig({ alert_window_buckets: 0 }) });
+    expect(w.find('[data-test="anomaly-window-share-error"]').text()).toBe(
+      t("alerts.anomaly.windowBucketsRange"),
+    );
+  });
+
+  it("names the notifications switch after its row label and state", async () => {
+    const w = await mountComp({ config: makeConfig({ alert_enabled: true }) });
+    const btn = w.find('[role="switch"]');
+    const name = btn
+      .attributes("aria-labelledby")!
+      .split(" ")
+      .map((id) => w.find(`#${id}`).text())
+      .join(" ");
+    expect(name).toBe("Notifications Enabled");
   });
 });

@@ -1,84 +1,258 @@
 import { expect } from '@playwright/test';
+const testLogger = require('../../playwright-tests/utils/test-logger.js');
 
 export class IngestionConfigPage {
     constructor(page) {
         this.page = page;
 
-        // Global ingestion search (moved from Recommended page to Ingestion parent)
-        this.globalSearchInput = '[data-test="ingestion-global-search"]';
+        // Global ingestion search (moved from Recommended page to Ingestion parent — Ingestion.vue carries this attr)
+        this.globalSearchInputSelector = '[data-test="recommended-list-search-input"]';
+        this.globalSearchInput = page.locator(this.globalSearchInputSelector);
+        // The OInput wrapper renders an inner native input with the -field suffix
+        this.globalSearchInputField = page.locator('[data-test="recommended-list-search-input-field"]');
+
         // Recommended page tabs container
-        this.recommendedTabsContainer = '.data-sources-recommended-tabs';
+        this.recommendedTabsContainerSelector = '[data-test="data-sources-recommended-tabs"]';
+        this.recommendedTabsContainer = page.locator(this.recommendedTabsContainerSelector);
 
-        // Configuration content selectors
-        this.copyButton = '[data-test="rum-copy-btn"]';
-        this.contentText = '[data-test="rum-content-text"]';
+        // Configuration content selectors. Legacy integrations render CredentialCodeBlock
+        // (ingestion-<slug>-code-block prefix); migrated data sources (e.g. Postgres, SQL Server)
+        // render the rich DataSourceSetupCard with OCodeBlock copy buttons. A page
+        // only ever renders one of the two, so the combined selectors are safe.
+        this.legacyCodeBlockPre = page.locator('[data-test^="ingestion-"][data-test$="-code-block-pre"]');
+        this.copyButton = page
+          .locator('[data-test^="ingestion-"][data-test$="-code-block-copy-btn"]')
+          .first();
+        this.contentText = page
+          .locator('[data-test^="ingestion-"][data-test$="-code-block-pre"], [data-test="data-source-setup-card"]')
+          .first();
 
-        // Notification selector
-        this.notification = '.q-notification__message';
+        // Notification selector — OToast variant=success carries the data-test we target.
+        // 'o-toast-success' fires for both the Fluentd and Prometheus copy paths.
+        this.successToast = page.locator('[data-test-variant="success"]');
+        // A copy confirms in place on its control, so either element means success.
+        this.successToastMessage = page.locator('[data-test-variant="success"] [data-test="o-toast-message"], [data-test="copy-confirm"]');
 
-        // Route tab selector (for search filtering)
-        this.routeTab = '.q-route-tab';
+        // Top-level Custom-page tabs (Logs / Metrics / Traces)
+        this.customMetricsTab = page.locator('[data-test="ingestion-custom-tab-ingestMetrics"]');
+        this.customLogsTab = page.locator('[data-test="ingestion-custom-tab-ingestLogs"]');
+
+        // Inner tabs used as page-loaded markers
+        this.logsCurlTab = page.locator('[data-test="ingestion-logs-tab-curl"]');
+        this.logsFluentdTab = page.locator('[data-test="ingestion-logs-tab-fluentd"]');
+        this.metricsPrometheusTab = page.locator('[data-test="ingestion-metrics-tab-prometheus"]');
+
+        // Recommended Kubernetes tab marker (default tab on Recommended page)
+        this.recommendedKubernetesTab = page.locator('[data-test="ingestion-recommended-tab-ingestFromKubernetes"]');
+
+        // Recommended → GPU (DCGM Exporter) setup card
+        this.recommendedGpuTab = page.locator('[data-test="ingestion-recommended-tab-ingestFromGpu"]');
+        this.gpuExporterSwitch = page.locator('[data-test="gpu-setup-exporter-group"]');
+        this.gpuExporterDcgm = page.locator('[data-test="gpu-setup-exporter-dcgm"]');
+
+        // Count of integration route tabs in Recommended view (scoped to its container)
+        this.recommendedRouteTabs = page.locator('[data-test="data-sources-recommended-tabs"] [data-test^="ingestion-recommended-tab-"]');
+
+        // Org passcode access-control selectors (feature: ingestion-passcode-forbidden).
+        // Normal surfaces render when the 200 path applies; the *-forbidden banners
+        // render only when GET /{org}/passcode returns 403 (enterprise-only UI state).
+        this.dataSourceSetupCard = page.locator('[data-test="data-source-setup-card"]');
+        this.dataSourceSetupCardForbidden = page.locator('[data-test="data-source-setup-card-passcode-forbidden"]');
+
+        // Any of these means the integration's card finished loading and its doc links are in the DOM
+        this.integrationContentReady = page
+          .locator([
+            '[data-test^="ingestion-"][data-test$="-code-block-container"]',
+            '[data-test^="ingestion-"][data-test$="-code-block-passcode-forbidden"]',
+            '[data-test^="ingestion-"][data-test$="-code-block-passcode-unavailable"]',
+            '[data-test="data-source-setup-card"]',
+            '[data-test="data-source-setup-card-passcode-forbidden"]',
+            '[data-test="data-source-setup-card-passcode-unavailable"]',
+            '[data-test="ai-integration-card"]',
+            '[data-test="ai-integration-card-passcode-forbidden"]',
+            '[data-test="ai-rich-setup-card"]',
+            '[data-test="ai-integration-detail-passcode-forbidden"]',
+          ].join(', '))
+          .first();
+        this.copyContentForbidden = page.locator('[data-test^="ingestion-"][data-test$="-code-block-passcode-forbidden"]');
+        this.rumContentText = this.legacyCodeBlockPre.first();
+        // Shared by every link in the test so 429 waits stay well under the test timeout
+        this.rateLimitRetryBudgetMs = 60000;
+        this.networkErrorRetryBudgetMs = 60000;
     }
 
     // ==================== Navigation ====================
 
     async navigateToRecommended(orgId) {
-        await this.page.goto(`${process.env.INGESTION_URL}/web/ingestion/recommended?org_identifier=${orgId}`);
-        await this.page.waitForLoadState('networkidle', { timeout: 10000 }).catch(() => {});
+        await this.page.goto(`${process.env.ZO_BASE_URL}/web/ingestion/recommended?org_identifier=${orgId}`);
+        await this.page.waitForLoadState('domcontentloaded', { timeout: 10000 }).catch(() => {});
     }
 
     async navigateToCustom(orgId) {
-        await this.page.goto(`${process.env.INGESTION_URL}/web/ingestion/custom?org_identifier=${orgId}`);
-        await this.page.waitForLoadState('networkidle', { timeout: 10000 }).catch(() => {});
+        await this.page.goto(`${process.env.ZO_BASE_URL}/web/ingestion/custom?org_identifier=${orgId}`);
+        await this.page.waitForLoadState('domcontentloaded', { timeout: 10000 }).catch(() => {});
         // Wait for Curl tab to be visible (custom page auto-loads logs/curl)
-        await this.page.getByRole('tab', { name: 'Curl' }).waitFor({ state: 'visible', timeout: 5000 });
+        await this.logsCurlTab.waitFor({ state: 'visible', timeout: 10000 });
     }
 
     async navigateToIntegration(integrationPath, orgId) {
-        await this.page.goto(`${process.env.INGESTION_URL}/web${integrationPath}?org_identifier=${orgId}`);
-        await this.page.waitForLoadState('networkidle', { timeout: 10000 }).catch(() => {});
+        await this.page.goto(`${process.env.ZO_BASE_URL}/web${integrationPath}?org_identifier=${orgId}`);
+        await this.page.waitForLoadState('domcontentloaded', { timeout: 10000 }).catch(() => {});
+    }
+
+    async navigateToIngestion(orgId) {
+        await this.page.goto(`${process.env.ZO_BASE_URL}/web/ingestion?org_identifier=${orgId}`);
+        await this.page.waitForLoadState('domcontentloaded', { timeout: 10000 }).catch(() => {});
+    }
+
+    // ==================== GPU (DCGM Exporter) ====================
+
+    async openGpuFromRecommended(orgId) {
+        await this.navigateToRecommended(orgId);
+        await expect(this.recommendedGpuTab).toBeVisible({ timeout: 10000 });
+        await this.recommendedGpuTab.click();
+        await this.page.waitForURL(/\/ingestion\/recommended\/gpu/, { timeout: 10000 });
+    }
+
+    async expectDcgmExporterSelected() {
+        await expect(this.gpuExporterSwitch).toBeVisible({ timeout: 10000 });
+        await expect(this.gpuExporterDcgm).toHaveAttribute('data-state', 'on');
+    }
+
+    /** Picks a platform on a card step's variant toggle (steps in one group follow it). */
+    async selectStepVariant(stepId, variantId) {
+        await this.page.locator(`[data-test="ai-step-${stepId}"] [data-test="ai-variant-${variantId}"]`).click();
+    }
+
+    async getStepCode(stepId) {
+        return await this.page.locator(`[data-test="ai-step-${stepId}"] [data-test="ingestion-setup-code-block"]`).first().textContent();
     }
 
     // ==================== Tab Interactions ====================
 
     async clickMetricsTab() {
-        const metricsTab = this.page.getByRole('tab', { name: 'Metrics' });
-        await expect(metricsTab).toBeVisible({ timeout: 10000 });
-        await metricsTab.click();
+        await expect(this.customMetricsTab).toBeVisible({ timeout: 10000 });
+        await this.customMetricsTab.click();
         await this.page.waitForLoadState('networkidle', { timeout: 10000 }).catch(() => {});
         // Wait for Prometheus tab to be visible (first metrics integration)
-        await this.page.getByRole('tab', { name: 'Prometheus' }).waitFor({ state: 'visible', timeout: 5000 });
-    }
-
-    async verifyIntegrationTabVisible(integrationName, timeout = 10000) {
-        const tab = this.page.getByRole('tab', { name: integrationName });
-        await expect(tab).toBeVisible({ timeout });
+        await this.metricsPrometheusTab.waitFor({ state: 'visible', timeout: 5000 });
     }
 
     // ==================== Copy Functionality ====================
 
     async clickCopyButton() {
-        await this.page.locator(this.copyButton).first().click();
+        await this.copyButton.click();
     }
 
     async getContentText() {
-        return await this.page.locator(this.contentText).first().textContent();
+        return await this.contentText.textContent();
     }
 
     async verifyCopyButtonVisible(timeout = 10000) {
-        await expect(this.page.locator(this.copyButton).first()).toBeVisible({ timeout });
+        await expect(this.copyButton).toBeVisible({ timeout });
     }
 
     async verifyContentVisible() {
-        await expect(this.page.locator(this.contentText).first()).toBeVisible();
+        await expect(this.contentText).toBeVisible();
+    }
+
+    codeBlock(slug) {
+        const prefix = `ingestion-${slug}-code-block`;
+        return {
+            root: this.page.locator(`[data-test="${prefix}"]`),
+            pre: this.page.locator(`[data-test="${prefix}-pre"]`),
+            tokenLink: this.page.locator(`[data-test="${prefix}-token-link"]`),
+            revealBtn: this.page.locator(`[data-test="${prefix}-reveal-btn"]`),
+            copyBtn: this.page.locator(`[data-test="${prefix}-copy-btn"]`),
+            // the skeleton the block holds until GET /{org}/passcode lands
+            loading: this.page.locator(`[data-test="${prefix}-loading"]`),
+        };
+    }
+
+    async expectCodeBlockLoading(slug, timeout = 15000) {
+        await expect(this.codeBlock(slug).loading).toBeVisible({ timeout });
+    }
+
+    async expectCodeBlockNotLoading(slug) {
+        await expect(this.codeBlock(slug).loading).toHaveCount(0);
+    }
+
+    async expectCodeBlockNotCopyable(slug) {
+        await expect(this.codeBlock(slug).copyBtn).toHaveCount(0);
+        await expect(this.codeBlock(slug).pre).toHaveCount(0);
+    }
+
+    async clickCodeBlockCopyBtn(slug) {
+        await this.codeBlock(slug).copyBtn.click();
+    }
+
+    async clickCodeBlockRevealBtn(slug) {
+        await this.codeBlock(slug).revealBtn.click();
+    }
+
+    async expectCodeBlockVisible(slug, timeout = 15000) {
+        await expect(this.codeBlock(slug).pre).toBeVisible({ timeout });
+    }
+
+    async getCodeBlockText(slug) {
+        return (await this.codeBlock(slug).pre.textContent()) ?? '';
+    }
+
+    async clickCodeBlock(slug) {
+        await this.codeBlock(slug).pre.click();
+    }
+
+    async getTokenLinkText(slug) {
+        return ((await this.codeBlock(slug).tokenLink.textContent()) ?? '').trim();
+    }
+
+    async clickTokenLink(slug) {
+        await this.codeBlock(slug).tokenLink.click();
+    }
+
+    async expectTokenPickerOpen(timeout = 5000) {
+        await expect(this.page.locator('[data-test="ingestion-token-select-option"]').first()).toBeVisible({ timeout });
+    }
+
+    async chooseToken(name) {
+        await this.page.locator('[data-test="ingestion-token-select-option"]').filter({ hasText: name }).first().click();
+    }
+
+    async readClipboard() {
+        return await this.page.evaluate(() => navigator.clipboard.readText());
+    }
+
+    async expectToastText(text, timeout = 5000) {
+        await expect(this.successToastMessage.filter({ hasText: text }).first()).toBeVisible({ timeout });
+    }
+
+    // ==================== Org Passcode Access-Control Assertions ====================
+
+    async expectDataSourceSetupCardForbiddenVisible(timeout = 15000) {
+        await expect(this.dataSourceSetupCardForbidden).toBeVisible({ timeout });
+    }
+
+    async expectDataSourceSetupCardHidden() {
+        await expect(this.dataSourceSetupCard).toBeHidden();
+    }
+
+    async expectCopyContentForbiddenHidden() {
+        await expect(this.copyContentForbidden).toBeHidden();
+    }
+
+    async expectRumContentTextVisible(timeout = 15000) {
+        await expect(this.rumContentText).toBeVisible({ timeout });
+    }
+
+    async getRumContentText() {
+        return await this.rumContentText.textContent();
     }
 
     async verifyNotificationVisible(expectedText = null, timeout = 5000) {
-        const notification = this.page.locator(this.notification);
-        await expect(notification).toBeVisible({ timeout });
+        await expect(this.successToast.first()).toBeVisible({ timeout });
 
         if (expectedText) {
-            const text = await notification.textContent();
+            const text = await this.successToastMessage.first().textContent();
             expect(text).toContain(expectedText);
         }
     }
@@ -86,23 +260,21 @@ export class IngestionConfigPage {
     // ==================== Search Functionality ====================
 
     async getSearchInput() {
-        return this.page.locator(this.globalSearchInput);
+        return this.globalSearchInput;
     }
 
     async verifySearchInputVisible() {
-        await expect(this.page.locator(this.globalSearchInput)).toBeVisible();
+        await expect(this.globalSearchInput).toBeVisible();
     }
 
     async fillSearchInput(searchText) {
-        const searchInput = this.page.locator(this.globalSearchInput);
-        await searchInput.fill(searchText);
+        await this.globalSearchInputField.fill(searchText);
         // Wait for search/navigation to complete
         await this.page.waitForLoadState('networkidle', { timeout: 10000 }).catch(() => {});
     }
 
     async clearSearchInput() {
-        const searchInput = this.page.locator(this.globalSearchInput);
-        await searchInput.clear();
+        await this.globalSearchInputField.clear();
         // Wait for search reset/navigation to complete
         await this.page.waitForLoadState('networkidle', { timeout: 10000 }).catch(() => {});
     }
@@ -110,32 +282,31 @@ export class IngestionConfigPage {
     async waitForRecommendedTabs() {
         // Wait for the first integration tab (Kubernetes) to be visible
         // This ensures the redirect and tab rendering is complete
-        await this.page.getByRole('tab', { name: /kubernetes/i }).waitFor({ state: 'visible', timeout: 10000 });
+        await this.recommendedKubernetesTab.waitFor({ state: 'visible', timeout: 10000 });
     }
 
     async getRouteTabCount() {
         // Ensure tabs are rendered before counting
         await this.waitForRecommendedTabs();
         // Count only the integration tabs within the data-sources-recommended-tabs container
-        // This excludes the top-level navigation tabs
-        return await this.page.locator('.data-sources-recommended-tabs .q-tab').count();
+        return await this.recommendedRouteTabs.count();
     }
 
     // ==================== Assertions ====================
 
     async expectRecommendedPageLoaded() {
         // Recommended page loads with the sidebar tabs container and Kubernetes as the default tab
-        await expect(this.page.locator(this.recommendedTabsContainer)).toBeVisible({ timeout: 10000 });
-        await this.page.getByRole('tab', { name: /kubernetes/i }).waitFor({ state: 'visible', timeout: 10000 });
+        await expect(this.recommendedTabsContainer).toBeVisible({ timeout: 10000 });
+        await this.recommendedKubernetesTab.waitFor({ state: 'visible', timeout: 10000 });
     }
 
     async expectLogsPageLoaded() {
-        await expect(this.page.getByRole('tab', { name: 'Fluentd' })).toBeVisible({ timeout: 10000 });
-        await expect(this.page.getByRole('tab', { name: 'Curl' })).toBeVisible({ timeout: 5000 });
+        await expect(this.logsFluentdTab).toBeVisible({ timeout: 10000 });
+        await expect(this.logsCurlTab).toBeVisible({ timeout: 5000 });
     }
 
     async expectMetricsPageLoaded() {
-        await expect(this.page.getByRole('tab', { name: 'Prometheus' })).toBeVisible({ timeout: 10000 });
+        await expect(this.metricsPrometheusTab).toBeVisible({ timeout: 10000 });
     }
 
     async expectContentLength(minLength) {
@@ -152,18 +323,15 @@ export class IngestionConfigPage {
     // ==================== Scrolling and Content Display ====================
 
     async scrollContentToBottom() {
-        const contentElement = this.page.locator(this.contentText).first();
-        await contentElement.evaluate(el => el.scrollTop = el.scrollHeight);
+        await this.contentText.evaluate(el => el.scrollTop = el.scrollHeight);
     }
 
     async getContentScrollHeight() {
-        const contentElement = this.page.locator(this.contentText).first();
-        return await contentElement.evaluate(el => el.scrollHeight);
+        return await this.contentText.evaluate(el => el.scrollHeight);
     }
 
     async getContentClientHeight() {
-        const contentElement = this.page.locator(this.contentText).first();
-        return await contentElement.evaluate(el => el.clientHeight);
+        return await this.contentText.evaluate(el => el.clientHeight);
     }
 
     async isContentScrollable() {
@@ -174,14 +342,40 @@ export class IngestionConfigPage {
 
     // ==================== Link Verification ====================
 
-    async getDocumentationLinks() {
-        // Find all external links with target="_blank"
-        return await this.page.locator('a[target="_blank"]').all();
+    /**
+     * Returns hrefs from all external documentation links via in-page evaluate.
+     * Using evaluate(...) is the approved pattern for scraping content the spec needs
+     * without exposing element-only Playwright locators ($('a[target="_blank"]')).
+     */
+    async getDocumentationLinkHrefs() {
+        await this.waitForDocumentationLinksStable();
+        return await this.readDocumentationLinkHrefs();
+    }
+
+    async readDocumentationLinkHrefs() {
+        return await this.page.evaluate(() => {
+            const anchors = document.querySelectorAll('a[target="_blank"]');
+            return Array.from(anchors)
+                .map(a => a.getAttribute('href'))
+                .filter(h => !!h);
+        });
+    }
+
+    async waitForDocumentationLinksStable() {
+        // Every integration route renders one of these, so a miss means a dead route or a broken page
+        await expect(this.integrationContentReady, `no integration card rendered on ${this.page.url()}`).toBeVisible({ timeout: 10000 });
+        let previous = -1;
+        await expect.poll(async () => {
+            const count = (await this.readDocumentationLinkHrefs()).length;
+            const stable = count === previous;
+            previous = count;
+            return stable;
+        }, { timeout: 10000, intervals: [250] }).toBe(true);
     }
 
     async getDocumentationLinkCount() {
-        const links = await this.getDocumentationLinks();
-        return links.length;
+        const hrefs = await this.getDocumentationLinkHrefs();
+        return hrefs.length;
     }
 
     async verifyDocumentationLinksExist() {
@@ -191,9 +385,9 @@ export class IngestionConfigPage {
     }
 
     async verifyDocumentationLinkHref(index = 0) {
-        const links = await this.getDocumentationLinks();
-        if (links.length > index) {
-            const href = await links[index].getAttribute('href');
+        const hrefs = await this.getDocumentationLinkHrefs();
+        if (hrefs.length > index) {
+            const href = hrefs[index];
             expect(href).toBeTruthy();
             expect(href).toMatch(/^https?:\/\//); // Verify it's a valid URL
             return href;
@@ -201,17 +395,10 @@ export class IngestionConfigPage {
         return null;
     }
 
-    async clickDocumentationLink(index = 0) {
-        const links = await this.getDocumentationLinks();
-        if (links.length > index) {
-            await links[index].click();
-        }
-    }
-
     async verifyDocumentationLinkAccessible(index = 0) {
-        const links = await this.getDocumentationLinks();
-        if (links.length > index) {
-            const href = await links[index].getAttribute('href');
+        const hrefs = await this.getDocumentationLinkHrefs();
+        if (hrefs.length > index) {
+            const href = hrefs[index];
 
             // Make HEAD request to check if link is accessible (5s timeout)
             const response = await this.page.request.head(href, { timeout: 5000 });
@@ -226,12 +413,12 @@ export class IngestionConfigPage {
         return null;
     }
 
-    async getAllDocumentationLinksStatus(skipUrls = []) {
-        const links = await this.getDocumentationLinks();
+    async getAllDocumentationLinksStatus(skipUrls = [], collectedHrefs = null) {
+        const hrefs = collectedHrefs ?? await this.getDocumentationLinkHrefs();
         const results = [];
 
-        for (let i = 0; i < links.length; i++) {
-            const href = await links[i].getAttribute('href');
+        for (let i = 0; i < hrefs.length; i++) {
+            const href = hrefs[i];
 
             // Skip URLs that are known to work but cause timeouts
             if (skipUrls.some(skipUrl => href.includes(skipUrl))) {
@@ -246,12 +433,18 @@ export class IngestionConfigPage {
             }
 
             try {
-                // 5 second timeout to prevent hanging
-                const response = await this.page.request.head(href, { timeout: 5000 });
+                const response = await this.headWithRateLimitRetry(href);
+                const status = response.status();
+                if (status === 429) {
+                    // A rate limit says nothing about whether the link exists, so it is reported, not failed
+                    console.warn(`[doc-links] RATE-LIMITED (429 after retries), not verified: ${href}`);
+                    results.push({ index: i, url: href, status, ok: false, rateLimited: true });
+                    continue;
+                }
                 results.push({
                     index: i,
                     url: href,
-                    status: response.status(),
+                    status,
                     ok: response.ok()
                 });
             } catch (error) {
@@ -266,5 +459,40 @@ export class IngestionConfigPage {
         }
 
         return results;
+    }
+
+    async headWithRateLimitRetry(href, maxRetries = 2) {
+        let response = await this.headWithNetworkErrorRetry(href);
+        for (let attempt = 0; attempt < maxRetries && response.status() === 429; attempt++) {
+            const retryAfter = Number(response.headers()['retry-after']);
+            const waitMs = Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : 2000;
+            // A long Retry-After or a spent budget would push the whole test past its timeout
+            if (waitMs > 10000 || waitMs > this.rateLimitRetryBudgetMs) break;
+            const started = Date.now();
+            await this.page.waitForTimeout(waitMs);
+            try {
+                response = await this.page.request.head(href, { timeout: 5000 });
+            } catch (error) {
+                console.warn(`[doc-links] retry after 429 failed (${error.message}), keeping the 429: ${href}`);
+            }
+            this.rateLimitRetryBudgetMs -= Date.now() - started;
+        }
+        return response;
+    }
+
+    async headWithNetworkErrorRetry(href, maxRetries = 2) {
+        for (let attempt = 0; ; attempt++) {
+            try {
+                // 5 second timeout to prevent hanging
+                return await this.page.request.head(href, { timeout: 5000 });
+            } catch (error) {
+                const retryCostMs = 1000 * (attempt + 1) + 5000;
+                // A spent budget would push the whole test past its timeout, so the real error is reported instead
+                if (attempt >= maxRetries || retryCostMs > this.networkErrorRetryBudgetMs) throw error;
+                testLogger.warn(`[doc-links] HEAD failed (${error.message}), retry ${attempt + 1}/${maxRetries}: ${href}`);
+                this.networkErrorRetryBudgetMs -= retryCostMs;
+                await this.page.waitForTimeout(1000 * (attempt + 1));
+            }
+        }
     }
 }

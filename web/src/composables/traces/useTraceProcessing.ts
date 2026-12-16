@@ -11,38 +11,41 @@ import {
   SpanKind,
   SpanStatus,
 } from "@/ts/interfaces/traces/span.types";
-import {
-  type TraceMetadata,
-  type ServiceBreakdown,
-} from "@/ts/interfaces/traces/trace.types";
-import { getServiceColor } from "@/utils/traces/traceColors";
+import type { ServiceDetectionConfig } from "@/ts/interfaces/traces/serviceDetection.types";
+import { useSpanServiceDetection } from "@/utils/traces/useSpanServiceDetection";
+import { getOrSetServiceColor } from "@/utils/traces/serviceColorRegistry";
+import { timestampToTimezoneDate } from "@/utils/timezone";
 
 /**
  * Composable for trace data processing
  * @param spans - Either flat Span[] or nested tree with spans
+ * @param spanMap - Map of spans for service detection
+ * @param serviceDetectionConfig - Configuration for span service detection
  */
-export function useTraceProcessing(spans: Ref<Span[] | any[]>) {
+export function useTraceProcessing(
+  spans: Ref<Span[] | any[]>,
+  spanMap: Ref<{ [key: string]: Span }>,
+  serviceDetectionConfig: Ref<ServiceDetectionConfig | null>,
+) {
+  const { resolveSpanIdentity } = useSpanServiceDetection(serviceDetectionConfig);
   /**
    * Convert old tree format to EnrichedSpan format and flatten
    * Handles tree nodes with 'spans' property (children) and 'depth' or calculates depth
    */
-  const flattenOldTreeFormat = (
-    treeNodes: any[],
-    currentDepth = 0,
-  ): EnrichedSpan[] => {
+  const flattenOldTreeFormat = (treeNodes: any[], currentDepth = 0): EnrichedSpan[] => {
     const result: EnrichedSpan[] = [];
 
     // Get trace start time from the root node (old format stores it as lowestStartTime)
     const traceStartTimeUs =
-      treeNodes.length > 0 && treeNodes[0].lowestStartTime
-        ? treeNodes[0].lowestStartTime
-        : 0;
+      treeNodes.length > 0 && treeNodes[0].lowestStartTime ? treeNodes[0].lowestStartTime : 0;
 
-    const traverse = (node: any, depth: number) => {
+    const convert = (node: any, depth: number) => {
       // Calculate startOffsetMs as offset from trace start
       const startOffsetMs = traceStartTimeUs
         ? (node.startTimeUs - traceStartTimeUs) / 1000
         : node.startTimeMs || 0;
+
+      const resolvedIdentity = resolveSpanIdentity(spanMap.value[node.spanId] as Span);
 
       // Convert old format to EnrichedSpan
       const enrichedSpan: EnrichedSpan = {
@@ -63,8 +66,8 @@ export function useTraceProcessing(spans: Ref<Span[] | any[]>) {
         hasChildren: !!(node.spans && node.spans.length > 0),
         isExpanded: true,
         isSelected: false,
-        isOnCriticalPath: false,
-        color: node.style?.color || "#9CA3AF",
+        resolvedIdentity,
+        color: getOrSetServiceColor(resolvedIdentity),
         durationMs: node.durationMs || 0,
         durationPercent: 0,
         startOffsetMs,
@@ -73,19 +76,21 @@ export function useTraceProcessing(spans: Ref<Span[] | any[]>) {
         operationName: node.operationName || "unknown",
         statusIcon: getStatusIcon(node.spanStatus),
         kindIcon: getKindIcon(node.spanKind),
-        hasError:
-          node.spanStatus === SpanStatus.ERROR || node.spanStatus === "ERROR",
+        hasError: node.spanStatus === SpanStatus.ERROR || node.spanStatus === "ERROR",
       };
 
       result.push(enrichedSpan);
-
-      // Process children (old format uses 'spans' property)
-      if (node.spans && Array.isArray(node.spans)) {
-        node.spans.forEach((child: any) => traverse(child, depth + 1));
-      }
     };
 
-    treeNodes.forEach((node) => traverse(node, currentDepth));
+    // Pre-order over the old format's 'spans' children; an explicit stack, so trace depth never bounds the call stack.
+    const stack: [any, number][] = [];
+    for (let i = treeNodes.length - 1; i >= 0; i--) stack.push([treeNodes[i], currentDepth]);
+    while (stack.length) {
+      const [node, depth] = stack.pop()!;
+      convert(node, depth);
+      const children = node.spans && Array.isArray(node.spans) ? node.spans : [];
+      for (let i = children.length - 1; i >= 0; i--) stack.push([children[i], depth + 1]);
+    }
     return result;
   };
 
@@ -94,9 +99,7 @@ export function useTraceProcessing(spans: Ref<Span[] | any[]>) {
    */
   const isOldTreeFormat = (data: any[]): boolean => {
     return (
-      data.length > 0 &&
-      ("spanId" in data[0] || "spans" in data[0]) &&
-      !("children" in data[0])
+      data.length > 0 && ("spanId" in data[0] || "spans" in data[0]) && !("children" in data[0])
     );
   };
 
@@ -109,11 +112,15 @@ export function useTraceProcessing(spans: Ref<Span[] | any[]>) {
     const spanMap = new Map<string, EnrichedSpan>();
     const rootSpans: EnrichedSpan[] = [];
 
-    // Calculate trace start time (minimum start_time across all spans)
-    const traceStartTime = Math.min(...spanList.map((s) => s.start_time));
+    // A loop, not Math.min(...spans): spreading a large trace overflows the argument limit.
+    let traceStartTime = Infinity;
+    for (const span of spanList) {
+      if (span.start_time < traceStartTime) traceStartTime = span.start_time;
+    }
 
     // First pass: convert to enriched spans
     spanList.forEach((span) => {
+      const resolvedIdentity = resolveSpanIdentity(span);
       const enriched: EnrichedSpan = {
         ...span,
         depth: 0,
@@ -121,7 +128,8 @@ export function useTraceProcessing(spans: Ref<Span[] | any[]>) {
         hasChildren: false,
         isExpanded: true,
         isSelected: false,
-        isOnCriticalPath: false,
+        resolvedIdentity,
+        color: getOrSetServiceColor(resolvedIdentity),
         durationMs: span.duration / 1000, // Convert from microseconds to milliseconds
         durationPercent: 0,
         startOffsetMs: (span.start_time - traceStartTime) / 1000000, // Convert from nanoseconds to milliseconds
@@ -146,21 +154,14 @@ export function useTraceProcessing(spans: Ref<Span[] | any[]>) {
       }
     });
 
-    // Calculate depths
-    const calculateDepth = (span: EnrichedSpan, depth: number) => {
+    // Depths and start-time child order in one walk; an explicit stack, so trace depth never bounds the call stack.
+    const stack: [EnrichedSpan, number][] = rootSpans.map((span) => [span, 0]);
+    while (stack.length) {
+      const [span, depth] = stack.pop()!;
       span.depth = depth;
-      span.children.forEach((child) => calculateDepth(child, depth + 1));
-    };
-
-    rootSpans.forEach((span) => calculateDepth(span, 0));
-
-    // Sort children by start time
-    const sortChildren = (span: EnrichedSpan) => {
       span.children.sort((a, b) => a.start_time - b.start_time);
-      span.children.forEach(sortChildren);
-    };
-
-    rootSpans.forEach(sortChildren);
+      for (const child of span.children) stack.push([child, depth + 1]);
+    }
 
     return rootSpans;
   };
@@ -171,195 +172,40 @@ export function useTraceProcessing(spans: Ref<Span[] | any[]>) {
   const flattenSpanTree = (roots: EnrichedSpan[]): EnrichedSpan[] => {
     const result: EnrichedSpan[] = [];
 
-    const traverse = (span: EnrichedSpan) => {
+    // Pre-order; an explicit stack, so trace depth never bounds the call stack.
+    const stack = [...roots].reverse();
+    while (stack.length) {
+      const span = stack.pop()!;
       result.push(span);
-      if (span.isExpanded && span.children.length > 0) {
-        span.children.forEach(traverse);
+      if (span.isExpanded) {
+        for (let i = span.children.length - 1; i >= 0; i--) stack.push(span.children[i]);
       }
-    };
-
-    roots.forEach(traverse);
-    return result;
-  };
-
-  /**
-   * Find critical path
-   */
-  const findCriticalPath = (rootSpans: EnrichedSpan[]): string[] => {
-    let longestPath: string[] = [];
-    let longestDuration = 0;
-
-    const traverse = (span: EnrichedSpan, path: string[], duration: number) => {
-      const newPath = [...path, span.span_id];
-      const newDuration = duration + span.durationMs;
-
-      if (span.children.length === 0) {
-        if (newDuration > longestDuration) {
-          longestDuration = newDuration;
-          longestPath = newPath;
-        }
-      } else {
-        span.children.forEach((child) => traverse(child, newPath, newDuration));
-      }
-    };
-
-    rootSpans.forEach((span) => traverse(span, [], 0));
-    return longestPath;
-  };
-
-  /**
-   * Calculate trace metadata
-   */
-  const calculateMetadata = (
-    traceId: string,
-    spanTree: EnrichedSpan[],
-  ): TraceMetadata => {
-    const allSpans = flattenSpanTree(spanTree);
-
-    if (allSpans.length === 0) {
-      throw new Error("Cannot calculate metadata for empty trace");
     }
-
-    const services = new Set<string>();
-    const serviceSpans = new Map<string, number>();
-    const serviceDurations = new Map<string, number>();
-    const spanKinds = new Map<string, number>();
-    const errorServices = new Set<string>();
-    const errorMessages = new Set<string>();
-
-    let errorCount = 0;
-    let okCount = 0;
-    let unsetCount = 0;
-    let minTime = Infinity;
-    let maxTime = 0;
-
-    allSpans.forEach((span) => {
-      services.add(span.service_name);
-      serviceSpans.set(
-        span.service_name,
-        (serviceSpans.get(span.service_name) || 0) + 1,
-      );
-      serviceDurations.set(
-        span.service_name,
-        (serviceDurations.get(span.service_name) || 0) + span.durationMs,
-      );
-
-      const kind = span.span_kind || SpanKind.UNSPECIFIED;
-      spanKinds.set(kind, (spanKinds.get(kind) || 0) + 1);
-
-      if (span.span_status === SpanStatus.ERROR) {
-        errorCount++;
-        errorServices.add(span.service_name);
-        if (span.attributes?.["error.message"]) {
-          errorMessages.add(span.attributes["error.message"]);
-        }
-      } else if (span.span_status === SpanStatus.OK) {
-        okCount++;
-      } else {
-        unsetCount++;
-      }
-
-      minTime = Math.min(minTime, span.start_time);
-      maxTime = Math.max(maxTime, span.end_time);
-    });
-
-    const sorted = [...allSpans].sort((a, b) => b.durationMs - a.durationMs);
-    const slowestSpans = sorted.slice(0, 5);
-
-    const criticalPathIds = findCriticalPath(spanTree);
-    const criticalPathDuration = criticalPathIds.reduce((sum, id) => {
-      const span = allSpans.find((s) => s.span_id === id);
-      return sum + (span?.durationMs || 0);
-    }, 0);
-
-    const totalDuration = (maxTime - minTime) / 1000000;
-
-    return {
-      trace_id: traceId,
-      root_service: spanTree[0]?.service_name || "unknown",
-      root_operation: spanTree[0]?.operation_name || "unknown",
-      start_time: minTime,
-      end_time: maxTime,
-      duration_ms: totalDuration,
-      total_spans: allSpans.length,
-      error_spans: errorCount,
-      service_count: services.size,
-      services: Array.from(services),
-      service_spans: serviceSpans,
-      service_durations: serviceDurations,
-      span_kinds: spanKinds,
-      status_counts: { ok: okCount, error: errorCount, unset: unsetCount },
-      critical_path_duration: criticalPathDuration,
-      critical_path_percent: (criticalPathDuration / totalDuration) * 100,
-      slowest_spans: slowestSpans,
-      has_errors: errorCount > 0,
-      error_services: Array.from(errorServices),
-      error_messages: Array.from(errorMessages),
-    };
-  };
-
-  /**
-   * Calculate service breakdown
-   */
-  const calculateServiceBreakdown = (
-    metadata: TraceMetadata,
-  ): ServiceBreakdown[] => {
-    const breakdown: ServiceBreakdown[] = [];
-
-    metadata.services.forEach((serviceName) => {
-      const spanCount = metadata.service_spans.get(serviceName) || 0;
-      const totalDuration = metadata.service_durations.get(serviceName) || 0;
-      const percentage = (totalDuration / metadata.duration_ms) * 100;
-      const hasErrors = metadata.error_services.includes(serviceName);
-
-      breakdown.push({
-        service_name: serviceName,
-        span_count: spanCount,
-        total_duration_ms: totalDuration,
-        percentage,
-        color: getServiceColor(serviceName),
-        has_errors: hasErrors,
-        error_count: hasErrors ? metadata.error_spans : 0,
-      });
-    });
-
-    breakdown.sort((a, b) => b.total_duration_ms - a.total_duration_ms);
-    return breakdown;
+    return result;
   };
 
   /**
    * Filter spans based on criteria
    */
-  const filterSpans = (
-    spanList: EnrichedSpan[],
-    filter: SpanFilter,
-  ): EnrichedSpan[] => {
+  const filterSpans = (spanList: EnrichedSpan[], filter: SpanFilter): EnrichedSpan[] => {
     return spanList.filter((span) => {
       if (filter.services && filter.services.length > 0) {
         if (!filter.services.includes(span.service_name)) return false;
       }
 
       if (filter.statuses && filter.statuses.length > 0) {
-        if (!filter.statuses.includes(span.span_status || SpanStatus.UNSET))
-          return false;
+        if (!filter.statuses.includes(span.span_status || SpanStatus.UNSET)) return false;
       }
 
       if (filter.kinds && filter.kinds.length > 0) {
-        if (!filter.kinds.includes(span.span_kind || SpanKind.UNSPECIFIED))
-          return false;
+        if (!filter.kinds.includes(span.span_kind || SpanKind.UNSPECIFIED)) return false;
       }
 
-      if (
-        filter.minDuration !== undefined &&
-        span.durationMs < filter.minDuration
-      ) {
+      if (filter.minDuration !== undefined && span.durationMs < filter.minDuration) {
         return false;
       }
 
-      if (
-        filter.maxDuration !== undefined &&
-        span.durationMs > filter.maxDuration
-      ) {
+      if (filter.maxDuration !== undefined && span.durationMs > filter.maxDuration) {
         return false;
       }
 
@@ -380,10 +226,7 @@ export function useTraceProcessing(spans: Ref<Span[] | any[]>) {
         if (!matchesSearch) return false;
       }
 
-      if (
-        filter.attributeFilters &&
-        Object.keys(filter.attributeFilters).length > 0
-      ) {
+      if (filter.attributeFilters && Object.keys(filter.attributeFilters).length > 0) {
         for (const [key, value] of Object.entries(filter.attributeFilters)) {
           if (span.attributes?.[key] !== value) return false;
         }
@@ -423,9 +266,6 @@ export function useTraceProcessing(spans: Ref<Span[] | any[]>) {
     // Methods
     buildSpanTree,
     flattenSpanTree,
-    findCriticalPath,
-    calculateMetadata,
-    calculateServiceBreakdown,
     filterSpans,
 
     // Computed
@@ -440,20 +280,20 @@ export function useTraceProcessing(spans: Ref<Span[] | any[]>) {
 function getStatusIcon(status?: SpanStatus): string {
   switch (status) {
     case SpanStatus.OK:
-      return "check_circle";
+      return "check-circle";
     case SpanStatus.ERROR:
       return "error";
     default:
-      return "radio_button_unchecked";
+      return "radio-button-unchecked";
   }
 }
 
 export function getKindIcon(kind?: SpanKind): string {
   switch (kind) {
     case SpanKind.CLIENT:
-      return "call_made";
+      return "call-made";
     case SpanKind.SERVER:
-      return "call_received";
+      return "call-received";
     case SpanKind.PRODUCER:
       return "send";
     case SpanKind.CONSUMER:
@@ -461,7 +301,7 @@ export function getKindIcon(kind?: SpanKind): string {
     case SpanKind.INTERNAL:
       return "settings";
     default:
-      return "help_outline";
+      return "help-outline";
   }
 }
 
@@ -484,22 +324,20 @@ export function formatDuration(durationMs: number): string {
 
 /**
  * Format timestamp for display
- * Example: "16 Feb 11:40:40:049 (10m ago)"
+ * Example: "16 Feb 11:40:40.049 (10m ago)"
+ *
+ * The absolute date is rendered in the user-selected timezone (same as the
+ * Logs page). Falls back to the browser timezone when none is provided.
  */
-export function formatTimestamp(timestamp: number): string {
+export function formatTimestamp(
+  timestamp: number,
+  timezone: string = Intl.DateTimeFormat().resolvedOptions().timeZone,
+): string {
   // Convert from nanoseconds to milliseconds
   const timestampMs = timestamp / 1000000;
-  const date = new Date(timestampMs);
 
-  // Format: "16 Feb 11:40:40:049"
-  const day = date.getDate();
-  const month = date.toLocaleString("en-US", { month: "short" });
-  const hours = date.getHours().toString().padStart(2, "0");
-  const minutes = date.getMinutes().toString().padStart(2, "0");
-  const seconds = date.getSeconds().toString().padStart(2, "0");
-  const milliseconds = date.getMilliseconds().toString().padStart(3, "0");
-
-  const formattedDate = `${day} ${month} ${hours}:${minutes}:${seconds}:${milliseconds}`;
+  // Format: "16 Feb 11:40:40.049" in the selected timezone
+  const formattedDate = timestampToTimezoneDate(timestampMs, timezone, "dd MMM HH:mm:ss.SSS");
 
   // Calculate relative time
   const now = Date.now();

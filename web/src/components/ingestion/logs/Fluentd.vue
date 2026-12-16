@@ -15,17 +15,18 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 -->
 
 <template>
-  <div class="q-pa-sm">
-    <CopyContent class="copy-content-container-cls" :content="content" />
-  </div>
+  <IngestionContent :target-stream="targetStream" snippet-kind="config" config-tool="Fluentd">
+    <CredentialCodeBlock slug="fluentd" :content="content" />
+  </IngestionContent>
 </template>
 
 <script lang="ts">
-import { defineComponent, ref, type Ref } from "vue";
+import { defineComponent, ref } from "vue";
 import config from "../../../aws-exports";
 import { useStore } from "vuex";
 import { getEndPoint, getImageURL, getIngestionURL } from "../../../utils/zincutils";
-import CopyContent from "@/components/CopyContent.vue";
+import CredentialCodeBlock from "@/components/ingestion/CredentialCodeBlock.vue";
+import IngestionContent from "@/components/ingestion/IngestionContent.vue";
 export default defineComponent({
   name: "fluentd-mechanism",
   props: {
@@ -36,7 +37,7 @@ export default defineComponent({
       type: String,
     },
   },
-  components: { CopyContent },
+  components: { CredentialCodeBlock, IngestionContent },
   setup() {
     const store = useStore();
     const endpoint: any = ref({
@@ -49,6 +50,7 @@ export default defineComponent({
 
     const ingestionURL = getIngestionURL();
     endpoint.value = getEndPoint(ingestionURL);
+    const targetStream = "default";
     const content = `<source>
   @type forward
   port 24224
@@ -57,7 +59,7 @@ export default defineComponent({
 
 <match **>
   @type http
-  endpoint ${endpoint.value.url}/api/${store.state.selectedOrganization.identifier}/default/_json
+  endpoint ${endpoint.value.url}/api/${store.state.selectedOrganization.identifier}/${targetStream}/_json
   content_type json
   json_array true
   <auth>
@@ -67,6 +69,7 @@ export default defineComponent({
   </auth>
 </match>`;
     return {
+      targetStream,
       store,
       config,
       endpoint,

@@ -13,12 +13,13 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-import { describe, expect, it, vi, beforeEach } from "vitest";
+import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
 import { getAnnotationsData } from "@/utils/dashboard/getAnnotationsData";
+import { invalidateChartTheme } from "@/utils/chartTheme";
 
 // Mock date-fns-tz
 vi.mock("date-fns-tz", () => ({
-  toZonedTime: vi.fn((date, timezone) => {
+  toZonedTime: vi.fn((date) => {
     // Simple mock that returns a predictable date object for testing
     if (date instanceof Date) {
       return new Date(date.getTime()); // Return the same date for simplicity
@@ -48,7 +49,7 @@ describe("getAnnotationsData", () => {
   // Test 2: Edge cases - null/undefined/missing annotations
   it("should handle null annotations", () => {
     const result = getAnnotationsData(null, "UTC");
-    
+
     expect(result).toEqual({
       markLines: [],
       markAreas: [],
@@ -57,7 +58,7 @@ describe("getAnnotationsData", () => {
 
   it("should handle undefined annotations", () => {
     const result = getAnnotationsData(undefined, "UTC");
-    
+
     expect(result).toEqual({
       markLines: [],
       markAreas: [],
@@ -67,7 +68,7 @@ describe("getAnnotationsData", () => {
   it("should handle annotations without value property", () => {
     const annotations = {};
     const result = getAnnotationsData(annotations, "UTC");
-    
+
     expect(result).toEqual({
       markLines: [],
       markAreas: [],
@@ -77,7 +78,7 @@ describe("getAnnotationsData", () => {
   it("should handle annotations with null value property", () => {
     const annotations = { value: null };
     const result = getAnnotationsData(annotations, "UTC");
-    
+
     expect(result).toEqual({
       markLines: [],
       markAreas: [],
@@ -91,10 +92,10 @@ describe("getAnnotationsData", () => {
         {
           title: "Test Area Annotation",
           start_time: 1640995200000000, // 2022-01-01 00:00:00 in microseconds
-          end_time: 1641081600000000,   // 2022-01-02 00:00:00 in microseconds
-          description: "Test description"
-        }
-      ]
+          end_time: 1641081600000000, // 2022-01-02 00:00:00 in microseconds
+          description: "Test description",
+        },
+      ],
     };
 
     const result = getAnnotationsData(annotations, "UTC");
@@ -102,7 +103,7 @@ describe("getAnnotationsData", () => {
     expect(result.markLines).toEqual([]);
     expect(result.markAreas).toHaveLength(1);
     expect(result.markAreas[0]).toHaveLength(2);
-    
+
     // First element of markArea (start)
     expect(result.markAreas[0][0]).toEqual({
       name: "Test Area Annotation",
@@ -110,7 +111,7 @@ describe("getAnnotationsData", () => {
       xAxis: expect.any(Date),
       annotationDetails: annotations.value[0],
     });
-    
+
     // Second element of markArea (end)
     expect(result.markAreas[0][1]).toEqual({
       xAxis: expect.any(Date),
@@ -127,11 +128,11 @@ describe("getAnnotationsData", () => {
           end_time: 1641081600000000,
         },
         {
-          title: "Second Area", 
+          title: "Second Area",
           start_time: 1641168000000000,
           end_time: 1641254400000000,
-        }
-      ]
+        },
+      ],
     };
 
     const result = getAnnotationsData(annotations, "UTC");
@@ -149,9 +150,9 @@ describe("getAnnotationsData", () => {
         {
           title: "Test Line Annotation",
           start_time: 1640995200000000, // 2022-01-01 00:00:00 in microseconds
-          description: "Test line description"
-        }
-      ]
+          description: "Test line description",
+        },
+      ],
     };
 
     const result = getAnnotationsData(annotations, "UTC");
@@ -178,8 +179,8 @@ describe("getAnnotationsData", () => {
         {
           title: "Second Line",
           start_time: 1641081600000000,
-        }
-      ]
+        },
+      ],
     };
 
     const result = getAnnotationsData(annotations, "UTC");
@@ -197,8 +198,8 @@ describe("getAnnotationsData", () => {
           title: "Line with undefined end_time",
           start_time: 1640995200000000,
           end_time: undefined,
-        }
-      ]
+        },
+      ],
     };
 
     const result = getAnnotationsData(annotations, "UTC");
@@ -220,8 +221,8 @@ describe("getAnnotationsData", () => {
         {
           title: "Line Annotation",
           start_time: 1641168000000000,
-        }
-      ]
+        },
+      ],
     };
 
     const result = getAnnotationsData(annotations, "UTC");
@@ -238,9 +239,9 @@ describe("getAnnotationsData", () => {
       value: [
         {
           title: "No Time Annotation",
-          description: "This annotation has no time"
-        }
-      ]
+          description: "This annotation has no time",
+        },
+      ],
     };
 
     const result = getAnnotationsData(annotations, "UTC");
@@ -256,8 +257,8 @@ describe("getAnnotationsData", () => {
           title: "Null Start Time",
           start_time: null,
           end_time: 1641081600000000,
-        }
-      ]
+        },
+      ],
     };
 
     const result = getAnnotationsData(annotations, "UTC");
@@ -273,8 +274,8 @@ describe("getAnnotationsData", () => {
           title: "Null End Time",
           start_time: 1640995200000000,
           end_time: null,
-        }
-      ]
+        },
+      ],
     };
 
     const result = getAnnotationsData(annotations, "UTC");
@@ -291,8 +292,8 @@ describe("getAnnotationsData", () => {
           title: "Zero Start Time",
           start_time: 0,
           end_time: 1640995200000000,
-        }
-      ]
+        },
+      ],
     };
 
     const result = getAnnotationsData(annotations, "UTC");
@@ -309,8 +310,8 @@ describe("getAnnotationsData", () => {
           title: "Zero End Time",
           start_time: 1640995200000000,
           end_time: 0,
-        }
-      ]
+        },
+      ],
     };
 
     const result = getAnnotationsData(annotations, "UTC");
@@ -328,8 +329,8 @@ describe("getAnnotationsData", () => {
         {
           title: "PST Annotation",
           start_time: 1640995200000000,
-        }
-      ]
+        },
+      ],
     };
 
     const result = getAnnotationsData(annotations, "America/Los_Angeles");
@@ -342,10 +343,187 @@ describe("getAnnotationsData", () => {
   it("should handle empty value array", () => {
     const annotations = { value: [] };
     const result = getAnnotationsData(annotations, "UTC");
-    
+
     expect(result).toEqual({
       markLines: [],
       markAreas: [],
+    });
+  });
+
+  it("draws a query-source marker as a solid line in its source colour, without a label", () => {
+    const marker = {
+      title: "api deployed",
+      text: "",
+      start_time: 1640995200000000,
+      end_time: null,
+      source: { id: "s1", name: "Deploys", color: "#34d399" },
+    };
+    const result = getAnnotationsData({ value: [marker] }, "UTC");
+
+    expect(result.markLines[0]).toMatchObject({
+      symbol: ["none", "circle"],
+      label: { show: false },
+      lineStyle: { color: "#34d399", type: "solid" },
+      itemStyle: { color: "#34d399" },
+      annotationDetails: marker,
+    });
+  });
+
+  const band = (color: string, manual = false) =>
+    getAnnotationsData(
+      {
+        value: [
+          {
+            title: "maintenance",
+            start_time: 1640995200000000,
+            end_time: 1640998800000000,
+            ...(manual ? {} : { source: { id: "s2", name: "Maintenance", color } }),
+          },
+        ],
+      },
+      "UTC",
+    ).markAreas[0][0];
+
+  it("hatches a query-source region in its source colour, edged by an opaque line", () => {
+    const area = band("#fb923c");
+
+    expect(area).toMatchObject({
+      label: { show: false },
+      itemStyle: { borderColor: "#fb923c", borderWidth: 1 },
+    });
+    expect(area.itemStyle.color.repeat).toBe("repeat");
+    expect(area.itemStyle.color.image).toBeInstanceOf(HTMLCanvasElement);
+    expect(area.itemStyle.color.image.width).toBe(8);
+    expect(area.itemStyle).not.toHaveProperty("opacity");
+  });
+
+  it("reuses one hatch tile per colour", () => {
+    expect(band("#34d399").itemStyle.color.image).toBe(band("#34d399").itemStyle.color.image);
+    expect(band("#34d399").itemStyle.color.image).not.toBe(band("#5b8ef0").itemStyle.color.image);
+  });
+
+  it("evicts the oldest tile once the cache cap is exceeded, instead of growing forever", () => {
+    const first = band("#000001").itemStyle.color.image;
+    for (let i = 2; i <= 41; i++) {
+      band(`#${i.toString(16).padStart(6, "0")}`);
+    }
+    expect(band("#000001").itemStyle.color.image).not.toBe(first);
+  });
+
+  it("falls back to a translucent tint where no canvas can draw the hatch", () => {
+    const getContext = vi
+      .spyOn(HTMLCanvasElement.prototype, "getContext")
+      .mockReturnValue(null as never);
+    try {
+      expect(band("#a78bfa").itemStyle).toMatchObject({ color: "#a78bfa38", borderWidth: 1 });
+      expect(band("rgb(1, 2, 3)").itemStyle).toMatchObject({
+        color: "rgb(1, 2, 3)",
+        opacity: 0.22,
+      });
+    } finally {
+      getContext.mockRestore();
+    }
+  });
+
+  it("keeps a manual annotation band on the series' shared selection fill", () => {
+    const area = band("#fb923c", true);
+    expect(area).not.toHaveProperty("itemStyle");
+    expect(area.label).toEqual({ show: true, formatter: "maintenance", distance: 0.2 });
+  });
+
+  describe("dark-theme marker colour", () => {
+    afterEach(() => {
+      vi.restoreAllMocks();
+      invalidateChartTheme();
+    });
+
+    const withDarkCanvas = (run: () => void) => {
+      const real = window.getComputedStyle;
+      vi.spyOn(window, "getComputedStyle").mockImplementation((el: Element) =>
+        el === document.documentElement
+          ? ({ getPropertyValue: () => "#0d1117" } as unknown as CSSStyleDeclaration)
+          : real(el),
+      );
+      run();
+    };
+
+    it("lightens a near-black source colour on a dark canvas, for both the line and the band", () => {
+      withDarkCanvas(() => {
+        const line = getAnnotationsData(
+          {
+            value: [
+              {
+                title: "deploy",
+                start_time: 1640995200000000,
+                end_time: null,
+                source: { id: "s1", name: "Deploys", color: "#111827" },
+              },
+            ],
+          },
+          "UTC",
+        ).markLines[0];
+        expect(line.lineStyle.color).not.toBe("#111827");
+        expect(line.itemStyle.color).toBe(line.lineStyle.color);
+
+        const area = getAnnotationsData(
+          {
+            value: [
+              {
+                title: "maintenance",
+                start_time: 1640995200000000,
+                end_time: 1640998800000000,
+                source: { id: "s2", name: "Maintenance", color: "#111827" },
+              },
+            ],
+          },
+          "UTC",
+        ).markAreas[0][0];
+        expect(area.itemStyle.borderColor).not.toBe("#111827");
+        expect(area.itemStyle.borderColor).toBe(line.lineStyle.color);
+      });
+    });
+
+    it("leaves an already-readable source colour unchanged on a dark canvas", () => {
+      withDarkCanvas(() => {
+        const result = getAnnotationsData(
+          {
+            value: [
+              {
+                title: "deploy",
+                start_time: 1640995200000000,
+                end_time: null,
+                source: { id: "s1", name: "Deploys", color: "#34d399" },
+              },
+            ],
+          },
+          "UTC",
+        );
+        expect(result.markLines[0].lineStyle.color).toBe("#34d399");
+      });
+    });
+  });
+
+  it("leaves a manual annotation's dashed default look untouched next to query markers", () => {
+    const result = getAnnotationsData(
+      {
+        value: [
+          { title: "rollback", start_time: 1640995200000000 },
+          {
+            title: "deploy",
+            start_time: 1640995300000000,
+            source: { id: "s1", name: "Deploys", color: "#34d399" },
+          },
+        ],
+      },
+      "UTC",
+    );
+
+    expect(result.markLines[0]).not.toHaveProperty("lineStyle");
+    expect(result.markLines[0].symbol).toEqual(["circle", "triangle"]);
+    expect(result.markLines[0].label).toEqual({
+      show: true,
+      formatter: "rollback",
+      distance: 0.2,
     });
   });
 });

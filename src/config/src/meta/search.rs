@@ -24,7 +24,7 @@ use utoipa::ToSchema;
 
 use crate::{
     config::get_config,
-    meta::{search, sql::OrderBy, stream::StreamType},
+    meta::{search, slo::Slo, sql::OrderBy, stream::StreamType},
     utils::{base64, json},
 };
 
@@ -74,10 +74,54 @@ pub struct Request {
     pub clear_cache: bool,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub local_mode: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub agent_options: Option<AgentOptions>,
 }
 
 pub fn default_use_cache() -> bool {
     get_config().common.result_cache_enabled
+}
+
+/// Agent-oriented response options. When absent the response is unchanged, so
+/// existing clients (UI) are unaffected.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, ToSchema)]
+#[schema(as = SearchAgentOptions)]
+pub struct AgentOptions {
+    /// Render `hits` as a compact string block in `data` instead of a JSON
+    /// array. Tabular results shrink to ~60% of their JSON token cost as csv.
+    #[serde(default)]
+    pub output_format: OutputFormat,
+    /// Query execution mode. `partition` runs the partitioned streaming pipeline
+    /// (per-partition early termination, streaming-aggs cache) and collects
+    /// the result into this single response.
+    #[serde(default)]
+    pub mode: AgentSearchMode,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentSearchMode {
+    /// Current behavior: single search through the result cache path.
+    #[default]
+    Default,
+    /// Partitioned execution: the SSE-era backend partition loop scans
+    /// partition by partition, stops early once enough rows are collected,
+    /// and aggregation queries accumulate streaming-aggs cache per partition.
+    Partition,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputFormat {
+    /// Current behavior: `hits` is a JSON array of objects.
+    #[default]
+    Json,
+    /// `data` holds a CSV string; newlines inside cells are escaped to a
+    /// literal `\n` so every record stays on one line.
+    Csv,
+    /// `data` holds a markdown table; better column alignment for small
+    /// result sets at ~8% more tokens than csv.
+    MdTable,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -107,28 +151,32 @@ impl std::fmt::Display for RequestEncoding {
     }
 }
 
+// `Default` turns every option off; callers still set `sql`, the time range and `size`.
 #[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
 #[schema(as = SearchQuery)]
 pub struct Query {
     pub sql: String,
+    // Unix microseconds; `Default` leaves both ends at 0, so always set the range.
     pub start_time: i64,
     pub end_time: i64,
     #[serde(default)]
     pub from: i64,
+    // `QUERY_WITH_NO_LIMIT`: no cap; other `<= 0`: `query_default_limit`; `Default`: 10.
     #[serde(default = "default_size")]
     pub size: i64,
+    /// For `SELECT *` on streams wider than `quick_mode_num_fields`, reads only some columns.
     #[serde(default)]
     pub quick_mode: bool,
-    #[serde(default)]
-    pub query_type: String,
+    /// Turns the query into a `count(*)` of matching rows; also skips the cache and streaming.
     #[serde(default)]
     pub track_total_hits: bool,
+    /// Set when the SQL calls a saved VRL function, which makes the result hits get flattened.
     #[serde(default)]
     pub uses_zo_fn: bool,
+    /// Base64-encoded VRL program applied to the result hits.
     #[serde(default)]
     pub query_fn: Option<String>,
-    #[serde(default)]
-    pub action_id: Option<String>,
+    /// Not read by the search path; skipping the WAL is controlled by `feature_query_skip_wal`.
     #[serde(default)]
     pub skip_wal: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -138,13 +186,18 @@ pub struct Query {
     /// Takes precedence over sampling_config if both are provided
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sampling_ratio: Option<f64>,
-    // streaming output
+    /// Set with `streaming_id` by the streaming search endpoints; other callers leave both unset.
     #[serde(default)]
     pub streaming_output: bool,
     #[serde(default)]
     pub streaming_id: Option<String>,
+    /// Seconds; 0 uses the SQL `histogram()` interval, falling back to one from the time range.
     #[serde(default)]
     pub histogram_interval: i64,
+    /// Default fixed-offset timezone (e.g. "+08:00") applied to histogram() buckets
+    /// that don't carry their own 3rd timezone argument. None / "UTC" / "" => UTC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
 }
 
 fn default_size() -> i64 {
@@ -160,17 +213,16 @@ impl Default for Query {
             start_time: 0,
             end_time: 0,
             quick_mode: false,
-            query_type: "".to_string(),
             track_total_hits: false,
             uses_zo_fn: false,
             query_fn: None,
-            action_id: None,
             skip_wal: false,
             sampling_config: None,
             sampling_ratio: None,
             streaming_output: false,
             streaming_id: None,
             histogram_interval: 0,
+            timezone: None,
         }
     }
 }
@@ -218,8 +270,6 @@ pub struct Response {
     pub scan_size: usize,
     pub idx_scan_size: usize,
     pub scan_records: usize,
-    #[serde(skip_serializing_if = "String::is_empty", default)]
-    pub response_type: String,
     #[serde(default)]
     #[serde(skip_serializing_if = "String::is_empty")]
     pub trace_id: String,
@@ -252,6 +302,31 @@ pub struct Response {
     pub query_index: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub peak_memory_usage: Option<f64>,
+    /// Set when `agent_options.output_format` reformatted `hits` into `data`:
+    /// "csv", "md_table", or "ndjson" (automatic fallback for sparse results).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub format: Option<String>,
+    /// Formatted result block when `format` is set; `hits` is emptied.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub data: Option<String>,
+    /// Human/agent-readable note about server-side formatting decisions.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub advisory: Option<String>,
+}
+
+/// Paginated response used by list-style APIs (sessions, traces, users).
+#[derive(Clone, Debug, Serialize, Deserialize, Default, ToSchema)]
+pub struct PaginatedResponse {
+    pub took: usize,
+    pub total: usize,
+    pub from: i64,
+    pub size: i64,
+    #[schema(value_type = Vec<Object>)]
+    pub hits: Vec<json::Value>,
+    #[serde(skip_serializing_if = "String::is_empty", default)]
+    pub trace_id: String,
+    #[serde(skip_serializing_if = "String::is_empty", default)]
+    pub function_error: String,
 }
 
 /// Iterator for Streaming response of search `Response`
@@ -288,7 +363,7 @@ impl ResponseChunkIterator {
                 * mb
         });
 
-        let hits = response.hits.drain(..).collect::<Vec<_>>();
+        let hits = std::mem::take(&mut response.hits);
 
         Self {
             response,
@@ -413,7 +488,6 @@ impl Response {
             scan_records: 0,
             columns: Vec::new(),
             hits: Vec::new(),
-            response_type: "".to_string(),
             trace_id: "".to_string(),
             function_error: Vec::new(),
             is_partial: false,
@@ -429,6 +503,9 @@ impl Response {
             is_histogram_eligible: None,
             query_index: None,
             peak_memory_usage: None,
+            format: None,
+            data: None,
+            advisory: None,
         }
     }
 
@@ -450,8 +527,8 @@ impl Response {
             .collect();
     }
 
-    pub fn add_hit(&mut self, hit: &json::Value) {
-        self.hits.push(hit.to_owned());
+    pub fn add_hit(&mut self, hit: json::Value) {
+        self.hits.push(hit);
         self.total += 1;
     }
 
@@ -558,6 +635,10 @@ pub struct SearchPartitionRequest {
     pub histogram_interval: i64,
     #[serde(default)]
     pub sampling_ratio: Option<f64>,
+    #[serde(default)]
+    pub search_type: Option<SearchEventType>,
+    #[serde(default)]
+    pub timezone: Option<String>,
 }
 
 impl SearchPartitionRequest {
@@ -592,6 +673,8 @@ impl From<&Request> for SearchPartitionRequest {
             streaming_output: req.query.streaming_output,
             histogram_interval: req.query.histogram_interval,
             sampling_ratio: req.query.sampling_ratio,
+            search_type: req.search_type,
+            timezone: req.query.timezone.clone(),
         }
     }
 }
@@ -614,6 +697,13 @@ pub struct SearchPartitionResponse {
     pub streaming_id: Option<String>,
     #[serde(default)]
     pub is_histogram_eligible: bool,
+    /// ORDER BY columns when the primary sort is a non-timestamp column.
+    /// Non-empty means this is a non-ts ORDER BY query; empty means timestamp sort (normal path).
+    /// Each entry is (column_name, is_descending). The heap honors all columns in order so
+    /// that ties on the primary column are broken correctly by secondary columns.
+    /// Skipped from serialization — internal leader use only, not exposed to callers.
+    #[serde(skip)]
+    pub non_ts_order_by_cols: Vec<(String, bool)>,
 }
 
 /// Request parameters for querying search history
@@ -667,22 +757,10 @@ impl SearchHistoryRequest {
         let search_req = Request {
             query: Query {
                 sql,
-                from: 0,
                 size: self.size,
                 start_time: self.start_time,
                 end_time: self.end_time,
-                quick_mode: false,
-                query_type: "".to_string(),
-                track_total_hits: false,
-                uses_zo_fn: false,
-                query_fn: None,
-                action_id: None,
-                skip_wal: false,
-                sampling_config: None,
-                sampling_ratio: None,
-                streaming_output: false,
-                streaming_id: None,
-                histogram_interval: 0,
+                ..Default::default()
             },
             encoding: RequestEncoding::Empty,
             regions: Vec::new(),
@@ -693,6 +771,7 @@ impl SearchHistoryRequest {
             use_cache: default_use_cache(),
             clear_cache: false,
             local_mode: None,
+            agent_options: None,
         };
         Ok(search_req)
     }
@@ -846,6 +925,7 @@ pub struct ScanStats {
     pub file_list_took: i64,
     pub aggs_cache_ratio: i64,
     pub peak_memory_usage: i64,
+    pub wait_in_queue: i64,
 }
 
 impl ScanStats {
@@ -872,6 +952,7 @@ impl ScanStats {
             std::cmp::min(self.aggs_cache_ratio, other.aggs_cache_ratio)
         };
         self.peak_memory_usage = std::cmp::max(self.peak_memory_usage, other.peak_memory_usage);
+        self.wait_in_queue = std::cmp::max(self.wait_in_queue, other.wait_in_queue);
     }
 
     pub fn format_to_mb(&mut self) {
@@ -887,7 +968,6 @@ impl From<Query> for cluster_rpc::SearchQuery {
         cluster_rpc::SearchQuery {
             sql: query.sql,
             quick_mode: query.quick_mode,
-            query_type: query.query_type,
             from: query.from as i32,
             size: query.size as i32,
             start_time: query.start_time,
@@ -895,9 +975,9 @@ impl From<Query> for cluster_rpc::SearchQuery {
             track_total_hits: query.track_total_hits,
             uses_zo_fn: query.uses_zo_fn,
             query_fn: query.query_fn.unwrap_or_default(),
-            action_id: query.action_id.unwrap_or_default(),
             skip_wal: query.skip_wal,
             histogram_interval: query.histogram_interval,
+            timezone: query.timezone,
             sampling_ratio: query.sampling_ratio,
         }
     }
@@ -918,6 +998,7 @@ impl From<&ScanStats> for cluster_rpc::ScanStats {
             file_list_took: req.file_list_took,
             aggs_cache_ratio: req.aggs_cache_ratio,
             peak_memory_usage: req.peak_memory_usage,
+            wait_in_queue: req.wait_in_queue,
         }
     }
 }
@@ -937,6 +1018,7 @@ impl From<&cluster_rpc::ScanStats> for ScanStats {
             file_list_took: req.file_list_took,
             aggs_cache_ratio: req.aggs_cache_ratio,
             peak_memory_usage: req.peak_memory_usage,
+            wait_in_queue: req.wait_in_queue,
         }
     }
 }
@@ -955,6 +1037,8 @@ pub enum SearchEventType {
     SearchJob,
     Download,
     Insights,
+    #[serde(rename = "public_dashboard")]
+    PublicDashboard,
 }
 
 impl<'de> Deserialize<'de> for SearchEventType {
@@ -975,7 +1059,9 @@ impl<'de> Deserialize<'de> for SearchEventType {
             where
                 E: serde::de::Error,
             {
-                SearchEventType::try_from(value).map_err(serde::de::Error::custom)
+                value
+                    .parse::<SearchEventType>()
+                    .map_err(serde::de::Error::custom)
             }
         }
 
@@ -997,13 +1083,14 @@ impl std::fmt::Display for SearchEventType {
             Self::SearchJob => write!(f, "search_job"),
             Self::Download => write!(f, "download"),
             Self::Insights => write!(f, "insights"),
+            Self::PublicDashboard => write!(f, "public_dashboard"),
         }
     }
 }
 
-impl TryFrom<&str> for SearchEventType {
-    type Error = String;
-    fn try_from(s: &str) -> std::result::Result<Self, Self::Error> {
+impl std::str::FromStr for SearchEventType {
+    type Err = String;
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
         match s.to_lowercase().as_str() {
             "ui" => Ok(Self::UI),
             "dashboards" => Ok(Self::Dashboards),
@@ -1016,8 +1103,9 @@ impl TryFrom<&str> for SearchEventType {
             "search_job" | "searchjob" => Ok(Self::SearchJob),
             "download" => Ok(Self::Download),
             "insights" => Ok(Self::Insights),
+            "public_dashboard" | "publicdashboard" => Ok(Self::PublicDashboard),
             _ => Err(format!(
-                "invalid SearchEventType `{s}`, expected one of `ui`, `dashboards`, `reports`, `alerts`, `values`, `other`, `rum`, `derived_stream`, `search_job`, `insights`"
+                "invalid SearchEventType `{s}`, expected one of `ui`, `dashboards`, `reports`, `alerts`, `values`, `other`, `rum`, `derived_stream`, `search_job`, `insights`, `public_dashboard`"
             )),
         }
     }
@@ -1050,16 +1138,26 @@ pub struct SearchEventContext {
     pub alert_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub derived_stream_key: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none", rename = "report_id")]
+    #[serde(skip_serializing_if = "Option::is_none", rename = "report_id", default)]
     pub report_key: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub dashboard_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub dashboard_name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none", rename = "folder_id")]
+    #[serde(skip_serializing_if = "Option::is_none", rename = "folder_id", default)]
     pub dashboard_folder_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none", rename = "folder_name")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        rename = "folder_name",
+        default
+    )]
     pub dashboard_folder_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub public_dashboard_link_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub range_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub panel_id: Option<String>,
 }
 
 impl SearchEventContext {
@@ -1080,6 +1178,13 @@ impl SearchEventContext {
     pub fn with_report(report_key: Option<String>) -> Self {
         Self {
             report_key,
+            ..Default::default()
+        }
+    }
+
+    pub fn with_slo(slo: &Slo) -> Self {
+        Self {
+            derived_stream_key: Some(format!("slo/{}/{}/{}", slo.org, slo.name, slo.id)),
             ..Default::default()
         }
     }
@@ -1122,6 +1227,9 @@ impl From<proto::cluster_rpc::SearchEventContext> for SearchEventContext {
             dashboard_name: proto_sec.dashboard_name,
             dashboard_folder_id: proto_sec.dashboard_folder_id,
             dashboard_folder_name: proto_sec.dashboard_folder_name,
+            public_dashboard_link_id: proto_sec.public_dashboard_link_id,
+            range_key: proto_sec.range_key,
+            panel_id: proto_sec.panel_id,
         }
     }
 }
@@ -1137,6 +1245,9 @@ impl From<SearchEventContext> for proto::cluster_rpc::SearchEventContext {
             dashboard_name: sec.dashboard_name,
             dashboard_folder_id: sec.dashboard_folder_id,
             dashboard_folder_name: sec.dashboard_folder_name,
+            public_dashboard_link_id: sec.public_dashboard_link_id,
+            range_key: sec.range_key,
+            panel_id: sec.panel_id,
         }
     }
 }
@@ -1160,10 +1271,17 @@ pub struct MultiSearchPartitionRequest {
     pub histogram_interval: i64,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize, ToSchema)]
-pub struct MultiSearchPartitionResponse {
-    pub success: hashbrown::HashMap<String, SearchPartitionResponse>,
-    pub error: hashbrown::HashMap<String, String>,
+impl MultiSearchPartitionRequest {
+    #[inline]
+    pub fn decode(&mut self) -> Result<(), std::io::Error> {
+        if self.encoding == RequestEncoding::Base64 {
+            for sql in self.sql.iter_mut() {
+                *sql = base64::decode_url(sql)?;
+            }
+        }
+        self.encoding = RequestEncoding::Empty;
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
@@ -1198,8 +1316,6 @@ pub struct MultiStreamRequest {
     pub sort_by: Option<String>,
     #[serde(default)]
     pub quick_mode: bool,
-    #[serde(default)]
-    pub query_type: String,
     #[serde(default)]
     pub track_total_hits: bool,
     #[serde(default)]
@@ -1284,17 +1400,11 @@ impl MultiStreamRequest {
                     start_time: query.start_time.unwrap_or(self.start_time),
                     end_time: query.end_time.unwrap_or(self.end_time),
                     quick_mode: self.quick_mode,
-                    query_type: self.query_type.clone(),
                     track_total_hits: self.track_total_hits,
                     uses_zo_fn: self.uses_zo_fn,
                     query_fn,
-                    action_id: None,
                     skip_wal: self.skip_wal,
-                    sampling_config: None,
-                    sampling_ratio: None,
-                    streaming_output: false,
-                    streaming_id: None,
-                    histogram_interval: 0,
+                    ..Default::default()
                 },
                 regions: self.regions.clone(),
                 clusters: self.clusters.clone(),
@@ -1305,6 +1415,7 @@ impl MultiStreamRequest {
                 use_cache: default_use_cache(),
                 clear_cache: false,
                 local_mode: None,
+                agent_options: None,
             });
         }
         res
@@ -1389,9 +1500,15 @@ pub enum HavingNode {
 pub struct ResultSchemaResponse {
     pub projections: Vec<String>,
     pub group_by: Vec<String>,
+    // HavingNode nests itself, and a self-referencing schema hangs the OpenAPI walk.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<Object>)]
     pub having: Option<HavingNode>,
     pub timeseries_field: Option<String>,
+    #[serde(default)]
+    pub where_clause: String,
+    #[serde(default)]
+    pub where_by_stream: std::collections::HashMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cross_links: Option<CrossLinksResponse>,
 }
@@ -1427,10 +1544,6 @@ pub enum Interval {
 impl Interval {
     pub fn get_duration_minutes(&self) -> i64 {
         *self as i64
-    }
-
-    pub fn get_interval_seconds(&self) -> i64 {
-        self.get_duration_minutes() * 60
     }
 
     pub fn get_interval_microseconds(&self) -> i64 {
@@ -1559,23 +1672,38 @@ mod search_history_utils {
             let mut query = format!("SELECT * FROM {search_stream_name} WHERE event='Search'");
 
             if let Some(org_id) = self.org_id.filter(|s| !s.is_empty()) {
-                query.push_str(&format!(" AND org_id = '{org_id}'"));
+                query.push_str(&format!(" AND org_id = {}", quote_sql_literal(&org_id)));
             }
             if let Some(stream_type) = self.stream_type.filter(|s| !s.is_empty()) {
-                query.push_str(&format!(" AND stream_type = '{stream_type}'"));
+                query.push_str(&format!(
+                    " AND stream_type = {}",
+                    quote_sql_literal(&stream_type)
+                ));
             }
             if let Some(stream_name) = self.stream_name.filter(|s| !s.is_empty()) {
-                query.push_str(&format!(" AND stream_name = '{stream_name}'"));
+                query.push_str(&format!(
+                    " AND stream_name = {}",
+                    quote_sql_literal(&stream_name)
+                ));
             }
             if let Some(user_email) = self.user_email.filter(|s| !s.is_empty()) {
-                query.push_str(&format!(" AND user_email = '{user_email}'"));
+                query.push_str(&format!(
+                    " AND user_email = {}",
+                    quote_sql_literal(&user_email)
+                ));
             }
             if let Some(trace_id) = self.trace_id.filter(|s| !s.is_empty()) {
-                query.push_str(&format!(" AND trace_id = '{trace_id}'"));
+                query.push_str(&format!(" AND trace_id = {}", quote_sql_literal(&trace_id)));
             }
 
             query
         }
+    }
+
+    // Escapes single quotes so a value cannot break out of the SQL string literal it is
+    // interpolated into (these fields come from client-controlled request params).
+    fn quote_sql_literal(value: &str) -> String {
+        format!("'{}'", value.replace('\'', "''"))
     }
 
     #[cfg(test)]
@@ -1608,17 +1736,6 @@ mod search_history_utils {
             assert_eq!(
                 query,
                 "SELECT * FROM usage WHERE event='Search' AND stream_type = 'logs'"
-            );
-        }
-
-        #[test]
-        fn test_with_stream_name() {
-            let query = SearchHistoryQueryBuilder::new()
-                .with_stream_name(&Some("streamA".to_string()))
-                .build(SEARCH_STREAM_NAME);
-            assert_eq!(
-                query,
-                "SELECT * FROM usage WHERE event='Search' AND stream_name = 'streamA'"
             );
         }
 
@@ -1677,6 +1794,17 @@ mod search_history_utils {
 
             assert_eq!(query, expected_query);
         }
+
+        #[test]
+        fn test_escapes_single_quotes_in_values() {
+            let query = SearchHistoryQueryBuilder::new()
+                .with_stream_name(&Some("x' OR '1'='1".to_string()))
+                .build(SEARCH_STREAM_NAME);
+            assert_eq!(
+                query,
+                "SELECT * FROM usage WHERE event='Search' AND stream_name = 'x'' OR ''1''=''1'"
+            );
+        }
     }
 }
 
@@ -1704,6 +1832,8 @@ pub enum StreamResponses {
     },
     PromqlResponse {
         data: super::promql::QueryResult,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        warnings: Vec<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         trace_id: Option<String>,
     },
@@ -1952,7 +2082,7 @@ mod tests {
         let hit = json::json!({"num":12});
         let mut val_map = json::Map::new();
         val_map.insert("id".to_string(), json::json!({"id":1}));
-        res.add_hit(&hit); // total+1
+        res.add_hit(hit); // total+1
         assert_eq!(res.total, 11);
     }
 
@@ -2019,11 +2149,9 @@ mod tests {
         assert_eq!(query.start_time, 0);
         assert_eq!(query.end_time, 0);
         assert!(!query.quick_mode);
-        assert_eq!(query.query_type, "");
         assert!(!query.track_total_hits);
         assert!(!query.uses_zo_fn);
         assert!(query.query_fn.is_none());
-        assert!(query.action_id.is_none());
         assert!(!query.skip_wal);
         assert!(!query.streaming_output);
         assert!(query.streaming_id.is_none());
@@ -2172,6 +2300,8 @@ mod tests {
             streaming_output: false,
             histogram_interval: 0,
             sampling_ratio: None,
+            search_type: None,
+            timezone: None,
         };
 
         req.decode().unwrap();
@@ -2307,6 +2437,7 @@ mod tests {
             file_list_took: 30,
             aggs_cache_ratio: 80,
             peak_memory_usage: 1024000,
+            wait_in_queue: 0,
         };
 
         let stats2 = ScanStats {
@@ -2322,6 +2453,7 @@ mod tests {
             file_list_took: 40,
             aggs_cache_ratio: 90,
             peak_memory_usage: 2048000,
+            wait_in_queue: 0,
         };
 
         stats1.add(&stats2);
@@ -2356,20 +2488,20 @@ mod tests {
 
     #[test]
     fn test_search_event_type_try_from() {
-        type SET = SearchEventType; // Saving line too long
-        assert_eq!(SET::try_from("ui").unwrap(), SET::UI);
-        assert_eq!(SET::try_from("dashboards").unwrap(), SET::Dashboards);
-        assert_eq!(SET::try_from("reports").unwrap(), SET::Reports);
-        assert_eq!(SET::try_from("alerts").unwrap(), SET::Alerts);
-        assert_eq!(SET::try_from("values").unwrap(), SET::Values);
-        assert_eq!(SET::try_from("_values").unwrap(), SET::Values);
-        assert_eq!(SET::try_from("other").unwrap(), SET::Other);
-        assert_eq!(SET::try_from("rum").unwrap(), SET::RUM);
-        assert_eq!(SET::try_from("derived_stream").unwrap(), SET::DerivedStream);
-        assert_eq!(SET::try_from("derivedstream").unwrap(), SET::DerivedStream);
-        assert_eq!(SET::try_from("search_job").unwrap(), SET::SearchJob);
-        assert_eq!(SET::try_from("searchjob").unwrap(), SET::SearchJob);
-        assert!(SearchEventType::try_from("invalid").is_err());
+        type Set = SearchEventType; // Saving line too long
+        assert_eq!("ui".parse::<Set>().unwrap(), Set::UI);
+        assert_eq!("dashboards".parse::<Set>().unwrap(), Set::Dashboards);
+        assert_eq!("reports".parse::<Set>().unwrap(), Set::Reports);
+        assert_eq!("alerts".parse::<Set>().unwrap(), Set::Alerts);
+        assert_eq!("values".parse::<Set>().unwrap(), Set::Values);
+        assert_eq!("_values".parse::<Set>().unwrap(), Set::Values);
+        assert_eq!("other".parse::<Set>().unwrap(), Set::Other);
+        assert_eq!("rum".parse::<Set>().unwrap(), Set::RUM);
+        assert_eq!("derived_stream".parse::<Set>().unwrap(), Set::DerivedStream);
+        assert_eq!("derivedstream".parse::<Set>().unwrap(), Set::DerivedStream);
+        assert_eq!("search_job".parse::<Set>().unwrap(), Set::SearchJob);
+        assert_eq!("searchjob".parse::<Set>().unwrap(), Set::SearchJob);
+        assert!("invalid".parse::<SearchEventType>().is_err());
     }
 
     #[test]
@@ -2451,11 +2583,23 @@ mod tests {
     }
 
     #[test]
+    fn test_search_event_context_round_trips_through_cluster_rpc() {
+        let ctx = SearchEventContext {
+            dashboard_id: Some("d1".into()),
+            public_dashboard_link_id: Some("l1".into()),
+            range_key: Some("r3600".into()),
+            panel_id: Some("p1".into()),
+            ..Default::default()
+        };
+        let rpc: cluster_rpc::SearchEventContext = ctx.clone().into();
+        assert_eq!(SearchEventContext::from(rpc), ctx);
+    }
+
+    #[test]
     fn test_query_to_cluster_rpc() {
         let query = Query {
             sql: "SELECT * FROM test".to_string(),
             quick_mode: true,
-            query_type: "test".to_string(),
             from: 10,
             size: 20,
             start_time: 100,
@@ -2463,7 +2607,6 @@ mod tests {
             track_total_hits: true,
             uses_zo_fn: true,
             query_fn: Some("test_fn".to_string()),
-            action_id: Some("action123".to_string()),
             skip_wal: true,
             histogram_interval: 3600,
             ..Default::default()
@@ -2472,7 +2615,6 @@ mod tests {
         let cluster_query: cluster_rpc::SearchQuery = query.into();
         assert_eq!(cluster_query.sql, "SELECT * FROM test");
         assert!(cluster_query.quick_mode);
-        assert_eq!(cluster_query.query_type, "test");
         assert_eq!(cluster_query.from, 10);
         assert_eq!(cluster_query.size, 20);
         assert_eq!(cluster_query.start_time, 100);
@@ -2480,7 +2622,6 @@ mod tests {
         assert!(cluster_query.track_total_hits);
         assert!(cluster_query.uses_zo_fn);
         assert_eq!(cluster_query.query_fn, "test_fn");
-        assert_eq!(cluster_query.action_id, "action123");
         assert!(cluster_query.skip_wal);
         assert_eq!(cluster_query.histogram_interval, 3600);
     }
@@ -2500,6 +2641,7 @@ mod tests {
             file_list_took: 30,
             aggs_cache_ratio: 80,
             peak_memory_usage: 1024000,
+            wait_in_queue: 0,
         };
 
         // Test conversion to cluster_rpc::ScanStats
@@ -2649,29 +2791,27 @@ mod tests {
         // Find the chunk containing the oversized hit (id=11)
         let mut found_oversized_chunk = false;
         for chunk in &chunks[1..] {
-            if let ResponseChunk::Hits { hits } = chunk {
-                if hits.len() == 1 {
-                    if let Some(id) = hits[0].get("id").and_then(|v| v.as_u64()) {
-                        if id == 11 {
-                            // Verify this is indeed the oversized hit
-                            assert!(
-                                hits[0]
-                                    .get("oversized")
-                                    .and_then(|v| v.as_bool())
-                                    .unwrap_or(false),
-                                "Chunk with single hit should contain the oversized hit"
-                            );
-                            found_oversized_chunk = true;
+            if let ResponseChunk::Hits { hits } = chunk
+                && hits.len() == 1
+                && let Some(id) = hits[0].get("id").and_then(|v| v.as_u64())
+                && id == 11
+            {
+                // Verify this is indeed the oversized hit
+                assert!(
+                    hits[0]
+                        .get("oversized")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
+                    "Chunk with single hit should contain the oversized hit"
+                );
+                found_oversized_chunk = true;
 
-                            // Verify the oversized hit is sent alone (preserving order)
-                            assert_eq!(
-                                hits.len(),
-                                1,
-                                "Oversized hit should be sent alone in its own chunk"
-                            );
-                        }
-                    }
-                }
+                // Verify the oversized hit is sent alone (preserving order)
+                assert_eq!(
+                    hits.len(),
+                    1,
+                    "Oversized hit should be sent alone in its own chunk"
+                );
             }
         }
 
@@ -2720,7 +2860,6 @@ mod tests {
             end_time: 250,
             sort_by: Some("timestamp".to_string()),
             quick_mode: true,
-            query_type: "test".to_string(),
             track_total_hits: true,
             uses_zo_fn: true,
             query_fn: Some("global_fn".to_string()),
@@ -2744,7 +2883,6 @@ mod tests {
         assert_eq!(first_req.query.from, 5);
         assert_eq!(first_req.query.size, 25);
         assert!(first_req.query.quick_mode);
-        assert_eq!(first_req.query.query_type, "test");
         assert!(first_req.query.track_total_hits);
         assert!(first_req.query.uses_zo_fn);
         assert!(first_req.query.skip_wal);
@@ -2914,39 +3052,6 @@ mod tests {
     }
 
     #[test]
-    fn test_multi_search_partition_response() {
-        let mut response = MultiSearchPartitionResponse::default();
-        let partition_response = SearchPartitionResponse {
-            trace_id: "trace123".to_string(),
-            file_num: 10,
-            records: 100,
-            original_size: 1024,
-            compressed_size: 512,
-            histogram_interval: Some(3600),
-            max_query_range: 24,
-            partitions: vec![[100, 200]],
-            order_by: OrderBy::Asc,
-            limit: 1000,
-            streaming_output: true,
-            streaming_aggs: false,
-            streaming_id: Some("stream123".to_string()),
-            is_histogram_eligible: false,
-        };
-
-        response
-            .success
-            .insert("query1".to_string(), partition_response);
-        response
-            .error
-            .insert("query2".to_string(), "Error message".to_string());
-
-        assert_eq!(response.success.len(), 1);
-        assert_eq!(response.error.len(), 1);
-        assert!(response.success.contains_key("query1"));
-        assert!(response.error.contains_key("query2"));
-    }
-
-    #[test]
     fn test_query_status_response() {
         let response = QueryStatusResponse {
             status: vec![QueryStatus {
@@ -3001,11 +3106,6 @@ mod tests {
         assert_eq!(Interval::FiveMinutes.get_duration_minutes(), 5);
         assert_eq!(Interval::OneHour.get_duration_minutes(), 60);
         assert_eq!(Interval::OneDay.get_duration_minutes(), 1440);
-
-        // Test duration in seconds
-        assert_eq!(Interval::FiveMinutes.get_interval_seconds(), 300);
-        assert_eq!(Interval::OneHour.get_interval_seconds(), 3600);
-        assert_eq!(Interval::OneDay.get_interval_seconds(), 86400);
 
         // Test duration in microseconds
         assert_eq!(
@@ -3357,20 +3457,46 @@ mod tests {
     #[test]
     fn test_search_event_type_try_from_download_and_insights() {
         assert_eq!(
-            SearchEventType::try_from("download").unwrap(),
+            "download".parse::<SearchEventType>().unwrap(),
             SearchEventType::Download
         );
         assert_eq!(
-            SearchEventType::try_from("insights").unwrap(),
+            "insights".parse::<SearchEventType>().unwrap(),
             SearchEventType::Insights
         );
     }
 
     #[test]
-    fn test_storage_type_equality() {
-        assert_eq!(StorageType::Memory, StorageType::Memory);
-        assert_eq!(StorageType::Wal, StorageType::Wal);
-        assert_ne!(StorageType::Memory, StorageType::Wal);
+    fn public_dashboard_search_type_is_interactive_and_named_on_the_wire() {
+        let t = SearchEventType::PublicDashboard;
+        assert!(!t.is_background());
+        assert_eq!(t.to_string(), "public_dashboard");
+        assert_eq!(serde_json::to_string(&t).unwrap(), r#""public_dashboard""#);
+        assert_eq!(
+            serde_json::from_str::<SearchEventType>(r#""public_dashboard""#).unwrap(),
+            t
+        );
+        assert_eq!(
+            crate::meta::cluster::RoleGroup::from(t),
+            crate::meta::cluster::RoleGroup::Interactive
+        );
+        let ctx = SearchEventContext {
+            public_dashboard_link_id: Some("l1".into()),
+            dashboard_id: Some("d1".into()),
+            range_key: Some("r3600".into()),
+            panel_id: Some("p1".into()),
+            ..Default::default()
+        };
+        let json = serde_json::to_value(&ctx).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "public_dashboard_link_id": "l1",
+                "dashboard_id": "d1",
+                "range_key": "r3600",
+                "panel_id": "p1"
+            })
+        );
     }
 
     #[test]
@@ -3497,10 +3623,7 @@ mod tests {
     #[test]
     fn test_interval_seconds_and_microseconds() {
         let h = Interval::OneHour;
-        assert_eq!(h.get_interval_seconds(), 3600);
         assert_eq!(h.get_interval_microseconds(), 3_600_000_000);
-        let five = Interval::FiveMinutes;
-        assert_eq!(five.get_interval_seconds(), 300);
     }
 
     #[test]
@@ -3513,7 +3636,6 @@ mod tests {
         assert!(!obj.contains_key("function_error"));
         assert!(!obj.contains_key("order_by_metadata"));
         // String::is_empty fields
-        assert!(!obj.contains_key("response_type"));
         assert!(!obj.contains_key("trace_id"));
         // Option::is_none fields
         assert!(!obj.contains_key("histogram_interval"));
@@ -3530,26 +3652,26 @@ mod tests {
 
     #[test]
     fn test_response_skip_serializing_if_set_fields_present() {
-        let mut r = Response::default();
-        r.columns = vec!["col1".to_string()];
-        r.function_error = vec!["err".to_string()];
-        r.response_type = "json".to_string();
-        r.trace_id = "t1".to_string();
-        r.histogram_interval = Some(3600);
-        r.new_start_time = Some(1000);
-        r.new_end_time = Some(2000);
-        r.work_group = Some("wg".to_string());
-        r.order_by = Some(OrderBy::Desc);
-        r.converted_histogram_query = Some("SELECT ...".to_string());
-        r.histogram_breakdown_field = Some("level".to_string());
-        r.is_histogram_eligible = Some(true);
-        r.query_index = Some(3);
-        r.peak_memory_usage = Some(512.0);
+        let r = Response {
+            columns: vec!["col1".to_string()],
+            function_error: vec!["err".to_string()],
+            trace_id: "t1".to_string(),
+            histogram_interval: Some(3600),
+            new_start_time: Some(1000),
+            new_end_time: Some(2000),
+            work_group: Some("wg".to_string()),
+            order_by: Some(OrderBy::Desc),
+            converted_histogram_query: Some("SELECT ...".to_string()),
+            histogram_breakdown_field: Some("level".to_string()),
+            is_histogram_eligible: Some(true),
+            query_index: Some(3),
+            peak_memory_usage: Some(512.0),
+            ..Default::default()
+        };
         let json = serde_json::to_value(&r).unwrap();
         let obj = json.as_object().unwrap();
         assert!(obj.contains_key("columns"));
         assert!(obj.contains_key("function_error"));
-        assert!(obj.contains_key("response_type"));
         assert!(obj.contains_key("trace_id"));
         assert!(obj.contains_key("histogram_interval"));
         assert!(obj.contains_key("new_start_time"));

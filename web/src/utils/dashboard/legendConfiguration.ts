@@ -14,6 +14,8 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 import { calculateWidthText } from "./chartDimensionUtils";
+import { createSeriesOverrideLookup } from "./seriesOverrides";
+import { escapeHtml } from "@/utils/html";
 
 // Constants for better maintainability
 const LEGEND_CONSTANTS = {
@@ -30,14 +32,44 @@ const LEGEND_CONSTANTS = {
   MIN_SCROLL_RESERVED: 120,
 } as const;
 
+/** The values a pie or donut legend can show beside each name, in display order. */
+export const LEGEND_VALUE_KEYS = ["value", "percent"] as const;
+// Equals calculateRightLegendWidth's text cap, so a right legend reserves room for the values.
+const LEGEND_VALUES_TEXT_WIDTH = 180;
+
+// eslint-disable-next-line local/no-hardcoded-px -- the fixed size ECharts paints legend text at; canvas measurement has no rem
+const LEGEND_TEXT_FONT = "12px";
+// Legend padding (30) plus the default icon (25) and its gap (5) beside each entry's text.
+const LEGEND_ITEM_CHROME_WIDTH = 60;
+const LEGEND_MIN_TEXT_WIDTH = 60;
+// ECharts' largest-remainder percent loops forever once 100 * 10^precision passes 2^53.
+export const MAX_SEATS_PRECISION = 13;
+// Shared so the sizing pass and the first formatter call hit the same cached legend entries.
+const ALL_SLICES_SELECTED: Readonly<Record<string, boolean>> = Object.freeze({});
+
+interface PieLegendEntry {
+  name: string;
+  valueText: string;
+}
+
+interface PieLegendPanelSchema {
+  type?: string;
+  config?: Record<string, any>;
+}
+
+interface PieSlice {
+  name?: unknown;
+  value?: unknown;
+}
+
+type PieLength = string | number;
+
 /**
  * Utility function to get chart dimensions safely
  */
 export const getChartDimensions = (chartPanelRef: any) => ({
-  chartWidth:
-    chartPanelRef.value?.offsetWidth || LEGEND_CONSTANTS.DEFAULT_WIDTH,
-  chartHeight:
-    chartPanelRef.value?.offsetHeight || LEGEND_CONSTANTS.DEFAULT_HEIGHT,
+  chartWidth: chartPanelRef.value?.offsetWidth || LEGEND_CONSTANTS.DEFAULT_WIDTH,
+  chartHeight: chartPanelRef.value?.offsetHeight || LEGEND_CONSTANTS.DEFAULT_HEIGHT,
   containerWidth: chartPanelRef.value?.offsetWidth || 0,
 });
 
@@ -85,6 +117,7 @@ const remToPx = (rem: number, rootFontSize: number = 16): number => {
  * @param {any} legendConfig - Legend configuration object to modify (optional)
  * @param {any} gridConfig - Grid configuration object to modify (optional)
  * @param {number} chartHeight - Height of the chart container (required if configuring position)
+ * @param {number} maxTextWidth - Width at which the legend truncates its text
  * @returns {number} Height in pixels to reserve at the bottom
  */
 export const calculateBottomLegendHeight = (
@@ -95,52 +128,52 @@ export const calculateBottomLegendHeight = (
   legendConfig?: any,
   gridConfig?: any,
   chartHeight?: number,
+  maxTextWidth: number = remToPx(7.5),
 ): number => {
   if (legendCount === 0) return 0;
 
-  // Constants for legend sizing in rem units (converted to pixels)
-  const LEGEND_ITEM_HEIGHT = remToPx(1.25); // 1.25rem = 20px (Height per legend item row)
-  const LEGEND_PADDING = remToPx(1.5); // 1.5rem = 24px (Top and bottom padding)
-  const LEGEND_ICON_WIDTH = remToPx(0.875); // 0.875rem = 14px (Width of legend icon/symbol)
-  const LEGEND_ICON_MARGIN = remToPx(0.5); // 0.5rem = 8px (Margin between icon and text)
-  const LEGEND_ITEM_MARGIN = remToPx(1.25); // 1.25rem = 20px (Horizontal margin between legend items)
-  const MIN_TEXT_WIDTH = remToPx(3.125); // 3.125rem = 50px (Minimum text width per legend item)
-  const MAX_TEXT_WIDTH = remToPx(9.375); // 9.375rem = 150px (Maximum text width per legend item)
-
-  // Calculate average text width based on actual series names
-  let avgTextWidth = MIN_TEXT_WIDTH;
-  if (seriesData.length > 0) {
-    const totalTextWidth = seriesData.reduce((sum, series) => {
-      const name = (series.name || series.seriesName || "").toString();
-      // Use calculateWidthText for accurate font-based measurements
-      const textWidth = calculateWidthText(name, "12px");
-      return sum + textWidth;
-    }, 0);
-    const avgTextLength = totalTextWidth / seriesData.length;
-    // Use actual calculated width, constrained by min/max
-    avgTextWidth = Math.min(
-      Math.max(avgTextLength, MIN_TEXT_WIDTH),
-      MAX_TEXT_WIDTH,
-    );
+  // The legend dedupes series names (e.g. per-instance series sharing a
+  // label), so size it from unique names, not the raw series count
+  const uniqueNames = [
+    ...new Set(
+      seriesData.map((s) => (s?.name || s?.seriesName || "").toString()).filter((n) => n !== ""),
+    ),
+  ];
+  if (uniqueNames.length > 0) {
+    legendCount = uniqueNames.length;
+    seriesData = uniqueNames.map((name) => ({ name }));
   }
 
-  // Calculate total width needed per legend item
-  const itemWidth =
-    LEGEND_ICON_WIDTH + LEGEND_ICON_MARGIN + avgTextWidth + LEGEND_ITEM_MARGIN;
+  // Constants for legend sizing in rem units (converted to pixels)
+  const LEGEND_ITEM_HEIGHT = remToPx(1.25); // 1.25rem = 20px (Height per legend item row)
+  const LEGEND_PADDING = remToPx(0.75); // 0.75rem = 12px (Top and bottom padding)
+  const LEGEND_ICON_WIDTH = remToPx(0.875); // 0.875rem = 14px (Width of legend icon/symbol)
+  const LEGEND_ICON_MARGIN = remToPx(0.5); // 0.5rem = 8px (Margin between icon and text)
+  const LEGEND_ITEM_GAP = remToPx(0.625); // 0.625rem = 10px (ECharts itemGap default)
 
-  // Calculate how many items can fit per row
+  // Pack the measured item widths greedily — an averaged estimate rounds
+  // short labels up and reserves phantom rows below the real legend
   const availableWidth = chartWidth - LEGEND_PADDING * 2;
-  const itemsPerRow = Math.max(1, Math.floor(availableWidth / itemWidth));
-
-  // Calculate number of rows needed
-  const numRows = Math.ceil(legendCount / itemsPerRow);
+  let numRows = 1;
+  let rowX = 0;
+  for (const series of seriesData.length ? seriesData : Array(legendCount).fill({ name: "" })) {
+    const name = (series.name || series.seriesName || "").toString();
+    // eslint-disable-next-line local/no-hardcoded-px -- must match the fixed numeric fontSize ECharts paints legend text at; ECharts numeric sizes are literal CSS px and never scale with the root, so rem here would over-reserve rows
+    const textWidth = Math.min(calculateWidthText(name, "12px"), maxTextWidth);
+    const itemWidth = LEGEND_ICON_WIDTH + LEGEND_ICON_MARGIN + textWidth + LEGEND_ITEM_GAP;
+    if (rowX > 0 && rowX + itemWidth > availableWidth) {
+      numRows++;
+      rowX = 0;
+    }
+    rowX += itemWidth;
+  }
 
   // Calculate total height
   const totalHeight = numRows * LEGEND_ITEM_HEIGHT + LEGEND_PADDING;
 
   // Apply 50% maximum height constraint if maxHeight is provided
   // This ensures 50% of space is reserved for the chart and 50% maximum for legends
-  let finalHeight = Math.max(totalHeight, remToPx(3.125)); // Minimum height of 3.125rem = 50px
+  let finalHeight = Math.max(totalHeight, remToPx(1.875)); // Minimum height of 1.875rem = 30px
 
   if (maxHeight && maxHeight > 0) {
     const maxAllowedHeight = maxHeight * 0.5; // 50% maximum for legends, 50% for chart
@@ -153,9 +186,9 @@ export const calculateBottomLegendHeight = (
     gridConfig.bottom = finalHeight;
 
     // Position legend at exact location to prevent overflow to top
-    const legendTopPosition = chartHeight - finalHeight + 10; // 10px padding from bottom
+    const legendTopPosition = chartHeight - finalHeight + 4; // 4px padding from bottom
     legendConfig.top = legendTopPosition;
-    legendConfig.height = finalHeight - 20; // Constrain height within allocated space
+    legendConfig.height = finalHeight - 8; // Constrain height within allocated space
   }
 
   return finalHeight;
@@ -197,21 +230,14 @@ export const calculateRightLegendWidth = (
       const width = calculateWidthText(name);
       return Math.max(max, width);
     }, MIN_TEXT_WIDTH);
-    longestTextWidth = Math.min(
-      Math.max(longestTextWidth, MIN_TEXT_WIDTH),
-      MAX_TEXT_WIDTH,
-    );
+    longestTextWidth = Math.min(Math.max(longestTextWidth, MIN_TEXT_WIDTH), MAX_TEXT_WIDTH);
   }
 
   // Width per legend column (icon + gap + text)
-  const perColumnWidth =
-    LEGEND_ICON_WIDTH + LEGEND_ICON_MARGIN + longestTextWidth;
+  const perColumnWidth = LEGEND_ICON_WIDTH + LEGEND_ICON_MARGIN + longestTextWidth;
 
   // Determine rows that fit vertically and required columns
-  const availableHeight = Math.max(
-    chartHeight - VERTICAL_PADDING * 2,
-    LEGEND_ROW_HEIGHT,
-  );
+  const availableHeight = Math.max(chartHeight - VERTICAL_PADDING * 2, LEGEND_ROW_HEIGHT);
   const rows = Math.max(1, Math.floor(availableHeight / LEGEND_ROW_HEIGHT));
   const cols = isScrollable ? 1 : Math.ceil(legendCount / rows);
 
@@ -240,6 +266,7 @@ export const calculateChartDimensions = (
   const config = panelSchema.config || {};
   const legendPosition = config.legends_position;
   const showLegends = config.show_legends;
+  seriesData = pieLegendSizingData(panelSchema, seriesData);
   const legendCount = seriesData?.length || 0;
 
   let availableWidth = chartWidth;
@@ -258,10 +285,8 @@ export const calculateChartDimensions = (
     };
   }
 
-  const hasExplicitWidth =
-    config.legend_width && !isNaN(parseFloat(config.legend_width.value));
-  const hasExplicitHeight =
-    config.legend_height && !isNaN(parseFloat(config.legend_height.value));
+  const hasExplicitWidth = config.legend_width && !isNaN(parseFloat(config.legend_width.value));
+  const hasExplicitHeight = config.legend_height && !isNaN(parseFloat(config.legend_height.value));
 
   // Calculate legend dimensions based on position and type
   if (legendPosition === "right") {
@@ -322,13 +347,7 @@ const calculateLegendWidth = (
 
   // Handle different legend types
   if (legendsType === "plain") {
-    return calculateRightLegendWidth(
-      legendCount,
-      chartWidth,
-      chartHeight,
-      seriesData,
-      false,
-    );
+    return calculateRightLegendWidth(legendCount, chartWidth, chartHeight, seriesData, false);
   }
 
   // Scroll legends - reserve minimum space
@@ -370,12 +389,15 @@ const calculateLegendHeight = (
       chartWidth,
       seriesData,
       chartHeight,
+      undefined,
+      undefined,
+      undefined,
+      pieLegendTextWidth(panelSchema),
     );
   }
 
-  // Scroll legends - reserve minimum space
-  const minScrollLegendHeight = Math.min(chartHeight * 0.25, 100);
-  return Math.max(minScrollLegendHeight, 60);
+  // Scroll legends - single row (pages horizontally)
+  return 34;
 };
 
 /**
@@ -443,21 +465,18 @@ export const calculatePieChartRadius = (
   originalWidth?: number,
   originalHeight?: number,
 ): number => {
-    // Calculate the optimal radius in pixels based on available space
-    const maxAvailableRadius = Math.min(availableWidth, availableHeight) / 2;
-    const optimalRadiusPixels = maxAvailableRadius * 0.75; // 75% of available space for padding
+  // Calculate the optimal radius in pixels based on available space
+  const maxAvailableRadius = Math.min(availableWidth, availableHeight) / 2;
+  const optimalRadiusPixels = maxAvailableRadius * 0.75; // 75% of available space for padding
 
-    // If original dimensions are provided, convert to percentage of original container
-    if (originalWidth && originalHeight) {
-      const originalMaxRadius = Math.min(originalWidth, originalHeight) / 2;
-      return Math.min(
-        Math.max((optimalRadiusPixels / originalMaxRadius) * 100, 30),
-        90,
-      );
-    }
+  // If original dimensions are provided, convert to percentage of original container
+  if (originalWidth && originalHeight) {
+    const originalMaxRadius = Math.min(originalWidth, originalHeight) / 2;
+    return Math.min(Math.max((optimalRadiusPixels / originalMaxRadius) * 100, 30), 90);
+  }
 
-    // Fallback: use a conservative percentage
-    return 60;
+  // Fallback: use a conservative percentage
+  return 60;
 };
 
 /**
@@ -466,10 +485,7 @@ export const calculatePieChartRadius = (
  * @param {any[]} seriesData - Series data
  * @returns {boolean} Whether alignment should be applied
  */
-export const shouldApplyChartAlignment = (
-  panelSchema: any,
-  seriesData: any[] = [],
-): boolean => {
+export const shouldApplyChartAlignment = (panelSchema: any, seriesData: any[] = []): boolean => {
   const config = panelSchema.config || {};
   const showLegends = config.show_legends;
   const legendPosition = config.legends_position;
@@ -484,6 +500,211 @@ export const shouldApplyChartAlignment = (
   );
 };
 
+/** The legend values a pie or donut shows, in display order; empty for every other chart. */
+const pieLegendValueKeys = (panelSchema: PieLegendPanelSchema | null | undefined): string[] => {
+  const selected = panelSchema?.config?.legend_values;
+  if (!["pie", "donut"].includes(panelSchema?.type ?? "") || !Array.isArray(selected)) return [];
+  return LEGEND_VALUE_KEYS.filter((key) => selected.includes(key));
+};
+
+// The panel decimals for a pie percent, defaulting like the slice label; toFixed throws above 100.
+export const pieLegendPercentDecimals = (decimals: unknown): number => {
+  if (decimals === null || decimals === undefined || decimals === "") return 2;
+  const parsed = Math.floor(Number(decimals));
+  return Number.isFinite(parsed) && parsed >= 0 ? Math.min(parsed, 100) : 2;
+};
+
+/** The percent digits a pie's legend and slice labels share; ECharts computes none past its seat precision. */
+export const piePercentPrecision = (config: Record<string, any> | null | undefined): number =>
+  Math.min(pieLegendPercentDecimals(config?.decimals), MAX_SEATS_PRECISION);
+
+const hasExplicitLegendWidth = (panelSchema: PieLegendPanelSchema): boolean =>
+  !!panelSchema.config?.legend_width && !isNaN(parseFloat(panelSchema.config.legend_width.value));
+
+// Returns "" when not even one letter and the ellipsis fit, since anything wider pushes the values out.
+const truncateLegendName = (text: string, maxWidth: number): string => {
+  if (calculateWidthText(text, LEGEND_TEXT_FONT) <= maxWidth) return text;
+  let low = 0;
+  let high = text.length - 1;
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    if (calculateWidthText(`${text.slice(0, mid)}...`, LEGEND_TEXT_FONT) <= maxWidth) low = mid;
+    else high = mid - 1;
+  }
+  return low > 0 ? `${text.slice(0, low)}...` : "";
+};
+
+// Mirrors applyPieOverrides: a slice with its own decimals gets a plain share of the positive total.
+const overridePercentText = (value: number, positiveTotal: number, decimals: number): string =>
+  `${(positiveTotal > 0 ? (Math.max(value, 0) / positiveTotal) * 100 : 0).toFixed(decimals)}%`;
+
+// ECharts' largest-remainder percent rounding (number.getPercentSeats, not exported), in units of 10^-precision %.
+const percentSeats = (values: number[], precision: number): number[] => {
+  const sum = values.reduce((acc, value) => acc + (isNaN(value) ? 0 : value), 0);
+  if (sum === 0) return [];
+  const digits = Math.pow(10, precision);
+  const votes = values.map((value) => ((isNaN(value) ? 0 : value) / sum) * digits * 100);
+  const targetSeats = digits * 100;
+  const seats = votes.map((vote) => Math.floor(vote));
+  let currentSum = seats.reduce((acc, seat) => acc + seat, 0);
+  const remainder = votes.map((vote, index) => vote - seats[index]);
+  // ECharts picks the largest remainder, first index on ties, then the first slice once all are spent.
+  const order = remainder
+    .map((_, index) => index)
+    .filter((index) => remainder[index] > 0)
+    .sort((a, b) => remainder[b] - remainder[a] || a - b);
+  for (let next = 0; currentSum < targetSeats; next++, currentSum++) {
+    seats[next < order.length ? order[next] : 0]++;
+  }
+  return seats;
+};
+
+// Keyed by name like the legend itself, so slices that share a name (merged queries) show their sum.
+const buildPieLegendEntries = (
+  panelSchema: PieLegendPanelSchema,
+  data: PieSlice[],
+  keys: string[],
+  textWidth: number,
+  selected: Readonly<Record<string, boolean>>,
+): Map<string, PieLegendEntry> => {
+  const lookup = createSeriesOverrideLookup(panelSchema?.config);
+  // The slice labels cap their precision here too, so the legend never prints digits they do not.
+  const panelDecimals = piePercentPrecision(panelSchema?.config);
+  const sums = new Map<string, number>();
+  const measured = new Set<string>();
+  const shares = new Map<string, number>();
+  // ECharts drops negative and legend-hidden slices, then rounds each drawn slice's percent on its own.
+  const itemShares = data.map((item) => {
+    const numeric = Number(item?.value);
+    const value = Number.isFinite(numeric) ? numeric : 0;
+    const name = String(item?.name ?? "");
+    sums.set(name, (sums.get(name) ?? 0) + value);
+    if (Number.isFinite(numeric)) measured.add(name);
+    const share = value > 0 && selected[name] !== false ? value : 0;
+    shares.set(name, (shares.get(name) ?? 0) + share);
+    return share;
+  });
+  const names = [...sums.keys()];
+  const values = [...sums.values()];
+  const seatValues = [...shares.values()];
+  const positiveTotal = seatValues.reduce((acc, value) => acc + value, 0);
+  let seatSums: Map<string, number> | undefined;
+  const sumSeatsByName = () => {
+    const seats = percentSeats(itemShares, panelDecimals);
+    const byName = new Map<string, number>();
+    data.forEach((item, index) => {
+      const name = String(item?.name ?? "");
+      if (itemShares[index] > 0) byName.set(name, (byName.get(name) ?? 0) + (seats[index] ?? 0));
+    });
+    return byName;
+  };
+  const entries = new Map<string, PieLegendEntry>();
+  names.forEach((name, index) => {
+    const overrideDecimals = lookup.get(name)?.decimals;
+    const percentText = () => {
+      // A hidden slice has no share of what is drawn, and "0%" would read as an empty slice.
+      if (selected[name] === false) return "-";
+      if (overrideDecimals !== undefined) {
+        const decimals = pieLegendPercentDecimals(overrideDecimals);
+        return overridePercentText(seatValues[index], positiveTotal, decimals);
+      }
+      seatSums ??= sumSeatsByName();
+      const percent = (seatSums.get(name) ?? 0) / Math.pow(10, panelDecimals);
+      return `${percent.toFixed(panelDecimals)}%`;
+    };
+    // A slice with no finite sample has no value or share to show; "0" would read as a real zero.
+    const valueText = keys
+      .map((key) => {
+        if (!measured.has(name)) return "-";
+        return key === "value" ? lookup.formatValue(values[index], name) : percentText();
+      })
+      .join("  ");
+    // The values win the room; the name keeps as many letters as still fit beside them.
+    const nameWidth = textWidth - calculateWidthText(`  ${valueText}`, LEGEND_TEXT_FONT);
+    entries.set(name, {
+      name: truncateLegendName(String(lookup.displayName(name)), nameWidth),
+      valueText,
+    });
+  });
+  return entries;
+};
+
+// One render sizes the legend several times over the same data array; build its entries once.
+const pieLegendEntriesCache = new WeakMap<
+  PieSlice[],
+  {
+    panelSchema: PieLegendPanelSchema;
+    textWidth: number;
+    selected: Readonly<Record<string, boolean>>;
+    entries: Map<string, PieLegendEntry>;
+  }
+>();
+
+const getPieLegendEntries = (
+  panelSchema: PieLegendPanelSchema,
+  data: PieSlice[],
+  keys: string[],
+  textWidth: number = LEGEND_VALUES_TEXT_WIDTH,
+  selected: Readonly<Record<string, boolean>> = ALL_SLICES_SELECTED,
+): Map<string, PieLegendEntry> => {
+  const cached = pieLegendEntriesCache.get(data);
+  if (
+    cached &&
+    cached.panelSchema === panelSchema &&
+    cached.textWidth === textWidth &&
+    cached.selected === selected
+  ) {
+    return cached.entries;
+  }
+  const entries = buildPieLegendEntries(panelSchema, data, keys, textWidth, selected);
+  pieLegendEntriesCache.set(data, { panelSchema, textWidth, selected, entries });
+  return entries;
+};
+
+/** Pie/donut legend entries with their values, for sizing the legend; the data as-is when values are off. */
+const pieLegendSizingData = (
+  panelSchema: PieLegendPanelSchema,
+  data?: PieSlice[] | null,
+): PieSlice[] => {
+  const keys = pieLegendValueKeys(panelSchema);
+  if (!keys.length || !Array.isArray(data)) return data ?? [];
+  return [...getPieLegendEntries(panelSchema, data, keys).values()].map((entry) => ({
+    name: entry.name ? `${entry.name}  ${entry.valueText}` : entry.valueText,
+  }));
+};
+
+const pieLegendTextWidth = (panelSchema: PieLegendPanelSchema): number =>
+  pieLegendValueKeys(panelSchema).length ? LEGEND_VALUES_TEXT_WIDTH : remToPx(7.5);
+
+// Reads the series lazily: multi-query SQL merges the slices after the legend is configured.
+const applyPieLegendValues = (
+  panelSchema: PieLegendPanelSchema,
+  options: any,
+  hoveredSeriesState: any,
+) => {
+  const keys = pieLegendValueKeys(panelSchema);
+  if (!keys.length || !options.legend?.show) return;
+  options.legend.formatter = (name: string) => {
+    const data = options.series?.[0]?.data;
+    // Right-legend sizing resets textStyle.width after this point; only an explicit Legend Width may exceed the cap.
+    const fittedWidth = options.legend.textStyle?.width ?? LEGEND_VALUES_TEXT_WIDTH;
+    const width = hasExplicitLegendWidth(panelSchema)
+      ? fittedWidth
+      : Math.min(LEGEND_VALUES_TEXT_WIDTH, fittedWidth);
+    // ChartRenderer replaces legend.selected on every toggle, so the percents follow the visible slices.
+    const entries = Array.isArray(data)
+      ? getPieLegendEntries(panelSchema, data, keys, width, options.legend.selected)
+      : null;
+    const style = name === hoveredSeriesState?.value?.hoveredSeriesName ? "a" : "b";
+    const entry = entries?.get(String(name));
+    if (!entry) return `{${style}|${name}}`;
+    return entry.name ? `{${style}|${entry.name}}  ${entry.valueText}` : entry.valueText;
+  };
+  options.legend.textStyle = { ...options.legend.textStyle, width: LEGEND_VALUES_TEXT_WIDTH };
+  // An empty map selects every slice; its presence tells ChartRenderer to keep it in step with clicks.
+  options.legend.selected = ALL_SLICES_SELECTED;
+};
+
 /**
  * Creates the base legend configuration object with common properties
  *
@@ -496,9 +717,7 @@ export const createBaseLegendConfig = (
   hoveredSeriesState: any,
   // chartPanelRef?: any, // Add optional chart panel ref for container size calculation
 ) => {
-  const legendPosition = getLegendPosition(
-    panelSchema.config?.legends_position,
-  );
+  const legendPosition = getLegendPosition(panelSchema.config?.legends_position);
 
   // Simple responsive text width: max 120px, but scale down for small containers
   // const containerWidth = chartPanelRef?.value?.offsetWidth || 800;
@@ -525,9 +744,9 @@ export const createBaseLegendConfig = (
       formatter: (params: any) => {
         try {
           hoveredSeriesState?.value?.setHoveredSeriesName(params?.name);
-          return params?.name;
+          return escapeHtml(params?.name);
         } catch {
-          return params?.name ?? "";
+          return escapeHtml(params?.name ?? "");
         }
       },
     },
@@ -541,9 +760,7 @@ export const createBaseLegendConfig = (
       },
     },
     formatter: (name: any) =>
-      name === hoveredSeriesState?.value?.hoveredSeriesName
-        ? `{a|${name}}`
-        : `{b|${name}}`,
+      name === hoveredSeriesState?.value?.hoveredSeriesName ? `{a|${name}}` : `{b|${name}}`,
   };
 
   // Additional logic to adjust the legend position
@@ -570,11 +787,7 @@ export const createBaseLegendConfig = (
  * @param {any} options - The chart options object to modify
  * @param {any} chartPanelRef - Reference to the chart panel element
  */
-export const applyRightLegendPositioning = (
-  panelSchema: any,
-  options: any,
-  chartPanelRef: any,
-) => {
+export const applyRightLegendPositioning = (panelSchema: any, options: any, chartPanelRef: any) => {
   // For plain legends or when explicit width is set
   if (
     panelSchema.config?.show_legends &&
@@ -594,8 +807,7 @@ export const applyRightLegendPositioning = (
     ) {
       legendWidth =
         panelSchema.config.legend_width.unit === "%"
-          ? (chartPanelRef.value?.offsetWidth || 0) *
-            (panelSchema.config.legend_width.value / 100)
+          ? (chartPanelRef.value?.offsetWidth || 0) * (panelSchema.config.legend_width.value / 100)
           : panelSchema.config.legend_width.value;
     } else {
       // Dynamically compute width to ensure legends do not overlap the chart
@@ -625,28 +837,21 @@ export const applyRightLegendPositioning = (
     panelSchema.type != "metric" &&
     !["pie", "donut"].includes(panelSchema.type) &&
     panelSchema?.config?.legends_position == "right" &&
-    (panelSchema?.config?.legends_type === "scroll" ||
-      panelSchema?.config?.legends_type == null) && // null means auto, which can be scroll
-    !(
-      panelSchema.config.legend_width &&
-      !isNaN(parseFloat(panelSchema.config.legend_width.value))
-    ) // Don't apply if explicit width is set
+    (panelSchema?.config?.legends_type === "scroll" || panelSchema?.config?.legends_type == null) && // null means auto, which can be scroll
+    !(panelSchema.config.legend_width && !isNaN(parseFloat(panelSchema.config.legend_width.value))) // Don't apply if explicit width is set
   ) {
     // Reserve minimum space for scroll legends to prevent chart overlap
     const chartWidth = chartPanelRef.value?.offsetWidth || 800;
 
-    // Calculate legend width similar to old code approach - ensuring proper space reservation
+    // Calculate legend width - ensuring proper space reservation
     let legendWidth;
 
     // Get the longest series name to calculate appropriate width
     let maxValue: string = "";
     if (panelSchema.type === "pie" || panelSchema.type === "donut") {
-      maxValue = (options.series?.[0]?.data || []).reduce(
-        (max: any, it: any) => {
-          return max.length < (it?.name?.length || 0) ? it?.name : max;
-        },
-        "",
-      );
+      maxValue = (options.series?.[0]?.data || []).reduce((max: any, it: any) => {
+        return max.length < (it?.name?.length || 0) ? it?.name : max;
+      }, "");
     } else {
       maxValue = (options.series || []).reduce((max: any, it: any) => {
         return max.length < (it?.name?.length || 0) ? it?.name : max;
@@ -654,7 +859,7 @@ export const applyRightLegendPositioning = (
     }
 
     // Calculate legend width based on content, with constraints for different container sizes
-    // Use the same logic as the old code - ensure legends and chart both get reasonable space
+    // Ensure legends and chart both get reasonable space
     legendWidth = Math.min(
       chartWidth / 3, // Never take more than 1/3 of the chart width
       calculateWidthText(maxValue) + 60, // Calculate based on text width + padding for icons and scroll
@@ -672,7 +877,7 @@ export const applyRightLegendPositioning = (
     options.legend.left = legendLeftPx;
     options.legend.right = 0;
 
-    // Set text width for truncation similar to old code
+    // Set text width for truncation
     options.legend.textStyle = options.legend.textStyle || {};
     options.legend.textStyle.width = legendWidth - 55; // Account for padding and scroll indicators
   }
@@ -684,16 +889,14 @@ export const applyRightLegendPositioning = (
     panelSchema.type != "metric" &&
     !["pie", "donut"].includes(panelSchema.type) &&
     panelSchema?.config?.legends_position == "right" &&
-    (panelSchema?.config?.legends_type === "scroll" ||
-      panelSchema?.config?.legends_type == null) && // null means auto, which can be scroll
+    (panelSchema?.config?.legends_type === "scroll" || panelSchema?.config?.legends_type == null) && // null means auto, which can be scroll
     panelSchema.config.legend_width &&
     !isNaN(parseFloat(panelSchema.config.legend_width.value))
   ) {
     // Apply explicit legend width for scroll/auto legends
     const legendWidth =
       panelSchema.config.legend_width.unit === "%"
-        ? (chartPanelRef.value?.offsetWidth || 0) *
-          (panelSchema.config.legend_width.value / 100)
+        ? (chartPanelRef.value?.offsetWidth || 0) * (panelSchema.config.legend_width.value / 100)
         : panelSchema.config.legend_width.value;
 
     // Reserve space on the right so that the chart doesn't overlap with legends
@@ -744,6 +947,10 @@ export const applyBottomLegendPositioning = (
         ? chartHeight
         : undefined;
 
+    // Small gap between the x-axis name row and the legend band
+    const xAxisName = Array.isArray(options.xAxis) ? options.xAxis[0]?.name : options.xAxis?.name;
+    const xNameClearance = xAxisName ? 8 : 0;
+
     // Calculate and configure bottom legend positioning to prevent overflow to top
     // Prefer explicit legend height if provided in config
     if (
@@ -757,7 +964,7 @@ export const applyBottomLegendPositioning = (
 
       // Apply the configured height using the same approach as calculateBottomLegendHeight
       if (options.grid) {
-        options.grid.bottom = legendHeight;
+        options.grid.bottom = legendHeight + xNameClearance;
       }
 
       const legendTopPosition = chartHeight - legendHeight + 10; // 10px padding from bottom
@@ -765,7 +972,7 @@ export const applyBottomLegendPositioning = (
       options.legend.height = legendHeight - 20; // Constrain height within allocated space
     } else {
       // Dynamically compute height to ensure legends do not overlap the chart
-      calculateBottomLegendHeight(
+      const legendHeight = calculateBottomLegendHeight(
         legendCount,
         chartWidth,
         options.series || [],
@@ -774,6 +981,9 @@ export const applyBottomLegendPositioning = (
         options.grid,
         chartHeight,
       );
+      if (xNameClearance && options.grid) {
+        options.grid.bottom = legendHeight + xNameClearance;
+      }
     }
   }
 
@@ -781,8 +991,7 @@ export const applyBottomLegendPositioning = (
   if (
     !["pie", "donut"].includes(panelSchema.type) &&
     panelSchema?.config?.show_legends &&
-    (panelSchema?.config?.legends_type === "scroll" ||
-      panelSchema?.config?.legends_type == null) && // null means auto, which can be scroll
+    (panelSchema?.config?.legends_type === "scroll" || panelSchema?.config?.legends_type == null) && // null means auto, which can be scroll
     (panelSchema?.config?.legends_position === "bottom" ||
       panelSchema?.config?.legends_position === null) &&
     panelSchema.config.legend_height &&
@@ -840,17 +1049,15 @@ export const applyPieDonutLegendPositioning = (
     // Get chart dimensions from chartPanelRef
     const chartWidth = chartPanelRef.value?.offsetWidth || 800;
     const chartHeight = chartPanelRef.value?.offsetHeight || 400;
-    // Count legend items from series data
-    const legendCount = options.series?.[0]?.data?.length || 0;
+    const legendData = pieLegendSizingData(panelSchema, options.series?.[0]?.data);
+    const legendCount = legendData.length;
 
     if (panelSchema?.config?.legends_position === "right") {
       // Calculate and apply legend width for right position
       // Prefer explicit legend width if provided in config
       let legendWidth;
-      if (
-        panelSchema.config.legend_width &&
-        !isNaN(parseFloat(panelSchema.config.legend_width.value))
-      ) {
+      const explicitLegendWidth = hasExplicitLegendWidth(panelSchema);
+      if (explicitLegendWidth) {
         legendWidth =
           panelSchema.config.legend_width.unit === "%"
             ? chartWidth * (panelSchema.config.legend_width.value / 100)
@@ -861,7 +1068,7 @@ export const applyPieDonutLegendPositioning = (
           legendCount,
           chartWidth,
           chartHeight,
-          options.series?.[0]?.data || [],
+          legendData,
           false, // plain legends are not scrollable
         );
       }
@@ -871,7 +1078,18 @@ export const applyPieDonutLegendPositioning = (
       const legendLeftPx = Math.max(containerWidth - legendWidth, 0);
       options.legend.left = legendLeftPx;
       options.legend.right = 0;
-      // Note: textStyle.width is already set responsively in createBaseLegendConfig
+      // The canvas bounds an explicit Legend Width, or values run past its edge; a zero width would blank the names.
+      if (explicitLegendWidth) {
+        options.legend.textStyle.width = Math.max(
+          Math.min(legendWidth, chartWidth) - LEGEND_ITEM_CHROME_WIDTH,
+          LEGEND_MIN_TEXT_WIDTH,
+        );
+      } else if (pieLegendValueKeys(panelSchema).length) {
+        options.legend.textStyle.width = Math.min(
+          LEGEND_VALUES_TEXT_WIDTH,
+          Math.max(legendWidth - LEGEND_ITEM_CHROME_WIDTH, 0),
+        );
+      }
     } else if (
       panelSchema?.config?.legends_position === "bottom" ||
       panelSchema?.config?.legends_position === null
@@ -903,11 +1121,12 @@ export const applyPieDonutLegendPositioning = (
         calculateBottomLegendHeight(
           legendCount,
           chartWidth,
-          options.series?.[0]?.data || [],
+          legendData,
           chartHeight, // Apply 50% constraint
           options.legend,
           {}, // No grid config needed for pie/donut
           chartHeight,
+          pieLegendTextWidth(panelSchema),
         );
       }
     }
@@ -917,8 +1136,7 @@ export const applyPieDonutLegendPositioning = (
   if (
     ["pie", "donut"].includes(panelSchema.type) &&
     panelSchema?.config?.show_legends &&
-    (panelSchema?.config?.legends_type === "scroll" ||
-      panelSchema?.config?.legends_type == null) // null means auto, which can be scroll
+    (panelSchema?.config?.legends_type === "scroll" || panelSchema?.config?.legends_type == null) // null means auto, which can be scroll
   ) {
     // Get chart dimensions from chartPanelRef
     const chartWidth = chartPanelRef.value?.offsetWidth || 800;
@@ -926,16 +1144,10 @@ export const applyPieDonutLegendPositioning = (
 
     if (
       panelSchema?.config?.legends_position === "right" &&
-      !(
-        panelSchema.config.legend_width &&
-        !isNaN(parseFloat(panelSchema.config.legend_width.value))
-      ) // Don't apply if explicit width is set
+      !hasExplicitLegendWidth(panelSchema) // Don't apply if explicit width is set
     ) {
       // Calculate legend width using the helper function to ensure consistency
-      const legendWidth = calculatePieDonutScrollLegendWidth(
-        options,
-        chartWidth,
-      );
+      const legendWidth = calculatePieDonutScrollLegendWidth(panelSchema, options, chartWidth);
 
       // Position legend on the right side with calculated space
       const containerWidth = chartPanelRef.value?.offsetWidth || 0;
@@ -955,8 +1167,7 @@ export const applyPieDonutLegendPositioning = (
       !(
         (panelSchema.config?.legends_position === "bottom" ||
           panelSchema.config?.legends_position === null) &&
-        (panelSchema.config?.legends_type === "scroll" ||
-          panelSchema.config?.legends_type === null)
+        (panelSchema.config?.legends_type === "scroll" || panelSchema.config?.legends_type === null)
       )
     ) {
       // Apply explicit legend height for scroll/auto legends at bottom/auto position
@@ -971,11 +1182,7 @@ export const applyPieDonutLegendPositioning = (
       options.legend.height = legendHeight - 20; // Constrain height within allocated space
 
       // Adjust pie/donut chart center position to account for legend height
-      if (
-        options.series &&
-        options.series[0] &&
-        options.series[0].type === "pie"
-      ) {
+      if (options.series && options.series[0] && options.series[0].type === "pie") {
         const availableHeight = chartHeight - legendHeight;
         const centerY = (availableHeight / 2 / chartHeight) * 100; // Convert to percentage
         options.series[0].center = ["50%", `${centerY}%`];
@@ -1002,18 +1209,10 @@ export const calculatePieChartContainer = (
   const legendPosition = panelSchema.config?.legends_position;
 
   // Calculate available space using our centralized helper function
-  const dimensions = calculateChartDimensions(
-    panelSchema,
-    chartWidth,
-    chartHeight,
-    seriesData,
-  );
+  const dimensions = calculateChartDimensions(panelSchema, chartWidth, chartHeight, seriesData);
 
   // Determine if chart alignment should be applied
-  const shouldApplyAlignment = shouldApplyChartAlignment(
-    panelSchema,
-    seriesData,
-  );
+  const shouldApplyAlignment = shouldApplyChartAlignment(panelSchema, seriesData);
 
   // Generate CSS grid properties for chart alignment
   const gridProperties = generateChartAlignmentProperties(
@@ -1080,10 +1279,7 @@ export const applyPieDonutChartAlignment = (
         case "left": {
           // Position chart to the left within ONLY the chart area
           const leftPositionInChartArea = chartAreaWidth * 0.25; // 25% into chart area
-          centerX = Math.max(
-            minSafeXInChartArea,
-            (leftPositionInChartArea / chartWidth) * 100,
-          );
+          centerX = Math.max(minSafeXInChartArea, (leftPositionInChartArea / chartWidth) * 100);
           break;
         }
         case "center":
@@ -1102,13 +1298,38 @@ export const applyPieDonutChartAlignment = (
     }
   } else {
     // Apply default center adjustments when chart alignment is not used
-    applyPieDonutCenterAdjustment(
-      panelSchema,
-      options,
-      chartWidth,
-      chartHeight,
-    );
+    applyPieDonutCenterAdjustment(panelSchema, options, chartWidth, chartHeight);
   }
+};
+
+// ECharts fits outside labels into the series box, so ending the box at a right legend keeps them off it.
+const fitPieBoxBesideRightLegend = (
+  panelSchema: PieLegendPanelSchema,
+  options: any,
+  chartWidth: number,
+  chartHeight: number,
+) => {
+  const series = options.series?.[0];
+  const legend = options.legend;
+  if (series?.type !== "pie" || !legend?.show || typeof legend.left !== "number") return;
+  if (panelSchema.config?.legends_position !== "right") return;
+  if (series.label?.show === false || series.label?.position === "inside") return;
+  const legendWidth = chartWidth - legend.left;
+  if (legendWidth <= 0 || legendWidth >= chartWidth) return;
+  const boxWidth = chartWidth - legendWidth;
+  // Center x is a share of the box width and radius of half its shorter side; rescale to keep the pie in place.
+  const rescale = (value: PieLength, from: number, to: number): PieLength =>
+    typeof value === "string" && value.endsWith("%")
+      ? `${(parseFloat(value) * from) / to}%`
+      : value;
+  const center: PieLength[] = series.center ?? ["50%", "50%"];
+  series.center = [rescale(center[0], chartWidth, boxWidth), center[1]];
+  const fromSize = Math.min(chartWidth, chartHeight);
+  const toSize = Math.min(boxWidth, chartHeight);
+  series.radius = Array.isArray(series.radius)
+    ? series.radius.map((radius: PieLength) => rescale(radius, fromSize, toSize))
+    : rescale(series.radius, fromSize, toSize);
+  series.right = legendWidth;
 };
 
 /**
@@ -1116,20 +1337,21 @@ export const applyPieDonutChartAlignment = (
  * This ensures consistency between legend positioning and center adjustment
  */
 const calculatePieDonutScrollLegendWidth = (
+  panelSchema: any,
   options: any,
   chartWidth: number,
 ): number => {
   // Get the longest pie/donut label name to calculate appropriate width
-  const maxValue = (options.series?.[0]?.data || []).reduce(
-    (max: any, it: any) => {
-      return max.length < (it?.name?.length || 0) ? it?.name : max;
-    },
-    "",
-  );
+  const legendData = pieLegendSizingData(panelSchema, options.series?.[0]?.data);
+  const maxValue = legendData.reduce((max: any, it: any) => {
+    return max.length < (it?.name?.length || 0) ? it?.name : max;
+  }, "");
 
   // Calculate legend width based on content, with constraints for different container sizes
+  // Values need room beside the name, so the legend may take half the chart, as a plain right legend does.
+  const maxShare = pieLegendValueKeys(panelSchema).length ? 2 : 3;
   let legendWidth = Math.min(
-    chartWidth / 3, // Never take more than 1/3 of the chart width
+    chartWidth / maxShare,
     calculateWidthText(maxValue) + 60, // Calculate based on text width + padding for icons and scroll
   );
 
@@ -1163,7 +1385,8 @@ export const applyPieDonutCenterAdjustment = (
   ) {
     if (panelSchema.config?.legends_position === "right") {
       // Calculate legend width and move chart center to the left
-      const legendCount = options.series[0].data?.length || 0;
+      const legendData = pieLegendSizingData(panelSchema, options.series[0].data);
+      const legendCount = legendData.length;
 
       // Prefer explicit legend width if provided in config
       let legendWidth;
@@ -1181,7 +1404,7 @@ export const applyPieDonutCenterAdjustment = (
           legendCount,
           chartWidth,
           chartHeight,
-          options.series[0].data || [],
+          legendData,
           false, // plain legends are not scrollable
         );
       }
@@ -1194,7 +1417,8 @@ export const applyPieDonutCenterAdjustment = (
       panelSchema.config?.legends_position === null
     ) {
       // Calculate legend height and move chart center up
-      const legendCount = options.series[0].data?.length || 0;
+      const legendData = pieLegendSizingData(panelSchema, options.series[0].data);
+      const legendCount = legendData.length;
       // Prefer explicit legend height if provided in config, but not for scroll legends when position is auto/bottom
       let legendHeight;
       if (
@@ -1217,8 +1441,12 @@ export const applyPieDonutCenterAdjustment = (
         legendHeight = calculateBottomLegendHeight(
           legendCount,
           chartWidth,
-          options.series[0].data || [],
+          legendData,
           chartHeight,
+          undefined,
+          undefined,
+          undefined,
+          pieLegendTextWidth(panelSchema),
         );
       }
       const availableHeight = chartHeight - legendHeight;
@@ -1230,19 +1458,12 @@ export const applyPieDonutCenterAdjustment = (
   // Handle scroll legends - adjust center position with minimum space reservation
   if (
     panelSchema.config?.show_legends &&
-    (panelSchema.config?.legends_type === "scroll" ||
-      panelSchema.config?.legends_type == null) && // null means auto, which can be scroll
-    !(
-      panelSchema.config.legend_width &&
-      !isNaN(parseFloat(panelSchema.config.legend_width.value))
-    ) // Don't apply if explicit width is set
+    (panelSchema.config?.legends_type === "scroll" || panelSchema.config?.legends_type == null) && // null means auto, which can be scroll
+    !(panelSchema.config.legend_width && !isNaN(parseFloat(panelSchema.config.legend_width.value))) // Don't apply if explicit width is set
   ) {
     if (panelSchema.config?.legends_position === "right") {
       // Calculate legend width using the same helper function to ensure consistency
-      const legendWidth = calculatePieDonutScrollLegendWidth(
-        options,
-        chartWidth,
-      );
+      const legendWidth = calculatePieDonutScrollLegendWidth(panelSchema, options, chartWidth);
 
       // Adjust center position based on the calculated legend width
       const availableWidth = chartWidth - legendWidth;
@@ -1279,11 +1500,10 @@ export const applyLegendConfiguration = (
   // Create base legend configuration
   const legendConfig = createBaseLegendConfig(panelSchema, hoveredSeriesState);
   options.legend = legendConfig;
+  applyPieLegendValues(panelSchema, options, hoveredSeriesState);
 
   // Apply positioning based on chart type and legend position
-  const legendPosition = getLegendPosition(
-    panelSchema.config?.legends_position,
-  );
+  const legendPosition = getLegendPosition(panelSchema.config?.legends_position);
 
   if (legendPosition === "vertical") {
     applyRightLegendPositioning(panelSchema, options, chartPanelRef);
@@ -1298,5 +1518,24 @@ export const applyLegendConfiguration = (
     // Adjust center positioning for pie/donut charts with chart alignment support
     const { chartWidth, chartHeight } = getChartDimensions(chartPanelRef);
     applyPieDonutChartAlignment(panelSchema, options, chartWidth, chartHeight);
+    fitPieBoxBesideRightLegend(panelSchema, options, chartWidth, chartHeight);
+  }
+
+  // truncate the rotated y-axis name to the final plot height so it never spills past the plot
+  const yAxis = options.yAxis;
+  if (
+    yAxis &&
+    !Array.isArray(yAxis) &&
+    yAxis.name &&
+    !["h-bar", "h-stacked"].includes(panelSchema.type)
+  ) {
+    const { chartHeight } = getChartDimensions(chartPanelRef);
+    const gridTop = typeof options.grid?.top === "number" ? options.grid.top : 16;
+    const gridBottom = typeof options.grid?.bottom === "number" ? options.grid.bottom : 60;
+    yAxis.nameTruncate = {
+      ...yAxis.nameTruncate,
+      maxWidth: Math.max(30, chartHeight - gridTop - gridBottom - 30),
+      ellipsis: "..",
+    };
   }
 };

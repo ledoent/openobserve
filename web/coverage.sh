@@ -2,16 +2,17 @@
 set -eu -o pipefail
 
 # Default coverage thresholds - you can override these with environment variables
-export FRONTEND_COVERAGE_LINES=${FRONTEND_COVERAGE_LINES:-55}
-export FRONTEND_COVERAGE_FUNCTIONS=${FRONTEND_COVERAGE_FUNCTIONS:-43.5}
-export FRONTEND_COVERAGE_BRANCHES=${FRONTEND_COVERAGE_BRANCHES:-44}
-export FRONTEND_COVERAGE_STATEMENTS=${FRONTEND_COVERAGE_STATEMENTS:-54}
+export FRONTEND_COVERAGE_LINES=${FRONTEND_COVERAGE_LINES:-72}
+export FRONTEND_COVERAGE_FUNCTIONS=${FRONTEND_COVERAGE_FUNCTIONS:-65}
+export FRONTEND_COVERAGE_BRANCHES=${FRONTEND_COVERAGE_BRANCHES:-61}
+export FRONTEND_COVERAGE_STATEMENTS=${FRONTEND_COVERAGE_STATEMENTS:-71}
 
 usage() {
     cat <<EOF
 Usage: $0 [-h | --help] [<command>]
 
 Commands:
+  merge             Merge sharded blob reports and verify thresholds
   check             Run frontend tests with coverage and verify thresholds
   html              Generate coverage report in HTML format
   show-env          Show the coverage thresholds
@@ -50,7 +51,16 @@ EOF
 cmd_check() {
     echo "Running frontend tests with coverage..."
     npm run test:unit:coverage
-    
+    check_thresholds
+}
+
+cmd_merge() {
+    echo "Merging shard reports from .vitest-reports..."
+    npx vitest --merge-reports --coverage --run
+    check_thresholds
+}
+
+check_thresholds() {
     if [ -f "coverage/coverage-summary.json" ]; then
         echo "Checking coverage thresholds..."
         python3 <(
@@ -118,6 +128,10 @@ main() {
     test)
         shift
         cmd_test "$@"
+        ;;
+    merge)
+        shift
+        cmd_merge "$@"
         ;;
     html)
         shift

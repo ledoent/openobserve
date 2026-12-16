@@ -15,6 +15,11 @@
 
 import { formatUnitValue, getUnitValue } from "../../convertDataIntoUnitValue";
 import { type SQLContext } from "../shared/types";
+import { chartColor } from "../../../chartTheme";
+import { escapeHtml } from "@/utils/html";
+import { createSeriesOverrideLookup } from "../../seriesOverrides";
+import { sortTooltipParams } from "../../tooltipSort";
+import { tooltipPointValue } from "../../cartesianOptions";
 
 /**
  * Applies chart-specific options for:
@@ -26,7 +31,6 @@ export function applyLineAreaScatterBarChart(ctx: SQLContext): void {
   const {
     options,
     panelSchema,
-    store,
     xAxisKeys,
     breakDownKeys,
     dynamicXAxisNameGap,
@@ -49,7 +53,7 @@ export function applyLineAreaScatterBarChart(ctx: SQLContext): void {
     options.xAxis = options.xAxis.slice(0, 1);
     options.tooltip.axisPointer.label = {
       show: true,
-      backgroundColor: store.state.theme === "dark" ? "#333" : "",
+      backgroundColor: chartColor("--color-chart-crosshair-bg"),
       label: {
         fontsize: 12,
         precision: panelSchema.config?.decimals,
@@ -71,9 +75,7 @@ export function applyLineAreaScatterBarChart(ctx: SQLContext): void {
         }
       },
     };
-    const xAxisLabelRotation = hasTimestampField
-      ? 0
-      : panelSchema.config?.axis_label_rotate || 0;
+    const xAxisLabelRotation = hasTimestampField ? 0 : panelSchema.config?.axis_label_rotate || 0;
     options.xAxis[0].axisLabel = {
       rotate: xAxisLabelRotation,
     };
@@ -81,14 +83,13 @@ export function applyLineAreaScatterBarChart(ctx: SQLContext): void {
     options.xAxis[0].nameGap = dynamicXAxisNameGap;
 
     // get the unique value of the first xAxis's key
-    options.xAxis[0].data = Array.from(
-      new Set(getAxisDataFromKey(xAxisKeys[0])),
-    );
+    options.xAxis[0].data = Array.from(new Set(getAxisDataFromKey(xAxisKeys[0])));
   } else if (
     panelSchema.type !== "line" &&
     panelSchema.type !== "area" &&
     panelSchema.type !== "bar"
   ) {
+    const seriesOverrides = createSeriesOverrideLookup(panelSchema?.config);
     options.tooltip.formatter = function (name: any) {
       try {
         // show tooltip for hovered panel only for other we only need axis so just return empty string
@@ -100,17 +101,13 @@ export function applyLineAreaScatterBarChart(ctx: SQLContext): void {
           return "";
         if (name?.length == 0) return "";
 
-        // sort tooltip array based on value
-        name?.sort((a: any, b: any) => {
-          return (b.value ?? 0) - (a.value ?? 0);
-        });
+        sortTooltipParams(name, panelSchema?.config, (it: any) => tooltipPointValue(it.value));
 
         // if hovered series name is not null then move it to first position
         if (ctx.hoveredSeriesState?.value?.hoveredSeriesName) {
           // get the current series index from name
           const currentSeriesIndex = name?.findIndex(
-            (it: any) =>
-              it.seriesName == ctx.hoveredSeriesState?.value?.hoveredSeriesName,
+            (it: any) => it.seriesName == ctx.hoveredSeriesState?.value?.hoveredSeriesName,
           );
 
           // if hovered series index is not -1 then take it to very first position
@@ -129,34 +126,22 @@ export function applyLineAreaScatterBarChart(ctx: SQLContext): void {
           if (it.data != null) {
             // check if the series is the current series being hovered
             // if have than bold it
-            if (
-              it?.seriesName == ctx.hoveredSeriesState?.value?.hoveredSeriesName
-            )
+            if (it?.seriesName == ctx.hoveredSeriesState?.value?.hoveredSeriesName)
               hoverText.push(
-                `<strong>${it.marker} ${it.seriesName} : ${formatUnitValue(
-                  getUnitValue(
-                    it.data,
-                    panelSchema.config?.unit,
-                    panelSchema.config?.unit_custom,
-                    panelSchema.config?.decimals,
-                  ),
+                `<strong>${it.marker} ${escapeHtml(seriesOverrides.displayName(it.seriesName))} : ${escapeHtml(
+                  seriesOverrides.formatValue(tooltipPointValue(it.data), it.seriesName),
                 )} </strong>`,
               );
             // else normal text
             else
               hoverText.push(
-                `${it.marker} ${it.seriesName} : ${formatUnitValue(
-                  getUnitValue(
-                    it.data,
-                    panelSchema.config?.unit,
-                    panelSchema.config?.unit_custom,
-                    panelSchema.config?.decimals,
-                  ),
+                `${it.marker} ${escapeHtml(seriesOverrides.displayName(it.seriesName))} : ${escapeHtml(
+                  seriesOverrides.formatValue(tooltipPointValue(it.data), it.seriesName),
                 )}`,
               );
           }
         });
-        return `${name?.[0]?.name} <br/> ${hoverText.join("<br/>")}`;
+        return `${escapeHtml(name?.[0]?.name)} <br/> ${hoverText.join("<br/>")}`;
       } catch (error) {
         return "";
       }

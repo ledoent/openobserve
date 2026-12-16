@@ -16,14 +16,14 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { mount } from "@vue/test-utils";
 import { createStore } from "vuex";
-import { Quasar } from "quasar";
 import Falco from "@/components/ingestion/security/Falco.vue";
 
 // Mock useIngestion composable
 vi.mock("@/composables/useIngestion", () => ({
   default: vi.fn(() => ({
     endpoint: "https://api.example.com/ingest",
-    securityContent: "curl -X POST https://api.example.com/ingest -d '{\"stream\": \"[STREAM_NAME]\"}' ",
+    securityContent:
+      'curl -X POST https://api.example.com/ingest -d \'{"stream": "[STREAM_NAME]"}\' ',
     securityDocURLs: {
       falco: "https://docs.example.com/falco",
     },
@@ -46,9 +46,9 @@ describe("Falco.vue", () => {
   const mountComponent = () => {
     return mount(Falco, {
       global: {
-        plugins: [store, Quasar],
+        plugins: [store],
         stubs: {
-          CopyContent: {
+          CredentialCodeBlock: {
             template: '<div data-test="copy-content-stub">{{ content }}</div>',
             props: ["content"],
           },
@@ -62,7 +62,7 @@ describe("Falco.vue", () => {
     expect(wrapper.exists()).toBe(true);
   });
 
-  it("should render CopyContent component", () => {
+  it("should render CredentialCodeBlock component", () => {
     const wrapper = mountComponent();
     expect(wrapper.find('[data-test="copy-content-stub"]').exists()).toBe(true);
   });

@@ -16,6 +16,9 @@
 import { describe, expect, it, beforeEach, vi, afterEach } from "vitest";
 import stream from "@/services/stream";
 import http from "@/services/http";
+import analytics from "@/services/product_analytics";
+
+vi.mock("@/services/product_analytics", () => ({ default: { track: vi.fn() } }));
 
 // Mock the http service
 vi.mock("@/services/http", () => ({
@@ -169,9 +172,7 @@ describe("stream service", () => {
 
       await stream.nameList(params.org_identifier, params.type, params.schema);
 
-      expect(mockHttpInstance.get).toHaveBeenCalledWith(
-        `/api/${params.org_identifier}/streams`,
-      );
+      expect(mockHttpInstance.get).toHaveBeenCalledWith(`/api/${params.org_identifier}/streams`);
     });
 
     it("should make GET request with all parameters combined", async () => {
@@ -215,14 +216,21 @@ describe("stream service", () => {
 
       mockHttpInstance.get.mockResolvedValue({ data: { fields: [] } });
 
-      await stream.schema(
-        params.org_identifier,
-        params.stream_name,
-        params.type,
-      );
+      await stream.schema(params.org_identifier, params.stream_name, params.type);
 
       expect(mockHttpInstance.get).toHaveBeenCalledWith(
         `/api/${params.org_identifier}/streams/${params.stream_name}/schema?type=${params.type}`,
+      );
+    });
+
+    it("passes a request config through, so a prefetch can keep a 403 quiet", async () => {
+      mockHttpInstance.get.mockResolvedValue({ data: { fields: [] } });
+
+      await stream.schema("org123", "test_stream", "logs", { silentForbidden: true });
+
+      expect(mockHttpInstance.get).toHaveBeenCalledWith(
+        "/api/org123/streams/test_stream/schema?type=logs",
+        { silentForbidden: true },
       );
     });
 
@@ -235,11 +243,7 @@ describe("stream service", () => {
 
       mockHttpInstance.get.mockResolvedValue({ data: { fields: [] } });
 
-      await stream.schema(
-        params.org_identifier,
-        params.stream_name,
-        params.type,
-      );
+      await stream.schema(params.org_identifier, params.stream_name, params.type);
 
       expect(mockHttpInstance.get).toHaveBeenCalledWith(
         `/api/${params.org_identifier}/streams/${params.stream_name}/schema`,
@@ -304,7 +308,7 @@ describe("stream service", () => {
         data: { partition_keys: ["timestamp"] },
       };
 
-      mockHttpInstance.post.mockResolvedValue({ data: { success: true } });
+      mockHttpInstance.put.mockResolvedValue({ data: { success: true } });
 
       await stream.updateSettings(
         params.org_identifier,
@@ -327,7 +331,7 @@ describe("stream service", () => {
         data: { partition_keys: ["timestamp"] },
       };
 
-      mockHttpInstance.post.mockResolvedValue({ data: { success: true } });
+      mockHttpInstance.put.mockResolvedValue({ data: { success: true } });
 
       await stream.updateSettings(
         params.org_identifier,
@@ -377,7 +381,6 @@ describe("stream service", () => {
         regions: "us-west-1",
         clusters: "cluster1",
         no_count: true,
-        action_id: "action123",
       };
 
       mockHttpInstance.get.mockResolvedValue({ data: [] });
@@ -385,11 +388,29 @@ describe("stream service", () => {
       await stream.fieldValues(params);
 
       expect(mockHttpInstance.get).toHaveBeenCalledWith(
-        `/api/${params.org_identifier}/${params.stream_name}/_values?fields=field1&size=${params.size}&start_time=${params.start_time}&end_time=${params.end_time}&sql=${params.query_context}&no_count=${params.no_count}&query_fn=${params.query_fn}&action_id=${params.action_id}&type=${params.type}&regions=${params.regions}&clusters=${params.clusters}`,
+        `/api/${params.org_identifier}/${params.stream_name}/_values?fields=field1&size=${params.size}&start_time=${params.start_time}&end_time=${params.end_time}&sql=${params.query_context}&no_count=${params.no_count}&query_fn=${params.query_fn}&type=${params.type}&regions=${params.regions}&clusters=${params.clusters}`,
       );
     });
 
-    it("should handle empty query_fn and action_id", async () => {
+    it("sends a typed keyword URL-encoded, so quotes and spaces reach the server intact", async () => {
+      mockHttpInstance.get.mockResolvedValue({ data: [] });
+
+      await stream.fieldValues({
+        org_identifier: "org123",
+        stream_name: "test_stream",
+        fields: ["service_name"],
+        size: 10,
+        start_time: 1,
+        end_time: 2,
+        keyword: "open obs&x",
+      });
+
+      expect(mockHttpInstance.get).toHaveBeenCalledWith(
+        "/api/org123/test_stream/_values?fields=service_name&size=10&start_time=1&end_time=2&keyword=open%20obs%26x",
+      );
+    });
+
+    it("should handle empty query_fn", async () => {
       const params = {
         org_identifier: "org123",
         stream_name: "test_stream",
@@ -398,7 +419,6 @@ describe("stream service", () => {
         start_time: 1640995200,
         end_time: 1641081600,
         query_fn: "",
-        action_id: "  ",
       };
 
       mockHttpInstance.get.mockResolvedValue({ data: [] });
@@ -484,11 +504,7 @@ describe("stream service", () => {
 
       mockHttpInstance.delete.mockResolvedValue({ data: { success: true } });
 
-      await stream.delete(
-        params.org_identifier,
-        params.stream_name,
-        params.stream_type,
-      );
+      await stream.delete(params.org_identifier, params.stream_name, params.stream_type);
 
       expect(mockHttpInstance.delete).toHaveBeenCalledWith(
         `/api/${params.org_identifier}/streams/${params.stream_name}?type=${params.stream_type}&delete_all=true`,
@@ -575,36 +591,32 @@ describe("stream service", () => {
       const error = new Error("Network error");
       mockHttpInstance.get.mockRejectedValue(error);
 
-      await expect(stream.nameList("org123", "logs", false)).rejects.toThrow(
-        "Network error",
-      );
+      await expect(stream.nameList("org123", "logs", false)).rejects.toThrow("Network error");
     });
 
     it("should handle API errors gracefully for schema method", async () => {
       const error = new Error("Not found");
       mockHttpInstance.get.mockRejectedValue(error);
 
-      await expect(
-        stream.schema("org123", "test_stream", "logs"),
-      ).rejects.toThrow("Not found");
+      await expect(stream.schema("org123", "test_stream", "logs")).rejects.toThrow("Not found");
     });
 
     it("should handle API errors gracefully for updateSettings method", async () => {
       const error = new Error("Forbidden");
       mockHttpInstance.put.mockRejectedValue(error);
 
-      await expect(
-        stream.updateSettings("org123", "test_stream", "logs", {}),
-      ).rejects.toThrow("Forbidden");
+      await expect(stream.updateSettings("org123", "test_stream", "logs", {})).rejects.toThrow(
+        "Forbidden",
+      );
     });
 
     it("should handle API errors gracefully for delete method", async () => {
       const error = new Error("Internal server error");
       mockHttpInstance.delete.mockRejectedValue(error);
 
-      await expect(
-        stream.delete("org123", "test_stream", "logs"),
-      ).rejects.toThrow("Internal server error");
+      await expect(stream.delete("org123", "test_stream", "logs")).rejects.toThrow(
+        "Internal server error",
+      );
     });
 
     it("should handle API errors gracefully for fieldValues method", async () => {
@@ -621,6 +633,54 @@ describe("stream service", () => {
           end_time: 456,
         }),
       ).rejects.toThrow("Bad request");
+    });
+  });
+
+  describe("product analytics", () => {
+    it("delete does not track, since its callers decide what counts as deleted", async () => {
+      mockHttpInstance.delete.mockResolvedValue({ data: { code: 200 } });
+
+      await stream.delete("org", "s", "logs");
+
+      expect(analytics.track).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["createStream", "post", ["org", "s", "logs", {}], "stream_created", { stream_type: "logs" }],
+      [
+        "updateSettings",
+        "put",
+        ["org", "s", "logs", {}],
+        "stream_settings_updated",
+        { stream_type: "logs" },
+      ],
+      [
+        "deleteFields",
+        "put",
+        ["org", "s", "logs", ["a", "b"]],
+        "stream_fields_deleted",
+        { stream_type: "logs", count: 2 },
+      ],
+    ])("%s tracks its event once the request resolves", async (fn, method, args, event, props) => {
+      const response = { data: { code: 200 } };
+      mockHttpInstance[method].mockResolvedValue(response);
+
+      await expect((stream as any)[fn](...(args as any[]))).resolves.toBe(response);
+
+      expect(analytics.track).toHaveBeenCalledTimes(1);
+      expect(analytics.track).toHaveBeenCalledWith(event, props);
+    });
+
+    it.each([
+      ["createStream", "post", ["org", "s", "logs", {}]],
+      ["updateSettings", "put", ["org", "s", "logs", {}]],
+      ["deleteFields", "put", ["org", "s", "logs", ["a"]]],
+    ])("%s does not track when the request rejects", async (fn, method, args) => {
+      mockHttpInstance[method].mockRejectedValue(new Error("boom"));
+
+      await expect((stream as any)[fn](...(args as any[]))).rejects.toThrow("boom");
+
+      expect(analytics.track).not.toHaveBeenCalled();
     });
   });
 });

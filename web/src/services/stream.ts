@@ -13,7 +13,9 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
+import type { AxiosRequestConfig } from "axios";
 import http from "./http";
+import analytics from "./product_analytics";
 
 const stream = {
   nameList: (
@@ -45,49 +47,51 @@ const stream = {
     }
 
     if (schema) {
-      url +=
-        url.indexOf("?") > 0
-          ? "&fetchSchema=" + schema
-          : "?fetchSchema=" + schema;
+      url += url.indexOf("?") > 0 ? "&fetchSchema=" + schema : "?fetchSchema=" + schema;
     }
     return http().get(url);
   },
 
-  schema: (org_identifier: string, stream_name: string, type: string) => {
+  schema: (
+    org_identifier: string,
+    stream_name: string,
+    type: string,
+    requestConfig?: AxiosRequestConfig,
+  ) => {
     let url = `/api/${org_identifier}/streams/${stream_name}/schema`;
 
     if (type != "") {
       url += "?type=" + type;
     }
-    return http().get(url);
+    return requestConfig ? http().get(url, requestConfig) : http().get(url);
   },
 
-  updateSettings: (
-    org_identifier: string,
-    stream_name: string,
-    type: string,
-    data: any,
-  ) => {
+  updateSettings: (org_identifier: string, stream_name: string, type: string, data: any) => {
     let url = `/api/${org_identifier}/streams/${stream_name}/settings`;
 
     if (type != "") {
       url += "?type=" + type;
     }
 
-    return http().put(url, data);
+    return http()
+      .put(url, data)
+      .then((res) => {
+        analytics.track("stream_settings_updated", { stream_type: type });
+        return res;
+      });
   },
-  createStream: (
-    org_identifier: string,
-    stream_name: string,
-    type: string,
-    data: any,
-  ) => {
+  createStream: (org_identifier: string, stream_name: string, type: string, data: any) => {
     let url = `/api/${org_identifier}/streams/${stream_name}`;
 
     if (type != "") {
       url += "?type=" + type;
     }
-    return http().post(url, data);
+    return http()
+      .post(url, data)
+      .then((res) => {
+        analytics.track("stream_created", { stream_type: type });
+        return res;
+      });
   },
 
   fieldValues: ({
@@ -103,18 +107,19 @@ const stream = {
     regions,
     clusters,
     no_count,
-    action_id,
     traceparent,
+    keyword,
   }: any) => {
     const fieldsString = fields.join(",");
     let url = `/api/${org_identifier}/${stream_name}/_values?fields=${fieldsString}&size=${size}&start_time=${start_time}&end_time=${end_time}`;
     if (query_context) url = url + `&sql=${query_context}`;
     if (no_count) url = url + `&no_count=${no_count}`;
     if (query_fn?.trim()) url = url + `&query_fn=${query_fn}`;
-    if (action_id?.trim()) url = url + `&action_id=${action_id}`;
     if (type) url += "&type=" + type;
     if (regions) url += "&regions=" + regions;
     if (clusters) url += "&clusters=" + clusters;
+    // Typed by the user, so it may hold & or spaces.
+    if (keyword) url += "&keyword=" + encodeURIComponent(keyword);
 
     let headers = {};
     if (traceparent) {
@@ -146,13 +151,7 @@ const stream = {
     return http().get(url);
   },
 
-  labelValues: ({
-    org_identifier,
-    stream_name,
-    start_time,
-    end_time,
-    label,
-  }: any) => {
+  labelValues: ({ org_identifier, stream_name, start_time, end_time, label }: any) => {
     const url = `/api/${org_identifier}/prometheus/api/v1/label/${label}/values?&match[]=${stream_name}&start=${start_time}&end=${end_time}`;
     return http().get(url);
   },
@@ -169,13 +168,33 @@ const stream = {
   },
 
   deleteFields: (org_identifier: string, stream_name: string, stream_type: string, fields: []) => {
-    return http().put(
-      `/api/${org_identifier}/streams/${stream_name}/delete_fields?type=${stream_type}`,
-      {
+    return http()
+      .put(`/api/${org_identifier}/streams/${stream_name}/delete_fields?type=${stream_type}`, {
         fields,
-      },
-    );
+      })
+      .then((res) => {
+        analytics.track("stream_fields_deleted", { stream_type, count: fields.length });
+        return res;
+      });
   },
 };
 
 export default stream;
+
+export interface StreamPageParams {
+  offset: number;
+  limit: number;
+  keyword?: string;
+  sort?: string;
+  asc?: boolean;
+}
+
+/** One stream row of the `GET /api/{org}/streams` list response. */
+export interface StreamListItem {
+  name: string;
+  stream_type?: string;
+  storage_type?: string;
+  /** System-written stream; the server omits the field when false. */
+  is_internal?: boolean;
+  [key: string]: unknown;
+}

@@ -16,6 +16,9 @@
 import { describe, expect, it, beforeEach, vi } from "vitest";
 import reports from "@/services/reports";
 import http from "@/services/http";
+import analytics from "@/services/product_analytics";
+
+vi.mock("@/services/product_analytics", () => ({ default: { track: vi.fn() } }));
 
 vi.mock("@/services/http", () => ({
   default: vi.fn(() => ({
@@ -50,9 +53,7 @@ describe("reports service", () => {
 
       await reports.list(org_identifier);
 
-      expect(mockHttpInstance.get).toHaveBeenCalledWith(
-        `/api/${org_identifier}/reports?`
-      );
+      expect(mockHttpInstance.get).toHaveBeenCalledWith(`/api/${org_identifier}/reports?`);
     });
 
     it("should include folder_id in query string when provided", async () => {
@@ -64,7 +65,7 @@ describe("reports service", () => {
       await reports.list(org_identifier, folder_id);
 
       expect(mockHttpInstance.get).toHaveBeenCalledWith(
-        `/api/${org_identifier}/reports?folder_id=${folder_id}`
+        `/api/${org_identifier}/reports?folder_id=${folder_id}`,
       );
     });
 
@@ -78,7 +79,7 @@ describe("reports service", () => {
       await reports.list(org_identifier, folder_id, dashboard_id);
 
       expect(mockHttpInstance.get).toHaveBeenCalledWith(
-        `/api/${org_identifier}/reports?dashboard_id=${dashboard_id}`
+        `/api/${org_identifier}/reports?dashboard_id=${dashboard_id}`,
       );
     });
 
@@ -93,7 +94,7 @@ describe("reports service", () => {
       await reports.list(org_identifier, folder_id, dashboard_id, cache);
 
       expect(mockHttpInstance.get).toHaveBeenCalledWith(
-        `/api/${org_identifier}/reports?cache=true`
+        `/api/${org_identifier}/reports?cache=true`,
       );
     });
 
@@ -108,7 +109,7 @@ describe("reports service", () => {
       await reports.list(org_identifier, folder_id, dashboard_id, cache);
 
       expect(mockHttpInstance.get).toHaveBeenCalledWith(
-        `/api/${org_identifier}/reports?folder_id=${folder_id}&dashboard_id=${dashboard_id}&cache=${cache}`
+        `/api/${org_identifier}/reports?folder_id=${folder_id}&dashboard_id=${dashboard_id}&cache=${cache}`,
       );
     });
 
@@ -123,7 +124,7 @@ describe("reports service", () => {
       await reports.list(org_identifier, folder_id, dashboard_id, cache);
 
       expect(mockHttpInstance.get).toHaveBeenCalledWith(
-        `/api/${org_identifier}/reports?folder_id=${folder_id}&dashboard_id=${dashboard_id}`
+        `/api/${org_identifier}/reports?folder_id=${folder_id}&dashboard_id=${dashboard_id}`,
       );
     });
 
@@ -139,6 +140,35 @@ describe("reports service", () => {
     });
   });
 
+  describe("history request identity", () => {
+    it.each([0, 4])("sends retry index %s on the wire", async (retries) => {
+      await reports.getHistory("org", { report_id: "r1", start_time: 100, end_time: 101, retries });
+      const url = new URL(mockHttpInstance.get.mock.calls[0][0], "http://localhost");
+      expect(url.searchParams.get("report_id")).toBe("r1");
+      expect(url.searchParams.get("retries")).toBe(String(retries));
+    });
+
+    it("serializes an org-wide run selector without selecting report GET authorization", async () => {
+      await reports.getHistory("org", {
+        run_report_id: "r2",
+        start_time: 100,
+        end_time: 101,
+        retries: 4,
+      });
+      const url = new URL(mockHttpInstance.get.mock.calls[0][0], "http://localhost");
+      expect(url.pathname).toBe("/api/v2/org/reports/history");
+      expect(url.searchParams.get("run_report_id")).toBe("r2");
+      expect(url.searchParams.has("report_id")).toBe(false);
+      expect(url.searchParams.get("retries")).toBe("4");
+    });
+
+    it("omits retry filtering for ordinary history requests", async () => {
+      await reports.getHistory("org", { start_time: 100, end_time: 200 });
+      const url = new URL(mockHttpInstance.get.mock.calls[0][0], "http://localhost");
+      expect(url.searchParams.has("retries")).toBe(false);
+    });
+  });
+
   describe("getReport", () => {
     it("should make GET request to fetch a report by name", async () => {
       const org_identifier = "org123";
@@ -149,7 +179,7 @@ describe("reports service", () => {
       await reports.getReport(org_identifier, reportName);
 
       expect(mockHttpInstance.get).toHaveBeenCalledWith(
-        `/api/${org_identifier}/reports/${encodeURIComponent(reportName)}`
+        `/api/${org_identifier}/reports/${encodeURIComponent(reportName)}`,
       );
     });
 
@@ -162,7 +192,7 @@ describe("reports service", () => {
       await reports.getReport(org_identifier, reportName);
 
       expect(mockHttpInstance.get).toHaveBeenCalledWith(
-        `/api/${org_identifier}/reports/my%20report%20with%20spaces`
+        `/api/${org_identifier}/reports/my%20report%20with%20spaces`,
       );
     });
 
@@ -175,7 +205,7 @@ describe("reports service", () => {
       await reports.getReport(org_identifier, reportName);
 
       expect(mockHttpInstance.get).toHaveBeenCalledWith(
-        `/api/${org_identifier}/reports/${encodeURIComponent(reportName)}`
+        `/api/${org_identifier}/reports/${encodeURIComponent(reportName)}`,
       );
     });
   });
@@ -193,10 +223,7 @@ describe("reports service", () => {
 
       await reports.createReport(org_identifier, payload);
 
-      expect(mockHttpInstance.post).toHaveBeenCalledWith(
-        `/api/${org_identifier}/reports`,
-        payload
-      );
+      expect(mockHttpInstance.post).toHaveBeenCalledWith(`/api/${org_identifier}/reports`, payload);
     });
 
     it("should pass the payload as the POST body", async () => {
@@ -226,7 +253,7 @@ describe("reports service", () => {
 
       expect(mockHttpInstance.put).toHaveBeenCalledWith(
         `/api/${org_identifier}/reports/${encodeURIComponent(payload.name)}`,
-        payload
+        payload,
       );
     });
 
@@ -240,7 +267,7 @@ describe("reports service", () => {
 
       expect(mockHttpInstance.put).toHaveBeenCalledWith(
         `/api/${org_identifier}/reports/my%20report%20with%20spaces`,
-        payload
+        payload,
       );
     });
 
@@ -271,7 +298,7 @@ describe("reports service", () => {
       await reports.deleteReport(org_identifier, reportName);
 
       expect(mockHttpInstance.delete).toHaveBeenCalledWith(
-        `/api/${org_identifier}/reports/${encodeURIComponent(reportName)}`
+        `/api/${org_identifier}/reports/${encodeURIComponent(reportName)}`,
       );
     });
 
@@ -284,7 +311,7 @@ describe("reports service", () => {
       await reports.deleteReport(org_identifier, reportName);
 
       expect(mockHttpInstance.delete).toHaveBeenCalledWith(
-        `/api/${org_identifier}/reports/report%20with%20spaces`
+        `/api/${org_identifier}/reports/report%20with%20spaces`,
       );
     });
   });
@@ -298,10 +325,9 @@ describe("reports service", () => {
 
       await reports.bulkDelete(org_identifier, data);
 
-      expect(mockHttpInstance.delete).toHaveBeenCalledWith(
-        `/api/${org_identifier}/reports/bulk`,
-        { data }
-      );
+      expect(mockHttpInstance.delete).toHaveBeenCalledWith(`/api/${org_identifier}/reports/bulk`, {
+        data,
+      });
     });
 
     it("should wrap the data in a data property for the DELETE config", async () => {
@@ -327,7 +353,7 @@ describe("reports service", () => {
       await reports.triggerReport(org_identifier, reportName);
 
       expect(mockHttpInstance.put).toHaveBeenCalledWith(
-        `/api/${org_identifier}/reports/${encodeURIComponent(reportName)}/trigger`
+        `/api/${org_identifier}/reports/${encodeURIComponent(reportName)}/trigger`,
       );
     });
 
@@ -340,7 +366,7 @@ describe("reports service", () => {
       await reports.triggerReport(org_identifier, reportName);
 
       expect(mockHttpInstance.put).toHaveBeenCalledWith(
-        `/api/${org_identifier}/reports/daily%20report%20summary/trigger`
+        `/api/${org_identifier}/reports/daily%20report%20summary/trigger`,
       );
     });
   });
@@ -356,7 +382,7 @@ describe("reports service", () => {
       await reports.toggleReportState(org_identifier, reportName, state);
 
       expect(mockHttpInstance.put).toHaveBeenCalledWith(
-        `/api/${org_identifier}/reports/${encodeURIComponent(reportName)}/enable?value=${state}`
+        `/api/${org_identifier}/reports/${encodeURIComponent(reportName)}/enable?value=${state}`,
       );
     });
 
@@ -370,7 +396,7 @@ describe("reports service", () => {
       await reports.toggleReportState(org_identifier, reportName, state);
 
       expect(mockHttpInstance.put).toHaveBeenCalledWith(
-        `/api/${org_identifier}/reports/${encodeURIComponent(reportName)}/enable?value=false`
+        `/api/${org_identifier}/reports/${encodeURIComponent(reportName)}/enable?value=false`,
       );
     });
 
@@ -384,7 +410,7 @@ describe("reports service", () => {
       await reports.toggleReportState(org_identifier, reportName, state);
 
       expect(mockHttpInstance.put).toHaveBeenCalledWith(
-        `/api/${org_identifier}/reports/weekly%20report/enable?value=true`
+        `/api/${org_identifier}/reports/weekly%20report/enable?value=true`,
       );
     });
   });
@@ -408,18 +434,18 @@ describe("reports service", () => {
       const error = new Error("Validation error");
       mockHttpInstance.post.mockRejectedValue(error);
 
-      await expect(
-        reports.createReport("org123", { name: "bad-report" })
-      ).rejects.toThrow("Validation error");
+      await expect(reports.createReport("org123", { name: "bad-report" })).rejects.toThrow(
+        "Validation error",
+      );
     });
 
     it("should propagate errors from updateReport", async () => {
       const error = new Error("Conflict");
       mockHttpInstance.put.mockRejectedValue(error);
 
-      await expect(
-        reports.updateReport("org123", { name: "conflict-report" })
-      ).rejects.toThrow("Conflict");
+      await expect(reports.updateReport("org123", { name: "conflict-report" })).rejects.toThrow(
+        "Conflict",
+      );
     });
 
     it("should propagate errors from deleteReport", async () => {
@@ -440,9 +466,82 @@ describe("reports service", () => {
       const error = new Error("Server error");
       mockHttpInstance.put.mockRejectedValue(error);
 
-      await expect(
-        reports.toggleReportState("org123", "my-report", true)
-      ).rejects.toThrow("Server error");
+      await expect(reports.toggleReportState("org123", "my-report", true)).rejects.toThrow(
+        "Server error",
+      );
     });
+  });
+
+  describe("product analytics", () => {
+    const cases: Array<[string, string, () => Promise<unknown>, unknown[]]> = [
+      ["createReportV2", "post", () => reports.createReportV2("org1", {}), ["report_created"]],
+      [
+        "updateReport",
+        "put",
+        () => reports.updateReport("org1", { name: "r" }),
+        ["report_updated"],
+      ],
+      [
+        "updateReportById",
+        "put",
+        () => reports.updateReportById("org1", "r1", {}),
+        ["report_updated"],
+      ],
+      [
+        "deleteReportById",
+        "delete",
+        () => reports.deleteReportById("org1", "r1"),
+        ["report_deleted", { count: 1 }],
+      ],
+      [
+        "bulkDeleteById",
+        "delete",
+        () => reports.bulkDeleteById("org1", { ids: ["a", "b"] }),
+        ["report_deleted", { count: 2 }],
+      ],
+      [
+        "toggleReportStateById enable",
+        "patch",
+        () => reports.toggleReportStateById("org1", "r1", true),
+        ["report_enabled", { count: 1 }],
+      ],
+      [
+        "toggleReportStateById disable",
+        "patch",
+        () => reports.toggleReportStateById("org1", "r1", false),
+        ["report_disabled", { count: 1 }],
+      ],
+    ];
+
+    it.each(cases)("%s tracks once the request resolves", async (_label, verb, call, args) => {
+      const response = { data: { successful: ["a", "b"], unsuccessful: [], success: true } };
+      mockHttpInstance[verb].mockResolvedValue(response);
+
+      await expect(call()).resolves.toBe(response);
+
+      expect(analytics.track).toHaveBeenCalledTimes(1);
+      expect(analytics.track).toHaveBeenCalledWith(...args);
+    });
+
+    it.each(cases)("%s does not track when the request rejects", async (_label, verb, call) => {
+      mockHttpInstance[verb].mockRejectedValue(new Error("boom"));
+
+      await expect(call()).rejects.toThrow("boom");
+
+      expect(analytics.track).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["bulkDeleteById", "delete", () => reports.bulkDeleteById("org1", { ids: ["a"] })],
+    ] as Array<[string, string, () => Promise<unknown>]>)(
+      "%s does not track when nothing was affected",
+      async (_label, verb, call) => {
+        mockHttpInstance[verb].mockResolvedValue({ data: { successful: [], unsuccessful: ["a"] } });
+
+        await call();
+
+        expect(analytics.track).not.toHaveBeenCalled();
+      },
+    );
   });
 });

@@ -14,261 +14,471 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 import { describe, expect, it, beforeEach, vi, afterEach, beforeAll, afterAll } from "vitest";
+import { resetListViewState } from "@/composables/useListViewState";
 import { mount, flushPromises } from "@vue/test-utils";
-import { installQuasar } from "@/test/unit/helpers/install-quasar-plugin";
-import { Dialog, Notify } from "quasar";
 import User from "@/components/iam/users/User.vue";
 import { createI18n } from "vue-i18n";
+import enLocale from "@/locales/languages/en-US.json";
 import store from "@/test/unit/helpers/store";
 import router from "@/test/unit/helpers/router";
 import usersService from "@/services/users";
 import organizationsService from "@/services/organizations";
 import { getRoles } from "@/services/iam";
-import segment from "@/services/segment_analytics";
-
-installQuasar({
-  plugins: [Dialog, Notify],
-});
+import analytics from "@/services/product_analytics";
+import { queryClient } from "@/composables/query/queryClient";
+import { userKeys } from "@/services/users.querykeys";
 
 // Create i18n instance with comprehensive translations for CI/CD compatibility
 const i18n = createI18n({
   locale: "en",
-  fallbackLocale: "en", 
+  fallbackLocale: "en",
   legacy: false,
   globalInjection: true,
-  silentTranslationWarn: true, // Suppress translation warnings in CI/CD
-  silentFallbackWarn: true,    // Suppress fallback warnings in CI/CD
+  silentTranslationWarn: true,
+  silentFallbackWarn: true,
+  // Use the real en.json so dialog titles/labels resolve exactly as in the app.
+  // Dialog titles (e.g. "Delete Users") are now translated via t("user.deleteUsersTitle");
+  // sourcing the real dictionary keeps the title-based dialog lookups in this spec working.
   messages: {
-    en: {
-      user: {
-        email: "Email",
-        firstName: "First Name",
-        lastName: "Last Name", 
-        role: "Role",
-        actions: "Actions",
-        name: "Name",
-        password: "Password",
-        confirmPassword: "Confirm Password",
-        search: "Search",
-        add: "Add User",
-        update: "Update User",
-        editUser: "Edit User",
-        cancel: "Cancel",
-        save: "Save",
-        confirmDeleteHead: "Delete User",
-        confirmDeleteMsg: "Are you sure you want to delete this user?",
-        ok: "OK"
-      },
-      iam: {
-        basicUsers: "Users"
-      },
-      search: {
-        showing: "Showing",
-        of: "of",
-        recordsPerPage: "Records Per Page"
-      },
-      ticket: {
-        noDataErrorMsg: "No data available"
-      },
-      common: {
-        cancel: "Cancel",
-        save: "Save",
-        delete: "Delete",
-        edit: "Edit",
-        add: "Add",
-        update: "Update"
-      }
-    }
-  }
+    en: enLocale,
+  },
 });
 
 // Mock services
-vi.mock("@/services/users");
-vi.mock("@/services/organizations");
-vi.mock("@/services/iam");
-vi.mock("@/services/segment_analytics");
+vi.mock("@/services/users", async (importOriginal) => {
+  const { automockService } = await import("@/test/unit/helpers/mockService");
+  return automockService(await importOriginal());
+});
+vi.mock("@/services/organizations", async (importOriginal) => {
+  const { automockService } = await import("@/test/unit/helpers/mockService");
+  return automockService(await importOriginal());
+});
+vi.mock("@/services/iam", async (importOriginal) => {
+  const { automockService } = await import("@/test/unit/helpers/mockService");
+  return automockService(await importOriginal());
+});
+vi.mock("@/services/product_analytics");
 
 // Mock aws-exports config
 vi.mock("@/aws-exports", () => ({
   default: {
     isEnterprise: "false",
-    isCloud: "false"
-  }
+    isCloud: "false",
+  },
 }));
 
-// Mock utility functions that might cause timestamp validation issues
+// Mock utility functions
 vi.mock("@/utils/zincutils", async (importOriginal) => {
-  const actual = await importOriginal();
+  const actual = await importOriginal<typeof import("@/utils/zincutils")>();
   return {
     ...actual,
-    timestampToTimezoneDate: vi.fn((timestamp, tz, format) => {
-      // Always return a valid date string to prevent i18n timestamp validation errors
-      if (timestamp && typeof timestamp === 'number' && timestamp > 0) {
-        return `2023-12-01`;
-      }
-      return `2023-12-01`; // Fallback for any invalid timestamps
-    }),
+    timestampToTimezoneDate: vi.fn(() => "2023-12-01"),
     getImageURL: vi.fn(() => "http://test.com/image.png"),
     formatDate: vi.fn(() => "2023-12-01"),
     formatDateTime: vi.fn(() => "2023-12-01 12:00:00"),
-    convertDateFormat: vi.fn(() => "2023-12-01")
+    convertDateFormat: vi.fn(() => "2023-12-01"),
+    maskText: vi.fn((value: string) => value),
   };
 });
 
-// Mock any other potential timestamp/date utilities
-vi.mock("@/utils/date", () => ({
-  formatDate: vi.fn(() => "2023-12-01"),
-  parseDate: vi.fn(() => new Date(2024, 0, 1))
+// Mock usePermissions composable with a shared users state so the
+// component and test setup mutate the same object.
+const sharedUsersState = { users: [] as any[] };
+vi.mock("@/composables/iam/usePermissions", () => ({
+  default: () => ({ usersState: sharedUsersState }),
 }));
 
-// Mock console to suppress CI/CD environment warnings  
-const originalConsole = console;
+// Stub ODialog so the migrated confirmation dialogs are deterministic
+// (no Portal/Reka teleport) and we can assert on forwarded props +
+// trigger the dialog button events the component listens to.
+const ODialogStub = {
+  name: "ODialog",
+  props: [
+    "open",
+    "size",
+    "title",
+    "subTitle",
+    "persistent",
+    "showClose",
+    "width",
+    "primaryButtonLabel",
+    "secondaryButtonLabel",
+    "neutralButtonLabel",
+    "primaryButtonVariant",
+    "secondaryButtonVariant",
+    "neutralButtonVariant",
+    "primaryButtonDisabled",
+    "secondaryButtonDisabled",
+    "neutralButtonDisabled",
+    "primaryButtonLoading",
+    "secondaryButtonLoading",
+    "neutralButtonLoading",
+  ],
+  emits: ["update:open", "click:primary", "click:secondary", "click:neutral"],
+  template: `
+    <div
+      class="o-dialog-stub"
+      :data-test="'o-dialog-stub-' + (title || '')"
+      :data-open="String(open)"
+      :data-size="size"
+      :data-title="title"
+      :data-primary-label="primaryButtonLabel"
+      :data-secondary-label="secondaryButtonLabel"
+    >
+      <slot name="header" />
+      <slot />
+      <slot name="footer" />
+      <button
+        class="o-dialog-stub-primary"
+        @click="$emit('click:primary')"
+      >{{ primaryButtonLabel }}</button>
+      <button
+        class="o-dialog-stub-secondary"
+        @click="$emit('click:secondary')"
+      >{{ secondaryButtonLabel }}</button>
+    </div>
+  `,
+};
+
+// Lightweight stubs for embedded child dialogs / table helpers so the
+// component renders without trying to set up the real table.
+const UpdateUserRoleStub = {
+  name: "UpdateUserRole",
+  props: ["open", "modelValue"],
+  emits: ["update:open", "update:modelValue", "updated"],
+  template: `<div class="update-user-role-stub" :data-open="String(open)" />`,
+};
+
+const AddUserStub = {
+  name: "AddUser",
+  props: ["open", "modelValue", "isUpdated", "userRole", "roles", "customRoles", "isCloud"],
+  emits: ["update:open", "update:modelValue", "updated"],
+  template: `<div class="add-user-stub" :data-open="String(open)" />`,
+};
+
+const InviteMembersDialogStub = {
+  name: "InviteMembersDialog",
+  props: ["open", "initialEmail"],
+  emits: ["update:open", "inviteSent"],
+  template: `<div class="invite-members-dialog-stub" :data-open="String(open)" :data-initial-email="initialEmail" />`,
+};
+
+const NoDataStub = {
+  name: "NoData",
+  template: `<div class="no-data-stub" />`,
+};
+
+const PaginationStub = {
+  name: "Pagination",
+  props: ["scope", "resultTotal", "perPageOptions", "position"],
+  emits: ["update:changeRecordPerPage"],
+  template: `<div class="table-pagination-stub" />`,
+};
+
+const mountUser = () =>
+  mount(User, {
+    global: {
+      provide: { store },
+      plugins: [i18n, router, store],
+      stubs: {
+        ODialog: ODialogStub,
+        UpdateUserRole: UpdateUserRoleStub,
+        AddUser: AddUserStub,
+        InviteMembersDialog: InviteMembersDialogStub,
+        NoData: NoDataStub,
+        Pagination: PaginationStub,
+        OIcon: { template: "<i />" },
+        OButton: {
+          props: ["variant", "size", "disabled", "loading"],
+          template: '<button class="o-button-stub" @click="$emit(\'click\')"><slot /></button>',
+          emits: ["click"],
+        },
+      },
+    },
+  });
+
+const mockUsersService = vi.mocked(usersService);
+const mockOrganizationsService = vi.mocked(organizationsService);
+const mockGetRoles = vi.mocked(getRoles);
+const mockAnalytics = vi.mocked(analytics);
+
 beforeAll(() => {
-  console.warn = vi.fn();
-  console.error = vi.fn();
+  process.env.TZ = "UTC";
+  vi.spyOn(Date, "now").mockReturnValue(1704067200000);
 });
 
-// Mock usePermissions composable
-vi.mock("@/composables/iam/usePermissions", () => ({
-  default: () => ({
-    usersState: {
-      users: []
-    }
-  })
-}));
+afterAll(() => {
+  delete process.env.TZ;
+  vi.restoreAllMocks();
+});
 
-describe.skip("User Component", () => {
+describe("User Component", () => {
   let wrapper: any;
-  const mockUsersService = vi.mocked(usersService);
-  const mockOrganizationsService = vi.mocked(organizationsService);
-  const mockGetRoles = vi.mocked(getRoles);
-  const mockSegment = vi.mocked(segment);
-  
-  // Global setup to ensure consistent timestamp behavior across environments
-  beforeAll(() => {
-    // Set UTC timezone and mock Date.now() to prevent CI/CD environment timestamp issues
-    process.env.TZ = 'UTC';
-    
-    // Mock Date.now() to return a consistent timestamp
-    const fixedTime = 1704067200000; // January 1, 2024 00:00:00 UTC
-    vi.spyOn(Date, 'now').mockReturnValue(fixedTime);
-  });
-  
-  afterAll(() => {
-    delete process.env.TZ;
-    vi.restoreAllMocks();
-  });
 
   beforeEach(async () => {
-    // Reset all mocks
     vi.clearAllMocks();
-    vi.useFakeTimers();
-    
-    // Setup mock responses
-    mockUsersService.getRoles.mockResolvedValue({ data: [{ label: "admin", value: "admin" }] });
-    mockUsersService.orgUsers.mockResolvedValue({ 
-      data: { 
+    sharedUsersState.users = [];
+
+    mockUsersService.getRoles.mockResolvedValue({
+      data: [{ label: "admin", value: "admin" }],
+    } as any);
+    mockUsersService.orgUsers.mockResolvedValue({
+      data: {
         data: [
           {
             email: "test@example.com",
             first_name: "Test",
             last_name: "User",
             role: "admin",
-            is_external: false
-          }
-        ] 
-      } 
-    });
-    mockUsersService.invitedUsers.mockResolvedValue({ status: 200, data: [] });
-    mockUsersService.getUserGroups.mockResolvedValue({ data: ["group1", "group2"] });
-    mockUsersService.getUserRoles.mockResolvedValue({ data: ["role1", "role2"] });
-    mockUsersService.delete.mockResolvedValue({ data: { code: 200 } });
-    mockGetRoles.mockResolvedValue({ data: [] });
-    mockOrganizationsService.update_member_role.mockResolvedValue({ data: {} });
-
-    try {
-      wrapper = mount(User, {
-        global: {
-          provide: {
-            store: store,
+            is_external: false,
           },
-          plugins: [i18n, router],
-        },
-      });
-      await flushPromises();
-    } catch (error) {
-      console.error('Failed to mount User component:', error);
-      throw error;
-    }
+        ],
+      },
+    } as any);
+    mockUsersService.invitedUsers.mockResolvedValue({
+      status: 200,
+      data: [],
+    } as any);
+    mockUsersService.getUserGroups.mockResolvedValue({
+      data: ["group1", "group2"],
+    } as any);
+    mockUsersService.getUserRoles.mockResolvedValue({
+      data: ["role1", "role2"],
+    } as any);
+    mockUsersService.getAllUserRoles.mockResolvedValue({
+      data: {},
+    } as any);
+    mockUsersService.delete.mockResolvedValue({ data: { code: 200 } } as any);
+    mockUsersService.bulkDelete.mockResolvedValue({
+      data: { successful: [], unsuccessful: [] },
+    } as any);
+    mockGetRoles.mockResolvedValue({ data: [] } as any);
+    mockOrganizationsService.update_member_role.mockResolvedValue({
+      data: {},
+    } as any);
+    mockOrganizationsService.revoke_invite.mockResolvedValue({
+      data: {},
+    } as any);
+
+    wrapper = mountUser();
+    await flushPromises();
   });
 
   afterEach(() => {
-    if (wrapper && typeof wrapper.unmount === 'function') {
-      wrapper.unmount();
-    }
+    if (wrapper && typeof wrapper.unmount === "function") wrapper.unmount();
     vi.useRealTimers();
-    vi.restoreAllMocks();
+    resetListViewState();
   });
 
-  describe("Component Initialization", () => {
-    it("should mount successfully", () => {
-      expect(wrapper.exists()).toBe(true);
+  it("keeps the search text when the user comes back to the list", async () => {
+    wrapper.vm.filterQuery = "alice";
+    wrapper.unmount();
+    wrapper = mountUser();
+    await flushPromises();
+    expect(wrapper.vm.filterQuery).toBe("alice");
+  });
+
+  // ---------------------------------------------------------------------
+  // Initialization
+  // ---------------------------------------------------------------------
+  // ---------------------------------------------------------------------
+  // ODialog migration coverage
+  // ---------------------------------------------------------------------
+  describe("Confirm Delete ODialog", () => {
+    it("opens when confirmDeleteAction is invoked", async () => {
+      wrapper.vm.confirmDeleteAction({ email: "to-delete@example.com" });
+      await flushPromises();
+      expect(wrapper.vm.confirmDelete).toBe(true);
     });
 
-    it("should initialize reactive data correctly", () => {
-      const vm = wrapper.vm;
-      expect(vm.resultTotal).toBe(1); // 1 because we have mock data with 1 user
-      expect(vm.showUpdateUserDialog).toBe(false);
-      expect(vm.showAddUserDialog).toBe(false);
-      expect(vm.confirmDelete).toBe(false);
+    it("names the user in bold and uses a destructive OK button", async () => {
+      wrapper.vm.confirmDeleteAction({ email: "to-delete@example.com" });
+      await flushPromises();
+      const dialog = wrapper
+        .findAllComponents(ODialogStub)
+        .find((d: any) => d.props("title") === "Delete User")!;
+      expect(dialog.props("primaryButtonVariant")).toBe("destructive");
+      const name = dialog.find('[data-test="user-delete-dialog-message"] span.font-semibold');
+      expect(name.text()).toBe("to-delete@example.com");
     });
 
-    it("should set up columns correctly", () => {
-      const vm = wrapper.vm;
-      expect(vm.columns).toHaveLength(6);
-      expect(vm.columns[0].name).toBe("#");
-      expect(vm.columns[1].name).toBe("email");
-      expect(vm.columns[2].name).toBe("first_name");
-      expect(vm.columns[3].name).toBe("last_name");
-      expect(vm.columns[4].name).toBe("role");
-      expect(vm.columns[5].name).toBe("actions");
+    it("closes the dialog when secondary button is clicked", async () => {
+      wrapper.vm.confirmDelete = true;
+      await flushPromises();
+      const dialog = wrapper
+        .findAllComponents(ODialogStub)
+        .find((d: any) => d.props("title") === "Delete User")!;
+      await dialog.vm.$emit("click:secondary");
+      expect(wrapper.vm.confirmDelete).toBe(false);
     });
 
-    it("should initialize pagination settings", () => {
-      const vm = wrapper.vm;
-      expect(vm.pagination.rowsPerPage).toBe(25);
-      expect(vm.selectedPerPage).toBe(25);
-      expect(vm.maxRecordToReturn).toBe(500);
-    });
-
-    it("should initialize perPageOptions correctly", () => {
-      const vm = wrapper.vm;
-      expect(vm.perPageOptions).toEqual([
-        { label: "25", value: 25 },
-        { label: "50", value: 50 },
-        { label: "100", value: 100 },
-        { label: "250", value: 250 },
-        { label: "500", value: 500 },
-      ]);
+    it("invokes deleteUser when primary is clicked", async () => {
+      wrapper.vm.confirmDeleteAction({ email: "to-delete@example.com" });
+      await flushPromises();
+      const dialog = wrapper
+        .findAllComponents(ODialogStub)
+        .find((d: any) => d.props("title") === "Delete User")!;
+      await dialog.vm.$emit("click:primary");
+      await flushPromises();
+      expect(mockUsersService.delete).toHaveBeenCalledWith(
+        store.state.selectedOrganization.identifier,
+        "to-delete@example.com",
+      );
+      expect(wrapper.vm.confirmDelete).toBe(false);
     });
   });
 
+  describe("Confirm Revoke ODialog", () => {
+    it("opens when confirmRevokeAction is invoked", async () => {
+      wrapper.vm.confirmRevokeAction({
+        email: "pending@example.com",
+        token: "tok-123",
+      });
+      await flushPromises();
+      expect(wrapper.vm.confirmRevoke).toBe(true);
+      expect(wrapper.vm.revokeInviteEmail).toBe("pending@example.com");
+    });
+
+    it("names the invited email in bold and uses a destructive OK button", async () => {
+      wrapper.vm.confirmRevokeAction({ email: "pending@example.com", token: "tok-123" });
+      await flushPromises();
+      const dialog = wrapper
+        .findAllComponents(ODialogStub)
+        .find((d: any) => d.props("title") === "Revoke Invitation")!;
+      expect(dialog.props("primaryButtonVariant")).toBe("destructive");
+      const name = dialog.find('[data-test="user-revoke-dialog-message"] span.font-semibold');
+      expect(name.text()).toBe("pending@example.com");
+    });
+
+    it("closes when secondary button is clicked", async () => {
+      wrapper.vm.confirmRevoke = true;
+      await flushPromises();
+      const dialog = wrapper
+        .findAllComponents(ODialogStub)
+        .find((d: any) => d.props("title") === "Revoke Invitation")!;
+      await dialog.vm.$emit("click:secondary");
+      expect(wrapper.vm.confirmRevoke).toBe(false);
+    });
+
+    it("invokes revokeInvite when primary is clicked", async () => {
+      wrapper.vm.confirmRevokeAction({
+        email: "pending@example.com",
+        token: "tok-123",
+      });
+      await flushPromises();
+      const dialog = wrapper
+        .findAllComponents(ODialogStub)
+        .find((d: any) => d.props("title") === "Revoke Invitation")!;
+      await dialog.vm.$emit("click:primary");
+      await flushPromises();
+      expect(mockOrganizationsService.revoke_invite).toHaveBeenCalledWith(
+        store.state.selectedOrganization.identifier,
+        "tok-123",
+      );
+      expect(wrapper.vm.confirmRevoke).toBe(false);
+    });
+  });
+
+  describe("Bulk Delete ODialog", () => {
+    it("opens via openBulkDeleteDialog", async () => {
+      wrapper.vm.openBulkDeleteDialog();
+      await flushPromises();
+      expect(wrapper.vm.confirmBulkDelete).toBe(true);
+    });
+
+    it("forwards labels and size to ODialog", async () => {
+      wrapper.vm.confirmBulkDelete = true;
+      await flushPromises();
+      const dialog = wrapper
+        .findAllComponents(ODialogStub)
+        .find((d: any) => d.props("title") === "Delete Users");
+      expect(dialog).toBeTruthy();
+      expect(dialog!.props("size")).toBe("sm");
+      expect(dialog!.props("primaryButtonLabel")).toBe("OK");
+      expect(dialog!.props("primaryButtonVariant")).toBe("destructive");
+      expect(dialog!.props("secondaryButtonLabel")).toBe("Cancel");
+      expect(dialog!.props("open")).toBe(true);
+    });
+
+    it("closes when secondary button is clicked", async () => {
+      wrapper.vm.confirmBulkDelete = true;
+      await flushPromises();
+      const dialog = wrapper
+        .findAllComponents(ODialogStub)
+        .find((d: any) => d.props("title") === "Delete Users")!;
+      await dialog.vm.$emit("click:secondary");
+      expect(wrapper.vm.confirmBulkDelete).toBe(false);
+    });
+
+    it("invokes bulkDeleteUsers when primary is clicked", async () => {
+      wrapper.vm.selectedUsers = [
+        { email: "a@example.com", enableDelete: true },
+        { email: "b@example.com", enableDelete: true },
+      ];
+      mockUsersService.bulkDelete.mockResolvedValue({
+        data: { successful: ["a@example.com", "b@example.com"], unsuccessful: [] },
+      } as any);
+      wrapper.vm.confirmBulkDelete = true;
+      await flushPromises();
+      const dialog = wrapper
+        .findAllComponents(ODialogStub)
+        .find((d: any) => d.props("title") === "Delete Users")!;
+      await dialog.vm.$emit("click:primary");
+      await flushPromises();
+      expect(mockUsersService.bulkDelete).toHaveBeenCalledWith(
+        store.state.selectedOrganization.identifier,
+        { ids: ["a@example.com", "b@example.com"] },
+      );
+      expect(wrapper.vm.confirmBulkDelete).toBe(false);
+    });
+
+    it("keeps the opened count while the dialog closes after the delete", async () => {
+      wrapper.vm.selectedUsers = [
+        { email: "a@example.com", enableDelete: true },
+        { email: "b@example.com", enableDelete: true },
+      ];
+      mockUsersService.bulkDelete.mockResolvedValue({
+        data: { successful: ["a@example.com", "b@example.com"], unsuccessful: [] },
+      } as any);
+      wrapper.vm.openBulkDeleteDialog();
+      await flushPromises();
+      const dialog = wrapper
+        .findAllComponents(ODialogStub)
+        .find((d: any) => d.props("title") === "Delete Users")!;
+      await dialog.vm.$emit("click:primary");
+      await flushPromises();
+      expect(wrapper.vm.selectedUsers).toEqual([]);
+      expect(dialog.props("open")).toBe(false);
+      expect(dialog.text()).toContain("delete 2 users?");
+    });
+  });
+
+  // ---------------------------------------------------------------------
+  // Preserved behavior coverage
+  // ---------------------------------------------------------------------
   describe("getRoles", () => {
     it("should fetch roles successfully", async () => {
-      const mockRoles = [{ label: "admin", value: "admin" }, { label: "member", value: "member" }];
-      mockUsersService.getRoles.mockClear();
-      mockUsersService.getRoles.mockResolvedValue({ data: mockRoles });
-      
+      const mockRoles = [
+        { label: "admin", value: "admin" },
+        { label: "member", value: "member" },
+      ];
+      mockUsersService.getRoles.mockResolvedValue({ data: mockRoles } as any);
+      // The mount already warmed this query, so without clearing it the
+      // override above would be a cache hit and never reach the service.
+      queryClient.clear();
+
       await wrapper.vm.getRoles();
-      
-      expect(mockUsersService.getRoles).toHaveBeenCalledWith(store.state.selectedOrganization.identifier);
+
+      expect(mockUsersService.getRoles).toHaveBeenCalledWith(
+        store.state.selectedOrganization.identifier,
+      );
       expect(wrapper.vm.options).toEqual(mockRoles);
     });
 
     it("should handle getRoles error gracefully", async () => {
-      mockUsersService.getRoles.mockClear();
       mockUsersService.getRoles.mockRejectedValue(new Error("API Error"));
-      
+      queryClient.clear();
+
       await expect(wrapper.vm.getRoles()).resolves.toBe(true);
       expect(mockUsersService.getRoles).toHaveBeenCalled();
     });
@@ -276,47 +486,74 @@ describe.skip("User Component", () => {
 
   describe("getCustomRoles", () => {
     it("should fetch custom roles successfully", async () => {
-      const mockCustomRoles = [{ name: "custom_role", permissions: [] }];
-      mockGetRoles.mockResolvedValue({ data: mockCustomRoles });
-      
-      await wrapper.vm.getCustomRoles();
-      
-      // Test passes if function completes without error
-      expect(true).toBe(true);
+      mockGetRoles.mockResolvedValue({ data: [{ name: "custom_role" }] } as any);
+      await expect(wrapper.vm.getCustomRoles()).resolves.toBeUndefined();
     });
 
     it("should handle getCustomRoles error", async () => {
       mockGetRoles.mockRejectedValue(new Error("Custom roles error"));
-      
-      await wrapper.vm.getCustomRoles();
-      
-      // Test passes if function completes without throwing
-      expect(true).toBe(true);
+      await expect(wrapper.vm.getCustomRoles()).resolves.toBeUndefined();
+    });
+  });
+
+  describe("rbac license", () => {
+    const savedZoConfig = store.state.zoConfig;
+
+    const mountEnterprise = async (rbac: string) => {
+      const config = (await import("@/aws-exports")).default as any;
+      config.isEnterprise = "true";
+      store.state.zoConfig = { ...savedZoConfig, rbac_enabled: true, features: { rbac } };
+      wrapper.unmount();
+      queryClient.clear();
+      mockGetRoles.mockClear();
+      wrapper = mountUser();
+      await flushPromises();
+    };
+
+    afterEach(async () => {
+      const config = (await import("@/aws-exports")).default as any;
+      config.isEnterprise = "false";
+      store.state.zoConfig = savedZoConfig;
+    });
+
+    it("never requests the gated custom roles list while rbac is locked", async () => {
+      await mountEnterprise("locked");
+      expect(mockGetRoles).not.toHaveBeenCalled();
+      expect(wrapper.vm.customRoles).toEqual([]);
+    });
+
+    it("loads custom roles once rbac is enabled", async () => {
+      mockGetRoles.mockResolvedValue({ data: ["custom_role"] } as any);
+      await mountEnterprise("enabled");
+      expect(mockGetRoles).toHaveBeenCalledWith(store.state.selectedOrganization.identifier);
+      expect(wrapper.vm.customRoles).toEqual(["custom_role"]);
     });
   });
 
   describe("getInvitedMembers", () => {
     it("should fetch invited members successfully", async () => {
       const mockInvitedMembers = [{ email: "invited@example.com", status: "pending" }];
-      mockUsersService.invitedUsers.mockResolvedValue({ status: 200, data: mockInvitedMembers });
-      
+      mockUsersService.invitedUsers.mockResolvedValue({
+        status: 200,
+        data: mockInvitedMembers,
+      } as any);
+
       const result = await wrapper.vm.getInvitedMembers();
-      
-      expect(mockUsersService.invitedUsers).toHaveBeenCalledWith(store.state.selectedOrganization.identifier);
+
+      expect(mockUsersService.invitedUsers).toHaveBeenCalledWith(
+        store.state.selectedOrganization.identifier,
+      );
       expect(result).toEqual(mockInvitedMembers);
     });
 
     it("should return empty array for non-200 status", async () => {
-      mockUsersService.invitedUsers.mockResolvedValue({ status: 404, data: null });
-      
+      mockUsersService.invitedUsers.mockResolvedValue({ status: 404, data: null } as any);
       const result = await wrapper.vm.getInvitedMembers();
-      
       expect(result).toEqual([]);
     });
 
     it("should handle getInvitedMembers error", async () => {
       mockUsersService.invitedUsers.mockRejectedValue(new Error("Fetch error"));
-      
       await expect(wrapper.vm.getInvitedMembers()).rejects.toEqual([]);
     });
   });
@@ -324,68 +561,54 @@ describe.skip("User Component", () => {
   describe("getOrgMembers", () => {
     it("should fetch organization members successfully", async () => {
       const mockUsers = [
-        { email: "user1@example.com", first_name: "User", last_name: "One", role: "admin", is_external: false },
-        { email: "user2@example.com", first_name: "User", last_name: "Two", role: "member", is_external: false }
+        {
+          email: "user1@example.com",
+          first_name: "User",
+          last_name: "One",
+          role: "admin",
+          is_external: false,
+        },
+        {
+          email: "user2@example.com",
+          first_name: "User",
+          last_name: "Two",
+          role: "member",
+          is_external: false,
+        },
       ];
-      mockUsersService.orgUsers.mockResolvedValue({ data: { data: mockUsers } });
-      mockUsersService.invitedUsers.mockResolvedValue({ status: 200, data: [] });
-      
-      await wrapper.vm.getOrgMembers();
-      
-      expect(mockUsersService.orgUsers).toHaveBeenCalledWith(store.state.selectedOrganization.identifier);
-      expect(wrapper.vm.resultTotal).toBe(2);
+      mockUsersService.orgUsers.mockResolvedValue({ data: { data: mockUsers } } as any);
+      mockUsersService.invitedUsers.mockResolvedValue({ status: 200, data: [] } as any);
+
+      await wrapper.vm.getOrgMembers(true);
+      await flushPromises();
+
+      expect(mockUsersService.orgUsers).toHaveBeenCalledWith(
+        store.state.selectedOrganization.identifier,
+      );
       expect(wrapper.vm.usersState.users).toHaveLength(2);
     });
 
     it("should handle current user identification", async () => {
       const mockUsers = [
-        { email: store.state.userInfo.email, first_name: "Current", last_name: "User", role: "admin", is_external: false }
+        {
+          email: store.state.userInfo.email,
+          first_name: "Current",
+          last_name: "User",
+          role: "admin",
+          is_external: false,
+        },
       ];
-      mockUsersService.orgUsers.mockResolvedValue({ data: { data: mockUsers } });
-      mockUsersService.invitedUsers.mockResolvedValue({ status: 200, data: [] });
-      
-      await wrapper.vm.getOrgMembers();
-      
+      mockUsersService.orgUsers.mockResolvedValue({ data: { data: mockUsers } } as any);
+
+      await wrapper.vm.getOrgMembers(true);
+
       expect(wrapper.vm.currentUserRole).toBe("admin");
       expect(wrapper.vm.isCurrentUserInternal).toBe(true);
     });
 
     it("should handle getOrgMembers error", async () => {
       mockUsersService.orgUsers.mockRejectedValue(new Error("Fetch error"));
-      
-      await expect(wrapper.vm.getOrgMembers()).rejects.toBe(false);
-    });
-  });
-
-  describe("changePagination", () => {
-    it("should change pagination settings", () => {
-      const newPagination = { label: "50", value: 50 };
-      const mockSetPagination = vi.fn();
-      wrapper.vm.qTable = { setPagination: mockSetPagination };
-      
-      wrapper.vm.changePagination(newPagination);
-      
-      expect(wrapper.vm.selectedPerPage).toBe(50);
-      expect(wrapper.vm.pagination.rowsPerPage).toBe(50);
-      expect(mockSetPagination).toHaveBeenCalledWith(wrapper.vm.pagination);
-    });
-  });
-
-  describe("updateUserActions", () => {
-    it("should update user action permissions", () => {
-      const mockUsers = [
-        { email: "test@example.com", role: "admin" },
-        { email: "test2@example.com", role: "member" }
-      ];
-      wrapper.vm.usersState.users = mockUsers;
-      
-      wrapper.vm.updateUserActions();
-      
-      mockUsers.forEach(user => {
-        expect(user).toHaveProperty("enableEdit");
-        expect(user).toHaveProperty("enableChangeRole");
-        expect(user).toHaveProperty("enableDelete");
-      });
+      await expect(wrapper.vm.getOrgMembers(true)).rejects.toBe(false);
     });
   });
 
@@ -393,128 +616,197 @@ describe.skip("User Component", () => {
     it("should allow root users to edit themselves only", () => {
       const rootUser = { email: store.state.userInfo.email, role: "root" };
       const otherRootUser = { email: "other@example.com", role: "root" };
-      
+
       expect(wrapper.vm.shouldAllowEdit(rootUser)).toBe(true);
       expect(wrapper.vm.shouldAllowEdit(otherRootUser)).toBe(false);
     });
 
     it("should allow editing for non-root users", () => {
-      const adminUser = { email: "admin@example.com", role: "admin" };
-      const memberUser = { email: "member@example.com", role: "member" };
-      
-      expect(wrapper.vm.shouldAllowEdit(adminUser)).toBe(true);
-      expect(wrapper.vm.shouldAllowEdit(memberUser)).toBe(true);
+      expect(wrapper.vm.shouldAllowEdit({ email: "a@example.com", role: "admin" })).toBe(true);
+      expect(wrapper.vm.shouldAllowEdit({ email: "b@example.com", role: "member" })).toBe(true);
+    });
+
+    describe("shouldAllowEdit — cloud mode", () => {
+      // config is imported from "@/aws-exports" which is mocked as a mutable object.
+      // We flip config.isCloud to "true" for each cloud test and restore it in afterEach.
+      let config: any;
+
+      beforeEach(async () => {
+        config = (await import("@/aws-exports")).default;
+        config.isCloud = "true";
+      });
+
+      afterEach(() => {
+        config.isCloud = "false";
+      });
+
+      it("returns false when the current user tries to edit themselves on cloud", () => {
+        // Arrange — user email matches store.state.userInfo.email ("example@gmail.com")
+        const selfUser = { email: "example@gmail.com", role: "admin" };
+
+        // Act
+        const result = wrapper.vm.shouldAllowEdit(selfUser);
+
+        // Assert
+        expect(result).toBe(false);
+      });
+
+      it("returns true when editing another non-root user on cloud", () => {
+        // Arrange
+        const otherUser = { email: "other@example.com", role: "member" };
+
+        // Act
+        const result = wrapper.vm.shouldAllowEdit(otherUser);
+
+        // Assert
+        expect(result).toBe(true);
+      });
+
+      it("returns true for root self-edit on cloud because root check fires before cloud check", () => {
+        // Arrange — root user whose email matches the logged-in user
+        const selfRootUser = { email: "example@gmail.com", role: "root" };
+
+        // Act
+        const result = wrapper.vm.shouldAllowEdit(selfRootUser);
+
+        // Assert — root self-edit always allowed regardless of cloud flag
+        expect(result).toBe(true);
+      });
+
+      it("performs case-insensitive email comparison on cloud — mixed-case self email returns false", () => {
+        // Arrange — same address as "example@gmail.com" but different casing
+        const selfUserMixedCase = { email: "Example@Gmail.com", role: "admin" };
+
+        // Act
+        const result = wrapper.vm.shouldAllowEdit(selfUserMixedCase);
+
+        // Assert — treated as same user, editing blocked
+        expect(result).toBe(false);
+      });
     });
   });
 
   describe("shouldAllowChangeRole", () => {
     it("should not allow role change for root users", () => {
-      const rootUser = { email: "root@example.com", role: "root" };
       wrapper.vm.currentUserRole = "admin";
-      
-      expect(wrapper.vm.shouldAllowChangeRole(rootUser)).toBe(false);
+      expect(wrapper.vm.shouldAllowChangeRole({ email: "root@example.com", role: "root" })).toBe(
+        false,
+      );
     });
 
     it("should allow role change for non-root users when current user is admin", () => {
-      const memberUser = { email: "member@example.com", role: "member" };
       wrapper.vm.currentUserRole = "admin";
-      
-      expect(wrapper.vm.shouldAllowChangeRole(memberUser)).toBe(true);
+      expect(
+        wrapper.vm.shouldAllowChangeRole({ email: "member@example.com", role: "member" }),
+      ).toBe(true);
     });
 
     it("should not allow logged in user to change their own role", () => {
-      const currentUser = { email: store.state.userInfo.email, role: "admin", isLoggedinUser: true };
       wrapper.vm.currentUserRole = "admin";
-      
-      expect(wrapper.vm.shouldAllowChangeRole(currentUser)).toBe(false);
+      expect(
+        wrapper.vm.shouldAllowChangeRole({
+          email: store.state.userInfo.email,
+          role: "admin",
+          isLoggedinUser: true,
+        }),
+      ).toBe(false);
     });
   });
 
   describe("shouldAllowDelete", () => {
     it("should not allow deleting root users", () => {
-      const rootUser = { email: "root@example.com", role: "root" };
       wrapper.vm.currentUserRole = "admin";
-      
-      expect(wrapper.vm.shouldAllowDelete(rootUser)).toBe(false);
+      expect(wrapper.vm.shouldAllowDelete({ email: "root@example.com", role: "root" })).toBe(false);
     });
 
     it("should not allow users to delete themselves", () => {
-      const currentUser = { email: store.state.userInfo.email, role: "admin", isLoggedinUser: true };
       wrapper.vm.currentUserRole = "admin";
       wrapper.vm.isEnterprise = false;
-      
-      expect(wrapper.vm.shouldAllowDelete(currentUser)).toBe(false);
+      expect(
+        wrapper.vm.shouldAllowDelete({
+          email: store.state.userInfo.email,
+          role: "admin",
+          isLoggedinUser: true,
+        }),
+      ).toBe(false);
     });
 
     it("should allow admin to delete non-root users", () => {
-      const memberUser = { email: "member@example.com", role: "member" };
       wrapper.vm.currentUserRole = "admin";
-      
-      expect(wrapper.vm.shouldAllowDelete(memberUser)).toBe(true);
-    });
-  });
-
-  describe("changeMaxRecordToReturn", () => {
-    it("should update maxRecordToReturn value", () => {
-      wrapper.vm.changeMaxRecordToReturn(1000);
-      
-      expect(wrapper.vm.maxRecordToReturn).toBe(1000);
-    });
-  });
-
-  describe("updateUser", () => {
-    it("should set selected user and show update dialog", () => {
-      const userProps = { row: { email: "test@example.com", role: "admin" } };
-      
-      wrapper.vm.updateUser(userProps);
-      
-      expect(wrapper.vm.selectedUser).toEqual(userProps.row);
-      expect(wrapper.vm.showUpdateUserDialog).toBe(true);
+      expect(wrapper.vm.shouldAllowDelete({ email: "m@example.com", role: "member" })).toBe(true);
     });
   });
 
   describe("addUser", () => {
-    it("should handle adding new user", () => {
-      wrapper.vm.addUser({}, false);
-      
-      expect(wrapper.vm.isUpdated).toBe(false);
-      // Test passes if function completes without error
-      expect(wrapper.vm.selectedUser).toBeDefined();
-    });
-
     it("should handle updating existing user", () => {
       const userProps = { row: { email: "test@example.com", role: "admin" } };
-      
       wrapper.vm.addUser(userProps, true);
-      
       expect(wrapper.vm.isUpdated).toBe(true);
       expect(wrapper.vm.selectedUser).toEqual(userProps.row);
-      expect(mockSegment.track).toHaveBeenCalled();
+      expect(mockAnalytics.track).toHaveBeenCalledWith("Button Click", {
+        button: "Actions",
+        user_org: store.state.selectedOrganization.identifier,
+        page: "Users",
+      });
+    });
+
+    it("does not reopen the dialog on repaint after a manual edit", async () => {
+      vi.useFakeTimers();
+      try {
+        const org = store.state.selectedOrganization.identifier;
+        await router.replace({
+          query: {
+            ...router.currentRoute.value.query,
+            action: "update",
+            email: "test@example.com",
+          },
+        });
+        queryClient.setQueryData(userKeys.users(org), [
+          {
+            email: "test@example.com",
+            first_name: "Test",
+            last_name: "User",
+            role: "viewer",
+            is_external: false,
+          },
+        ]);
+        wrapper.vm.addUser({ row: { email: "test@example.com", role: "viewer" } }, true);
+        await vi.advanceTimersByTimeAsync(150);
+        expect(wrapper.vm.showAddUserDialog).toBe(true);
+
+        // Save closes the dialog; a repaint while ?email= lingers must not reopen it.
+        wrapper.vm.showAddUserDialog = false;
+        await wrapper.vm.getOrgMembers(true);
+        await vi.advanceTimersByTimeAsync(200);
+        expect(wrapper.vm.showAddUserDialog).toBe(false);
+      } finally {
+        vi.useRealTimers();
+        await router.replace({ query: {} });
+      }
     });
   });
 
   describe("addRoutePush", () => {
     it("should navigate to update user route", () => {
-      const userProps = { row: { email: "test@example.com", role: "admin" } };
       const pushSpy = vi.spyOn(router, "push").mockImplementation(() => Promise.resolve());
-      
-      wrapper.vm.addRoutePush(userProps);
-      
+
+      wrapper.vm.addRoutePush({ email: "test@example.com", role: "admin" });
+
       expect(pushSpy).toHaveBeenCalledWith({
         name: "users",
         query: {
           action: "update",
           org_identifier: store.state.selectedOrganization.identifier,
-          email: userProps.row.email,
+          email: "test@example.com",
         },
       });
     });
 
     it("should navigate to add user route", () => {
       const pushSpy = vi.spyOn(router, "push").mockImplementation(() => Promise.resolve());
-      
+
       wrapper.vm.addRoutePush({});
-      
+
       expect(pushSpy).toHaveBeenCalledWith({
         name: "users",
         query: {
@@ -525,53 +817,169 @@ describe.skip("User Component", () => {
     });
   });
 
-  describe("toggleExpand", () => {
-    it("should expand row and fetch user data", () => {
-      const row = { email: "test@example.com", showGroups: false };
-      
-      wrapper.vm.toggleExpand(row);
-      
-      expect(row.showGroups).toBe(true);
+  describe("Invite flow", () => {
+    let config: any;
+
+    const mountAs = async (role: string, cloud = "true") => {
+      config.isCloud = cloud;
+      mockUsersService.orgUsers.mockResolvedValue({
+        data: {
+          data: [
+            { email: "example@gmail.com", first_name: "Me", last_name: "", role },
+            { email: "member@example.com", first_name: "M", last_name: "", role: "viewer" },
+          ],
+        },
+      } as any);
+      queryClient.clear();
+      wrapper.unmount();
+      wrapper = mountUser();
+      await flushPromises();
+    };
+
+    // OTable holds its skeleton for a 50ms minimum before the empty slot can render.
+    const settleTable = async () => {
+      await flushPromises();
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      await flushPromises();
+    };
+
+    beforeEach(async () => {
+      config = (await import("@/aws-exports")).default;
     });
 
-    it("should collapse expanded row", () => {
-      const row = { email: "test@example.com", showGroups: true };
-      
-      wrapper.vm.toggleExpand(row);
-      
-      expect(row.showGroups).toBe(false);
-    });
-  });
-
-  describe("forceCloseRow", () => {
-    it("should close expanded row", () => {
-      const row = { showGroups: true };
-      
-      wrapper.vm.forceCloseRow(row);
-      
-      expect(row.showGroups).toBe(false);
+    afterEach(() => {
+      config.isCloud = "false";
     });
 
-    it("should handle row that is not expanded", () => {
-      const row = { showGroups: false };
-      
-      wrapper.vm.forceCloseRow(row);
-      
-      expect(row.showGroups).toBe(false);
+    it("shows the Invite members button to a Cloud admin instead of New user", async () => {
+      await mountAs("admin");
+      expect(wrapper.find('[data-test="invite-members-btn"]').exists()).toBe(true);
+      expect(wrapper.find('[data-test="add-basic-user"]').exists()).toBe(false);
+      expect(wrapper.find(".invite-members-dialog-stub").exists()).toBe(true);
+    });
+
+    it("hides the Invite members button from a Cloud non-admin", async () => {
+      await mountAs("viewer");
+      expect(wrapper.find('[data-test="invite-members-btn"]').exists()).toBe(false);
+      expect(wrapper.find('[data-test="add-basic-user"]').exists()).toBe(false);
+    });
+
+    it("keeps New user and no invite dialog outside Cloud", async () => {
+      await mountAs("admin", "false");
+      expect(wrapper.find('[data-test="add-basic-user"]').exists()).toBe(true);
+      expect(wrapper.find('[data-test="invite-members-btn"]').exists()).toBe(false);
+      expect(wrapper.find(".invite-members-dialog-stub").exists()).toBe(false);
+    });
+
+    it("opens the dialog with no prefilled email from the button", async () => {
+      await mountAs("admin");
+      await wrapper.find('[data-test="invite-members-btn"]').trigger("click");
+      const dialog = wrapper.find(".invite-members-dialog-stub");
+      expect(dialog.attributes("data-open")).toBe("true");
+      expect(dialog.attributes("data-initial-email")).toBe("");
+    });
+
+    it("routes the Cloud add flow (empty state + shortcut) to the invite dialog", async () => {
+      await mountAs("admin");
+      const pushSpy = vi.spyOn(router, "push").mockImplementation(() => Promise.resolve());
+      wrapper.vm.openAddFlow();
+      expect(wrapper.vm.showInviteDialog).toBe(true);
+      expect(pushSpy).not.toHaveBeenCalled();
+    });
+
+    it("keeps addRoutePush for the add flow outside Cloud", async () => {
+      await mountAs("admin", "false");
+      const pushSpy = vi.spyOn(router, "push").mockImplementation(() => Promise.resolve());
+      wrapper.vm.openAddFlow();
+      expect(wrapper.vm.showInviteDialog).toBe(false);
+      expect(pushSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ query: expect.objectContaining({ action: "add" }) }),
+      );
+    });
+
+    it("offers a search that is one non-member email as an invite (lowercased)", async () => {
+      await mountAs("admin");
+      wrapper.vm.filterQuery = "  New@Example.com ";
+      expect(wrapper.vm.searchInviteEmail).toBe("new@example.com");
+    });
+
+    it("does not offer an invite for a member, a non-email or several emails", async () => {
+      await mountAs("admin");
+      wrapper.vm.filterQuery = "Member@Example.com";
+      expect(wrapper.vm.searchInviteEmail).toBe("");
+      wrapper.vm.filterQuery = "new";
+      expect(wrapper.vm.searchInviteEmail).toBe("");
+      wrapper.vm.filterQuery = "a@example.com, b@example.com";
+      expect(wrapper.vm.searchInviteEmail).toBe("");
+    });
+
+    it("does not offer an invite to a non-admin or outside Cloud", async () => {
+      await mountAs("viewer");
+      wrapper.vm.filterQuery = "new@example.com";
+      expect(wrapper.vm.searchInviteEmail).toBe("");
+
+      await mountAs("admin", "false");
+      wrapper.vm.filterQuery = "new@example.com";
+      expect(wrapper.vm.searchInviteEmail).toBe("");
+    });
+
+    it("renders the invite action in the empty state and opens the dialog prefilled", async () => {
+      await mountAs("admin");
+      wrapper.vm.filterQuery = "new@example.com";
+      await settleTable();
+
+      const invite = wrapper.find('[data-test="user-list-invite-searched-email"]');
+      expect(invite.exists()).toBe(true);
+      expect(invite.text()).toContain("Invite new@example.com");
+      expect(wrapper.find('[data-test="user-list-clear-filters"]').exists()).toBe(true);
+
+      await invite.trigger("click");
+      const dialog = wrapper.find(".invite-members-dialog-stub");
+      expect(dialog.attributes("data-open")).toBe("true");
+      expect(dialog.attributes("data-initial-email")).toBe("new@example.com");
+    });
+
+    it("keeps only Clear filters in the empty state when the search is not an email", async () => {
+      await mountAs("admin");
+      wrapper.vm.filterQuery = "nobody";
+      await settleTable();
+
+      expect(wrapper.find('[data-test="o2-empty-state"]').exists()).toBe(true);
+      expect(wrapper.find('[data-test="user-list-invite-searched-email"]').exists()).toBe(false);
+    });
+
+    it("clears search and role filter from the custom Clear filters card", async () => {
+      await mountAs("admin");
+      wrapper.vm.filterQuery = "new@example.com";
+      wrapper.vm.roleFilter = "viewer";
+      await settleTable();
+
+      await wrapper.find('[data-test="user-list-clear-filters"]').trigger("click");
+      expect(wrapper.vm.filterQuery).toBe("");
+      expect(wrapper.vm.roleFilter).toBe(null);
+    });
+
+    it("refreshes the members list after an invite is sent", async () => {
+      await mountAs("admin");
+      mockUsersService.orgUsers.mockClear();
+      wrapper.findComponent({ name: "InviteMembersDialog" }).vm.$emit("inviteSent");
+      await flushPromises();
+      expect(mockUsersService.orgUsers).toHaveBeenCalled();
     });
   });
 
   describe("fetchUserGroups", () => {
     it("should fetch and update user groups", async () => {
-      const mockGroups = ["group1", "group2"];
-      mockUsersService.getUserGroups.mockResolvedValue({ data: mockGroups });
+      mockUsersService.getUserGroups.mockResolvedValue({
+        data: ["group1", "group2"],
+      } as any);
       wrapper.vm.usersState.users = [{ email: "test@example.com" }];
-      
+
       await wrapper.vm.fetchUserGroups("test@example.com");
-      
+
       expect(mockUsersService.getUserGroups).toHaveBeenCalledWith(
         store.state.selectedOrganization.identifier,
-        "test@example.com"
+        "test@example.com",
       );
       expect(wrapper.vm.usersState.users[0].user_groups).toBe("group1, group2");
     });
@@ -579,15 +987,16 @@ describe.skip("User Component", () => {
 
   describe("fetchUserRoles", () => {
     it("should fetch and update user roles", async () => {
-      const mockRoles = ["role1", "role2"];
-      mockUsersService.getUserRoles.mockResolvedValue({ data: mockRoles });
+      mockUsersService.getUserRoles.mockResolvedValue({
+        data: ["role1", "role2"],
+      } as any);
       wrapper.vm.usersState.users = [{ email: "test@example.com" }];
-      
+
       await wrapper.vm.fetchUserRoles("test@example.com");
-      
+
       expect(mockUsersService.getUserRoles).toHaveBeenCalledWith(
         store.state.selectedOrganization.identifier,
-        "test@example.com"
+        "test@example.com",
       );
       expect(wrapper.vm.usersState.users[0].user_roles).toBe("role1, role2");
     });
@@ -595,25 +1004,72 @@ describe.skip("User Component", () => {
 
   describe("updateMember", () => {
     it("should refresh member list on successful update", async () => {
+      wrapper.vm.showUpdateUserDialog = true;
       await wrapper.vm.updateMember({ data: { success: true } });
-      
-      expect(wrapper.vm.showUpdateUserDialog).toBe(false);
-    });
-
-    it("should handle update member error", async () => {
-      vi.spyOn(wrapper.vm, "getOrgMembers").mockRejectedValue(new Error("Refresh error"));
-      
-      await wrapper.vm.updateMember({ data: { success: true } });
-      
       expect(wrapper.vm.showUpdateUserDialog).toBe(false);
     });
 
     it("should not refresh if no data provided", async () => {
-      const getOrgMembersSpy = vi.spyOn(wrapper.vm, "getOrgMembers");
-      
+      wrapper.vm.showUpdateUserDialog = true;
       await wrapper.vm.updateMember({});
-      
-      expect(getOrgMembersSpy).not.toHaveBeenCalled();
+      // Dialog state remains unchanged when there is no data payload
+      expect(wrapper.vm.showUpdateUserDialog).toBe(true);
+    });
+  });
+
+  describe("AddUser dialog dismissal (#15546)", () => {
+    it("clears action/email from the URL when the dialog is cancelled", async () => {
+      const replaceSpy = vi.spyOn(router, "replace").mockImplementation(() => Promise.resolve());
+      wrapper.vm.showAddUserDialog = true;
+      await flushPromises();
+
+      wrapper.findComponent(AddUserStub).vm.$emit("update:open", false);
+      await flushPromises();
+
+      expect(wrapper.vm.showAddUserDialog).toBe(false);
+      expect(replaceSpy).toHaveBeenCalledWith({
+        name: "users",
+        query: { org_identifier: store.state.selectedOrganization.identifier },
+      });
+      replaceSpy.mockRestore();
+    });
+
+    it("drops a pending open timer when the form is hidden", async () => {
+      const replaceSpy = vi.spyOn(router, "replace").mockImplementation(() => Promise.resolve());
+      wrapper.vm.addUser({ row: { email: "test@example.com" } }, true);
+      wrapper.vm.hideForm();
+      await new Promise((r) => setTimeout(r, 150));
+
+      expect(wrapper.vm.showAddUserDialog).toBe(false);
+      replaceSpy.mockRestore();
+    });
+
+    it("does not reopen the edit dialog when it was cancelled while the page was still loading", async () => {
+      sharedUsersState.users = [];
+      queryClient.clear();
+      let resolveRoles: (v: any) => void = () => {};
+      mockUsersService.getRoles.mockReturnValue(new Promise((r) => (resolveRoles = r)) as any);
+      await router.push({
+        name: "users",
+        query: {
+          action: "update",
+          email: "test@example.com",
+          org_identifier: store.state.selectedOrganization.identifier,
+        },
+      });
+      const late = mountUser();
+      await flushPromises();
+
+      late.findComponent(AddUserStub).vm.$emit("update:open", false);
+      // The real router's replace settles asynchronously, so wait for the URL rather than one flush.
+      await vi.waitFor(() => expect(router.currentRoute.value.query.action).toBeUndefined());
+
+      resolveRoles({ data: [{ label: "admin", value: "admin" }] });
+      await flushPromises();
+      await new Promise((r) => setTimeout(r, 150));
+
+      expect((late.vm as any).showAddUserDialog).toBe(false);
+      late.unmount();
     });
   });
 
@@ -621,15 +1077,13 @@ describe.skip("User Component", () => {
     it("should hide add user dialog and navigate", () => {
       const replaceSpy = vi.spyOn(router, "replace").mockImplementation(() => Promise.resolve());
       wrapper.vm.showAddUserDialog = true;
-      
+
       wrapper.vm.hideForm();
-      
+
       expect(wrapper.vm.showAddUserDialog).toBe(false);
       expect(replaceSpy).toHaveBeenCalledWith({
         name: "users",
-        query: {
-          org_identifier: store.state.selectedOrganization.identifier,
-        },
+        query: { org_identifier: store.state.selectedOrganization.identifier },
       });
     });
   });
@@ -638,13 +1092,13 @@ describe.skip("User Component", () => {
     it("should handle successful user creation", async () => {
       const pushSpy = vi.spyOn(router, "push").mockImplementation(() => Promise.resolve());
       const replaceSpy = vi.spyOn(router, "replace").mockImplementation(() => Promise.resolve());
-      
+
       await wrapper.vm.addMember(
         { code: 200 },
         { email: "new@example.com", organization: "test" },
-        "created"
+        "created",
       );
-      
+
       expect(wrapper.vm.showAddUserDialog).toBe(false);
       expect(pushSpy).toHaveBeenCalled();
       expect(replaceSpy).toHaveBeenCalled();
@@ -652,234 +1106,294 @@ describe.skip("User Component", () => {
 
     it("should handle successful user update", async () => {
       const pushSpy = vi.spyOn(router, "push").mockImplementation(() => Promise.resolve());
-      
+
       await wrapper.vm.addMember(
         { code: 200 },
         { email: "updated@example.com", organization: "test" },
-        "updated"
+        "updated",
       );
-      
+
       expect(pushSpy).toHaveBeenCalled();
     });
 
     it("should handle unsuccessful response", async () => {
       const replaceSpy = vi.spyOn(router, "replace").mockImplementation(() => Promise.resolve());
-      
-      await wrapper.vm.addMember(
-        { code: 400 },
-        { email: "failed@example.com" },
-        "created"
-      );
-      
+
+      await wrapper.vm.addMember({ code: 400 }, { email: "failed@example.com" }, "created");
+
       expect(wrapper.vm.showAddUserDialog).toBe(false);
       expect(replaceSpy).toHaveBeenCalled();
     });
   });
 
-  describe("confirmDeleteAction", () => {
-    it("should set up delete confirmation", () => {
-      const userProps = { row: { email: "delete@example.com" } };
-      
-      wrapper.vm.confirmDeleteAction(userProps);
-      
-      expect(wrapper.vm.confirmDelete).toBe(true);
-    });
-  });
-
   describe("deleteUser", () => {
     it("should delete user successfully", async () => {
-      mockUsersService.delete.mockResolvedValue({ data: { code: 200 } });
-      
+      mockUsersService.delete.mockResolvedValue({ data: { code: 200 } } as any);
       await wrapper.vm.deleteUser();
-      
       expect(mockUsersService.delete).toHaveBeenCalledWith(
         store.state.selectedOrganization.identifier,
-        ""
+        "",
       );
     });
 
     it("should handle delete user error", async () => {
       mockUsersService.delete.mockRejectedValue({ response: { status: 500 } });
-      
       await wrapper.vm.deleteUser();
-      
       expect(mockUsersService.delete).toHaveBeenCalled();
     });
 
     it("should handle 403 error silently", async () => {
       mockUsersService.delete.mockRejectedValue({ response: { status: 403 } });
-      
       await wrapper.vm.deleteUser();
-      
       expect(mockUsersService.delete).toHaveBeenCalled();
+    });
+
+    it("should set confirmDelete to false before calling service", async () => {
+      wrapper.vm.confirmDelete = true;
+      await wrapper.vm.deleteUser();
+      expect(wrapper.vm.confirmDelete).toBe(false);
+    });
+  });
+
+  describe("revokeInvite", () => {
+    it("should set confirmRevoke to false before calling service", async () => {
+      wrapper.vm.confirmRevoke = true;
+      await wrapper.vm.revokeInvite();
+      expect(wrapper.vm.confirmRevoke).toBe(false);
+      expect(mockOrganizationsService.revoke_invite).toHaveBeenCalled();
+    });
+
+    it("tracks invite_revoked with no properties once the revoke succeeds", async () => {
+      await wrapper.vm.revokeInvite();
+      await flushPromises();
+      expect(mockAnalytics.track).toHaveBeenCalledWith("invite_revoked");
+      expect(mockAnalytics.track).not.toHaveBeenCalledWith("Button Click", expect.anything());
+    });
+
+    it("should handle revokeInvite error", async () => {
+      mockOrganizationsService.revoke_invite.mockRejectedValue({
+        response: { data: { message: "fail" } },
+      });
+      await wrapper.vm.revokeInvite();
+      expect(mockOrganizationsService.revoke_invite).toHaveBeenCalled();
+    });
+  });
+
+  describe("bulkDeleteUsers", () => {
+    it("should call bulkDelete with selected user emails", async () => {
+      wrapper.vm.selectedUsers = [
+        { email: "a@example.com", enableDelete: true },
+        { email: "b@example.com", enableDelete: true },
+      ];
+      mockUsersService.bulkDelete.mockResolvedValue({
+        data: { successful: ["a@example.com", "b@example.com"], unsuccessful: [] },
+      } as any);
+
+      await wrapper.vm.bulkDeleteUsers();
+
+      expect(mockUsersService.bulkDelete).toHaveBeenCalledWith(
+        store.state.selectedOrganization.identifier,
+        { ids: ["a@example.com", "b@example.com"] },
+      );
+      expect(wrapper.vm.confirmBulkDelete).toBe(false);
+    });
+
+    it("should handle partial success response", async () => {
+      wrapper.vm.selectedUsers = [
+        { email: "a@example.com", enableDelete: true },
+        { email: "b@example.com", enableDelete: true },
+      ];
+      mockUsersService.bulkDelete.mockResolvedValue({
+        data: { successful: ["a@example.com"], unsuccessful: ["b@example.com"] },
+      } as any);
+
+      await wrapper.vm.bulkDeleteUsers();
+
+      expect(wrapper.vm.confirmBulkDelete).toBe(false);
+    });
+
+    it("should handle all unsuccessful response", async () => {
+      wrapper.vm.selectedUsers = [{ email: "a@example.com", enableDelete: true }];
+      mockUsersService.bulkDelete.mockResolvedValue({
+        data: { successful: [], unsuccessful: ["a@example.com"] },
+      } as any);
+
+      await wrapper.vm.bulkDeleteUsers();
+
+      expect(wrapper.vm.confirmBulkDelete).toBe(false);
+    });
+
+    it("should handle bulkDelete error", async () => {
+      wrapper.vm.selectedUsers = [{ email: "a@example.com", enableDelete: true }];
+      mockUsersService.bulkDelete.mockRejectedValue({
+        response: { status: 500, data: { message: "boom" } },
+      });
+
+      await wrapper.vm.bulkDeleteUsers();
+
+      expect(mockUsersService.bulkDelete).toHaveBeenCalled();
+    });
+
+    it("deletes regular users and blocks domain-mapped users in separate calls", async () => {
+      wrapper.vm.selectedUsers = [
+        { email: "a@example.com", enableDelete: true },
+        { email: "b@acme.com", enableDelete: true, isDomainMapped: true },
+      ];
+      mockOrganizationsService.get_organization_settings.mockResolvedValue({
+        data: { data: { domain_management_config: { domains: [], blocked_emails: [] } } },
+      } as any);
+      mockOrganizationsService.post_organization_settings.mockResolvedValue({ data: {} } as any);
+      mockUsersService.bulkDelete.mockImplementation(
+        async (_org: string, { ids }: { ids: string[] }) =>
+          ({ data: { successful: ids, unsuccessful: [] } }) as any,
+      );
+
+      await wrapper.vm.bulkDeleteUsers();
+
+      const org = store.state.selectedOrganization.identifier;
+      expect(mockUsersService.bulkDelete).toHaveBeenCalledWith(org, { ids: ["a@example.com"] });
+      expect(mockUsersService.bulkDelete).toHaveBeenCalledWith(org, { ids: ["b@acme.com"] });
+      expect(mockOrganizationsService.post_organization_settings).toHaveBeenCalledWith(
+        org,
+        expect.objectContaining({
+          domain_management_config: expect.objectContaining({ blocked_emails: ["b@acme.com"] }),
+        }),
+      );
+    });
+
+    it("does not remove domain-mapped users when the block write fails", async () => {
+      wrapper.vm.selectedUsers = [
+        { email: "b@acme.com", enableDelete: true, isDomainMapped: true },
+      ];
+      mockOrganizationsService.get_organization_settings.mockRejectedValue(
+        new Error("settings down"),
+      );
+
+      await wrapper.vm.bulkDeleteUsers();
+
+      expect(mockUsersService.bulkDelete).not.toHaveBeenCalled();
+    });
+
+    it("should suppress 403 errors", async () => {
+      wrapper.vm.selectedUsers = [{ email: "a@example.com", enableDelete: true }];
+      mockUsersService.bulkDelete.mockRejectedValue({
+        response: { status: 403 },
+      });
+
+      await wrapper.vm.bulkDeleteUsers();
+
+      expect(mockUsersService.bulkDelete).toHaveBeenCalled();
     });
   });
 
   describe("updateUserRole", () => {
     it("should update user role successfully", async () => {
-      const userRow = {
+      mockOrganizationsService.update_member_role.mockResolvedValue({ data: {} } as any);
+
+      await wrapper.vm.updateUserRole({
         orgMemberId: "123",
         role: "admin",
-        email: "test@example.com"
-      };
-      mockOrganizationsService.update_member_role.mockResolvedValue({ data: {} });
-      
-      await wrapper.vm.updateUserRole(userRow);
-      
+        email: "test@example.com",
+      });
+
       expect(mockOrganizationsService.update_member_role).toHaveBeenCalledWith(
         {
           id: 123,
           role: "admin",
           email: "test@example.com",
-          organization_id: parseInt(store.state.selectedOrganization.id),
+          organization_id: parseInt(store.state.selectedOrganization.id as any),
         },
-        store.state.selectedOrganization.identifier
+        store.state.selectedOrganization.identifier,
       );
-      expect(mockSegment.track).toHaveBeenCalled();
+      expect(mockAnalytics.track).toHaveBeenCalledWith("Button Click", {
+        button: "Update Role",
+        user_org: store.state.selectedOrganization.identifier,
+        page: "Users",
+      });
     });
 
     it("should handle update role error", async () => {
-      const userRow = { orgMemberId: "123", role: "admin", email: "test@example.com" };
       mockOrganizationsService.update_member_role.mockRejectedValue(new Error("Update error"));
-      
-      await wrapper.vm.updateUserRole(userRow);
-      
+
+      await wrapper.vm.updateUserRole({
+        orgMemberId: "123",
+        role: "admin",
+        email: "test@example.com",
+      });
+
       expect(mockOrganizationsService.update_member_role).toHaveBeenCalled();
     });
 
     it("should handle error members in response", async () => {
-      const userRow = { orgMemberId: "123", role: "admin", email: "test@example.com" };
-      mockOrganizationsService.update_member_role.mockResolvedValue({ 
-        data: { error_members: ["error"] } 
+      mockOrganizationsService.update_member_role.mockResolvedValue({
+        data: { error_members: ["error"] },
+      } as any);
+
+      await wrapper.vm.updateUserRole({
+        orgMemberId: "123",
+        role: "admin",
+        email: "test@example.com",
       });
-      
-      await wrapper.vm.updateUserRole(userRow);
-      
+
       expect(mockOrganizationsService.update_member_role).toHaveBeenCalled();
     });
   });
 
-  describe("filterData", () => {
-    it("should filter users by first name", () => {
-      const users = [
-        { first_name: "John", last_name: "Doe", email: "john@example.com", role: "admin" },
-        { first_name: "Jane", last_name: "Smith", email: "jane@example.com", role: "member" }
-      ];
-      
-      const result = wrapper.vm.filterData(users, "john");
-      
-      expect(result).toHaveLength(1);
-      expect(result[0].first_name).toBe("John");
-    });
-
-    it("should filter users by last name", () => {
-      const users = [
-        { first_name: "John", last_name: "Doe", email: "john@example.com", role: "admin" },
-        { first_name: "Jane", last_name: "Smith", email: "jane@example.com", role: "member" }
-      ];
-      
-      const result = wrapper.vm.filterData(users, "smith");
-      
-      expect(result).toHaveLength(1);
-      expect(result[0].last_name).toBe("Smith");
-    });
-
-    it("should filter users by email", () => {
-      const users = [
-        { first_name: "John", last_name: "Doe", email: "john@example.com", role: "admin" },
-        { first_name: "Jane", last_name: "Smith", email: "jane@example.com", role: "member" }
-      ];
-      
-      const result = wrapper.vm.filterData(users, "jane@example");
-      
-      expect(result).toHaveLength(1);
-      expect(result[0].email).toBe("jane@example.com");
-    });
-
-    it("should filter users by role", () => {
-      const users = [
-        { first_name: "John", last_name: "Doe", email: "john@example.com", role: "admin" },
-        { first_name: "Jane", last_name: "Smith", email: "jane@example.com", role: "member" }
-      ];
-      
-      const result = wrapper.vm.filterData(users, "admin");
-      
-      expect(result).toHaveLength(1);
-      expect(result[0].role).toBe("admin");
-    });
-
-    it("should return empty array for no matches", () => {
-      const users = [
-        { first_name: "John", last_name: "Doe", email: "john@example.com", role: "admin" }
-      ];
-      
-      const result = wrapper.vm.filterData(users, "nonexistent");
-      
-      expect(result).toHaveLength(0);
-    });
-
-    it("should handle case insensitive search", () => {
-      const users = [
-        { first_name: "John", last_name: "Doe", email: "john@example.com", role: "admin" }
-      ];
-      
-      const result = wrapper.vm.filterData(users, "JOHN");
-      
-      expect(result).toHaveLength(1);
-      expect(result[0].first_name).toBe("John");
-    });
-
-    it("should handle undefined fields gracefully", () => {
-      const users = [
-        { last_name: "Doe", email: "john@example.com", role: "admin" }
-      ];
-      
-      const result = wrapper.vm.filterData(users, "doe");
-      
-      expect(result).toHaveLength(1);
-    });
-  });
-
-  describe("Computed Properties", () => {
-    it("should compute currentUser correctly", () => {
-      // The currentUser computed property returns the email from store.state.userInfo.email
-      expect(wrapper.vm.store.state.userInfo.email).toBe("example@gmail.com");
-    });
-  });
-
   describe("Enterprise and Cloud Features", () => {
-    beforeEach(async () => {
-      // Mock enterprise config
-      vi.doMock("@/aws-exports", () => ({
-        default: {
-          isEnterprise: "true",
-          isCloud: "true"
-        }
-      }));
-    });
-
-    it("should handle enterprise features", () => {
+    it("should handle enterprise role-change permissions", () => {
       wrapper.vm.isEnterprise = true;
       wrapper.vm.isCurrentUserInternal = true;
       wrapper.vm.currentUserRole = "admin";
-      
+
       const user = { isExternal: false, role: "member", isLoggedinUser: false };
       expect(wrapper.vm.shouldAllowChangeRole(user)).toBe(true);
     });
 
-    it("should handle cloud-specific delete permissions", () => {
+    it("should handle enterprise delete permissions", () => {
       wrapper.vm.isEnterprise = true;
       wrapper.vm.currentUserRole = "admin";
       wrapper.vm.isCurrentUserInternal = true;
-      
-      const user = { 
-        role: "member", 
-        email: "other@example.com",
-        isExternal: false,
-        isLoggedinUser: false
+
+      expect(
+        wrapper.vm.shouldAllowDelete({
+          role: "member",
+          email: "other@example.com",
+          isExternal: false,
+          isLoggedinUser: false,
+        }),
+      ).toBe(true);
+    });
+  });
+
+  describe("pa gap fixes: user list test ids (P8)", () => {
+    it("P8-R4: the edit actions' test ids carry a row index, never the email", async () => {
+      const OTableRows = {
+        props: ["data"],
+        template: `<div><div v-for="(row, i) in data" :key="i"><slot name="cell-actions" :row="row" :index="i" /></div></div>`,
       };
-      
-      expect(wrapper.vm.shouldAllowDelete(user)).toBe(true);
+      const w = mount(User, {
+        global: {
+          provide: { store },
+          plugins: [i18n, router, store],
+          stubs: {
+            ODialog: ODialogStub,
+            AddUser: AddUserStub,
+            OTable: OTableRows,
+            OIcon: { template: "<i />" },
+          },
+        },
+      });
+      await flushPromises();
+      const ids = w
+        .findAll("[data-test]")
+        .map((el) => el.attributes("data-test") ?? "")
+        .filter((id) => id.startsWith("edit-basic-user-"));
+      expect(ids.length).toBeGreaterThan(0);
+      for (const id of ids) {
+        expect(id).not.toContain("test@example.com");
+        expect(id).toMatch(/^edit-basic-user-\d+(-menu)?$/);
+      }
+      w.unmount();
     });
   });
 });

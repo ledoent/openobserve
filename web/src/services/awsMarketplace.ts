@@ -14,6 +14,7 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 import http from "./http";
+import analytics from "./product_analytics";
 
 export interface LinkSubscriptionRequest {
   token: string;
@@ -40,11 +41,16 @@ const awsMarketplace = {
    */
   linkSubscription: (
     org_identifier: string,
-    token: string
+    token: string,
   ): Promise<{ data: LinkSubscriptionResponse }> => {
-    return http().post(`/api/${org_identifier}/aws-marketplace/link-subscription`, {
-      token,
-    });
+    return http()
+      .post(`/api/${org_identifier}/aws-marketplace/link-subscription`, {
+        token,
+      })
+      .then((res) => {
+        analytics.track("marketplace_subscription_linked", { marketplace: "aws" });
+        return res;
+      });
   },
 
   /**
@@ -53,10 +59,10 @@ const awsMarketplace = {
    */
   getActivationStatus: (
     org_identifier: string,
-    customer_id: string
+    customer_id: string,
   ): Promise<{ data: ActivationStatusResponse }> => {
     return http().get(
-      `/api/${org_identifier}/aws-marketplace/activation-status?customer_id=${customer_id}`
+      `/api/${org_identifier}/aws-marketplace/activation-status?customer_id=${customer_id}`,
     );
   },
 };

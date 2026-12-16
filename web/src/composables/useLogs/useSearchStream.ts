@@ -14,29 +14,15 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 /**
- * REFACTORED VERSION OF useSearchStream
- *
- * This is a refactored version that demonstrates how to split the large useSearchStream
- * composable into smaller, more focused composables. The original file had 2100+ lines
- * and handled multiple responsibilities.
- *
- * STRUCTURE:
- * - Main orchestrator (this file) - coordinates between split composables
- * - useSearchQuery - handles SQL query building and validation
- * - useSearchConnection - manages WebSocket/HTTP streaming connections
+ * Orchestrator that coordinates the split search composables:
+ * - useSearchQuery - SQL query building and validation
+ * - useSearchConnection - WebSocket/HTTP streaming connections
  * - useSearchResponseHandler - processes different response types
  * - useSearchHistogramManager - histogram-specific logic
  * - useSearchPagination - pagination calculations and state
- *
- * BENEFITS:
- * - Better separation of concerns
- * - Easier testing of individual components
- * - Improved maintainability
- * - Cleaner code organization
  */
 
 import { searchState } from "@/composables/useLogs/searchState";
-import { logsUtils } from "@/composables/useLogs/logsUtils";
 import useNotifications from "@/composables/useNotifications";
 
 // Split composables
@@ -45,148 +31,156 @@ import useSearchConnection from "@/composables/useLogs/useSearchConnection";
 import useSearchResponseHandler from "@/composables/useLogs/useSearchResponseHandler";
 import useSearchHistogramManager from "@/composables/useLogs/useSearchHistogramManager";
 import useSearchPagination from "@/composables/useLogs/useSearchPagination";
-import { useLogsHighlighter } from "@/composables/useLogsHighlighter";
+import type { TranslateFn } from "@/types/i18n";
+import analytics from "@/services/product_analytics";
+import { flushEditorSuggestSummary } from "@/utils/query/editorSuggestStats";
+import { useLogsAutoRun } from "@/composables/useLogs/logsAutoRun";
+import { toRunError, type RunError } from "@/utils/queryHistory/recentSearches";
+import {
+  failPendingPageNavigation,
+  notePageLoad,
+  notifyHitsComplete,
+} from "@/composables/useLogs/logsRowNav";
 
-export const useSearchStream = () => {
+const runErrorOf = (error: unknown): RunError =>
+  toRunError(
+    (error as { content?: { code?: unknown; message?: unknown; status?: unknown } })?.content ?? {},
+  );
+
+export const useSearchStream = (t: TranslateFn) => {
   const { showErrorNotification } = useNotifications();
-  const { addTraceId } = logsUtils();
 
   // Initialize all the split composables
-  const queryBuilder = useSearchQuery();
-  const connectionManager = useSearchConnection();
+  const queryBuilder = useSearchQuery(t);
+  const connectionManager = useSearchConnection(t);
   const responseProcessor = useSearchResponseHandler();
-  const histogramHandler = useSearchHistogramManager();
-  const paginationManager = useSearchPagination();
+  const histogramHandler = useSearchHistogramManager(t);
+  const paginationManager = useSearchPagination(t);
 
   const { searchObj, resetQueryData } = searchState();
+
+  const onData = (payload: any, response: any) => {
+    const autoRun = useLogsAutoRun();
+    if (!autoRun.isPayloadCurrent(payload)) return;
+    responseProcessor.handleSearchResponse(payload, response);
+    autoRun.onPayloadData(payload, response?.type);
+  };
+
+  const onError = (payload: any, error: any) => {
+    const autoRun = useLogsAutoRun();
+    if (!autoRun.isPayloadCurrent(payload)) {
+      autoRun.finishPayload(payload);
+      return;
+    }
+    autoRun.onPayloadError(payload, runErrorOf(error));
+    responseProcessor.handleSearchError(payload, error);
+  };
+
+  const searchCallbacks = () => ({
+    onData,
+    onError,
+    onComplete: handleSearchComplete,
+  });
 
   /**
    * Main entry point for search operations
    * Delegates to appropriate split composables
    */
-  const getDataThroughStream = (isPagination: boolean) => {
+  const getDataThroughStream = (
+    isPagination: boolean,
+    generationId?: number,
+    options: { reuseSchema?: boolean } = {},
+  ) => {
     try {
       if (!isPagination) resetQueryData();
 
       // 1. Build the query using the query composable
       const queryReq = queryBuilder.getQueryReq(isPagination);
-      if (!queryReq) return;
+      if (!queryReq) {
+        if (isPagination) failPendingPageNavigation(searchObj);
+        return;
+      }
 
-      // 2. Set up response callbacks
-      const callbacks = {
-        onData: responseProcessor.handleSearchResponse,
-        onError: responseProcessor.handleSearchError,
-        onComplete: handleSearchComplete,
-        onReset: handleSearchReset,
-      };
-
-      // 3. Execute the search through connection manager
-      connectionManager.getDataThroughStream(queryReq, isPagination, callbacks);
+      connectionManager.getDataThroughStream(
+        queryReq,
+        isPagination,
+        searchCallbacks(),
+        generationId,
+        options,
+      );
     } catch (error: any) {
       console.error("Search operation failed:", error);
       searchObj.loading = false;
-      showErrorNotification("Error occurred during the search operation.");
+      if (isPagination) failPendingPageNavigation(searchObj, { quiet: true });
+      showErrorNotification(t("toastMessages.useLogs.errorOccurredDuringTheSearchOperation"));
     }
   };
 
-  const getHistogramData = (queryReq: any,meta: any) => {
-    const histogramCallbacks = {
-      onData: responseProcessor.handleSearchResponse,
-      onError: responseProcessor.handleSearchError,
-      onComplete: handleSearchComplete,
-      onReset: handleSearchReset,
-          };
-
-    histogramHandler.processHistogramRequest(
+  const getHistogramData = (queryReq: any, meta: any = {}) => {
+    const launch = histogramHandler.processHistogramRequest(
       queryReq,
       connectionManager.buildWebSocketPayload,
       connectionManager.initializeSearchConnection,
-      histogramCallbacks,
-      meta
+      searchCallbacks(),
+      meta,
     );
+    useLogsAutoRun().trackLaunch(meta?.generationId, launch);
+    return launch;
   };
 
   /**
    * Handle search completion
    * Orchestrates histogram processing if needed
    */
-  const handleSearchComplete = (payload: any, response: any) => {
+  const handleSearchComplete = (payload: any) => {
+    const autoRun = useLogsAutoRun();
+    if (!autoRun.isPayloadCurrent(payload)) {
+      autoRun.finishPayload(payload);
+      connectionManager.cleanupConnection(payload.traceId);
+      return;
+    }
+    autoRun.onPayloadComplete(payload);
+
+    if (payload.type === "search" && !payload.isPagination && searchObj.meta.refreshInterval == 0) {
+      const hits = searchObj.data.queryResults?.hits?.length ?? 0;
+      analytics.track("logs_search_completed", { hits, empty: hits === 0 });
+      flushEditorSuggestSummary();
+    }
+
     // Process histogram if needed
-    if (
-      payload.type === "search" &&
-      !payload.isPagination &&
-      searchObj.meta.refreshInterval == 0
-    ) {
-      getHistogramData(payload.queryReq,{
-        clear_cache: payload.clear_cache
+    if (payload.type === "search" && !payload.isPagination && searchObj.meta.refreshInterval == 0) {
+      getHistogramData(payload.queryReq, {
+        clear_cache: payload.clear_cache,
+        generationId: payload.generationId,
       });
     }
 
-    // Update loading states
+    // Update loading states. Reset streaming progress to 0 on completion so the
+    // next search never starts from a stale percentage — the leftover value can
+    // be anything the previous search ended at (e.g. 80, 90, 100), so gating on
+    // a single magic number isn't enough.
     if (payload.type === "search") {
       searchObj.loading = false;
+      searchObj.loadingProgressPercentage = 0;
+      if (payload.isPagination) notePageLoad(searchObj, payload.traceId, "done");
+      notifyHitsComplete(payload);
     }
     if (payload.type === "histogram" || payload.type === "pageCount") {
       searchObj.loadingHistogram = false;
+      searchObj.loadingHistogramProgressPercentage = 0;
     }
 
-    //we need ot make if false
-    if(searchObj.meta.clearCache){
+    if (searchObj.meta.clearCache) {
       searchObj.meta.clearCache = false;
     }
 
     // Clean up connection
     connectionManager.cleanupConnection(payload.traceId);
-
+    autoRun.finishPayload(payload);
   };
 
   /**
-   * Handle search reset/retry
-   */
-  const handleSearchReset = (data: any, traceId?: string) => {
-    try {
-      if (data.type === "search") {
-        if (!data.isPagination) {
-          resetQueryData();
-          searchObj.data.queryResults = {};
-        }
-
-        // Reset histogram if needed
-        if (!data.isPagination) {
-          searchObj.data.histogram = {
-            xData: [],
-            yData: [],
-            breakdownField: null,
-            breakdownSeries: null,
-            chartParams: {
-              title: "",
-              unparsed_x_data: [],
-              timezone: "",
-            },
-            errorCode: 0,
-            errorMsg: "",
-            errorDetail: "",
-          };
-        }
-
-        // Rebuild payload and retry
-        const payload = connectionManager.buildWebSocketPayload(
-          data.queryReq,
-          data.isPagination,
-          "search",
-        );
-
-        connectionManager.initializeSearchConnection(payload);
-        addTraceId(payload.traceId);
-      }
-    } catch (error: any) {
-      console.error("Error during search reset:", error);
-    }
-  };
-
-  /**
-   * Expose the necessary methods for backward compatibility
-   * This maintains the same interface as the original composable
+   * Expose the composable's public methods.
    */
   return {
     // Main search method
@@ -219,11 +213,12 @@ export const useSearchStream = () => {
     shouldGetPageCount: paginationManager.shouldGetPageCount,
 
     // Utility methods
+    resolveFilterForStreams: queryBuilder.resolveFilterForStreams,
     validateFilterForMultiStream: queryBuilder.validateFilterForMultiStream,
     extractFilterColumns: queryBuilder.extractFilterColumns,
     constructErrorMessage: responseProcessor.constructErrorMessage,
 
-    // Backward compatibility - expose individual composables if needed
+    // Expose individual composables if needed
     queryBuilder,
     connectionManager,
     responseProcessor,
@@ -232,28 +227,5 @@ export const useSearchStream = () => {
     getHistogramData,
   };
 };
-
-/**
- * How to migrate to the refactored version:
- *
- * 1. Replace imports:
- *    - Change: import useSearchStream from "@/composables/useLogs/useSearchStream";
- *    - To: import { useSearchStreamRefactored } from "@/composables/useLogs/useSearchStreamRefactored";
- *
- * 2. Update usage:
- *    - Change: const { getDataThroughStream } = useSearchStream();
- *    - To: const { getDataThroughStream } = useSearchStreamRefactored();
- *
- * 3. Test thoroughly to ensure all functionality works
- *
- * 4. If needed, access individual composables:
- *    - const { queryBuilder, connectionManager } = useSearchStreamRefactored();
- *
- * MIGRATION STRATEGY:
- * - Start with components that use simple methods from useSearchStream
- * - Gradually migrate more complex usage
- * - Keep the original file until all migrations are complete
- * - Add comprehensive tests for each split composable
- */
 
 export default useSearchStream;
